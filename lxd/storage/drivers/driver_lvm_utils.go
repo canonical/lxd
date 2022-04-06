@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 	"golang.org/x/sys/unix"
@@ -15,6 +16,7 @@ import (
 	"github.com/canonical/lxd/lxd/locking"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/revert"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/units"
 	"github.com/canonical/lxd/shared/version"
@@ -859,13 +861,34 @@ func (d *lvm) deactivateVolume(vol Volume) (bool, error) {
 		// Use parent for non-thinpool vols as deactivating the parent volume also activates its snapshots.
 		parent, _, _ := shared.InstanceGetParentAndSnapshotName(vol.Name())
 		volDevPath = d.lvmDevPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, parent)
+
+		// If parent is mounted then skip deactivating non-thinpool snapshot volume as it will fail due
+		// to parent being in use.
+		if vol.IsSnapshot() && vol.contentType == ContentTypeFS {
+			parentVol := NewVolume(d, d.name, vol.volType, vol.contentType, parent, nil, d.config)
+			if filesystem.IsMountPoint(parentVol.MountPath()) {
+				return false, nil
+			}
+		}
 	}
 
 	if shared.PathExists(volDevPath) {
-		_, err := shared.RunCommand("lvchange", "--activate", "n", "--ignoreactivationskip", volDevPath)
+		// Keep trying to deactivate a few times in case the device is still being flushed.
+		var err error
+		for i := 0; i < 20; i++ {
+			_, err = shared.RunCommand("lvchange", "--activate", "n", "--ignoreactivationskip", volDevPath)
+			if err == nil {
+				break
+			}
+
+			d.logger.Debug("Failed to deactivate LVM logical volume", log.Ctx{"path": volDevPath, "attempt": i, "err": err})
+			time.Sleep(500 * time.Millisecond)
+		}
+
 		if err != nil {
 			return false, errors.Wrapf(err, "Failed to deactivate LVM logical volume %q", volDevPath)
 		}
+
 		d.logger.Debug("Deactivated logical volume", log.Ctx{"volName": vol.Name(), "dev": volDevPath})
 		return true, nil
 	}
