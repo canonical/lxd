@@ -197,7 +197,12 @@ func (c *cmdStorageVolumeAttach) Run(cmd *cobra.Command, args []string) error {
 		devName = args[1]
 	} else if len(args) == 4 {
 		// Only the path has been given to us.
-		devPath = args[3]
+		if !strings.HasPrefix(args[3], "/") {
+			devPath = path.Join("/", args[3])
+		} else {
+			devPath = args[3]
+		}
+
 		devName = args[1]
 	} else if len(args) == 5 {
 		// Path and device name have been given to us.
@@ -272,7 +277,12 @@ func (c *cmdStorageVolumeAttachProfile) Run(cmd *cobra.Command, args []string) e
 		devName = args[1]
 	} else if len(args) == 4 {
 		// Only the path has been given to us.
-		devPath = args[3]
+		if !strings.HasPrefix(args[3], "/") {
+			devPath = path.Join("/", args[3])
+		} else {
+			devPath = args[3]
+		}
+
 		devName = args[1]
 	} else if len(args) == 5 {
 		// Path and device name have been given to us.
