@@ -460,3 +460,68 @@ func TestResolveMountSyscallShift(t *testing.T) {
 		}
 	})
 }
+
+func TestCapEffFromStatus(t *testing.T) {
+	const capMknodBit = uint64(1) << unix.CAP_MKNOD
+
+	tests := []struct {
+		name      string
+		status    string
+		wantSet   uint64
+		wantMknod bool
+		wantError bool
+	}{
+		{
+			name:      "full capability set has CAP_MKNOD",
+			status:    "Name:\tsh\nCapEff:\t000001ffffffffff\n",
+			wantSet:   0x000001ffffffffff,
+			wantMknod: true,
+		},
+		{
+			name:    "CAP_SYS_ADMIN alone lacks CAP_MKNOD",
+			status:  "CapEff:\t0000000000200000\n",
+			wantSet: 0x0000000000200000,
+		},
+		{
+			name:    "empty effective set",
+			status:  "CapEff:\t0000000000000000\n",
+			wantSet: 0,
+		},
+		{
+			name:      "missing CapEff line",
+			status:    "Name:\tsh\nUid:\t0\t0\t0\t0\n",
+			wantError: true,
+		},
+		{
+			name:      "malformed CapEff line",
+			status:    "CapEff:\n",
+			wantError: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := capEffFromStatus([]byte(tc.status))
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("expected error but got nil")
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got != tc.wantSet {
+				t.Errorf("got capability set %#x, want %#x", got, tc.wantSet)
+			}
+
+			gotMknod := got&capMknodBit != 0
+			if gotMknod != tc.wantMknod {
+				t.Errorf("got CAP_MKNOD set=%v in %#x, want %v", gotMknod, got, tc.wantMknod)
+			}
+		})
+	}
+}

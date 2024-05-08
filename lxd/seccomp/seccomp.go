@@ -486,6 +486,7 @@ static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 import "C"
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1219,6 +1220,68 @@ func taskIDsFromProcFd(procFd int) (UID int64, GID int64, fsUID int64, fsGID int
 	return taskIDsFromStatus(status)
 }
 
+// headerCapEff is the line prefix of the effective capability set in /proc/<pid>/status.
+var headerCapEff = []byte("CapEff:")
+
+// capEffFromProcFd returns the effective capability set read through a pinned /proc/<pid> directory fd.
+func capEffFromProcFd(procFd int) (uint64, error) {
+	status, err := readProcFdFile(procFd, "status")
+	if err != nil {
+		return 0, err
+	}
+
+	return capEffFromStatus(status)
+}
+
+// capEffFromStatus parses the effective capability set out of the contents of a /proc/<pid>/status file.
+func capEffFromStatus(status []byte) (uint64, error) {
+	for _, line := range bytes.Split(status, []byte("\n")) {
+		if !bytes.HasPrefix(line, headerCapEff) {
+			continue
+		}
+
+		fields := bytes.Fields(line)
+		if len(fields) < 2 {
+			return 0, errors.New("Malformed CapEff line in process status")
+		}
+
+		return strconv.ParseUint(string(fields[1]), 16, 64)
+	}
+
+	return 0, errors.New("CapEff not found in process status")
+}
+
+// isCapableInCtInitUserns returns whether the requestor process is in the container's initial user
+// namespace and has the capability in its effective set.
+func isCapableInCtInitUserns(siov *Iovec, capability C.int) (bool, error) {
+	containerInitPID := int(siov.msg.init_pid)
+
+	ctInitUserNS, err := os.Readlink("/proc/" + strconv.FormatInt(int64(containerInitPID), 10) + "/ns/user")
+	if err != nil {
+		return false, fmt.Errorf("Can't get userns for container's init process: %w", err)
+	}
+
+	buf := make([]byte, unix.PathMax)
+	n, err := unix.Readlinkat(siov.procFd, "ns/user", buf)
+	if err != nil {
+		return false, fmt.Errorf("Can't get userns for requestor process: %w", err)
+	}
+
+	reqUserNS := string(buf[:n])
+
+	// Ensure that requestor process is in the initial container's userns
+	if ctInitUserNS != reqUserNS {
+		return false, nil
+	}
+
+	capSet, err := capEffFromProcFd(siov.procFd)
+	if err != nil {
+		return false, fmt.Errorf("Cannot read effective capabilities for requestor process: %w", err)
+	}
+
+	return capSet&(uint64(1)<<uint(capability)) != 0, nil
+}
+
 // taskIDsFromStatus parses the effective and filesystem UID/GID out of the contents of a
 // /proc/<pid>/status file.
 func taskIDsFromStatus(status []byte) (UID int64, GID int64, fsUID int64, fsGID int64, err error) {
@@ -1423,6 +1486,18 @@ func (s *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
 	dev["path"] = args.path
 	dev["mode_t"] = fmt.Sprintf("%d", args.cMode)
 	dev["dev_t"] = fmt.Sprintf("%d", args.cDev)
+
+	// has CAP_MKNOD capability?
+	hasCapability, err := isCapableInCtInitUserns(siov, C.CAP_MKNOD)
+	if err != nil {
+		l.Error(fmt.Sprint(err))
+		return int(-C.EPERM)
+	}
+
+	if !hasCapability {
+		l.Error("Requestor process creds lacks CAP_MKNOD")
+		return int(-C.EPERM)
+	}
 
 	// Read the requestor's ids through the seccomp-validated /proc handle rather than its PID.
 	uid, gid, fsuid, fsgid, err := taskIDsFromProcFd(siov.procFd)
