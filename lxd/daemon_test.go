@@ -39,11 +39,11 @@ func TestTLSUserAccess(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		fingerprint string
-		caTrusted   bool
-		want        *auth.UserAccess
-		wantErr     bool
+		name            string
+		fingerprint     string
+		implicitCATrust bool
+		want            *auth.UserAccess
+		wantErr         bool
 	}{
 		{
 			name:        "Restricted client certificate",
@@ -61,13 +61,13 @@ func TestTLSUserAccess(t *testing.T) {
 			want:        &auth.UserAccess{Admin: true},
 		},
 		{
-			name:        "Restricted client certificate is not promoted by the CA",
-			fingerprint: "restricted",
-			caTrusted:   true,
-			want:        &auth.UserAccess{Projects: map[string][]string{"foo": projectPermissions}},
+			name:            "Implicitly trusted certificate became enrolled before authorization",
+			fingerprint:     "restricted",
+			implicitCATrust: true,
+			wantErr:         true,
 		},
 		{
-			name:        "Certificate missing from the trust store",
+			name:        "Enrolled TLS certificate missing at authorization",
 			fingerprint: "removed",
 			wantErr:     true,
 		},
@@ -77,16 +77,16 @@ func TestTLSUserAccess(t *testing.T) {
 			wantErr:     true,
 		},
 		{
-			name:        "CA trusted certificate missing from the trust store",
-			fingerprint: "removed",
-			caTrusted:   true,
-			want:        &auth.UserAccess{Admin: true},
+			name:            "CA trusted certificate missing from the trust store",
+			fingerprint:     "removed",
+			implicitCATrust: true,
+			want:            &auth.UserAccess{Admin: true},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := tlsUserAccess(certs, projects, tc.fingerprint, tc.caTrusted)
+			got, err := tlsUserAccess(certs, projects, tc.fingerprint, tc.implicitCATrust)
 			if tc.wantErr {
 				assert.Error(t, err)
 				assert.Nil(t, got)

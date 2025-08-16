@@ -416,18 +416,19 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted b
 	return false, "", "", nil
 }
 
-// tlsUserAccess returns the access of a TLS client from the trust store certificates and project restrictions. The
-// fingerprint is that of the certificate the client authenticated with. A certificate that is not in the trust store
-// is rejected unless caTrusted is set. Authenticate matched every other certificate against the trust store earlier in
-// the request, so a missing certificate was removed or replaced since then and must not be treated as unrestricted.
-func tlsUserAccess(certs map[certificate.Type]map[string]x509.Certificate, projects map[string][]string, fingerprint string, caTrusted bool) (*auth.UserAccess, error) {
+// tlsUserAccess authorizes a TLS client using the current trust store and the trust source from authentication.
+func tlsUserAccess(certs map[certificate.Type]map[string]x509.Certificate, projects map[string][]string, fingerprint string, implicitCATrust bool) (*auth.UserAccess, error) {
 	_, isClient := certs[certificate.TypeClient][fingerprint]
 	_, isMetrics := certs[certificate.TypeMetrics][fingerprint]
-	if !isClient && !isMetrics {
-		if caTrusted {
-			return &auth.UserAccess{Admin: true}, nil
+	if implicitCATrust {
+		if isClient || isMetrics {
+			return nil, fmt.Errorf("Certificate %q authenticated using implicit CA trust but is now in the trust store", fingerprint)
 		}
 
+		return &auth.UserAccess{Admin: true}, nil
+	}
+
+	if !isClient && !isMetrics {
 		return nil, fmt.Errorf("Certificate %q is not in the trust store", fingerprint)
 	}
 
