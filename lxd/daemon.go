@@ -272,13 +272,16 @@ func (d *Daemon) getTrustedCertificates() map[certificate.Type]map[string]x509.C
 	return d.clientCerts.GetCertificates()
 }
 
+// authProtocolPKI identifies requests authenticated by implicit CA trust.
+const authProtocolPKI = "pki"
+
 // Authenticate validates an incoming http Request
 // It will check over what protocol it came, what type of request it is and
 // will validate the TLS certificate or Macaroon.
 //
 // This does not perform authorization, only validates authentication.
 // Returns whether trusted or not, the username (or certificate fingerprint) of the trusted client, and the type of
-// client that has been authenticated (cluster, unix, candid or tls).
+// client that has been authenticated (cluster, unix, candid, tls, or pki).
 func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted bool, username string, method string, err error) {
 	peerCertificate, err := request.GetPeerCertificate(r)
 	if err != nil && errors.Is(err, request.ErrNoTLS) {
@@ -370,16 +373,12 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted b
 			return false, "", "", nil
 		}
 
-		// If trusted and `core.trust_ca_certificates` is true, don't continue to mTLS check. This only applies when
-		// the public key is not already enrolled in the trust store. Otherwise a restricted or metrics-only client
-		// could escape its trust store entry by presenting a re-encoded certificate (same key, new fingerprint) or by
-		// reaching a non-metrics route. Such a certificate must authenticate through its trust store entry below.
-		if trustCACertificates && !d.clientCerts.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo) {
-			return true, fingerprint, "tls", nil
+		// Use the same trust store snapshot for implicit CA trust and the enrolled certificate lookup.
+		if trustCACertificates && !certificate.HasClientOrMetricsCertWithKey(trustedCerts, peerCertificate.RawSubjectPublicKeyInfo) {
+			return true, fingerprint, authProtocolPKI, nil
 		}
 
-		// We are trusted by the CA. But because `core.trust_ca_certificates` is false, or the certificate's public key
-		// is in the trust store, we also need to check that the client certificate is in the trust store.
+		// Enrolled certificates must authenticate through their trust store entry for this route.
 		var cert x509.Certificate
 		var found bool
 		for _, certType := range candidateCertificateTypes {
@@ -547,7 +546,7 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 		// Reject internal queries to remote, non-cluster, clients
 		if version == "internal" && !shared.StringInSlice(protocol, []string{"unix", "cluster"}) {
 			// Except for the initial cluster accept request (done over trusted TLS)
-			if !trusted || c.Path != "cluster/accept" || protocol != "tls" {
+			if !trusted || c.Path != "cluster/accept" || (protocol != "tls" && protocol != authProtocolPKI) {
 				logger.Warn("Rejecting remote internal API request", logger.Ctx{"ip": r.RemoteAddr})
 				_ = response.Forbidden(nil).Render(w)
 				return
@@ -575,23 +574,10 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 					return ua, nil
 				}
 
-				// Regular TLS clients.
-				if protocol == "tls" {
+				// Use the trust source established by Authenticate when checking the current cache.
+				if protocol == "tls" || protocol == authProtocolPKI {
 					certs, projects := d.clientCerts.GetCertificatesAndProjects()
-
-					// A certificate that is not in the trust store is only trusted through its CA signature while
-					// `core.trust_ca_certificates` is enabled, under the same condition as in Authenticate.
-					var caTrusted bool
-					if d.endpoints.NetworkCert().CA() != nil && d.globalConfig.TrustCACertificates() {
-						peerCertificate, err := request.GetPeerCertificate(r)
-						if err != nil {
-							return nil, err
-						}
-
-						caTrusted = !d.clientCerts.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo)
-					}
-
-					return tlsUserAccess(certs, projects, username, caTrusted)
+					return tlsUserAccess(certs, projects, username, protocol == authProtocolPKI)
 				}
 
 				// If no external authentication configured, we're done now.
@@ -612,6 +598,11 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 				logger.Warn("Rejecting remote API request", logCtx)
 				_ = response.Forbidden(nil).Render(w)
 				return
+			}
+
+			// Keep the existing TLS protocol in the request context and forwarding metadata.
+			if protocol == authProtocolPKI {
+				protocol = "tls"
 			}
 
 			// Add authentication/authorization context data.

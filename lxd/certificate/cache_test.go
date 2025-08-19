@@ -55,12 +55,11 @@ func TestHasClientOrMetricsCertWithKey(t *testing.T) {
 	serverCert := certWithKey(t, keyC, 4)
 	unknownCert := certWithKey(t, keyD, 5)
 
-	cache := &Cache{}
-	cache.SetCertificates(map[Type]map[string]x509.Certificate{
+	certificates := map[Type]map[string]x509.Certificate{
 		TypeClient:  {"client": *clientCert},
 		TypeMetrics: {"metrics": *metricsCert},
 		TypeServer:  {"server": *serverCert},
-	})
+	}
 
 	tests := []struct {
 		name string
@@ -96,11 +95,10 @@ func TestHasClientOrMetricsCertWithKey(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, cache.HasClientOrMetricsCertWithKey(tc.spki))
+			require.Equal(t, tc.want, HasClientOrMetricsCertWithKey(certificates, tc.spki))
 		})
 	}
 
-	// An empty cache never matches.
-	empty := &Cache{}
-	require.False(t, empty.HasClientOrMetricsCertWithKey(clientCert.RawSubjectPublicKeyInfo))
+	// An empty snapshot never matches.
+	require.False(t, HasClientOrMetricsCertWithKey(nil, clientCert.RawSubjectPublicKeyInfo))
 }

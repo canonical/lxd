@@ -97,16 +97,13 @@ func (c *Cache) GetProjects() map[string][]string {
 	return projects
 }
 
-// HasClientOrMetricsCertWithKey reports whether a client or metrics certificate in the cache shares the given
+// HasClientOrMetricsCertWithKey reports whether a client or metrics certificate in the snapshot shares the given
 // DER-encoded SubjectPublicKeyInfo. It lets authentication detect that a presented certificate belongs to an existing
 // trust store entry even when its fingerprint differs (for example a re-encoded certificate with the same key), so a
 // restricted or metrics-only certificate cannot be promoted to an unrestricted CA-trusted client.
-func (c *Cache) HasClientOrMetricsCertWithKey(subjectPublicKeyInfo []byte) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
+func HasClientOrMetricsCertWithKey(certificates map[Type]map[string]x509.Certificate, subjectPublicKeyInfo []byte) bool {
 	for _, certType := range []Type{TypeClient, TypeMetrics} {
-		for _, cert := range c.certificates[certType] {
+		for _, cert := range certificates[certType] {
 			if bytes.Equal(cert.RawSubjectPublicKeyInfo, subjectPublicKeyInfo) {
 				return true
 			}
