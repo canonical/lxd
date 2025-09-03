@@ -1155,6 +1155,9 @@ func AllowProjectUpdate(tx *db.ClusterTx, projectName string, config map[string]
 		return err
 	}
 
+	restrictedValue, ok := info.Project.Config["restricted"]
+	projectIsRestricted := ok && shared.IsTrue(restrictedValue)
+
 	// List of keys that need to check aggregate values across all project
 	// instances.
 	aggregateKeys := []string{}
@@ -1168,9 +1171,11 @@ func AllowProjectUpdate(tx *db.ClusterTx, projectName string, config map[string]
 				},
 			}
 
-			err := checkRestrictions(project, info.Instances, info.Profiles)
-			if err != nil {
-				return fmt.Errorf("Conflict detected when changing %q in project %q: %w", key, projectName, err)
+			if projectIsRestricted {
+				err := checkRestrictions(project, info.Instances, info.Profiles)
+				if err != nil {
+					return fmt.Errorf("Conflict detected when changing %q in project %q: %w", key, projectName, err)
+				}
 			}
 
 			continue
