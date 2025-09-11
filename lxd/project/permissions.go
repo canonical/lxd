@@ -373,7 +373,8 @@ func checkRestrictionsAndAggregateLimits(info *ProjectInfo) error {
 	aggregateKeys := []string{}
 	isRestricted := false
 	for key, value := range info.Project.Config {
-		if shared.StringInSlice(key, allAggregateLimits) {
+		// Check that the key is a known limits key and the value is not empty.
+		if value != "" && shared.StringInSlice(key, allAggregateLimits) {
 			aggregateKeys = append(aggregateKeys, key)
 			continue
 		}
