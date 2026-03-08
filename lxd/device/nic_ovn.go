@@ -368,7 +368,7 @@ func (d *nicOVN) validateEnvironment() error {
 
 	integrationBridge := d.state.GlobalConfig.NetworkOVNIntegrationBridge()
 
-	if !shared.PathExists(fmt.Sprintf("/sys/class/net/%s", integrationBridge)) {
+	if !network.InterfaceExists(integrationBridge) {
 		return fmt.Errorf("OVS integration bridge device %q doesn't exist", integrationBridge)
 	}
 
