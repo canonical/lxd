@@ -1099,10 +1099,15 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Revert handling.
+	revert := revert.New()
+	defer revert.Fail()
+
+	revert.Add(func() { cleanup(builddir, post) })
+
 	_, err = io.Copy(shared.NewQuotaWriter(post, budget), r.Body)
 	if err != nil {
 		logger.Errorf("Store image POST data to disk: %v", err)
-		cleanup(builddir, post)
 		return response.InternalError(err)
 	}
 
@@ -1119,7 +1124,6 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	err = decoder.Decode(&req)
 	if err != nil {
 		if r.Header.Get("Content-Type") == "application/json" {
-			cleanup(builddir, post)
 			return response.BadRequest(err)
 		}
 
@@ -1128,18 +1132,14 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 	// The upload token metadata holds the aliases of the request that created it, so this also limits them.
 	if len(req.Aliases) > imageMaxAliases {
-		cleanup(builddir, post)
 		return response.BadRequest(fmt.Errorf("Too many aliases (%d), the limit is %d", len(req.Aliases), imageMaxAliases))
 	}
 
 	if !imageUpload && req.Source == nil {
-		cleanup(builddir, post)
 		return response.BadRequest(errors.New("Image source is required"))
 	}
 
 	if !imageUpload && req.Source.Mode == "push" {
-		cleanup(builddir, post)
-
 		metadata := map[string]any{
 			"aliases":    req.Aliases,
 			"expires_at": req.ExpiresAt,
@@ -1151,7 +1151,6 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	if !imageUpload && !shared.StringInSlice(req.Source.Type, []string{"container", "instance", "virtual-machine", "snapshot", "image", "url"}) {
-		cleanup(builddir, post)
 		return response.InternalError(fmt.Errorf("Invalid images JSON"))
 	}
 
@@ -1174,11 +1173,11 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			r.Body = post
 			resp, err := forwardedResponseIfInstanceIsRemote(s, r, projectName, name, instanceType)
 			if err != nil {
-				cleanup(builddir, post)
 				return response.SmartError(err)
 			}
 
 			if resp != nil {
+				revert.Success()
 				cleanup(builddir, nil)
 				return resp
 			}
@@ -1299,10 +1298,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 	op, err := operations.OperationCreate(s, projectName, operations.OperationClassTask, operationtype.ImageDownload, nil, metadata, run, nil, nil, r)
 	if err != nil {
-		cleanup(builddir, post)
 		return response.InternalError(err)
 	}
 
+	revert.Success()
 	return operations.OperationResponse(op)
 }
 
