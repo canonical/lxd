@@ -783,7 +783,7 @@ func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, expectedSnapshots []s
 		}
 
 		if hdr.Name == "backup/optimized_header.yaml" {
-			err = yaml.NewDecoder(tr).Decode(&header)
+			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&header)
 			if err != nil {
 				return nil, errors.Wrapf(err, "Error parsing optimized backup header file")
 			}

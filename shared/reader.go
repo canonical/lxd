@@ -5,6 +5,10 @@ import (
 	"strconv"
 )
 
+// MaxYAMLFileBytes defines the maximum size LXD will read of a YAML file.
+// This is to avoid an untrusted YAML file from consuming too much memory when it is being parsed.
+const MaxYAMLFileBytes = 1024 * 1024
+
 // MaxBytesReader provides an io.Reader wrapper which returns an error when reading past a set limit.
 // This is based on http.MaxBytesReader but adapted for use outside of http.
 func MaxBytesReader(r io.Reader, n int64) io.Reader {
