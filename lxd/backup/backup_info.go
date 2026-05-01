@@ -8,6 +8,7 @@ import (
 
 	"github.com/canonical/lxd/lxd/backup/config"
 	"github.com/canonical/lxd/lxd/sys"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -81,7 +82,7 @@ func GetInfo(r io.ReadSeeker, sysOS *sys.OS) (*Info, error) {
 		}
 
 		if hdr.Name == backupIndexPath {
-			err = yaml.NewDecoder(tr).Decode(&result)
+			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&result)
 			if err != nil {
 				return nil, err
 			}
