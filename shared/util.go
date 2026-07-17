@@ -1134,7 +1134,19 @@ func SetProgressMetadata(metadata map[string]any, stage, displayPrefix string, p
 	}
 }
 
-func DownloadFileHash(ctx context.Context, httpClient *http.Client, useragent string, progress func(progress ioprogress.ProgressData), canceler *cancel.HTTPRequestCanceller, filename string, url string, hash string, hashFunc hash.Hash, target io.WriteSeeker) (int64, error) {
+// DownloadFileHash downloads a file from the specified URL and writes it to the target,
+// optionally verifying the file's hash using the provided hash function. The function
+// either returns the number of bytes written or an error if the download fails or the
+// hash does not match.
+//
+// expectedSize bounds how many bytes are read from the response body: a value of zero or
+// greater caps the body at exactly that many bytes using [io.LimitReader] (for example the
+// size published in a simplestreams index fetched over HTTPS), while a negative value such
+// as -1 disables the cap and reads to EOF. Capping prevents a malicious or man-in-the-middle
+// mirror from streaming unbounded data: reads stop exactly at expectedSize, so any oversized
+// stream is truncated and then fails the hash check. The untrusted HTTP Content-Length header
+// is never used to size this cap.
+func DownloadFileHash(ctx context.Context, httpClient *http.Client, useragent string, progress func(progress ioprogress.ProgressData), canceler *cancel.HTTPRequestCanceller, filename string, url string, hash string, hashFunc hash.Hash, target io.WriteSeeker, expectedSize int64) (int64, error) {
 	// Always seek to the beginning
 	_, _ = target.Seek(0, io.SeekStart)
 
@@ -1169,13 +1181,27 @@ func DownloadFileHash(ctx context.Context, httpClient *http.Client, useragent st
 		return -1, fmt.Errorf("Unable to fetch %s: %s", url, r.Status)
 	}
 
+	// Cap the number of bytes read from the response body to the trusted expected size.
+	// A negative expectedSize (for example -1) disables the cap and reads the body to EOF.
+	// This deliberately ignores the untrusted Content-Length header so that the limit holds
+	// even for chunked transfers where no Content-Length is present.
+	bodyReader := r.Body
+	progressLength := r.ContentLength
+	if expectedSize >= 0 {
+		// io.LimitReader caps the read at expectedSize bytes (a zero size yields an empty
+		// read). The underlying r.Body is still closed by the deferred close above; the
+		// NopCloser only preserves the io.ReadCloser interface for the progress reader.
+		bodyReader = io.NopCloser(io.LimitReader(r.Body, expectedSize))
+		progressLength = expectedSize
+	}
+
 	// Handle the data
-	body := r.Body
+	body := bodyReader
 	if progress != nil {
 		body = &ioprogress.ProgressReader{
-			ReadCloser: r.Body,
+			ReadCloser: bodyReader,
 			Tracker: &ioprogress.ProgressTracker{
-				Length: r.ContentLength,
+				Length: progressLength,
 				Handler: func(percent int64, speed int64) {
 					if filename != "" {
 						progress(ioprogress.ProgressData{Text: fmt.Sprintf("%s: %d%% (%s/s)", filename, percent, units.GetByteSizeString(speed, 2))})
