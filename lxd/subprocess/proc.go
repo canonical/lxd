@@ -30,6 +30,7 @@ type Process struct {
 	Args     []string       `yaml:"args,flow"`
 	Apparmor string         `yaml:"apparmor"`
 	PID      int64          `yaml:"pid"`
+	BootID   string         `yaml:"boot_id"`
 	Stdin    io.ReadCloser  `yaml:"-"`
 	Stdout   io.WriteCloser `yaml:"-"`
 	Stderr   io.WriteCloser `yaml:"-"`
@@ -39,6 +40,7 @@ type Process struct {
 	UID       uint32 `yaml:"uid"`
 	GID       uint32 `yaml:"gid"`
 	SetGroups bool   `yaml:"set_groups"`
+	StartTime int64  `yaml:"start_time"`
 
 	SysProcAttr *syscall.SysProcAttr
 }
@@ -188,9 +190,20 @@ func (p *Process) start(ctx context.Context, fds []*os.File) error {
 		return fmt.Errorf("Unable to start process: %w", err)
 	}
 
+	p.BootID = ""
+	p.StartTime = 0
 	p.proc = cmd.Process
 	p.PID = int64(cmd.Process.Pid)
 
+	starttime, err := processStartTime(cmd.Process.Pid)
+	if err == nil {
+		p.StartTime = starttime
+	}
+
+	bootID, err := currentBootID()
+	if err == nil {
+		p.BootID = bootID
+	}
 	// Reset exitCode/exitErr
 	p.exitCode = 0
 	p.exitErr = nil
