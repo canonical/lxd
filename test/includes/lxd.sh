@@ -277,7 +277,7 @@ shutdown_lxd() {
     echo "==> Shutting down LXD at ${daemon_dir} (${daemon_pid})"
 
     # Shutting down the daemon
-    lxd shutdown || kill -9 "${daemon_pid}" 2>/dev/null || true
+    timeout -k 30 30 lxd shutdown || kill -9 "${daemon_pid}" 2>/dev/null || true
 
     # Wait for any cleanup activity that might be happening right
     # after the websocket is closed.
