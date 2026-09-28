@@ -102,6 +102,44 @@ func TestStoragePoolVolumeConfigLimit(t *testing.T) {
 	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
 }
 
+func TestGetAndRenameStoragePoolVolumeBackup(t *testing.T) {
+	c, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	creationDate := time.Now().Unix()
+	err := c.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID1 := addPool(t, tx, "pool1")
+		poolID2 := addPool(t, tx, "pool2")
+		volumeID1 := addVolume(t, tx, poolID1, 1, "volume1")
+		volumeID2 := addVolume(t, tx, poolID2, 1, "volume1")
+		_, err := tx.Tx().Exec("UPDATE storage_volumes SET type=? WHERE id IN (?, ?)", db.StoragePoolVolumeTypeCustom, volumeID1, volumeID2)
+		require.NoError(t, err)
+
+		_, err = tx.Tx().Exec("INSERT INTO storage_volumes_backups (storage_volume_id, name, creation_date, expiry_date) VALUES (?, ?, ?, ?), (?, ?, ?, ?)", volumeID1, "volume1/backup", creationDate, creationDate, volumeID2, "volume1/backup", creationDate, creationDate)
+		require.NoError(t, err)
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	backup1, err := c.GetStoragePoolVolumeBackup("default", "pool1", "volume1/backup")
+	require.NoError(t, err)
+	backup2, err := c.GetStoragePoolVolumeBackup("default", "pool2", "volume1/backup")
+	require.NoError(t, err)
+	assert.NotEqual(t, backup1.ID, backup2.ID)
+
+	err = c.RenameVolumeBackup(-1, "volume1/renamed")
+	assert.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
+
+	err = c.RenameVolumeBackup(backup1.ID, "volume1/renamed")
+	require.NoError(t, err)
+
+	_, err = c.GetStoragePoolVolumeBackup("default", "pool1", "volume1/renamed")
+	require.NoError(t, err)
+	_, err = c.GetStoragePoolVolumeBackup("default", "pool2", "volume1/backup")
+	require.NoError(t, err)
+}
+
 func addPool(t *testing.T, tx *db.ClusterTx, name string) int64 {
 	stmt := `
 INSERT INTO storage_pools(name, driver, description) VALUES (?, 'dir', '')
@@ -115,10 +153,15 @@ INSERT INTO storage_pools(name, driver, description) VALUES (?, 'dir', '')
 	return id
 }
 
-func addVolume(t *testing.T, tx *db.ClusterTx, poolID, nodeID int64, name string) {
+func addVolume(t *testing.T, tx *db.ClusterTx, poolID, nodeID int64, name string) int64 {
 	stmt := `
 INSERT INTO storage_volumes(storage_pool_id, node_id, name, type, project_id, description) VALUES (?, ?, ?, 1, 1, '')
 `
-	_, err := tx.Tx().Exec(stmt, poolID, nodeID, name)
+	result, err := tx.Tx().Exec(stmt, poolID, nodeID, name)
 	require.NoError(t, err)
+
+	id, err := result.LastInsertId()
+	require.NoError(t, err)
+
+	return id
 }

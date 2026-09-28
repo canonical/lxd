@@ -513,9 +513,10 @@ SELECT
 FROM storage_volumes_backups AS backups
 JOIN storage_volumes ON storage_volumes.id=backups.storage_volume_id
 JOIN projects ON projects.id=storage_volumes.project_id
-WHERE projects.name=? AND backups.name=?
+JOIN storage_pools ON storage_pools.id=storage_volumes.storage_pool_id
+WHERE projects.name=? AND storage_pools.name=? AND storage_volumes.type=? AND backups.name=?
 `
-	arg1 := []any{projectName, backupName}
+	arg1 := []any{projectName, poolName, StoragePoolVolumeTypeCustom, backupName}
 	outfmt := []any{&args.ID, &args.VolumeID, &args.Name, &args.CreationDate, &args.ExpiryDate, &args.VolumeOnly, &args.OptimizedStorage}
 
 	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
@@ -566,11 +567,10 @@ WHERE backups.id=?
 	return args, nil
 }
 
-// RenameVolumeBackup renames a volume backup from the given current name
-// to the new one.
-func (c *Cluster) RenameVolumeBackup(oldName, newName string) error {
+// RenameVolumeBackup renames the volume backup with the given ID.
+func (c *Cluster) RenameVolumeBackup(backupID int, newName string) error {
 	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		str := "UPDATE storage_volumes_backups SET name = ? WHERE name = ?"
+		str := "UPDATE storage_volumes_backups SET name = ? WHERE id = ?"
 		stmt, err := tx.tx.Prepare(str)
 		if err != nil {
 			return err
@@ -581,12 +581,21 @@ func (c *Cluster) RenameVolumeBackup(oldName, newName string) error {
 		logger.Debug(
 			"Calling SQL Query",
 			logger.Ctx{
-				"query":   "UPDATE storage_volumes_backups SET name = ? WHERE name = ?",
-				"oldName": oldName,
-				"newName": newName})
-		_, err = stmt.Exec(newName, oldName)
+				"query":    "UPDATE storage_volumes_backups SET name = ? WHERE id = ?",
+				"backupID": backupID,
+				"newName":  newName})
+		result, err := stmt.Exec(newName, backupID)
 		if err != nil {
 			return err
+		}
+
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+
+		if rowsAffected <= 0 {
+			return api.StatusErrorf(http.StatusNotFound, "Storage volume backup not found")
 		}
 
 		return nil

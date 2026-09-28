@@ -92,7 +92,7 @@ func (b *VolumeBackup) Rename(newName string) error {
 	}
 
 	// Rename the database record.
-	err = b.state.DB.Cluster.RenameVolumeBackup(b.name, newName)
+	err = b.state.DB.Cluster.RenameVolumeBackup(b.id, newName)
 	if err != nil {
 		return err
 	}
