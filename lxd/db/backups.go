@@ -422,7 +422,7 @@ ORDER BY storage_volumes_backups.id`
 
 // CreateStoragePoolVolumeBackup creates a new storage volume backup.
 func (c *Cluster) CreateStoragePoolVolumeBackup(args StoragePoolVolumeBackup) error {
-	_, err := c.getStoragePoolVolumeBackupID(args.Name)
+	_, err := c.getStoragePoolVolumeBackupID(args.VolumeID, args.Name)
 	if err == nil {
 		return api.StatusErrorf(http.StatusConflict, "Backup for storage volume %q already exists", args.Name)
 	}
@@ -463,11 +463,11 @@ func (c *Cluster) CreateStoragePoolVolumeBackup(args StoragePoolVolumeBackup) er
 	return err
 }
 
-// Returns the ID of the storage volume backup with the given name.
-func (c *Cluster) getStoragePoolVolumeBackupID(name string) (int, error) {
-	q := "SELECT id FROM storage_volumes_backups WHERE name=?"
+// Returns the ID of the backup with the given name belonging to the given storage volume.
+func (c *Cluster) getStoragePoolVolumeBackupID(volumeID int64, name string) (int, error) {
+	q := "SELECT id FROM storage_volumes_backups WHERE storage_volume_id=? AND name=?"
 	id := -1
-	arg1 := []any{name}
+	arg1 := []any{volumeID, name}
 	arg2 := []any{&id}
 
 	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
