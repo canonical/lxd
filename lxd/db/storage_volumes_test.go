@@ -102,7 +102,7 @@ func TestStoragePoolVolumeConfigLimit(t *testing.T) {
 	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
 }
 
-func TestGetAndRenameStoragePoolVolumeBackup(t *testing.T) {
+func TestGetRenameAndDeleteStoragePoolVolumeBackup(t *testing.T) {
 	c, cleanup := db.NewTestCluster(t)
 	defer cleanup()
 
@@ -128,6 +128,20 @@ func TestGetAndRenameStoragePoolVolumeBackup(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, backup1.ID, backup2.ID)
 
+	err = c.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		expired, err := tx.GetExpiredStorageVolumeBackups(ctx)
+		require.NoError(t, err)
+		expiredIDs := make([]int, 0, len(expired))
+		for _, b := range expired {
+			expiredIDs = append(expiredIDs, b.ID)
+		}
+
+		assert.ElementsMatch(t, []int{backup1.ID, backup2.ID}, expiredIDs)
+
+		return nil
+	})
+	require.NoError(t, err)
+
 	err = c.RenameVolumeBackup(-1, "volume1/renamed")
 	assert.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
 
@@ -137,6 +151,17 @@ func TestGetAndRenameStoragePoolVolumeBackup(t *testing.T) {
 	_, err = c.GetStoragePoolVolumeBackup("default", "pool1", "volume1/renamed")
 	require.NoError(t, err)
 	_, err = c.GetStoragePoolVolumeBackup("default", "pool2", "volume1/backup")
+	require.NoError(t, err)
+
+	err = c.DeleteStoragePoolVolumeBackup(-1)
+	assert.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
+
+	err = c.DeleteStoragePoolVolumeBackup(backup2.ID)
+	require.NoError(t, err)
+
+	_, err = c.GetStoragePoolVolumeBackup("default", "pool2", "volume1/backup")
+	assert.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
+	_, err = c.GetStoragePoolVolumeBackup("default", "pool1", "volume1/renamed")
 	require.NoError(t, err)
 }
 

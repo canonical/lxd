@@ -312,13 +312,13 @@ func (c *Cluster) GetExpiredInstanceBackups() ([]InstanceBackup, error) {
 func (c *ClusterTx) GetExpiredStorageVolumeBackups(ctx context.Context) ([]StoragePoolVolumeBackup, error) {
 	var backups []StoragePoolVolumeBackup
 
-	q := `SELECT storage_volumes_backups.name, storage_volumes_backups.expiry_date, storage_volumes_backups.storage_volume_id FROM storage_volumes_backups`
+	q := `SELECT storage_volumes_backups.id, storage_volumes_backups.name, storage_volumes_backups.expiry_date, storage_volumes_backups.storage_volume_id FROM storage_volumes_backups`
 
 	err := query.Scan(ctx, c.Tx(), q, func(scan func(dest ...any) error) error {
 		var b StoragePoolVolumeBackup
 		var expiryTime sql.NullTime
 
-		err := scan(&b.Name, &expiryTime, &b.VolumeID)
+		err := scan(&b.ID, &b.Name, &expiryTime, &b.VolumeID)
 		if err != nil {
 			return err
 		}
@@ -480,22 +480,25 @@ func (c *Cluster) getStoragePoolVolumeBackupID(name string) (int, error) {
 	return id, err
 }
 
-// DeleteStoragePoolVolumeBackup removes the storage volume backup with the given name from the database.
-func (c *Cluster) DeleteStoragePoolVolumeBackup(name string) error {
-	id, err := c.getStoragePoolVolumeBackupID(name)
-	if err != nil {
-		return err
-	}
+// DeleteStoragePoolVolumeBackup removes the storage volume backup with the given ID from the database.
+func (c *Cluster) DeleteStoragePoolVolumeBackup(backupID int) error {
+	return c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		result, err := tx.tx.ExecContext(ctx, "DELETE FROM storage_volumes_backups WHERE id=?", backupID)
+		if err != nil {
+			return err
+		}
 
-	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		_, err := tx.tx.ExecContext(ctx, "DELETE FROM storage_volumes_backups WHERE id=?", id)
-		return err
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+
+		if rowsAffected <= 0 {
+			return api.StatusErrorf(http.StatusNotFound, "Storage volume backup not found")
+		}
+
+		return nil
 	})
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
 // GetStoragePoolVolumeBackup returns the volume backup with the given name.

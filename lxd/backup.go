@@ -518,12 +518,12 @@ func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, project
 		return fmt.Errorf("Failed creating storage volume backup record: %w", err)
 	}
 
-	revert.Add(func() { _ = s.DB.Cluster.DeleteStoragePoolVolumeBackup(args.Name) })
-
 	backupRow, err := s.DB.Cluster.GetStoragePoolVolumeBackup(projectName, poolName, args.Name)
 	if err != nil {
 		return fmt.Errorf("Failed getting backup record: %w", err)
 	}
+
+	revert.Add(func() { _ = s.DB.Cluster.DeleteStoragePoolVolumeBackup(backupRow.ID) })
 
 	// Detect compression method.
 	var compress string
