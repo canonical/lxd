@@ -50,6 +50,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/lxd/task"
 	"github.com/canonical/lxd/lxd/util"
@@ -766,6 +767,11 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 		return nil, err
 	}
 
+	err = filesystem.SyncFile(finalName)
+	if err != nil {
+		return nil, err
+	}
+
 	info.Architecture, _ = osarch.ArchitectureName(c.Architecture())
 	info.Properties = meta.Properties
 
@@ -1198,6 +1204,11 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 				"dest":   imgfname})
 			return nil, err
 		}
+
+		err = filesystem.SyncFile(imgfname)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if rootfsTmpFilename != "" && (!exists || !rootfsFileExisted) {
@@ -1207,6 +1218,11 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 				"err":    err,
 				"source": rootfsTmpFilename,
 				"dest":   rootfsfname})
+			return nil, err
+		}
+
+		err = filesystem.SyncFile(rootfsfname)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -5199,10 +5215,17 @@ func imageImportFromNode(imagesDir string, client lxd.InstanceServer, fingerprin
 		return err
 	}
 
+	// The member is recorded as holding the image once this returns, so the
+	// files must survive a power loss once they are at their final path.
 	if getResp.RootfsSize == 0 {
 		// This is a unified image.
 		rootfsPath := filepath.Join(imagesDir, fingerprint)
 		err := shared.FileMove(metaFile.Name(), rootfsPath)
+		if err != nil {
+			return err
+		}
+
+		err = filesystem.SyncFile(rootfsPath)
 		if err != nil {
 			return err
 		}
@@ -5219,6 +5242,13 @@ func imageImportFromNode(imagesDir string, client lxd.InstanceServer, fingerprin
 		err = shared.FileMove(rootfsFile.Name(), rootfsPath)
 		if err != nil {
 			return err
+		}
+
+		for _, path := range []string{metaPath, rootfsPath} {
+			err = filesystem.SyncFile(path)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
