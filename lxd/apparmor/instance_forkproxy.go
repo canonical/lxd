@@ -64,7 +64,7 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   {{ .rootPath }}/{etc,lib,usr/lib}/os-release r,
 {{if .sockets -}}
 {{range $index, $element := .sockets}}
-  {{$element}} rw,
+  "{{$element}}" rw,
 {{- end }}
 {{- end }}
 
@@ -165,7 +165,7 @@ func forkproxyProfile(inst instance, dev device) (string, error) {
 		"exePath":     execPath,
 		"logPath":     inst.LogPath(),
 		"libraryPath": strings.Split(os.Getenv("LD_LIBRARY_PATH"), ":"),
-		"sockets":     sockets,
+		"sockets":     escapeRulePaths(sockets),
 	})
 	if err != nil {
 		return "", err
