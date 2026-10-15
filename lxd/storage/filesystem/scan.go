@@ -1,0 +1,141 @@
+package filesystem
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/canonical/lxd/shared/osroot"
+)
+
+// rootWrapper wraps an [osroot.Root] to implement [fs.FS] for use in [fs.WalkDir] in [SecurityScan].
+type rootWrapper struct {
+	root *osroot.Root
+}
+
+// Open implements [fs.FS] for the [rootWrapper].
+func (r *rootWrapper) Open(name string) (fs.File, error) {
+	return r.root.Open(name)
+}
+
+// ReadDir implements [fs.ReadDirFS] for the [rootWrapper].
+// Entry information is obtained through the root, so that it is confined and never follows symlinks.
+func (r *rootWrapper) ReadDir(name string) ([]fs.DirEntry, error) {
+	f, err := r.root.OpenFile(name, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	dirEntries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make([]fs.DirEntry, 0, len(dirEntries))
+	for _, dirEntry := range dirEntries {
+		info, err := r.root.Lstat(path.Join(name, dirEntry.Name()))
+		if err != nil {
+			return nil, err
+		}
+
+		entries = append(entries, fs.FileInfoToDirEntry(info))
+	}
+
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
+	return entries, nil
+}
+
+// isDeviceNode is extracted into a helper and passed into security scan to allow unit tests without sudo.
+func isDeviceNode(info fs.FileInfo) bool {
+	return info.Mode()&fs.ModeDevice != 0
+}
+
+// SecurityScan walks the filesystem tree under root and returns an error if any entry is a block or character device node.
+// Symlinks are not followed. If the filesystem is an unpacked image, metadata files are checked for regularity.
+func SecurityScan(root string, isImage bool) error {
+	return securityScan(root, isImage, isDeviceNode)
+}
+
+func securityScan(root string, isImage bool, isDeviceNode func(info fs.FileInfo) bool) error {
+	rt, err := osroot.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = rt.Close() }()
+
+	if isImage {
+		err := checkMetadataFilesAreRegular(rt)
+		if err != nil {
+			return err
+		}
+	}
+
+	w := &rootWrapper{root: rt}
+
+	return fs.WalkDir(w, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("Failed scanning %q: %w", path, err)
+		}
+
+		info, err := d.Info()
+		if err != nil {
+			return fmt.Errorf("Failed getting file info for %q: %w", path, err)
+		}
+
+		if isDeviceNode(info) {
+			relPath, err := filepath.Rel(root, path)
+			if err != nil {
+				relPath = path
+			}
+
+			return fmt.Errorf("Untrusted file tree contains device node %q", relPath)
+		}
+
+		return nil
+	})
+}
+
+// checkMetadataFilesAreRegular verifies that the metadata files inside root are regular files and not symlinks.
+// Missing files are allowed.
+func checkMetadataFilesAreRegular(root *osroot.Root) error {
+	// Some metadata files (e.g. backup.yaml) are not present right after unpack.
+	// Therefore accept if they are missing.
+	for _, name := range []string{"metadata.yaml", "backup.yaml"} {
+		info, err := root.Lstat(name)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+
+			return err
+		}
+
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("Metadata file %q is not a regular file", name)
+		}
+	}
+
+	return nil
+}
+
+// CheckMetadataFilesAreRegular verifies that the metadata files inside root are regular files and not symlinks.
+// Missing files are allowed.
+func CheckMetadataFilesAreRegular(root string) error {
+	rt, err := osroot.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = rt.Close() }()
+
+	return checkMetadataFilesAreRegular(rt)
+}
