@@ -327,6 +327,15 @@ func (d *tpm) Stop() (*deviceConfig.RunConfig, error) {
 		if err != nil {
 			return nil, fmt.Errorf("Failed to remove unix device: %w", err)
 		}
+
+		runConf.PostHooks = append(runConf.PostHooks, func() error {
+			err := unixDeviceDeleteFiles(d.state, d.inst.DevicesPath(), "unix", d.name, "")
+			if err != nil {
+				return fmt.Errorf("Failed deleting files for device %q: %w", d.name, err)
+			}
+
+			return nil
+		})
 	}
 
 	return &runConf, nil
