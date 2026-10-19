@@ -35,6 +35,8 @@ A `pre-push` hook (`.githooks/pre-push`) rejects pushes that contain commits wit
 - Commit message body should usually be line-wrapped to 80 chars.
   - Git does not wrap for you, so set your editor's text width to 80 or wrap by hand.
   - Leave lines that cannot be broken without losing meaning, such as URLs and pasted command output, unwrapped.
+- Markdown is allowed in the commit message body: inline code in backticks, `-` or `*` bullet lists, and fenced code blocks for commands, reproducers, log snippets, and diffs. Git shows the message unrendered, so keep it readable as plain text.
+  - Do not wrap lines inside a fenced code block, since wrapping would change the command or output. A language tag such as `bash` or `diff` on the opening fence is optional.
 - Add a `GHSA: https://github.com/canonical/lxd/security/advisories/GHSA-<id>`
   trailer to every commit that is part of an advisory fix, including tests and
   follow-up commits. If the commit fixes a sub-issue, append
