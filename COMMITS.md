@@ -33,6 +33,8 @@ A `pre-push` hook (`.githooks/pre-push`) rejects pushes that contain commits wit
 - Commit message title should be a single line, usually limited to 120 chars.
 - Commit message title and body should be separated by a blank line.
 - Commit message body should usually be line-wrapped to 80 chars.
+  - Git does not wrap for you, so set your editor's text width to 80 or wrap by hand.
+  - Leave lines that cannot be broken without losing meaning, such as URLs and pasted command output, unwrapped.
 - Add a `GHSA: https://github.com/canonical/lxd/security/advisories/GHSA-<id>`
   trailer to every commit that is part of an advisory fix, including tests and
   follow-up commits. If the commit fixes a sub-issue, append
