@@ -22,6 +22,13 @@ test_container_devices_tpm() {
   ! lxc exec "${ctName}" -- stat /dev/tpm0
   ! lxc exec "${ctName}" -- stat /dev/tpmrm0
 
+  if pgrep -a -x swtpm | grep -F -- "${ctName}" >/dev/null; then
+    echo "ERROR: swtpm is still running for ${ctName}"
+    false
+  fi
+
+  check_empty "${LXD_DIR}/devices/${ctName}/"
+
   # Clean up
   lxc rm -f "${ctName}"
 }

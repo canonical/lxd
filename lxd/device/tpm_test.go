@@ -7,6 +7,8 @@ import (
 
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared/validate"
 )
 
@@ -26,6 +28,54 @@ func (i tpmTestInstance) DevicesPath() string {
 
 func (i tpmTestInstance) Type() instancetype.Type {
 	return instancetype.VM
+}
+
+type tpmTestContainerInstance struct {
+	tpmTestInstance
+}
+
+func (i tpmTestContainerInstance) Type() instancetype.Type {
+	return instancetype.Container
+}
+
+func TestTPMStopDeletesContainerDeviceFiles(t *testing.T) {
+	devicesPath := t.TempDir()
+	devicePaths := []string{
+		"unix.test--dev1.dev-tpm0",
+		"unix.test--dev1.dev-tpmrm0",
+	}
+
+	for _, devicePath := range devicePaths {
+		err := os.Symlink("/dev/null", filepath.Join(devicesPath, devicePath))
+		if err != nil {
+			t.Fatalf("Failed creating device file: %v", err)
+		}
+	}
+
+	dev := tpm{deviceCommon: deviceCommon{
+		inst:  tpmTestContainerInstance{tpmTestInstance{devicesPath: devicesPath}},
+		name:  "test-dev1",
+		state: &state.State{OS: &sys.OS{}},
+	}}
+
+	runConf, err := dev.Stop()
+	if err != nil {
+		t.Fatalf("Failed stopping TPM device: %v", err)
+	}
+
+	for _, postHook := range runConf.PostHooks {
+		err = postHook()
+		if err != nil {
+			t.Fatalf("Failed running TPM device post-hook: %v", err)
+		}
+	}
+
+	for _, devicePath := range devicePaths {
+		_, err = os.Lstat(filepath.Join(devicesPath, devicePath))
+		if !os.IsNotExist(err) {
+			t.Fatalf("Expected device file %q to be removed, got error: %v", devicePath, err)
+		}
+	}
 }
 
 func TestTPMPathNameEncode(t *testing.T) {
