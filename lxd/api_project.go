@@ -244,6 +244,18 @@ func projectUsedBy(ctx context.Context, tx *db.ClusterTx, project *dbCluster.Pro
 		return nil, fmt.Errorf("Failed to get project used-by URLs: %w", err)
 	}
 
+	// Instance and image volumes are reported through their instance or image, so only custom volumes count as project usage.
+	for id, u := range entityURLs[entity.TypeStorageVolume] {
+		_, _, _, pathArgs, err := entity.ParseURL(u.URL)
+		if err != nil {
+			return nil, err
+		}
+
+		if pathArgs[1] != dbCluster.StoragePoolVolumeTypeNameCustom {
+			delete(entityURLs[entity.TypeStorageVolume], id)
+		}
+	}
+
 	var usedBy []string
 	for _, entityIDToURL := range entityURLs {
 		for _, u := range entityIDToURL {
