@@ -2,6 +2,7 @@ package drivers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 
@@ -903,4 +905,62 @@ func roundAbove(above, val int64) int64 {
 	}
 
 	return rounded
+}
+
+// ValidPoolName validates a pool name.
+func ValidPoolName(poolName string) error {
+	if poolName == "" {
+		return errors.New("Cannot be empty")
+	}
+
+	if strings.HasPrefix(poolName, ".") {
+		return errors.New("Cannot start with a dot")
+	}
+
+	if strings.HasPrefix(poolName, "-") {
+		return errors.New("Cannot start with a hyphen")
+	}
+
+	if strings.Contains(poolName, shared.SnapshotDelimiter) {
+		return errors.New("Cannot contain slashes")
+	}
+
+	for _, r := range poolName {
+		if unicode.IsSpace(r) {
+			return errors.New("Cannot contain white space")
+		}
+	}
+
+	return nil
+}
+
+// ValidVolumeName validates a volume name.
+func ValidVolumeName(volumeName string) error {
+	if volumeName == "" {
+		return errors.New("Cannot be empty")
+	}
+
+	if volumeName == "." {
+		return errors.New(`Cannot be "."`)
+	}
+
+	if volumeName == ".." {
+		return errors.New(`Cannot be ".."`)
+	}
+
+	if strings.Contains(volumeName, "\\") {
+		return errors.New("Cannot contain backslashes")
+	}
+
+	if strings.Contains(volumeName, shared.SnapshotDelimiter) {
+		return errors.New("Cannot contain slashes")
+	}
+
+	for _, r := range volumeName {
+		if unicode.IsSpace(r) {
+			return errors.New("Cannot contain white space")
+		}
+	}
+
+	return nil
 }
