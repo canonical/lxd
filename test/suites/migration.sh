@@ -480,6 +480,32 @@ migration() {
   lxc_remote storage volume delete l2:"$remote_pool2" vol5
   lxc_remote storage volume delete l2:"$remote_pool2" vol6
 
+  sub_test "Custom volume migration refuses an invalid snapshot name from the source"
+
+  # The CLI never creates such a name, so the source record is renamed in place to put it on the wire.
+  lxc_remote storage volume create l1:"$remote_pool1" badsnap size=4MiB
+  lxc_remote storage volume snapshot l1:"$remote_pool1" badsnap
+  lxd sql global "UPDATE storage_volumes_snapshots SET name = '..' WHERE storage_volume_id = (SELECT id FROM storage_volumes WHERE name = 'badsnap')" | grep -xF "Rows affected: 1"
+
+  # In pull mode the client waits on the target operation and reports its reason.
+  local out
+  if out="$(lxc_remote storage volume copy l1:"$remote_pool1/badsnap" l2:"$remote_pool2/badsnap" --mode=pull 2>&1)"; then
+    echo "ERROR: pull migration accepted snapshot name '..'"
+    exit 1
+  fi
+
+  echo "${out}" | grep -F 'Invalid snapshot name "..": Cannot be ".."'
+
+  # The target refused before creating any record.
+  if lxc_remote storage volume show l2:"$remote_pool2" badsnap; then
+    echo "ERROR: target created volume badsnap after refusing its snapshot name"
+    exit 1
+  fi
+
+  # Restore the record so the volume deletes normally.
+  lxd sql global "UPDATE storage_volumes_snapshots SET name = 'snap0' WHERE storage_volume_id = (SELECT id FROM storage_volumes WHERE name = 'badsnap')" | grep -xF "Rows affected: 1"
+  lxc_remote storage volume delete l1:"$remote_pool1" badsnap
+
   # remote storage volume migration in "relay" mode
   lxc_remote storage volume create l1:"$remote_pool1" vol1 size=4MiB
   lxc_remote storage volume create l1:"$remote_pool1" vol2 size=4MiB
