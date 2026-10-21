@@ -5864,6 +5864,15 @@ func (b *lxdBackend) CreateCustomVolumeFromMigration(projectName string, conn io
 		return errors.New("Storage pool does not support custom volume type")
 	}
 
+	// The snapshot names come from the migration source and name the mount paths of the received
+	// snapshots, so refuse any name the snapshot API would not accept before a record or a path is made.
+	for _, snapName := range args.Snapshots {
+		err = drivers.ValidVolumeName(snapName)
+		if err != nil {
+			return fmt.Errorf("Invalid snapshot name %q: %w", snapName, err)
+		}
+	}
+
 	var volumeConfig map[string]string
 
 	// Check if the volume exists in database.
