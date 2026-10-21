@@ -10,9 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
+	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
@@ -354,10 +356,15 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 		return pool.CreateCustomVolumeFromMigration(ctx, projectName, conn, volTargetArgs, op)
 	}
 
+	// The snapshots this receive creates. A new volume receives every offered snapshot, an existing one
+	// only the offered snapshots it is missing.
+	newSnapshots := offerHeader.GetSnapshots()
+
+	// The target snapshots to delete on a refresh. They are deleted once the project check below has
+	// passed, so that a refused refresh leaves the volume as it was.
 	var deleteTargetSnapshotNames []string
 
 	if c.refresh {
-		var newSnapshots []*migration.Snapshot
 		var syncSnapshotNames []string
 		newSnapshots, syncSnapshotNames, deleteTargetSnapshotNames, err = storagePools.CustomVolumeSnapshotsCompare(pool, projectName, req.Name, offerHeader.GetSnapshots())
 		if err != nil {
@@ -370,6 +377,31 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 		respHeader.SnapshotNames = syncSnapshotNames
 		offerHeader.Snapshots = newSnapshots
 		offerHeader.SnapshotNames = syncSnapshotNames
+	}
+
+	// Ensure snapshots can be created in the target project.
+	if !c.volumeOnly && len(newSnapshots) > 0 {
+		var p *api.Project
+		err = state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			dbProject, err := cluster.GetProject(ctx, tx.Tx(), projectName)
+			if err != nil {
+				return err
+			}
+
+			p, err = dbProject.ToAPI(ctx, tx.Tx())
+
+			return err
+		})
+		if err != nil {
+			c.sendControl(err)
+			return err
+		}
+
+		err = limits.AllowSnapshotCreation(p)
+		if err != nil {
+			c.sendControl(err)
+			return err
+		}
 	}
 
 	for _, deleteTargetSnapshotName := range deleteTargetSnapshotNames {
