@@ -2654,6 +2654,57 @@ func (d *common) validateConfig(allUpdatedDeviceKeys []string, addDevices device
 	return nil
 }
 
+// migrationCreatesCustomVolumeSnapshots reports whether receiving the custom volumes listed in the source's index
+// header creates a snapshot on this target. A volume that does not exist here creates every snapshot listed for it,
+// an existing one only the listed snapshots it is missing.
+func (d *common) migrationCreatesCustomVolumeSnapshots(srcInfo *migration.Info) (bool, error) {
+	if srcInfo == nil || srcInfo.Config == nil {
+		return false, nil
+	}
+
+	storageProject := project.StorageVolumeProjectFromRecord(&d.project, dbCluster.StoragePoolVolumeTypeCustom)
+
+	for _, vol := range srcInfo.Config.Volumes {
+		if vol == nil || vol.Type != dbCluster.StoragePoolVolumeTypeNameCustom || len(vol.Snapshots) == 0 {
+			continue
+		}
+
+		sourceSnapshots := make([]*migration.Snapshot, 0, len(vol.Snapshots))
+		for i, snap := range vol.Snapshots {
+			if snap == nil {
+				return false, fmt.Errorf("Invalid snapshot at index %d of custom volume %q in the index header", i, vol.Name)
+			}
+
+			sourceSnapshots = append(sourceSnapshots, migration.VolumeSnapshotToProtobuf(snap))
+		}
+
+		volPool, err := storagePools.LoadByName(d.state, vol.Pool)
+		if err != nil {
+			return false, fmt.Errorf("Failed loading storage pool %q for custom volume %q: %w", vol.Pool, vol.Name, err)
+		}
+
+		_, err = storagePools.VolumeDBGet(volPool, storageProject, vol.Name, storageDrivers.VolumeTypeCustom)
+		if response.IsNotFoundError(err) {
+			return true, nil
+		}
+
+		if err != nil {
+			return false, fmt.Errorf("Failed checking for custom volume %q in pool %q: %w", vol.Name, vol.Pool, err)
+		}
+
+		syncSnapshots, _, _, err := storagePools.CustomVolumeSnapshotsCompare(volPool, storageProject, vol.Name, sourceSnapshots)
+		if err != nil {
+			return false, fmt.Errorf("Failed comparing snapshots of custom volume %q in pool %q: %w", vol.Name, vol.Pool, err)
+		}
+
+		if len(syncSnapshots) > 0 {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // migrateReceiveCustomVolumes receives the custom volumes attached to the instance from the migration source.
 // The index header frame is always sent by a source at index header version 3 or higher, even when the instance has
 // no attached custom volumes, so this never blocks waiting for a frame that is not coming. Snapshots follow the
@@ -2782,6 +2833,16 @@ func (d *common) migrateReceiveCustomVolumes(ctx context.Context, inst instance.
 			respHeader.Snapshots, respHeader.SnapshotNames, deleteTargetSnapshotNames, err = storagePools.CustomVolumeSnapshotsCompare(volPool, storageProject, vol.Name, offer.GetSnapshots())
 			if err != nil {
 				return fmt.Errorf("Failed comparing snapshots of custom volume %q in pool %q: %w", vol.Name, vol.Pool, err)
+			}
+		}
+
+		// The instance's BeforeCreateSnapshots hook checked the snapshots the index header listed, but the source
+		// writes both the index header and this offer, so the offer is checked as well, before anything is deleted.
+		// The snapshot records are created from the names, which a legacy offer sends without the snapshots.
+		if snapshots && len(respHeader.SnapshotNames) > 0 {
+			err = limits.AllowSnapshotCreation(&d.project)
+			if err != nil {
+				return err
 			}
 		}
 

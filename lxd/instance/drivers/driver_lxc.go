@@ -57,6 +57,7 @@ import (
 	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project"
+	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/seccomp"
 	"github.com/canonical/lxd/lxd/state"
@@ -5210,6 +5211,11 @@ func (d *lxc) MigrateReceive(ctx context.Context, args instance.MigrateReceiveAr
 	metadataOnly := storagePools.HoldsCephReplicas(pool, d.Project())
 	respHeader.MetadataOnly = &metadataOnly
 
+	// The target snapshots the source no longer has. They are collected here for the response header and
+	// deleted once the source's index header has passed the project check, so that a refresh the project
+	// refuses leaves them in place.
+	var deleteTargetSnapshots []instance.Instance
+
 	if args.Refresh {
 		// Get the remote snapshots on the source.
 		sourceSnapshots := offerHeader.GetSnapshots()
@@ -5240,12 +5246,8 @@ func (d *lxc) MigrateReceive(ctx context.Context, args instance.MigrateReceiveAr
 		// Compare the two sets.
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable)
 
-		// Delete the extra local snapshots first.
 		for _, deleteTargetSnapshotIndex := range deleteTargetSnapshotIndexes {
-			err := targetSnapshots[deleteTargetSnapshotIndex].Delete(ctx, true, "", progressReporter)
-			if err != nil {
-				return err
-			}
+			deleteTargetSnapshots = append(deleteTargetSnapshots, targetSnapshots[deleteTargetSnapshotIndex])
 		}
 
 		// Only request to send the snapshots that need updating.
@@ -5420,25 +5422,48 @@ func (d *lxc) MigrateReceive(ctx context.Context, args instance.MigrateReceiveAr
 
 		// A zero length Snapshots slice indicates volume only migration in
 		// VolumeTargetArgs. So if VolumeOnly was requested, do not populate them.
-		snapOps := []*operationlock.InstanceOperation{}
 		if args.Snapshots {
 			volTargetArgs.Snapshots = make([]string, 0, len(snapshots))
+			for _, snap := range snapshots {
+				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, *snap.Name)
+			}
+		}
 
-			// Validate received snapshots against the target project restrictions, fetched once.
-			var snapChecker *snapshotImportChecker
-			if args.ClusterMoveSourceName != d.name && len(snapshots) > 0 {
-				snapChecker, err = newSnapshotImportChecker(ctx, d.state, d.project.Name)
+		// The snapshots of the attached custom volumes are only listed in the source's index header, so the
+		// project check waits for it. The target snapshots are deleted after the checks, so that a refresh the
+		// project refuses leaves them in place, and before the snapshot records are created, as the source may
+		// have recreated a snapshot under the same name.
+		snapOps := []*operationlock.InstanceOperation{}
+		volTargetArgs.BeforeCreateSnapshots = func(srcInfo *migration.Info) error {
+			// A cluster move keeps the instance in its project, so its existing snapshots are kept even if
+			// the project has since blocked snapshot creation. The source writes the index header, so the
+			// custom volumes are checked again when they arrive.
+			if args.Snapshots && args.ClusterMoveSourceName == "" {
+				createsVolumeSnapshots, err := d.migrationCreatesCustomVolumeSnapshots(srcInfo)
 				if err != nil {
 					return err
 				}
+
+				if len(snapshots) > 0 || createsVolumeSnapshots {
+					err = limits.AllowSnapshotCreation(&d.project)
+					if err != nil {
+						return err
+					}
+				}
 			}
 
-			for _, snap := range snapshots {
-				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, *snap.Name)
+			// Only create snapshot instance DB records if not doing a cluster same-name move.
+			// As otherwise the DB records will already exist.
+			var snapArgsList []db.InstanceArgs
+			if args.Snapshots && args.ClusterMoveSourceName != d.name && len(snapshots) > 0 {
+				// Validate received snapshots against the target project restrictions, fetched once.
+				snapChecker, err := newSnapshotImportChecker(ctx, d.state, d.project.Name)
+				if err != nil {
+					return err
+				}
 
-				// Only create snapshot instance DB records if not doing a cluster same-name move.
-				// As otherwise the DB records will already exist.
-				if args.ClusterMoveSourceName != d.name {
+				snapArgsList = make([]db.InstanceArgs, 0, len(snapshots))
+				for _, snap := range snapshots {
 					snapArgs, err := instance.SnapshotProtobufToInstanceArgs(d.state, d, snap)
 					if err != nil {
 						return err
@@ -5464,20 +5489,33 @@ func (d *lxc) MigrateReceive(ctx context.Context, args instance.MigrateReceiveAr
 						}
 					}
 
-					// Create the snapshot instance.
-					_, snapInstOp, cleanup, err := instance.CreateInternal(ctx, d.state, *snapArgs, true)
-					if err != nil {
-						return fmt.Errorf("Failed creating instance snapshot record %q: %w", snapArgs.Name, err)
-					}
-
-					revert.Add(cleanup)
-					revert.Add(func() {
-						snapInstOp.Done(err)
-					})
-
-					snapOps = append(snapOps, snapInstOp)
+					snapArgsList = append(snapArgsList, *snapArgs)
 				}
 			}
+
+			for _, deleteTargetSnapshot := range deleteTargetSnapshots {
+				err := deleteTargetSnapshot.Delete(ctx, true, "", progressReporter)
+				if err != nil {
+					return err
+				}
+			}
+
+			for _, snapArgs := range snapArgsList {
+				// Create the snapshot instance.
+				_, snapInstOp, cleanup, err := instance.CreateInternal(ctx, d.state, snapArgs, true)
+				if err != nil {
+					return fmt.Errorf("Failed creating instance snapshot record %q: %w", snapArgs.Name, err)
+				}
+
+				revert.Add(cleanup)
+				revert.Add(func() {
+					snapInstOp.Done(err)
+				})
+
+				snapOps = append(snapOps, snapInstOp)
+			}
+
+			return nil
 		}
 
 		err = pool.CreateInstanceFromMigration(ctx, d, filesystemConn, volTargetArgs, progressReporter)
