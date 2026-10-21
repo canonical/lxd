@@ -722,6 +722,9 @@ migration() {
   # The snapshot check does not depend on the storage driver, so run it once.
   if [ "${lxd_backend}" = "dir" ]; then
     sub_test "Restricted project refuses a received snapshot with forbidden config"
+    # A restricted project blocks snapshots by default, which would refuse the copy before its config is checked.
+    lxc_remote project set l1:restricted restricted.snapshots=allow
+
     # Snapshot a privileged instance, then clear the live config so only the snapshot carries it.
     lxc_remote init --empty l2:snap-source
     lxc_remote config set l2:snap-source security.privileged=true
@@ -744,6 +747,7 @@ migration() {
     lxc_remote info l1:snap-target --project restricted | grep -wF snap0
     lxc_remote delete l1:snap-target --project restricted
     lxc_remote project unset l1:restricted limits.containers
+    lxc_remote project unset l1:restricted restricted.snapshots
     lxc_remote delete l2:snap-source
   fi
 
@@ -770,6 +774,174 @@ migration() {
   # Clean up volume and restricted project
   lxc_remote storage volume delete l2:"$remote_pool2" pull-vol-source
   lxc_remote project delete l1:restricted
+
+  sub_test "Restricted project blocks snapshots arriving through migration"
+  # The migration receive paths create a record per received snapshot, so they must enforce
+  # restricted.snapshots=block the same way the copy and move paths do.
+  # Low level config is allowed so that a refresh keeps the instance's volatile.uuid, which a restricted
+  # project otherwise strips from a migration request.
+  lxc_remote project create l1:no-snapshots -c restricted=true -c restricted.devices.nic=allow -c restricted.containers.lowlevel=allow -c restricted.snapshots=block
+  lxc_remote profile show l1:default --project default | lxc_remote profile edit l1:default --project no-snapshots
+
+  lxc_remote init testimage l2:snap-source
+  lxc_remote snapshot l2:snap-source snap0
+
+  for mode in push relay; do
+    ! lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode="${mode}" || false
+    ! lxc_remote info l1:snap-target --project no-snapshots || false
+  done
+
+  # A relay source can outlive the failed copy, and the next migration of the same instance waits for it
+  # and inherits its error, so wait for it to end before copying again.
+  local op_ids op_id
+  read -r -a op_ids <<< "$(lxc_remote query l2:"/1.0/operations?recursion=1" | jq --exit-status --raw-output '[.running[]? | select(.description == "Migrating instance") | .id] | join(" ")')"
+  for op_id in "${op_ids[@]}"; do
+    lxc_remote query l2:"/1.0/operations/${op_id}/wait?timeout=30" > /dev/null || true
+  done
+
+  # Copying the same instance without its snapshots must still be allowed, otherwise the
+  # rejections above could be caused by some other restriction.
+  lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push --instance-only
+  lxc_remote delete l1:snap-target --project no-snapshots
+
+  # A refresh deletes the target snapshots the source no longer has before receiving the missing ones,
+  # so a rejected refresh must leave the target's existing snapshots in place.
+  local refresh_err
+  lxc_remote project set l1:no-snapshots restricted.snapshots=allow
+  lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push
+  lxc_remote project set l1:no-snapshots restricted.snapshots=block
+  lxc_remote snapshot l2:snap-source snap1
+  lxc_remote delete l2:snap-source/snap0
+  refresh_err="$(! CLIENT_DEBUG="" SHELL_TRACING="" lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push --refresh 2>&1 || echo fail)"
+  grep -F "does not allow for snapshot creation" <<< "${refresh_err}"
+  lxc_remote config show l1:snap-target/snap0 --project no-snapshots > /dev/null
+  ! lxc_remote config show l1:snap-target/snap1 --project no-snapshots || false
+
+  # A source snapshot deleted and created again under the same name has a new creation date, so a refresh
+  # must delete the target's snapshot of that name before it creates the record of the new one.
+  lxc_remote project set l1:no-snapshots restricted.snapshots=allow
+  lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push --refresh
+  lxc_remote delete l2:snap-source/snap1
+  sleep 1 # Snapshots are compared by creation date at second granularity.
+  lxc_remote snapshot l2:snap-source snap1
+  lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push --refresh
+  [ "$(lxc_remote storage volume get --property "l2:${remote_pool2}" container/snap-source/snap1 created_at)" = "$(lxc_remote storage volume get --property "l1:${remote_pool1}" container/snap-target/snap1 created_at --project no-snapshots)" ]
+
+  # The received snapshots are also checked against the other project restrictions before the target
+  # snapshots are deleted, so a refresh refused for a forbidden snapshot must leave them in place too.
+  lxc_remote config set l2:snap-source security.privileged=true
+  lxc_remote snapshot l2:snap-source snap2
+  lxc_remote config unset l2:snap-source security.privileged
+  lxc_remote delete l2:snap-source/snap1
+  ! lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push --refresh || false
+  # The client shows the error of the source, so read the refusal from the log of the target.
+  grep -F 'Snapshot \"snap-target/snap2\" cannot be placed in project \"no-snapshots\": Invalid value \"true\" for config \"security.privileged\"' "${LXD_DIR}/lxd.log"
+  lxc_remote config show l1:snap-target/snap1 --project no-snapshots > /dev/null
+  ! lxc_remote config show l1:snap-target/snap2 --project no-snapshots || false
+  lxc_remote project set l1:no-snapshots restricted.snapshots=block
+  lxc_remote delete l1:snap-target --project no-snapshots
+
+  # Snapshots of attached custom volumes are received after the root volume, so an instance without
+  # snapshots of its own must still be rejected when one of its volumes has one. The copy and move
+  # commands have no flag for the disk volumes mode, so the push migration is driven through the API
+  # the way the client does it: the target instance is created first and the source is then pointed
+  # at the target operation.
+  lxc_remote storage create l1:volpool dir
+  lxc_remote storage create l2:volpool dir
+  lxc_remote init testimage l2:vol-source
+  lxc_remote storage volume create l2:volpool vol-snap
+  lxc_remote storage volume attach l2:volpool vol-snap vol-source /mnt
+
+  local target_cert
+  target_cert="$(lxc_remote query l1:/1.0 | jq --exit-status '.environment.certificate')"
+
+  # push_all_exclusive <instance_only> <refresh> pushes vol-source into the restricted project with all
+  # its exclusively attached volumes and prints the finished target operation. The target request carries
+  # the source's writable fields the way the client's copy does: the target checks the volume against the
+  # devices, and a refresh applies the config, which must keep the volatile keys a copy leaves out.
+  push_all_exclusive() {
+    local target_req target_op op_id secrets source_op_id
+    target_req="$(lxc_remote query l2:/1.0/instances/vol-source | jq --exit-status --compact-output --argjson instance_only "$1" --argjson refresh "$2" '{name: "vol-target", type, architecture, config: (if $refresh then .config else (.config | with_entries(select((.key | startswith("volatile.") | not) or .key == "volatile.base_image"))) end), devices, ephemeral, profiles, stateful, description, source: {type: "migration", mode: "push", disk_volumes_mode: "all-exclusive", instance_only: $instance_only, refresh: $refresh}}')"
+    target_op="$(lxc_remote query l1:"/1.0/instances?project=no-snapshots" -X POST -d "${target_req}")"
+    op_id="$(jq --exit-status --raw-output '.id' <<< "${target_op}")"
+    secrets="$(jq --exit-status --compact-output '.metadata | with_entries(select(.value | type == "string"))' <<< "${target_op}")"
+    source_op_id="$(lxc_remote query l2:/1.0/instances/vol-source -X POST -d '{"migration": true, "disk_volumes_mode": "all-exclusive", "instance_only": '"$1"', "target": {"operation": "https://'"${LXD_ADDR}"'/1.0/operations/'"${op_id}"'", "certificate": '"${target_cert}"', "secrets": '"${secrets}"'}}' | jq --exit-status --raw-output '.id')"
+    lxc_remote query l1:"/1.0/operations/${op_id}/wait?timeout=120"
+
+    # The source operation ends on its own once the target closes the connection, but the source
+    # instance stays busy until it does.
+    lxc_remote query l2:"/1.0/operations/${source_op_id}/wait?timeout=120" > /dev/null
+  }
+
+  # With no snapshot on either side there is nothing to refuse, so the volume must arrive even though
+  # snapshots were requested.
+  push_all_exclusive false false | jq --exit-status '.status == "Success"'
+  lxc_remote query l1:"/1.0/storage-pools/volpool/volumes/custom/vol-snap/snapshots?project=no-snapshots" | jq --exit-status 'length == 0'
+  lxc_remote delete l1:vol-target --project no-snapshots
+  lxc_remote storage volume delete l1:volpool vol-snap --project no-snapshots
+
+  lxc_remote storage volume snapshot l2:volpool vol-snap snap0
+  push_all_exclusive false false | jq --exit-status '.status == "Failure" and (.err | contains("does not allow for snapshot creation"))'
+  ! lxc_remote info l1:vol-target --project no-snapshots || false
+  ! lxc_remote storage volume show l1:volpool vol-snap --project no-snapshots || false
+
+  # Without snapshots the same volume must still arrive, otherwise the rejection above could be caused
+  # by some other restriction.
+  push_all_exclusive true false | jq --exit-status '.status == "Success"'
+  lxc_remote query l1:"/1.0/storage-pools/volpool/volumes/custom/vol-snap/snapshots?project=no-snapshots" | jq --exit-status 'length == 0'
+
+  # A refresh deletes the extra instance snapshots on the target before the root volume is received and
+  # the extra volume snapshots before the volume is received, so a rejected refresh must leave both in
+  # place.
+  lxc_remote project set l1:no-snapshots restricted.snapshots=allow
+  push_all_exclusive false true | jq --exit-status '.status == "Success"'
+  lxc_remote storage volume show l1:volpool vol-snap/snap0 --project no-snapshots > /dev/null
+  lxc_remote snapshot l1:vol-target extra --project no-snapshots
+  lxc_remote project set l1:no-snapshots restricted.snapshots=block
+  lxc_remote storage volume snapshot l2:volpool vol-snap snap1
+  lxc_remote storage volume delete l2:volpool vol-snap/snap0
+  push_all_exclusive false true | jq --exit-status '.status == "Failure" and (.err | contains("does not allow for snapshot creation"))'
+  lxc_remote config show l1:vol-target/extra --project no-snapshots > /dev/null
+  lxc_remote storage volume show l1:volpool vol-snap/snap0 --project no-snapshots > /dev/null
+  ! lxc_remote storage volume show l1:volpool vol-snap/snap1 --project no-snapshots || false
+
+  # A custom volume migrated on its own is received by the storage volume sink, which has its own
+  # receive path.
+  lxc_remote storage volume create l2:volpool vol-alone
+  lxc_remote storage volume snapshot l2:volpool vol-alone snap0
+
+  for mode in push relay; do
+    ! lxc_remote storage volume copy l2:volpool/vol-alone l1:volpool/vol-alone --target-project no-snapshots --mode="${mode}" || false
+    ! lxc_remote storage volume show l1:volpool vol-alone --project no-snapshots || false
+  done
+
+  lxc_remote storage volume copy l2:volpool/vol-alone l1:volpool/vol-alone --target-project no-snapshots --mode=push --volume-only
+  lxc_remote query l1:"/1.0/storage-pools/volpool/volumes/custom/vol-alone/snapshots?project=no-snapshots" | jq --exit-status 'length == 0'
+  lxc_remote storage volume delete l1:volpool vol-alone --project no-snapshots
+
+  lxc_remote project set l1:no-snapshots restricted.snapshots=allow
+  lxc_remote storage volume copy l2:volpool/vol-alone l1:volpool/vol-alone --target-project no-snapshots --mode=push
+  lxc_remote project set l1:no-snapshots restricted.snapshots=block
+  lxc_remote storage volume snapshot l2:volpool vol-alone snap1
+  lxc_remote storage volume delete l2:volpool vol-alone/snap0
+  # In push mode the client reports the source operation, which fails on its data connection before it
+  # reads the target's error, so relay mode is used to read the target's error.
+  refresh_err="$(! CLIENT_DEBUG="" SHELL_TRACING="" lxc_remote storage volume copy l2:volpool/vol-alone l1:volpool/vol-alone --target-project no-snapshots --mode=relay --refresh 2>&1 || echo fail)"
+  grep -F "does not allow for snapshot creation" <<< "${refresh_err}"
+  lxc_remote storage volume show l1:volpool vol-alone/snap0 --project no-snapshots > /dev/null
+  ! lxc_remote storage volume show l1:volpool vol-alone/snap1 --project no-snapshots || false
+
+  lxc_remote storage volume delete l1:volpool vol-alone --project no-snapshots
+  lxc_remote storage volume delete l2:volpool vol-alone
+  lxc_remote delete l1:vol-target --project no-snapshots
+  lxc_remote storage volume delete l1:volpool vol-snap --project no-snapshots
+  lxc_remote delete l2:vol-source
+  lxc_remote storage volume delete l2:volpool vol-snap
+  lxc_remote storage delete l1:volpool
+  lxc_remote storage delete l2:volpool
+
+  lxc_remote delete l2:snap-source
+  lxc_remote project delete l1:no-snapshots
 
   # Check snapshot creation dates after migration.
   lxc_remote init --empty l1:c1
