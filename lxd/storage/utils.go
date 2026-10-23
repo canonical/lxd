@@ -1200,10 +1200,10 @@ func VolumesUsedBy(ctx context.Context, tx *db.ClusterTx, projectName string, vo
 	return usedBy, nil
 }
 
-// CustomVolumeSnapshotsToSync compares the snapshots the source offers for a custom volume with the ones the
-// target already holds, deletes the target snapshots the source no longer has and returns the subset the source
-// still needs to send.
-func CustomVolumeSnapshotsToSync(ctx context.Context, pool Pool, projectName string, volName string, sourceSnapshots []*migration.Snapshot, progressReporter ioprogress.ProgressReporter) ([]*migration.Snapshot, []string, error) {
+// CustomVolumeSnapshotsCompare compares the snapshots the source offers for a custom volume with the ones the
+// target already holds. It returns the subset the source still needs to send, their names, and the names of the
+// target snapshots the source no longer has. Nothing is deleted.
+func CustomVolumeSnapshotsCompare(pool Pool, projectName string, volName string, sourceSnapshots []*migration.Snapshot) (syncSnapshots []*migration.Snapshot, syncSnapshotNames []string, deleteTargetSnapshotNames []string, err error) {
 	sourceComparable := make([]ComparableSnapshot, 0, len(sourceSnapshots))
 	for _, sourceSnap := range sourceSnapshots {
 		sourceComparable = append(sourceComparable, ComparableSnapshot{
@@ -1214,7 +1214,7 @@ func CustomVolumeSnapshotsToSync(ctx context.Context, pool Pool, projectName str
 
 	targetSnapshots, err := VolumeDBSnapshotsGet(pool, projectName, volName, drivers.VolumeTypeCustom)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	targetComparable := make([]ComparableSnapshot, 0, len(targetSnapshots))
@@ -1230,21 +1230,19 @@ func CustomVolumeSnapshotsToSync(ctx context.Context, pool Pool, projectName str
 
 	syncSourceIndexes, deleteTargetIndexes := CompareSnapshots(sourceComparable, targetComparable)
 
+	deleteTargetSnapshotNames = make([]string, 0, len(deleteTargetIndexes))
 	for _, deleteTargetIndex := range deleteTargetIndexes {
-		err := pool.DeleteCustomVolumeSnapshot(ctx, projectName, targetSnapshots[deleteTargetIndex].Name, progressReporter)
-		if err != nil {
-			return nil, nil, err
-		}
+		deleteTargetSnapshotNames = append(deleteTargetSnapshotNames, targetSnapshots[deleteTargetIndex].Name)
 	}
 
-	syncSnapshots := make([]*migration.Snapshot, 0, len(syncSourceIndexes))
-	syncSnapshotNames := make([]string, 0, len(syncSourceIndexes))
+	syncSnapshots = make([]*migration.Snapshot, 0, len(syncSourceIndexes))
+	syncSnapshotNames = make([]string, 0, len(syncSourceIndexes))
 	for _, syncSourceIndex := range syncSourceIndexes {
 		syncSnapshots = append(syncSnapshots, sourceSnapshots[syncSourceIndex])
 		syncSnapshotNames = append(syncSnapshotNames, sourceSnapshots[syncSourceIndex].GetName())
 	}
 
-	return syncSnapshots, syncSnapshotNames, nil
+	return syncSnapshots, syncSnapshotNames, deleteTargetSnapshotNames, nil
 }
 
 // VolumeUsedByInstanceDevices finds instances using a volume (either directly or via their expanded profiles if
