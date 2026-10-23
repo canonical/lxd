@@ -354,19 +354,30 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 		return pool.CreateCustomVolumeFromMigration(ctx, projectName, conn, volTargetArgs, op)
 	}
 
+	var deleteTargetSnapshotNames []string
+
 	if c.refresh {
-		// Drop the target snapshots the source no longer has and only request the ones it still needs to
-		// send, the same comparison the instance sink runs for the custom volumes travelling with it.
-		syncSnapshots, syncSnapshotNames, err := storagePools.CustomVolumeSnapshotsToSync(ctx, pool, projectName, req.Name, offerHeader.GetSnapshots(), op)
+		var newSnapshots []*migration.Snapshot
+		var syncSnapshotNames []string
+		newSnapshots, syncSnapshotNames, deleteTargetSnapshotNames, err = storagePools.CustomVolumeSnapshotsCompare(pool, projectName, req.Name, offerHeader.GetSnapshots())
 		if err != nil {
 			c.sendControl(err)
 			return err
 		}
 
-		respHeader.Snapshots = syncSnapshots
+		// Only request the snapshots the target is missing.
+		respHeader.Snapshots = newSnapshots
 		respHeader.SnapshotNames = syncSnapshotNames
-		offerHeader.Snapshots = syncSnapshots
+		offerHeader.Snapshots = newSnapshots
 		offerHeader.SnapshotNames = syncSnapshotNames
+	}
+
+	for _, deleteTargetSnapshotName := range deleteTargetSnapshotNames {
+		err = pool.DeleteCustomVolumeSnapshot(ctx, projectName, deleteTargetSnapshotName, op)
+		if err != nil {
+			c.sendControl(err)
+			return err
+		}
 	}
 
 	err = c.send(respHeader)

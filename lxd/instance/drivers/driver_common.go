@@ -2775,12 +2775,20 @@ func (d *common) migrateReceiveCustomVolumes(ctx context.Context, inst instance.
 		respHeader.Snapshots = offer.Snapshots
 		respHeader.SnapshotNames = offer.SnapshotNames
 
-		// On a refresh only the snapshots the target is missing are requested, and target snapshots the
-		// source no longer has are deleted first, matching the root volume.
+		// On a refresh only the snapshots the target is missing are requested, and the target snapshots the
+		// source no longer has are deleted, matching the root volume.
+		var deleteTargetSnapshotNames []string
 		if exists && snapshots {
-			respHeader.Snapshots, respHeader.SnapshotNames, err = storagePools.CustomVolumeSnapshotsToSync(ctx, volPool, storageProject, vol.Name, offer.GetSnapshots(), progressReporter)
+			respHeader.Snapshots, respHeader.SnapshotNames, deleteTargetSnapshotNames, err = storagePools.CustomVolumeSnapshotsCompare(volPool, storageProject, vol.Name, offer.GetSnapshots())
 			if err != nil {
 				return fmt.Errorf("Failed comparing snapshots of custom volume %q in pool %q: %w", vol.Name, vol.Pool, err)
+			}
+		}
+
+		for _, deleteTargetSnapshotName := range deleteTargetSnapshotNames {
+			err = volPool.DeleteCustomVolumeSnapshot(ctx, storageProject, deleteTargetSnapshotName, progressReporter)
+			if err != nil {
+				return fmt.Errorf("Failed deleting snapshot %q of custom volume %q in pool %q: %w", deleteTargetSnapshotName, vol.Name, vol.Pool, err)
 			}
 		}
 
