@@ -2928,6 +2928,13 @@ func (b *lxdBackend) CreateInstanceFromMigration(ctx context.Context, inst insta
 		}
 	}
 
+	if args.BeforeCreateSnapshots != nil {
+		err = args.BeforeCreateSnapshots(srcInfo)
+		if err != nil {
+			return err
+		}
+	}
+
 	if !isRemoteClusterMove {
 		for i, snapName := range args.Snapshots {
 			newSnapshotName := drivers.GetSnapshotVolumeName(inst.Name(), snapName)
