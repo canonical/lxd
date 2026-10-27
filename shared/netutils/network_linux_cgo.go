@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/canonical/lxd/shared/api"
@@ -100,7 +101,17 @@ func NetnsGetifaddrs(initPID int32, hostInterfaces []net.Interface) (map[string]
 
 	for addr := ifaddrs; addr != nil; addr = addr.ifa_next {
 		var address [C.INET6_ADDRSTRLEN]C.char
-		addNetwork, networkExists := networks[C.GoString(addr.ifa_name)]
+
+		// Interface names are guest controlled. JSON encoding, which this map
+		// crosses on the forknet path, replaces invalid UTF-8 with the Unicode
+		// replacement character. That would make distinct interfaces collide
+		// onto one key and silently merge their counters, so they are dropped.
+		ifName := C.GoString(addr.ifa_name)
+		if !utf8.ValidString(ifName) {
+			continue
+		}
+
+		addNetwork, networkExists := networks[ifName]
 		if !networkExists {
 			addNetwork = api.InstanceStateNetwork{
 				Addresses: []api.InstanceStateNetworkAddress{},
@@ -210,8 +221,6 @@ func NetnsGetifaddrs(initPID int32, hostInterfaces []net.Interface) (map[string]
 			addNetwork.Counters.PacketsDroppedInbound = int64(addr.ifa_stats64.rx_dropped)
 			addNetwork.Counters.PacketsDroppedOutbound = int64(addr.ifa_stats64.tx_dropped)
 		}
-
-		ifName := C.GoString(addr.ifa_name)
 
 		networks[ifName] = addNetwork
 	}
