@@ -73,6 +73,10 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 		out.CPU = cpuStats
 	}
 
+	// Names collected inside the instance are guest controlled and must not be
+	// lost to the replacement character when this response is JSON encoded.
+	out.DropInvalidUTF8Names()
+
 	return response.SyncResponse(true, &out)
 }
 
