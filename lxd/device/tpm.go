@@ -169,10 +169,6 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 		return nil, fmt.Errorf("Failed saving swtpm state for device %q: %w", d.name, err)
 	}
 
-	const TPM_MINOR = 244
-	const TPM_NUM_DEVICES = 65536
-	var major, minor, minorRM int
-
 	// We need to capture the output of the TPM emulator since it contains the device path. To do
 	// that, we wait until something has been written to the log file (stdout redirect), and then
 	// read it.
@@ -196,36 +192,43 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 
 	// The output will be something like:
 	//   New TPM device: /dev/tpm1 (major/minor = 253/1)
-	// We just need the major/minor numbers.
-	_, majorMinor, found := strings.Cut(string(line), "= ")
+	// The device numbers come from sysfs as the resource manager has its own major.
+	_, devInfo, found := strings.Cut(string(line), "/dev/tpm")
 	if !found {
 		return nil, errors.New("Failed getting TPM device information")
 	}
 
-	_, err = fmt.Sscanf(majorMinor, "%d/%d)", &major, &minor)
+	var index int
+	var major, minor uint32
+
+	_, err = fmt.Sscanf(devInfo, "%d (major/minor = %d/%d)", &index, &major, &minor)
 	if err != nil {
-		return nil, fmt.Errorf("Failed retrieving major/minor number: %w", err)
+		return nil, fmt.Errorf("Failed retrieving TPM device index and major/minor number: %w", err)
 	}
 
-	// Return error as we were unable to retrieve information regarding the TPM device.
-	if major == 0 && minor == 0 {
-		return nil, errors.New("Failed getting TPM device information")
+	sysMajor, sysMinor, err := tpmSysfsDevNum(fmt.Sprintf("/sys/class/tpm/tpm%d/dev", index))
+	if err != nil {
+		return nil, err
 	}
 
-	if minor == TPM_MINOR {
-		minorRM = TPM_NUM_DEVICES
-	} else {
-		minorRM = TPM_NUM_DEVICES + minor
+	// Make sure sysfs describes the device swtpm reported.
+	if sysMajor != major || sysMinor != minor {
+		return nil, fmt.Errorf("TPM device %d does not match the reported device numbers", index)
+	}
+
+	majorRM, minorRM, err := tpmSysfsDevNum(fmt.Sprintf("/sys/class/tpmrm/tpmrm%d/dev", index))
+	if err != nil {
+		return nil, err
 	}
 
 	runConf := deviceConfig.RunConfig{}
 
-	err = unixDeviceSetupCharNum(d.state, d.inst.DevicesPath(), "unix", d.name, d.config, uint32(major), uint32(minor), d.config["path"], false, &runConf)
+	err = unixDeviceSetupCharNum(d.state, d.inst.DevicesPath(), "unix", d.name, d.config, major, minor, d.config["path"], false, &runConf)
 	if err != nil {
 		return nil, fmt.Errorf("Failed setting up unix device: %w", err)
 	}
 
-	err = unixDeviceSetupCharNum(d.state, d.inst.DevicesPath(), "unix", d.name, d.config, uint32(major), uint32(minorRM), d.config["pathrm"], false, &runConf)
+	err = unixDeviceSetupCharNum(d.state, d.inst.DevicesPath(), "unix", d.name, d.config, majorRM, minorRM, d.config["pathrm"], false, &runConf)
 	if err != nil {
 		return nil, fmt.Errorf("Failed setting up unix device: %w", err)
 	}
@@ -233,6 +236,21 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 	revert.Success()
 
 	return &runConf, nil
+}
+
+// tpmSysfsDevNum returns the device numbers from a sysfs dev file.
+func tpmSysfsDevNum(path string) (major uint32, minor uint32, err error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, fmt.Errorf("Failed reading %q: %w", path, err)
+	}
+
+	_, err = fmt.Sscanf(strings.TrimSpace(string(content)), "%d:%d", &major, &minor)
+	if err != nil {
+		return 0, 0, fmt.Errorf("Failed parsing %q: %w", path, err)
+	}
+
+	return major, minor, nil
 }
 
 func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
