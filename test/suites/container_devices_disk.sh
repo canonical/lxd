@@ -4,6 +4,7 @@ test_container_devices_disk() {
   lxc init testimage foo
 
   _container_devices_disk_type_arg
+  _container_devices_disk_path_validation
   _container_devices_disk_shift
   _container_devices_disk_mount
   _container_devices_disk_recursive
@@ -28,6 +29,26 @@ _container_devices_disk_type_arg() {
   # Check that the device type cannot be specified as a key=value pair.
   err="$(! lxc config device add foo mnt-test disk source=/tmp path=/mnt type=disk 2>&1 || echo fail)"
   [ "$(tail -1 <<< "${err}")" = 'Error: The device type cannot be set as a key=value pair "type=disk", use the third positional argument instead' ]
+}
+
+_container_devices_disk_path_validation() {
+  local err
+
+  sub_test "Verify a disk device path with control characters or quotes is rejected"
+  # A path with a newline would otherwise break out of a quoted value in a
+  # server-generated host pathname and the generated QEMU configuration file.
+  err="$(! lxc config device add foo mnt-inject disk source=/tmp "path=$(printf '/mnt/x\n[mon]')" 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain quotes or control characters"
+
+  # A path with a double quote is rejected for the same reason.
+  err="$(! lxc config device add foo mnt-inject disk source=/tmp 'path=/mnt/x"foo' 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain quotes or control characters"
+
+  # A normal path is still accepted.
+  lxc config device add foo mnt-ok disk source=/tmp path=/mnt/ok
+  lxc config device remove foo mnt-ok
 }
 
 _container_devices_idmapped_mounts_supported() {
