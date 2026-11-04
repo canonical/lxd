@@ -16,6 +16,7 @@ test_container_devices_disk() {
 }
 
 test_container_devices_disk_path_validation() {
+  # shellcheck disable=2039,3043
   local err
 
   sub_test "Verify a disk or unix device path with a parent directory component is rejected"
@@ -31,6 +32,18 @@ test_container_devices_disk_path_validation() {
   err="$(! lxc config device add foo unix-escape unix-char major=1 minor=3 "source=${TEST_DIR}/dev/../../etc/null" 2>&1 || echo fail)"
   [ "$(tail -1 <<< "${err}")" != "fail" ]
   echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  sub_test "Verify a disk device path with control characters or quotes is rejected"
+  # A path with a newline would otherwise break out of a quoted value in a
+  # server-generated host pathname and the generated QEMU configuration file.
+  err="$(! lxc config device add foo mnt-inject disk source=/tmp "path=$(printf '/mnt/x\n[mon]')" 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain quotes or control characters"
+
+  # A path with a double quote is rejected for the same reason.
+  err="$(! lxc config device add foo mnt-inject disk source=/tmp 'path=/mnt/x\"foo' 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain quotes or control characters"
 
   # A normal path is still accepted.
   lxc config device add foo mnt-ok disk source=/tmp path=/mnt/ok
