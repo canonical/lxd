@@ -2178,6 +2178,15 @@ func (d *disk) postStop() error {
 
 	// Check if pool-specific action should be taken to unmount custom volume disks.
 	if d.config["pool"] != "" && d.config["path"] != "/" {
+		// validateConfig loads the pool only after the config rules pass. A device whose config an
+		// older LXD accepted can fail those rules after an upgrade, and it must still stop cleanly.
+		if d.pool == nil {
+			d.pool, err = storagePools.LoadByName(d.state, d.config["pool"])
+			if err != nil {
+				return fmt.Errorf("Failed getting storage pool %q: %w", d.config["pool"], err)
+			}
+		}
+
 		isSnapshot := d.config["source.snapshot"] != ""
 		volumeName, volumeType, dbVolumeType, err := d.sourceVolumeFields()
 		if err != nil {
