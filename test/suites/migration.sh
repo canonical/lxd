@@ -675,6 +675,23 @@ migration() {
   lxc_remote rm -f l1:c1
   lxc_remote rm -f l2:c1
 
+  sub_test "Migration refuses an oversized control message"
+
+  (
+    cd lxd-client || return
+    # Use -buildvcs=false here to prevent git complaining about untrusted directory when tests are run as root.
+    go build -v -buildvcs=false ./...
+  )
+
+  # The peer sends one control message larger than the migration read limit. The
+  # source daemon must refuse it instead of reading it whole, and stay healthy.
+  lxc init testimage oversized
+  ./lxd-client/lxd-client migrate-oversized oversized | grep -xF "Oversized migration message rejected by the size limit; daemon healthy"
+
+  # The daemon still serves the API after the refusal.
+  lxc info oversized >/dev/null
+  lxc delete oversized
+
   if ! command -v criu >/dev/null 2>&1; then
     echo "==> SKIP: live migration with CRIU (missing binary)"
     return
