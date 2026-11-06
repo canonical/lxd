@@ -805,6 +805,17 @@ migration() {
   lxc storage volume delete l2:"${remote_pool}" iso2
   rm -f foo.iso
 
+  sub_test "Migration refuses an oversized control message"
+
+  # The peer sends one control message larger than the migration read limit. The
+  # source daemon must refuse it instead of reading it whole, and stay healthy.
+  lxc init testimage oversized
+  lxd-client migrate-oversized oversized | grep -xF "Oversized migration message rejected by the size limit; daemon healthy"
+
+  # The daemon still serves the API after the refusal.
+  lxc info oversized >/dev/null
+  lxc delete oversized
+
   if ! command -v criu >/dev/null 2>&1; then
     echo "==> SKIP: live migration with CRIU (missing binary)"
     return
