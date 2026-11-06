@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
@@ -97,6 +98,10 @@ func (c *migrationConn) AcceptIncoming(r *http.Request, w http.ResponseWriter) e
 		return fmt.Errorf("Failed upgrading incoming request to websocket: %w", err)
 	}
 
+	// Bound the size of a single message the peer can make us read into memory.
+	// Filesystem payloads stream in ws.BulkBufferSize chunks, well below this.
+	c.conn.SetReadLimit(migration.MaxMessageSize)
+
 	// Set TCP timeout options.
 	remoteTCP, err := tcp.ExtractConn(c.conn.NetConn())
 	if err == nil && remoteTCP != nil {
@@ -138,6 +143,10 @@ func (c *migrationConn) WebSocket(ctx context.Context) (*websocket.Conn, error) 
 			c.mu.Unlock()
 			return nil, err
 		}
+
+		// Bound the size of a single message the peer can make us read into memory.
+		// Filesystem payloads stream in ws.BulkBufferSize chunks, well below this.
+		c.conn.SetReadLimit(migration.MaxMessageSize)
 
 		c.mu.Unlock()
 		return c.conn, nil
