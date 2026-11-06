@@ -922,6 +922,17 @@ migration() {
 
   # Cleanup
   lxc_remote delete --force l2:migratee l1:migratee-new-name
+
+  sub_test "Migration refuses an oversized control message"
+
+  # The peer sends one control message larger than the migration read limit. The
+  # source daemon must refuse it instead of reading it whole, and stay healthy.
+  lxc init testimage oversized
+  lxd-client migrate-oversized oversized | grep -xF "Oversized migration message rejected by the size limit; daemon healthy"
+
+  # The daemon still serves the API after the refusal.
+  lxc info oversized >/dev/null
+  lxc delete oversized
 }
 
 # migration_secrets checks that the websocket secrets of a migration operation reach only the creator of the operation.
