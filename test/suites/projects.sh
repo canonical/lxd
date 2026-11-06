@@ -899,6 +899,27 @@ test_projects_restrictions() {
   ! lxc profile device add default eth0 nic nictype=bridge parent=netManaged || false
   ! lxc profile device add default eth0 nic nictype=bridge parent=netUnmanaged || false
 
+  # Check that the foo network cannot be created via project p1, even though it is specified in the access list
+  ! lxc network create foo || false
+
+  # Check that once foo does exist, it can be viewed and accessed but cannot be modified via project p1
+  lxc network create foo --project default ipv4.address=none ipv6.address=none
+  lxc network list | grep -wF "foo"
+  lxc network show foo
+  lxc network info foo
+  lxc network get foo ipv4.address
+
+  # Cannot modify or delete the foo network via p1
+  ! lxc network set foo user.foo=bah || false
+  ! lxc network delete foo || false
+  ! lxc network rename foo bar || false
+
+  # Can use foo for instance devices
+  lxc profile device add default eth0 nic network=foo
+
+  # Clean up
+  lxc profile device remove default eth0
+  lxc network delete foo --project default
   ip link delete "${netUnmanaged}"
 
   # Disable restrictions to allow devices to be added to profile.
