@@ -2701,7 +2701,7 @@ func (d *common) validateConfig(allUpdatedDeviceKeys []string, addDevices device
 // no attached custom volumes, so this never blocks waiting for a frame that is not coming. Snapshots follow the
 // same setting as the instance's own snapshots.
 func (d *common) migrateReceiveCustomVolumes(ctx context.Context, inst instance.Instance, conn io.ReadWriteCloser, indexHeaderVersion uint32, snapshots bool, attachedVolumes map[string]struct{}, reverter *revert.Reverter, progressReporter ioprogress.ProgressReporter) error {
-	buf, err := io.ReadAll(conn)
+	buf, err := migration.ReadFrame(conn)
 	if err != nil {
 		return fmt.Errorf("Failed reading custom volume index header: %w", err)
 	}
