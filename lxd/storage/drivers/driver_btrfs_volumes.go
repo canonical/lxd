@@ -459,7 +459,7 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 
 	// Inspect negotiated features to see if we are expecting to get a metadata migration header frame.
 	if shared.StringInSlice(migration.BTRFSFeatureMigrationHeader, volTargetArgs.MigrationType.Features) {
-		buf, err := ioutil.ReadAll(conn)
+		buf, err := migration.ReadFrame(conn)
 		if err != nil {
 			return errors.Wrapf(err, "Failed reading migration header")
 		}
