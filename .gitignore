@@ -14,6 +14,7 @@ lxd-agent/lxd-agent
 lxd-benchmark/lxd-benchmark
 lxd-p2c/lxd-p2c
 test/deps/devlxd-client
+test/lxd-client/lxd-client
 test/macaroon-identity/macaroon-identity
 test/syscall/threadmknod/threadmknod
 
