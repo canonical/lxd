@@ -190,6 +190,10 @@ func (s *migrationSourceWs) Connect(op *operations.Operation, r *http.Request, w
 		return err
 	}
 
+	// Bound the size of a single message the peer can make us read into memory.
+	// Filesystem payloads stream in small per-write messages, well below this.
+	c.SetReadLimit(migration.MaxMessageSize)
+
 	remoteTCP, err := util.ExtractTCPConn(c.UnderlyingConn())
 	if err != nil {
 		logger.Error("Failed extracting TCP connection from remote connection", log.Ctx{"err": err})
@@ -270,6 +274,10 @@ func (s *migrationSourceWs) ConnectTarget(certificate string, operation string, 
 			return err
 		}
 
+		// Bound the size of a single message the peer can make us read into memory.
+		// Filesystem payloads stream in small per-write messages, well below this.
+		wsConn.SetReadLimit(migration.MaxMessageSize)
+
 		*conn = wsConn
 	}
 
@@ -327,6 +335,10 @@ func (c *migrationSink) connectWithSecret(secret string) (*websocket.Conn, error
 		return nil, err
 	}
 
+	// Bound the size of a single message the peer can make us read into memory.
+	// Filesystem payloads stream in small per-write messages, well below this.
+	conn.SetReadLimit(migration.MaxMessageSize)
+
 	return conn, err
 }
 
@@ -368,6 +380,10 @@ func (s *migrationSink) Connect(op *operations.Operation, r *http.Request, w htt
 	if err != nil {
 		return err
 	}
+
+	// Bound the size of a single message the peer can make us read into memory.
+	// Filesystem payloads stream in small per-write messages, well below this.
+	c.SetReadLimit(migration.MaxMessageSize)
 
 	*conn = c
 
