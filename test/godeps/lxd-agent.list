@@ -51,10 +51,14 @@ github.com/kr/fs
 github.com/mdlayher/socket
 github.com/mdlayher/vsock
 github.com/muhlemmer/gu
+github.com/munnerz/goautoneg
 github.com/pkg/sftp
 github.com/pkg/sftp/internal/encoding/ssh/filexfer
 github.com/pkg/sftp/internal/encoding/ssh/filexfer/openssh
 github.com/pkg/xattr
+github.com/prometheus/client_model/go
+github.com/prometheus/common/expfmt
+github.com/prometheus/common/model
 github.com/robfig/cron/v3
 github.com/rogpeppe/fastuuid
 github.com/sirupsen/logrus
@@ -104,6 +108,7 @@ golang.org/x/text/internal/tag
 golang.org/x/text/language
 golang.org/x/text/transform
 golang.org/x/text/unicode/norm
+google.golang.org/protobuf/encoding/protodelim
 google.golang.org/protobuf/encoding/prototext
 google.golang.org/protobuf/encoding/protowire
 google.golang.org/protobuf/internal/descfmt
@@ -135,6 +140,7 @@ google.golang.org/protobuf/runtime/protoiface
 google.golang.org/protobuf/runtime/protoimpl
 google.golang.org/protobuf/types/descriptorpb
 google.golang.org/protobuf/types/gofeaturespb
+google.golang.org/protobuf/types/known/timestamppb
 gopkg.in/errgo.v1
 gopkg.in/go-jose/go-jose.v2
 gopkg.in/go-jose/go-jose.v2/cipher
