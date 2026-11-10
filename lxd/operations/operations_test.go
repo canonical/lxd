@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -62,4 +63,27 @@ func TestRenderTaskOperationMetadata(t *testing.T) {
 	_, rendered, err := op.Render()
 	require.NoError(t, err)
 	require.Equal(t, metadata, rendered.Metadata)
+}
+
+// TestRenderTokenSecret checks that Render removes the "secret" from token operation metadata and that RenderWithSecrets keeps it.
+func TestRenderTokenSecret(t *testing.T) {
+	secret, err := shared.RandomCryptoString()
+	require.NoError(t, err)
+
+	metadata := map[string]any{
+		"secret": secret,
+	}
+
+	op := newTestOp(OperationClassToken, metadata)
+
+	_, rendered, err := op.Render()
+	require.NoError(t, err)
+	require.NotContains(t, rendered.Metadata, "secret")
+
+	_, rendered, err = op.RenderWithSecrets()
+	require.NoError(t, err)
+	require.Equal(t, metadata, rendered.Metadata)
+
+	// The operation keeps its secrets for token validation.
+	require.Equal(t, metadata, op.Metadata())
 }
