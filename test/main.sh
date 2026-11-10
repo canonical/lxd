@@ -588,6 +588,7 @@ if [ "${1:-"all"}" != "snap" ] && [ "${1:-"all"}" != "cluster" ]; then
     run_test test_image_metadata_template_target_confined "import image with confined template target"
     run_test test_image_backup_confined "import image with unconfined backup metadata"
     run_test test_image_refresh "image refresh"
+    run_test test_image_secret_handling "image secret handling"
     run_test test_image_acl "image acl"
     run_test test_image_with_rootfs_symlink "image with rootfs symlink"
     run_test test_image_with_templates_symlink "image with templates symlink"
