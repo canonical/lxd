@@ -719,7 +719,7 @@ func genericVFSBackupUnpack(d Driver, vol Volume, snapshots []string, srcData io
 			if vol.Type() != VolumeTypeCustom {
 				// Check if none of the metadata files are symlinks.
 				// This blocks using backups which reference external files.
-				err = shared.CheckMetadataFilesAreRegular(mountPath)
+				err = filesystem.CheckMetadataFilesAreRegular(mountPath)
 				if err != nil {
 					return err
 				}

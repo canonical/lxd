@@ -404,6 +404,18 @@ func validateVolumeCommonRules(vol drivers.Volume) map[string]func(string) error
 	return rules
 }
 
+// imageUnpackFile unpacks an image file into the destination path and checks the unpacked content.
+func imageUnpackFile(file string, path string, blockBackend bool, runningInUserns bool, tracker *ioprogress.ProgressTracker) error {
+	err := shared.Unpack(file, path, blockBackend, runningInUserns, tracker)
+	if err != nil {
+		return err
+	}
+
+	// Check if none of the metadata files are symlinks.
+	// This blocks using images which reference external files.
+	return filesystem.CheckMetadataFilesAreRegular(path)
+}
+
 // ImageUnpack unpacks a filesystem image into the destination path.
 // There are several formats that images can come in:
 // Container Format A: Separate metadata tarball and root squashfs file.
@@ -426,7 +438,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blo
 		rootfsPath := filepath.Join(destPath, "rootfs")
 
 		// Unpack the main image file.
-		err := shared.Unpack(imageFile, destPath, blockBackend, runningInUserns, tracker)
+		err := imageUnpackFile(imageFile, destPath, blockBackend, runningInUserns, tracker)
 		if err != nil {
 			return -1, err
 		}
@@ -449,7 +461,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blo
 
 			_ = rootfsRoot.Close()
 
-			err = shared.Unpack(imageRootfsFile, rootfsPath, blockBackend, runningInUserns, tracker)
+			err = imageUnpackFile(imageRootfsFile, rootfsPath, blockBackend, runningInUserns, tracker)
 			if err != nil {
 				return -1, err
 			}
@@ -553,7 +565,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blo
 
 	if shared.PathExists(imageRootfsFile) {
 		// Unpack the main image file.
-		err := shared.Unpack(imageFile, destPath, blockBackend, runningInUserns, tracker)
+		err := imageUnpackFile(imageFile, destPath, blockBackend, runningInUserns, tracker)
 		if err != nil {
 			return -1, err
 		}
@@ -572,7 +584,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blo
 		defer os.RemoveAll(tempDir)
 
 		// Unpack the whole image.
-		err = shared.Unpack(imageFile, tempDir, blockBackend, runningInUserns, tracker)
+		err = imageUnpackFile(imageFile, tempDir, blockBackend, runningInUserns, tracker)
 		if err != nil {
 			return -1, err
 		}
