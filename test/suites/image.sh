@@ -1163,3 +1163,72 @@ test_image_import_metadata_not_regular_file() {
     rm -rf "${tmpDir}"
   done
 }
+
+# image_token_secret_hidden asserts that the secret of an image token operation is not present in operation queries or operation events.
+# Usage: image_token_secret_hidden <op_id> <secret> <monfile>
+image_token_secret_hidden() {
+  local op_id="${1}"
+  local secret="${2}"
+  local monfile="${3}"
+  local no_secret='(.metadata // {}) | has("secret") | not'
+  local output
+
+  # The secret is not returned when querying the operation directly.
+  output="$(lxc query "/1.0/operations/${op_id}")"
+  echo "${output}" | jq --exit-status ".class == \"token\" and .status == \"Running\" and (${no_secret})"
+  ! echo "${output}" | grep -F "${secret}" || false
+
+  # The secret is not returned when listing operations.
+  output="$(lxc query "/1.0/operations?recursion=1")"
+  echo "${output}" | jq --exit-status --arg id "${op_id}" "[.[][] | select(.id == \$id)] | length == 1 and all(${no_secret})"
+  ! echo "${output}" | grep -F "${secret}" || false
+
+  # The secret is not sent in operation events.
+  # shellcheck disable=SC2016
+  local op_events='map(select(.metadata.id == $id))'
+  for _ in $(seq 50); do
+    jq --exit-status --slurp --arg id "${op_id}" "${op_events} | length >= 1" "${monfile}" > /dev/null 2>&1 && break
+    sleep 0.1
+  done
+
+  jq --exit-status --slurp --arg id "${op_id}" "${op_events} | length >= 1 and all(.metadata | ${no_secret})" "${monfile}"
+  ! grep -F "${secret}" "${monfile}" || false
+}
+
+test_image_secret_handling() {
+  ensure_import_testimage
+
+  local fingerprint
+  fingerprint="$(lxc query /1.0/images/aliases/testimage | jq --exit-status --raw-output '.target')"
+
+  local monfile="${TEST_DIR}/image-secret-handling.jsonl"
+  lxc_monitor_start "${monfile}" --type=operation --format=json
+  local mon_pid="${LXC_MONITOR_PID}"
+
+  sub_test "Image upload token secret is only returned on creation"
+  local created upload_op_id upload_secret
+  created="$(lxc query -X POST /1.0/images --data "{\"source\":{\"type\":\"image\",\"mode\":\"push\",\"fingerprint\":\"${fingerprint}\"}}")"
+  upload_op_id="$(echo "${created}" | jq --exit-status --raw-output '.id')"
+  upload_secret="$(echo "${created}" | jq --exit-status --raw-output '.metadata.secret')"
+  echo "${created}" | jq --exit-status --arg fingerprint "${fingerprint}" '.class == "token" and .metadata.fingerprint == $fingerprint'
+  [ -n "${upload_secret}" ]
+
+  image_token_secret_hidden "${upload_op_id}" "${upload_secret}" "${monfile}"
+
+  sub_test "Image download token secret is only returned on creation"
+  local download_op_id download_secret
+  created="$(lxc query -X POST "/1.0/images/${fingerprint}/secret")"
+  download_op_id="$(echo "${created}" | jq --exit-status --raw-output '.id')"
+  download_secret="$(echo "${created}" | jq --exit-status --raw-output '.metadata.secret')"
+  echo "${created}" | jq --exit-status --arg fingerprint "${fingerprint}" '.class == "token" and .metadata.fingerprint == $fingerprint'
+  [ -n "${download_secret}" ]
+
+  image_token_secret_hidden "${download_op_id}" "${download_secret}" "${monfile}"
+
+  lxc operation delete "${upload_op_id}"
+  lxc operation delete "${download_op_id}"
+
+  # Clean up.
+  kill_go_proc "${mon_pid}" || true
+  rm -f "${monfile}"
+}
