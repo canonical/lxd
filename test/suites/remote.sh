@@ -155,6 +155,109 @@ test_remote_url_with_token() {
   # Unset token expiry
   lxc config unset core.remote_token_expiry
 
+  sub_test "Certificate add token secrets are only returned to sufficiently privileged callers"
+
+  # The viewer can see operations in the default project, but cannot view server operations so must not see token secrets.
+  lxc auth group create token-viewer
+  lxc auth group permission add token-viewer project default can_view
+  lxc auth group permission add token-viewer project default can_view_operations
+
+  # The manager has `can_edit` on `server` so can see token secrets and revoke tokens created by others.
+  # The token operation is in the default project, so `can_view_operations` on the project is also needed to see it at all.
+  lxc auth group create token-manager
+  lxc auth group permission add token-manager project default can_view
+  lxc auth group permission add token-manager project default can_view_operations
+  lxc auth group permission add token-manager server can_edit
+
+  local viewer_conf manager_conf fresh_conf
+  viewer_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  manager_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  fresh_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  LXD_CONF="${viewer_conf}" gen_cert_and_key "client"
+  LXD_CONF="${manager_conf}" gen_cert_and_key "client"
+  LXD_CONF="${fresh_conf}" gen_cert_and_key "client"
+
+  local identity_token
+  identity_token="$(lxc auth identity create tls/token-viewer --quiet --group token-viewer)"
+  LXD_CONF="${viewer_conf}" lxc_remote remote add token-viewer "${identity_token}"
+  identity_token="$(lxc auth identity create tls/token-manager --quiet --group token-manager)"
+  LXD_CONF="${manager_conf}" lxc_remote remote add token-manager "${identity_token}"
+
+  # Watch operation events as the admin and as the viewer.
+  local admin_monfile="${TEST_DIR}/token-secrets-admin.jsonl"
+  local viewer_monfile="${TEST_DIR}/token-secrets-viewer.jsonl"
+  lxc_monitor_start "${admin_monfile}" --type=operation --format=json
+  local admin_mon_pid="${LXC_MONITOR_PID}"
+  LXD_CONF="${viewer_conf}" lxc_monitor_start "${viewer_monfile}" token-viewer: --type=operation --format=json
+  local viewer_mon_pid="${LXC_MONITOR_PID}"
+
+  # The creator of the token receives the secret.
+  local secret_token secret
+  secret_token="$(lxc config trust add --name token-secrets --quiet)"
+  secret="$(echo "${secret_token}" | base64 -d | jq --exit-status --raw-output '.secret')"
+  [ -n "${secret}" ]
+
+  # The admin can view server operations, so sees the secret when listing operations.
+  local op_id
+  op_id="$(lxc query "/1.0/operations?project=default&recursion=1" | jq --exit-status --raw-output --arg secret "${secret}" 'first(.[][] | select(.class == "token" and .metadata.secret == $secret)) | .id')"
+  [ -n "${op_id}" ]
+
+  sub_test "Token secrets are not returned via operation queries without can_view_operations on server"
+  local viewer_output
+  viewer_output="$(LXD_CONF="${viewer_conf}" lxc_remote query "token-viewer:/1.0/operations?project=default&recursion=1")"
+  echo "${viewer_output}" | jq --exit-status --arg id "${op_id}" '[.[][] | select(.id == $id)] | length == 1 and all(.metadata | has("secret") | not)'
+  ! echo "${viewer_output}" | grep -F "${secret}" || false
+
+  viewer_output="$(LXD_CONF="${viewer_conf}" lxc_remote query "token-viewer:/1.0/operations/${op_id}")"
+  echo "${viewer_output}" | jq --exit-status '.class == "token" and (.metadata | has("secret") | not)'
+  ! echo "${viewer_output}" | grep -F "${secret}" || false
+
+  sub_test "Tokens listed without can_view_operations on server cannot be used or revoked"
+  viewer_output="$(LXD_CONF="${viewer_conf}" lxc_remote config trust list-tokens token-viewer: --format json)"
+  echo "${viewer_output}" | jq --exit-status --arg token "${secret_token}" 'type == "array" and all(.[]; .Token != $token)'
+  ! echo "${viewer_output}" | grep -F "${secret}" || false
+
+  # Any token listed by the viewer must not be usable to add a remote from a new client.
+  local listed_token listed_tokens
+  listed_tokens="$(echo "${viewer_output}" | jq --exit-status --raw-output 'map(.Token) | join(" ")')"
+  for listed_token in ${listed_tokens}; do
+    ! LXD_CONF="${fresh_conf}" lxc_remote remote add token-secrets "${listed_token}" || false
+  done
+
+  # The viewer cannot revoke the token.
+  ! LXD_CONF="${viewer_conf}" lxc_remote config trust revoke-token token-viewer:token-secrets || false
+
+  # The token is still valid.
+  lxc config trust list-tokens --format json | jq --exit-status --arg token "${secret_token}" '[.[] | select(.ClientName == "token-secrets" and .Token == $token)] | length == 1'
+
+  sub_test "Tokens can be listed and revoked with can_view_operations on server"
+  LXD_CONF="${manager_conf}" lxc_remote query "token-manager:/1.0/operations/${op_id}" | jq --exit-status --arg secret "${secret}" '.metadata.secret == $secret'
+  LXD_CONF="${manager_conf}" lxc_remote config trust list-tokens token-manager: --format json | jq --exit-status --arg token "${secret_token}" '[.[] | select(.ClientName == "token-secrets" and .Token == $token)] | length == 1'
+  LXD_CONF="${manager_conf}" lxc_remote config trust revoke-token token-manager:token-secrets
+  lxc config trust list-tokens --format json | jq --exit-status '[.[] | select(.ClientName == "token-secrets")] | length == 0'
+
+  sub_test "Token secrets are not sent in operation events"
+  local monfile
+  for monfile in "${admin_monfile}" "${viewer_monfile}"; do
+    for _ in $(seq 50); do
+      jq --exit-status --slurp --arg id "${op_id}" 'map(select(.metadata.id == $id)) | length >= 1' "${monfile}" > /dev/null 2>&1 && break
+      sleep 0.1
+    done
+
+    jq --exit-status --slurp --arg id "${op_id}" 'map(select(.metadata.id == $id)) | length >= 1 and all((.metadata.metadata // {}) | has("secret") | not)' "${monfile}"
+    ! grep -F "${secret}" "${monfile}" || false
+  done
+
+  # Clean up
+  kill_go_proc "${admin_mon_pid}" || true
+  kill_go_proc "${viewer_mon_pid}" || true
+  rm -f "${admin_monfile}" "${viewer_monfile}"
+  lxc auth identity delete tls/token-viewer
+  lxc auth identity delete tls/token-manager
+  lxc auth group delete token-viewer
+  lxc auth group delete token-manager
+  rm -rf "${viewer_conf}" "${manager_conf}" "${fresh_conf}"
+
   # Delete project
   lxc project delete foo
 }
