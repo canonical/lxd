@@ -16,6 +16,7 @@ import (
 
 	"github.com/canonical/lxd/lxd/apparmor"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -127,8 +128,13 @@ func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, u
 }
 
 // doUnpack unpacks the specified file to the given path.
-// When protected is set to true, devices will be excluded and instance specific metadata files will be checked to ensure they are not symlinks.
-func doUnpack(s *state.State, file string, path string, blockBackend bool, protected bool, tracker *ioprogress.ProgressTracker) error {
+// When isImage is true, /dev is excluded:
+//   - Security scanning will fail if device nodes are present, else static device nodes can reference host devices.
+//   - Standard devices are mounted under /dev (see https://canonical.com/lxd/docs/latest/reference/standard_devices/).
+//     No other devices are allowed, unless added via `unix-{char,block}` devices in instance or profile configuration.
+//   - Images from the built-in "ubuntu" image registry contain device nodes (only under /dev), so these files must be
+//     excluded to be compatible and pass security scans (this also simplifies the resulting filesystem).
+func doUnpack(s *state.State, file string, path string, blockBackend bool, isImage bool, tracker *ioprogress.ProgressTracker) error {
 	extractArgs, extension, unpacker, err := shared.DetectCompression(file)
 	if err != nil {
 		return err
@@ -140,8 +146,9 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, prote
 	var reader io.Reader
 	if strings.HasPrefix(extension, ".tar") {
 		command = "tar"
-		if protected && s.OS.RunningInUserNS {
-			// We can't create char/block devices so avoid extracting them.
+
+		// Exclude /dev.
+		if isImage {
 			args = append(args, "--anchored")
 			args = append(args, "--wildcards")
 			args = append(args, "--exclude=dev/*")
@@ -277,13 +284,10 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, prote
 		return fmt.Errorf("Unpack failed: %w", err)
 	}
 
-	// Check if none of the metadata files are symlinks.
-	// This blocks using images which reference external files.
-	if protected {
-		err := CheckMetadataFilesAreRegular(path)
-		if err != nil {
-			return err
-		}
+	// Scan the received tree for any malicious files.
+	err = filesystem.SecurityScan(path, isImage)
+	if err != nil {
+		return err
 	}
 
 	return nil
