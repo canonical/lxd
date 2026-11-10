@@ -50,15 +50,14 @@ func TestRenderWebsocketSecrets(t *testing.T) {
 	require.Equal(t, metadata, op.Metadata())
 }
 
-// TestRenderNonWebsocketMetadata checks that Render keeps the metadata of an operation that is not a websocket
-// operation, including the "secret" key of a token operation.
-func TestRenderNonWebsocketMetadata(t *testing.T) {
+// TestRenderTaskOperationMetadata checks that Render keeps the metadata of a task operation regardless of metadata keys.
+func TestRenderTaskOperationMetadata(t *testing.T) {
 	metadata := map[string]any{
 		"secret":              "token-secret",
 		api.SecretNameControl: "not-a-connection-secret",
 	}
 
-	op := newTestOp(OperationClassToken, metadata)
+	op := newTestOp(OperationClassTask, metadata)
 
 	_, rendered, err := op.Render()
 	require.NoError(t, err)
