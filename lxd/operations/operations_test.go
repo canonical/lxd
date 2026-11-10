@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/canonical/lxd/lxd/db/operationtype"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
 	"github.com/canonical/lxd/shared/entity"
@@ -193,4 +194,27 @@ func (s *operationsSuite) Test_RenderTaskOperationMetadata() {
 
 	_, rendered := op.Render()
 	s.Equal(metadata, rendered.Metadata)
+}
+
+// Test_RenderTokenSecret checks that Render removes the "secret" from token operation metadata and that RenderWithSecrets keeps it.
+func (s *operationsSuite) Test_RenderTokenSecret() {
+	secret, err := shared.RandomCryptoString()
+	s.Require().NoError(err)
+
+	metadata := map[string]any{
+		"secret": secret,
+	}
+
+	op := newTestOp(s.Require())
+	op.class = operationtype.OperationClassToken
+	op.metadata.Store(&metadata)
+
+	_, rendered := op.Render()
+	s.NotContains(rendered.Metadata, "secret")
+
+	_, rendered = op.RenderWithSecrets()
+	s.Equal(metadata, rendered.Metadata)
+
+	// The operation keeps its secrets for token validation.
+	s.Equal(metadata, op.Metadata())
 }
