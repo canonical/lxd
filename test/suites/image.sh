@@ -1047,3 +1047,104 @@ test_image_secret_handling() {
   kill -9 "${mon_pid}" || true
   rm -f "${monfile}"
 }
+
+test_image_import_device_node() {
+  local tmpDir imgTar format out
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+
+  ensure_import_testimage
+
+  # Create device nodes from within a privileged container.
+  # The /dev node is created in the rootfs by detaching the runtime /dev tmpfs first.
+  lxc launch testimage c-mknod -c security.privileged=true
+  lxc exec c-mknod -- sh -c 'umount -l /dev && mknod /dev/devnode c 1 3'
+  lxc exec c-mknod -- sh -c 'mkdir -p /root && mknod /root/devnode c 1 3'
+  lxc stop -f c-mknod
+
+  # Publish uncompressed so the tarball can be unpacked and repacked in different formats.
+  lxc publish c-mknod --alias image-mknod --compression none
+  lxc delete c-mknod
+  lxc image export image-mknod "${tmpDir}/"
+  lxc image delete image-mknod
+  imgTar="$(echo "${tmpDir}"/*.tar)"
+  [ -f "${imgTar}" ]
+
+  # Unpack the image preserving the device nodes (requires root).
+  mkdir "${tmpDir}/src-all"
+  tar -xpf "${imgTar}" --numeric-owner -C "${tmpDir}/src-all"
+  rm "${imgTar}"
+  [ -c "${tmpDir}/src-all/rootfs/dev/devnode" ]
+  [ -c "${tmpDir}/src-all/rootfs/root/devnode" ]
+
+  # Create a copy of the image that only contains the device node under /dev.
+  cp -a "${tmpDir}/src-all" "${tmpDir}/src-devonly"
+  rm "${tmpDir}/src-devonly/rootfs/root/devnode"
+
+  for format in tar squashfs-split squashfs-unified; do
+    sub_test "Reject unpacking a ${format} image containing a device node outside /dev"
+    import_device_node_image "${format}" "${tmpDir}/src-all" "${tmpDir}/out" image-mknod
+    if out=$(lxc init image-mknod c1 2>&1); then
+      echo "ERROR: Initializing an instance from a ${format} image with a device node unexpectedly succeeded" >&2
+      exit 1
+    fi
+
+    if [ "${format}" == "tar" ]; then
+      echo "${out}" | grep -E 'Cannot mknod: Operation not permitted'
+    else
+      echo "${out}" | grep 'create_inode: failed to create character device .* because Operation not permitted'
+    fi
+
+    lxc image delete image-mknod
+
+    sub_test "Device nodes under /dev are skipped when unpacking a ${format} image"
+    import_device_node_image "${format}" "${tmpDir}/src-devonly" "${tmpDir}/out" image-mknod
+    lxc init image-mknod c2
+
+    # The /dev directory must exist in the unpacked rootfs but the device node must not.
+    lxc query "/1.0/instances/c2/files?path=/dev" > /dev/null
+    if lxc file pull c2/dev/devnode "${tmpDir}/devnode"; then
+      echo "ERROR: Device node under /dev unexpectedly present in the unpacked ${format} image" >&2
+      exit 1
+    fi
+
+    lxc delete c2
+    lxc image delete image-mknod
+  done
+
+  rm -rf "${tmpDir}"
+}
+
+# import_device_node_image packs the unpacked image in srcDir using the given format and imports it with the given alias.
+import_device_node_image() {
+  local format srcDir outDir alias
+  format="${1}"
+  srcDir="${2}"
+  outDir="${3}"
+  alias="${4}"
+
+  rm -rf "${outDir}"
+  mkdir "${outDir}"
+
+  case "${format}" in
+    tar)
+      tar -cf "${outDir}/image.tar" -C "${srcDir}" .
+      lxc image import "${outDir}/image.tar" --alias "${alias}"
+      ;;
+    squashfs-split)
+      tar -cf "${outDir}/meta.tar" -C "${srcDir}" --exclude=./rootfs .
+      mksquashfs "${srcDir}/rootfs" "${outDir}/rootfs.squashfs" -noappend -quiet
+      lxc image import "${outDir}/meta.tar" "${outDir}/rootfs.squashfs" --alias "${alias}"
+      ;;
+    squashfs-unified)
+      mksquashfs "${srcDir}" "${outDir}/image.squashfs" -noappend -quiet
+      lxc image import "${outDir}/image.squashfs" --alias "${alias}"
+      ;;
+    *)
+      echo "ERROR: Unknown image format ${format}" >&2
+      exit 1
+      ;;
+  esac
+
+  rm -rf "${outDir}"
+}
