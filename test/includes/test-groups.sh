@@ -122,6 +122,7 @@ readonly test_group_image=(
     "image_list_remotes"
     "image_prefer_cached"
     "image_refresh"
+    "image_secret_handling"
     "image_cached"
     "image_with_rootfs_symlink"
     "image_with_templates_symlink"
