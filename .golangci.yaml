@@ -29,6 +29,7 @@ linters:
         - (*github.com/mdlayher/vsock.Listener).Close
         - os.Remove
         - (*compress/gzip.Writer).Close
+        - (*os.Root).Close
     revive:
       rules:
         # https://github.com/mgechev/revive/blob/2a1701aadbedfcc175cb92836a51407bec382652/RULES_DESCRIPTIONS.md#exported
