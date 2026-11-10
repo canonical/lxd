@@ -502,8 +502,9 @@ func (op *Operation) Render() (string, *api.Operation, error) {
 	return op.render(false)
 }
 
-// RenderWithSecrets renders the operation structure with its websocket connection secrets.
-// Only the synchronous response to the request that created the operation uses it.
+// RenderWithSecrets renders the operation structure without redacting secrets.
+// The synchronous response to the request that created the operation uses it to return them to the caller.
+// Otherwise, this is used to return certificate add and cluster join tokens to sufficiently privileged callers when listing operations.
 // Returns URL of operation and operation info.
 func (op *Operation) RenderWithSecrets() (string, *api.Operation, error) {
 	return op.render(true)
@@ -534,9 +535,20 @@ func (op *Operation) render(withSecrets bool) (string, *api.Operation, error) {
 	metadata := make(map[string]any, len(op.metadata))
 	maps.Copy(metadata, op.metadata)
 
-	if !withSecrets && op.class == OperationClassWebsocket {
-		for _, key := range api.WebsocketSecretKeys {
-			delete(metadata, key)
+	if !withSecrets {
+		switch op.class {
+		case OperationClassWebsocket:
+			for _, key := range api.WebsocketSecretKeys {
+				delete(metadata, key)
+			}
+
+		case OperationClassToken:
+			delete(metadata, "secret")
+		}
+
+		// Image download tasks created by image uploads using a push token contain a secret for waiting on the operation.
+		if op.dbOpType == operationtype.ImageDownload {
+			delete(metadata, "secret")
 		}
 	}
 
