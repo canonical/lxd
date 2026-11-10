@@ -168,7 +168,17 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
-		_, body, err = op.Render()
+		// Check if the caller is sufficiently privileged to view operation secrets. This is only for admins.
+		// We equate this to can_edit on server (which is also required for operation deletion if not the requestor).
+		var canViewSecrets bool
+		err = s.Authorizer.CheckPermission(r.Context(), entity.ServerURL(), auth.EntitlementCanEdit)
+		if err == nil {
+			canViewSecrets = true
+		} else if !auth.IsDeniedError(err) {
+			return response.SmartError(err)
+		}
+
+		_, body, err = op.RenderForCaller(canViewSecrets)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -531,6 +541,16 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(fmt.Errorf("Failed to check caller access to server operations: %w", err))
 	}
 
+	// Check if the caller is sufficiently privileged to view operation secrets. This is only for admins.
+	// We equate this to can_edit on server (which is also required for operation deletion if not the requestor).
+	var canViewSecrets bool
+	err = s.Authorizer.CheckPermission(r.Context(), entity.ServerURL(), auth.EntitlementCanEdit)
+	if err == nil {
+		canViewSecrets = true
+	} else if !auth.IsDeniedError(err) {
+		return response.SmartError(err)
+	}
+
 	localOperationURLs := func() (shared.Jmap, error) {
 		// Get all the operations.
 		localOps := operations.Clone()
@@ -595,7 +615,7 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 				body[status] = make([]*api.Operation, 0)
 			}
 
-			_, op, err := v.Render()
+			_, op, err := v.RenderForCaller(canViewSecrets)
 			if err != nil {
 				return nil, err
 			}
