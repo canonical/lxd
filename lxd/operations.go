@@ -179,7 +179,11 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 	// First check if the query is for a local operation from this node
 	op, err := operations.OperationGetInternal(id)
 	if err == nil {
-		_, body, err = op.Render()
+		// Check if the caller is sufficiently privileged to view operation secrets. This is only for admins
+		// (unrestricted clients), which is the equivalent of can_edit on server.
+		canViewSecrets := s.Authorizer.UserIsAdmin(r)
+
+		_, body, err = op.RenderForCaller(canViewSecrets)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -480,6 +484,10 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 		projectName = api.ProjectDefaultName
 	}
 
+	// Check if the caller is sufficiently privileged to view operation secrets. This is only for admins
+	// (unrestricted clients), which is the equivalent of can_edit on server.
+	canViewSecrets := s.Authorizer.UserIsAdmin(r)
+
 	localOperationURLs := func() (shared.Jmap, error) {
 		// Get all the operations.
 		localOps := operations.Clone()
@@ -522,7 +530,7 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 				body[status] = make([]*api.Operation, 0)
 			}
 
-			_, op, err := v.Render()
+			_, op, err := v.RenderForCaller(canViewSecrets)
 			if err != nil {
 				return nil, err
 			}
