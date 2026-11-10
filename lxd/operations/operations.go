@@ -875,8 +875,11 @@ func (op *Operation) isCancellable() bool {
 // RenderWithoutProgress renders the operation structure without progress metadata.
 // This is used when operation constructed from the database is returned via API, as database likely contains stale progress metadata.
 // Progress should be consumed from the websocket events, so it doesn't need to be returned in the API response.
-func (op *Operation) RenderWithoutProgress() (string, *api.Operation) {
-	url, retOp := op.Render()
+func (op *Operation) RenderWithoutProgress(canViewOperationSecrets bool) (string, *api.Operation) {
+	// Secrets are only included in the response to allow for listing cluster join and certificate add tokens.
+	includeSecrets := canViewOperationSecrets && slices.Contains([]operationtype.Type{operationtype.ClusterJoinToken, operationtype.CertificateAddToken}, op.dbOpType)
+
+	url, retOp := op.render(includeSecrets)
 
 	for key := range retOp.Metadata {
 		if strings.HasSuffix(key, "progress") {
@@ -888,8 +891,8 @@ func (op *Operation) RenderWithoutProgress() (string, *api.Operation) {
 }
 
 // RenderFullWithoutProgress renders the operation structure, including child operations, without progress metadata.
-func (op *Operation) RenderFullWithoutProgress() (string, *api.OperationFull) {
-	url, baseOp := op.RenderWithoutProgress()
+func (op *Operation) RenderFullWithoutProgress(canViewOperationSecrets bool) (string, *api.OperationFull) {
+	url, baseOp := op.RenderWithoutProgress(canViewOperationSecrets)
 
 	retOp := &api.OperationFull{
 		Operation: *baseOp,
@@ -897,7 +900,7 @@ func (op *Operation) RenderFullWithoutProgress() (string, *api.OperationFull) {
 
 	retOp.Children = make([]api.Operation, 0, len(op.children))
 	for _, childOp := range op.children {
-		_, child := childOp.RenderWithoutProgress()
+		_, child := childOp.RenderWithoutProgress(canViewOperationSecrets)
 		retOp.Children = append(retOp.Children, *child)
 	}
 
