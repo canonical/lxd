@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/apparmor"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared"
@@ -125,6 +126,12 @@ func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string
 }
 
 // Unpack extracts image from archive.
+// /dev is excluded:
+//   - Security scanning will fail if device nodes are present, else static device nodes can reference host devices.
+//   - Standard devices are mounted under /dev (see https://documentation.ubuntu.com/lxd/en/stable-5.0/reference/standard_devices/).
+//     No other devices are allowed, unless added via `unix-{char,block}` devices in instance or profile configuration.
+//   - Images from the built-in "ubuntu" image registry contain device nodes (only under /dev), so these files must be
+//     excluded to be compatible and pass security scans (this also simplifies the resulting filesystem).
 func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker *ioprogress.ProgressTracker) error {
 	extractArgs, extension, unpacker, err := shared.DetectCompression(file)
 	if err != nil {
@@ -137,17 +144,16 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 	var reader io.Reader
 	if strings.HasPrefix(extension, ".tar") {
 		command = "tar"
-		if sysOS.RunningInUserNS {
-			// We can't create char/block devices so avoid extracting them.
-			args = append(args, "--anchored")
-			args = append(args, "--wildcards")
-			args = append(args, "--exclude=dev/*")
-			args = append(args, "--exclude=/dev/*")
-			args = append(args, "--exclude=./dev/*")
-			args = append(args, "--exclude=rootfs/dev/*")
-			args = append(args, "--exclude=/rootfs/dev/*")
-			args = append(args, "--exclude=./rootfs/dev/*")
-		}
+
+		// Exclude /dev.
+		args = append(args, "--anchored")
+		args = append(args, "--wildcards")
+		args = append(args, "--exclude=dev/*")
+		args = append(args, "--exclude=/dev/*")
+		args = append(args, "--exclude=./dev/*")
+		args = append(args, "--exclude=rootfs/dev/*")
+		args = append(args, "--exclude=/rootfs/dev/*")
+		args = append(args, "--exclude=./rootfs/dev/*")
 
 		args = append(args, "--restrict", "--force-local")
 		args = append(args, "-C", path, "--numeric-owner", "--xattrs-include=*")
@@ -273,9 +279,8 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 		return fmt.Errorf("Unpack failed: %w", err)
 	}
 
-	// Check if none of the metadata files are symlinks.
-	// This blocks using images which reference external files.
-	err = CheckMetadataFilesAreRegular(path)
+	// Scan the received tree for any malicious files.
+	err = filesystem.SecurityScan(path, true)
 	if err != nil {
 		return err
 	}
