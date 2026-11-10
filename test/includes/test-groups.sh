@@ -214,6 +214,7 @@ readonly test_group_standalone=(
     "projects_default"
     "projects_profiles"
     "projects_profiles_default"
+    "projects_restrictions_profile_inheritance"
     "projects_usage"
     "projects_yaml"
     "property"
