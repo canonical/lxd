@@ -12,6 +12,14 @@ import (
 	"github.com/canonical/lxd/shared/logger"
 )
 
+// Unpack extracts image from archive.
+// /dev is excluded:
+//   - Security scanning of the unpacked tree (performed by the caller) will fail if device nodes are present, else
+//     static device nodes can reference host devices.
+//   - Standard devices are mounted under /dev by LXD. No other devices are allowed, unless added via
+//     `unix-{char,block}` devices in instance or profile configuration.
+//   - Images from the built-in "ubuntu" image registry contain device nodes (only under /dev), so these files must be
+//     excluded to be compatible and pass security scans (this also simplifies the resulting filesystem).
 func Unpack(file string, path string, blockBackend bool, runningInUserns bool, tracker *ioprogress.ProgressTracker) error {
 	extractArgs, extension, _, err := DetectCompression(file)
 	if err != nil {
@@ -23,14 +31,17 @@ func Unpack(file string, path string, blockBackend bool, runningInUserns bool, t
 	var reader io.Reader
 	if strings.HasPrefix(extension, ".tar") {
 		command = "tar"
-		if runningInUserns {
-			// We can't create char/block devices so avoid extracting them.
-			args = append(args, "--wildcards")
-			args = append(args, "--exclude=dev/*")
-			args = append(args, "--exclude=./dev/*")
-			args = append(args, "--exclude=rootfs/dev/*")
-			args = append(args, "--exclude=rootfs/./dev/*")
-		}
+
+		// Exclude /dev.
+		args = append(args, "--anchored")
+		args = append(args, "--wildcards")
+		args = append(args, "--exclude=dev/*")
+		args = append(args, "--exclude=/dev/*")
+		args = append(args, "--exclude=./dev/*")
+		args = append(args, "--exclude=rootfs/dev/*")
+		args = append(args, "--exclude=/rootfs/dev/*")
+		args = append(args, "--exclude=./rootfs/dev/*")
+
 		args = append(args, "--restrict", "--force-local")
 		args = append(args, "-C", path, "--numeric-owner", "--xattrs-include=*")
 		args = append(args, extractArgs...)

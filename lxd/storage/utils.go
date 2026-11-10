@@ -404,16 +404,15 @@ func validateVolumeCommonRules(vol drivers.Volume) map[string]func(string) error
 	return rules
 }
 
-// imageUnpackFile unpacks an image file into the destination path and checks the unpacked content.
+// imageUnpackFile unpacks an image file into the destination path and performs a security scan on the result.
 func imageUnpackFile(file string, path string, blockBackend bool, runningInUserns bool, tracker *ioprogress.ProgressTracker) error {
 	err := shared.Unpack(file, path, blockBackend, runningInUserns, tracker)
 	if err != nil {
 		return err
 	}
 
-	// Check if none of the metadata files are symlinks.
-	// This blocks using images which reference external files.
-	return filesystem.CheckMetadataFilesAreRegular(path)
+	// Scan the received tree for any malicious files.
+	return filesystem.SecurityScan(path, true)
 }
 
 // ImageUnpack unpacks a filesystem image into the destination path.
