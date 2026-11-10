@@ -73,7 +73,19 @@ func (c *migrationFields) send(m proto.Message) error {
 }
 
 func (c *migrationFields) recv(m proto.Message) error {
-	return migration.ProtoRecv(c.controlConn, m)
+	// disconnect() clears the control connection, and the goroutine started by controlChannel()
+	// can reach this point after that when the transfer fails before it has begun reading.
+	c.controlLock.Lock()
+	conn := c.controlConn
+	c.controlLock.Unlock()
+
+	if conn == nil {
+		return fmt.Errorf("Control connection not initialized")
+	}
+
+	// The read blocks until a message arrives, and send(), sendControl() and disconnect() take
+	// the same lock, so it must not run while holding it.
+	return migration.ProtoRecv(conn, m)
 }
 
 func (c *migrationFields) disconnect() {
