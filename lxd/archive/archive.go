@@ -193,6 +193,9 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 		command = "unsquashfs"
 		args = append(args, "-f", "-d", path, "-n")
 
+		// Exclude /dev. The arguments below cover both split and unified images.
+		args = append(args, "-ex", "dev/*", "rootfs/dev/*", ";")
+
 		// Limit unsquashfs chunk size to 10% of memory and up to 256MiB (default)
 		// When running on a low memory system, also disable multi-processing
 		mem, err := shared.DeviceTotalMemory()
