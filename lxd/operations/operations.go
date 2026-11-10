@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -547,6 +548,15 @@ func (op *Operation) render(withSecrets bool) (string, *api.Operation, error) {
 	op.lock.Unlock()
 
 	return op.url, retOp, nil
+}
+
+// RenderForCaller renders the operation structure for operation queries (GET /1.0/operations and GET /1.0/operations/{id}).
+// Returns URL of operation and operation info.
+func (op *Operation) RenderForCaller(canViewOperationSecrets bool) (string, *api.Operation, error) {
+	// Secrets are only included in the response to allow for listing cluster join and certificate add tokens.
+	includeSecrets := canViewOperationSecrets && slices.Contains([]operationtype.Type{operationtype.ClusterJoinToken, operationtype.CertificateAddToken}, op.dbOpType)
+
+	return op.render(includeSecrets)
 }
 
 // Wait for the operation to be done.
