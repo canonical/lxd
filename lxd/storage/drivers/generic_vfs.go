@@ -726,8 +726,8 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 // subsequently fail. For VolumeTypeCustom volumes, a nil post hook is returned as it is expected that the DB
 // record be created before the volume is unpacked due to differences in the archive format that allows this.
 func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots []string, srcData io.ReadSeeker, progressReporter ioprogress.ProgressReporter) (VolumePostHook, revert.Hook, error) {
-	// Define function to unpack a volume from a backup tarball file.
-	unpackVolume := func(r io.ReadSeeker, tarArgs []string, unpacker []string, srcPrefix string, mountPath string) error {
+	// Define function to extract a volume from a backup tarball file.
+	extractVolume := func(r io.ReadSeeker, tarArgs []string, unpacker []string, srcPrefix string, mountPath string, diskIsImageFile bool) error {
 		volTypeName := "container"
 		if vol.IsVMBlock() {
 			volTypeName = "virtual machine"
@@ -794,15 +794,6 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 			if err != nil {
 				return fmt.Errorf("Error starting unpack: %w", err)
 			}
-
-			if vol.Type() != VolumeTypeCustom {
-				// Check if none of the metadata files are symlinks.
-				// This blocks using backups which reference external files.
-				err = archive.CheckMetadataFilesAreRegular(mountPath)
-				if err != nil {
-					return err
-				}
-			}
 		}
 
 		// Extract block file to block volume.
@@ -827,8 +818,7 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 				// Open block file (use O_CREATE to support drivers that use image files).
 				var to *os.File
 
-				volMountPath := vol.MountPath()
-				if filepath.Dir(targetPath) != volMountPath {
+				if !diskIsImageFile {
 					// Driver-provided device path (e.g. /dev/vg/lv), not derived from volume content.
 					to, err = os.OpenFile(targetPath, os.O_WRONLY, 0)
 					if err != nil {
@@ -839,7 +829,7 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 				} else {
 					// Image file inside the volume, which may contain untrusted unpacked content.
 					// Open confined to the volume mount path. Truncation happens after the file type check.
-					root, err := os.OpenRoot(volMountPath)
+					root, err := os.OpenRoot(vol.MountPath())
 					if err != nil {
 						return fmt.Errorf("Error opening file for writing %q: %w", targetPath, err)
 					}
@@ -898,6 +888,35 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 		}
 
 		return nil
+	}
+
+	// Define function to unpack and then scan a volume from a backup tarball file.
+	// This must be called while the volume is mounted, as some drivers (e.g. ZFS) only expose the
+	// volume's disk device while it is active.
+	unpackVolume := func(r io.ReadSeeker, tarArgs []string, unpacker []string, srcPrefix string, mountPath string) error {
+		var diskIsImageFile, allowUntrustedContent bool
+		if vol.contentType == ContentTypeBlock {
+			var err error
+			diskIsImageFile, err = volumeDiskIsImageFile(d, vol.Volume)
+			if err != nil {
+				return fmt.Errorf("Failed checking disk format: %w", err)
+			}
+
+			// Trust content if it is a custom volume that is never mounted.
+			allowUntrustedContent = vol.IsCustomBlock() && !diskIsImageFile
+		}
+
+		err := extractVolume(r, tarArgs, unpacker, srcPrefix, mountPath, diskIsImageFile)
+		if err != nil {
+			return err
+		}
+
+		if allowUntrustedContent {
+			return nil
+		}
+
+		// Perform security scan on unpacked content.
+		return filesystem.SecurityScan(mountPath, vol.Type() != VolumeTypeCustom)
 	}
 
 	revert := revert.New()
