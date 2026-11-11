@@ -1,6 +1,7 @@
 package device
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,6 +9,7 @@ import (
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/storage/filesystem"
+	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/shared/validate"
 )
 
@@ -27,6 +29,60 @@ func (i tpmTestInstance) DevicesPath() string {
 
 func (i tpmTestInstance) Type() instancetype.Type {
 	return instancetype.VM
+}
+
+func TestTPMStopRemovesEncodedPIDFileForDashedName(t *testing.T) {
+	name := "test-dev1"
+	root := t.TempDir()
+	devicesPath := filepath.Join(root, "devices")
+	err := os.MkdirAll(devicesPath, 0700)
+	if err != nil {
+		t.Fatalf("Failed creating devices path: %v", err)
+	}
+
+	process, err := subprocess.NewProcess("sleep", []string{"30"}, "", "")
+	if err != nil {
+		t.Fatalf("Failed creating process: %v", err)
+	}
+
+	err = process.Start(context.Background())
+	if err != nil {
+		t.Fatalf("Failed starting process: %v", err)
+	}
+
+	t.Cleanup(func() { _ = process.Stop() })
+
+	encodedPIDPath := filepath.Join(devicesPath, "test--dev1.pid")
+	err = process.Save(encodedPIDPath)
+	if err != nil {
+		t.Fatalf("Failed saving process: %v", err)
+	}
+
+	rawPIDPath := filepath.Join(devicesPath, name+".pid")
+	err = os.WriteFile(rawPIDPath, []byte("keep"), 0600)
+	if err != nil {
+		t.Fatalf("Failed creating raw-name PID canary: %v", err)
+	}
+
+	dev := tpm{deviceCommon: deviceCommon{
+		inst: tpmTestInstance{devicesPath: devicesPath},
+		name: name,
+	}}
+
+	_, err = dev.Stop()
+	if err != nil {
+		t.Fatalf("Failed stopping TPM device: %v", err)
+	}
+
+	_, err = os.Stat(encodedPIDPath)
+	if !os.IsNotExist(err) {
+		t.Fatalf("Expected encoded PID file to be removed, got error: %v", err)
+	}
+
+	_, err = os.Stat(rawPIDPath)
+	if err != nil {
+		t.Fatalf("Raw-name PID canary was removed: %v", err)
+	}
 }
 
 func TestTPMStopDoesNotRemoveOutsidePIDFile(t *testing.T) {
@@ -99,5 +155,42 @@ func TestTPMRemoveDoesNotRemoveOutsideStateDirectory(t *testing.T) {
 	_, err = os.Stat(encodedPath)
 	if !os.IsNotExist(err) {
 		t.Fatalf("Expected encoded TPM state directory to be removed, got error: %v", err)
+	}
+}
+
+func TestTPMRemoveDeletesEncodedStateDirectoryForDashedName(t *testing.T) {
+	name := "test-dev1"
+	root := t.TempDir()
+	instancePath := filepath.Join(root, "instance")
+	encodedPath := filepath.Join(instancePath, "tpm.test--dev1")
+	rawPath := filepath.Join(instancePath, "tpm."+name)
+	err := os.MkdirAll(encodedPath, 0700)
+	if err != nil {
+		t.Fatalf("Failed creating encoded TPM state directory: %v", err)
+	}
+
+	err = os.MkdirAll(rawPath, 0700)
+	if err != nil {
+		t.Fatalf("Failed creating raw-name TPM state directory: %v", err)
+	}
+
+	dev := tpm{deviceCommon: deviceCommon{
+		inst: tpmTestInstance{path: instancePath},
+		name: name,
+	}}
+
+	err = dev.Remove()
+	if err != nil {
+		t.Fatalf("Failed removing TPM device: %v", err)
+	}
+
+	_, err = os.Stat(encodedPath)
+	if !os.IsNotExist(err) {
+		t.Fatalf("Expected encoded TPM state directory to be removed, got error: %v", err)
+	}
+
+	_, err = os.Stat(rawPath)
+	if err != nil {
+		t.Fatalf("Raw-name TPM state directory was removed: %v", err)
 	}
 }
