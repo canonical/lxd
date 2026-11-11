@@ -242,8 +242,7 @@ func NetworkProjectFromRecord(p *api.Project) string {
 	return api.ProjectDefaultName
 }
 
-// NetworkAllowed returns whether access is allowed to a particular network based on projectConfig.
-func NetworkAllowed(reqProjectConfig map[string]string, networkName string, isManaged bool) bool {
+func networkAllowed(reqProjectConfig map[string]string, networkName string, isManaged bool, managementRequested bool) bool {
 	// If project is not restricted, then access to network is allowed.
 	if shared.IsFalseOrEmpty(reqProjectConfig["restricted"]) {
 		return true
@@ -264,9 +263,24 @@ func NetworkAllowed(reqProjectConfig map[string]string, networkName string, isMa
 		return true
 	}
 
-	// Check if requested network is in list of allowed networks.
+	if managementRequested {
+		// The network cannot be managed (created, edited, deleted), even if it is in the access list.
+		return false
+	}
+
+	// The network may be referenced for use in nic devices, uplinks, forwards etc. if it is in the access list.
 	allowedRestrictedNetworks := shared.SplitNTrimSpace(reqProjectConfig["restricted.networks.access"], ",", -1, false)
 	return slices.Contains(allowedRestrictedNetworks, networkName)
+}
+
+// NetworkAllowed returns whether access is allowed to a particular network based on projectConfig.
+func NetworkAllowed(reqProjectConfig map[string]string, networkName string, isManaged bool) bool {
+	return networkAllowed(reqProjectConfig, networkName, isManaged, false)
+}
+
+// NetworkManagementAllowed returns whether access is allowed to manage a particular network based on projectConfig.
+func NetworkManagementAllowed(reqProjectConfig map[string]string, networkName string, isManaged bool) bool {
+	return networkAllowed(reqProjectConfig, networkName, isManaged, true)
 }
 
 // RegistryAllowed returns whether access is allowed to a particular image registry based on projectConfig.
