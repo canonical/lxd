@@ -367,6 +367,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		"boot.priority": validate.Optional(validate.IsUint32),
 		// lxdmeta:generate(entities=device-disk; group=device-conf; key=path)
 		// This option specifies the path inside the container where the disk will be mounted.
+		// The path must be an absolute path without quotes or control characters.
 		// For containers, this option allows mounting filesystem disk devices, as well as specific paths and individual files within those devices.
 		// For VMs, this option allows mounting filesystem disk devices and paths within them. Mounting individual files is not supported.
 		// ---
@@ -374,7 +375,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		//  required: yes
 		//  condition: container
 		//  shortdesc: Mount path
-		"path": validate.IsAny,
+		"path": validate.IsDeviceMountPath,
 		// lxdmeta:generate(entities=device-disk; group=device-conf; key=io.cache)
 		// Possible values are `none`, `writeback`, or `unsafe`.
 		// ---
