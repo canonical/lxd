@@ -320,7 +320,8 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 
 // Stop terminates the TPM emulator.
 func (d *tpm) Stop() (*deviceConfig.RunConfig, error) {
-	pidPath := filepath.Join(d.inst.DevicesPath(), d.name+".pid")
+	escapedDeviceName := filesystem.PathNameEncode(d.name)
+	pidPath := filepath.Join(d.inst.DevicesPath(), escapedDeviceName+".pid")
 	runConf := deviceConfig.RunConfig{}
 
 	defer func() { _ = os.Remove(pidPath) }()
@@ -362,7 +363,8 @@ func (d *tpm) Remove() error {
 		return fmt.Errorf("Failed deleting AppArmor profile for swtpm: %w", err)
 	}
 
-	tpmDevPath := filepath.Join(d.inst.Path(), "tpm."+d.name)
+	escapedDeviceName := filesystem.PathNameEncode(d.name)
+	tpmDevPath := filepath.Join(d.inst.Path(), "tpm."+escapedDeviceName)
 
 	return os.RemoveAll(tpmDevPath)
 }
