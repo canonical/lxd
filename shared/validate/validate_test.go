@@ -1176,3 +1176,33 @@ func TestIsNetworkMTU(t *testing.T) {
 		})
 	}
 }
+
+func Test_IsDeviceMountPath(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		wantErr bool
+	}{
+		{"empty path", "", false},
+		{"root path", "/", false},
+		{"normal absolute path", "/mnt/data", false},
+		{"path with spaces", "/mnt/my data", false},
+		{"trailing slash accepted", "/mnt/data/", false},
+		{"relative path", "data/share", true},
+		{"newline", "/mnt/x\n[mon]", true},
+		{"carriage return", "/mnt/x\rfoo", true},
+		{"tab", "/mnt/x\tfoo", true},
+		{"null byte", "/mnt/x\x00foo", true},
+		{"double quote", `/mnt/x"foo`, true},
+		{"delete control character", "/mnt/x\x7ffoo", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validate.IsDeviceMountPath(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("IsDeviceMountPath(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}
