@@ -272,8 +272,8 @@ func stopCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *d
 }
 
 // applyCDIDeviceToContainer runs the full CDI device setup for a container: it generates the CDI
-// spec from cdiID, sets up unix-char and disk devices, writes the hooks file, and registers a
-// PostHook to apply the hooks after the container starts.
+// spec from cdiID, sets up unix-char and disk devices, and registers a PostHook to apply the hooks
+// after the container starts.
 func applyCDIDeviceToContainer(d *deviceCommon, cdiID cdi.ID, runConf *deviceConfig.RunConfig) error {
 	c, ok := d.inst.(instance.Container)
 	if !ok {
@@ -290,27 +290,15 @@ func applyCDIDeviceToContainer(d *deviceCommon, cdiID cdi.ID, runConf *deviceCon
 		return err
 	}
 
-	hooksFile := cdiHooksFilePath(d.inst.DevicesPath(), d.name)
-	f, err := os.Create(hooksFile)
-	if err != nil {
-		return fmt.Errorf("Could not create the CDI hooks file: %w", err)
-	}
-
-	defer f.Close()
-	err = json.NewEncoder(f).Encode(hooks)
-	if err != nil {
-		return fmt.Errorf("Could not write to the CDI hooks file: %w", err)
-	}
-
 	runConf.PostHooks = append(runConf.PostHooks, func() error {
-		return cdi.ApplyHooksToContainer(hooksFile, c)
+		return cdi.ApplyHooksToContainer(hooks, c)
 	})
 
 	return nil
 }
 
 // postStopCDIDevice cleans up CDI device files after a device is stopped.
-// If allowMissingFiles is true, missing hooks and config files are silently ignored.
+// If allowMissingFiles is true, a missing config file is silently ignored.
 // This is needed for instances started before the CDI migration for gputype=mig.
 func postStopCDIDevice(d *deviceCommon, allowMissingFiles bool) error {
 	err := unixDeviceDeleteFiles(d.state, d.inst.DevicesPath(), cdi.CDIUnixPrefix, d.name, "")
@@ -318,9 +306,10 @@ func postStopCDIDevice(d *deviceCommon, allowMissingFiles bool) error {
 		return fmt.Errorf("Failed deleting files for CDI device %q: %w", d.name, err)
 	}
 
+	// Only devices started by earlier LXD versions have a hooks file.
 	hooksFile := cdiHooksFilePath(d.inst.DevicesPath(), d.name)
 	err = os.Remove(hooksFile)
-	if err != nil && (!allowMissingFiles || !errors.Is(err, fs.ErrNotExist)) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("Failed deleting CDI hooks file for device %q: %w", d.name, err)
 	}
 

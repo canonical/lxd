@@ -1,7 +1,6 @@
 package cdi
 
 import (
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -45,31 +44,10 @@ func (l *localFS) Lstat(path string) (os.FileInfo, error) {
 
 // TestApplyHooksToContainer tests the ApplyHooksToContainer function.
 func TestApplyHooksToContainer(t *testing.T) {
-	t.Run("invalid hooks file path", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		err := applyHooksWithFS("/nonexistent/path.json", &localFS{rootFS: tmpDir})
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "Failed opening the CDI hooks file")
-	})
-
-	t.Run("invalid JSON in hooks file", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		hooksFile := filepath.Join(tmpDir, "hooks.json")
-		err := os.WriteFile(hooksFile, []byte("not json"), 0644)
-		require.NoError(t, err)
-
-		err = applyHooksWithFS(hooksFile, &localFS{rootFS: tmpDir})
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "Failed decoding the CDI hooks file")
-	})
-
 	t.Run("empty hooks", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
-		hooks := Hooks{}
-		hooksFile := writeHooksFile(t, tmpDir, hooks)
-
-		err := applyHooksWithFS(hooksFile, &localFS{rootFS: tmpDir})
+		err := applyHooksWithFS(&Hooks{}, &localFS{rootFS: tmpDir})
 		assert.NoError(t, err)
 	})
 
@@ -83,9 +61,7 @@ func TestApplyHooksToContainer(t *testing.T) {
 			},
 		}
 
-		hooksFile := writeHooksFile(t, tmpDir, hooks)
-
-		err := applyHooksWithFS(hooksFile, &localFS{rootFS: tmpDir})
+		err := applyHooksWithFS(&hooks, &localFS{rootFS: tmpDir})
 		require.NoError(t, err)
 
 		// Verify symlinks were created
@@ -116,10 +92,8 @@ func TestApplyHooksToContainer(t *testing.T) {
 			},
 		}
 
-		hooksFile := writeHooksFile(t, tmpDir, hooks)
-
 		// Should not error on existing symlink
-		err = applyHooksWithFS(hooksFile, &localFS{rootFS: tmpDir})
+		err = applyHooksWithFS(&hooks, &localFS{rootFS: tmpDir})
 		assert.NoError(t, err)
 	})
 
@@ -132,9 +106,7 @@ func TestApplyHooksToContainer(t *testing.T) {
 			},
 		}
 
-		hooksFile := writeHooksFile(t, tmpDir, hooks)
-
-		err := applyHooksWithFS(hooksFile, &localFS{rootFS: tmpDir})
+		err := applyHooksWithFS(&hooks, &localFS{rootFS: tmpDir})
 		require.NoError(t, err)
 
 		linkPath := filepath.Join(tmpDir, "usr", "lib", "x86_64", "libdeep.so")
@@ -149,9 +121,7 @@ func TestApplyHooksToContainer(t *testing.T) {
 			LDCacheUpdates: []string{"/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"},
 		}
 
-		hooksFile := writeHooksFile(t, tmpDir, hooks)
-
-		err := applyHooksWithFS(hooksFile, &localFS{rootFS: tmpDir})
+		err := applyHooksWithFS(&hooks, &localFS{rootFS: tmpDir})
 		require.NoError(t, err)
 
 		ldConfPath := filepath.Join(tmpDir, "etc", "ld.so.conf.d", customCDILinkerConfFile)
@@ -178,9 +148,7 @@ func TestApplyHooksToContainer(t *testing.T) {
 			LDCacheUpdates: []string{"/usr/lib/existing", "/usr/lib/new-entry"},
 		}
 
-		hooksFile := writeHooksFile(t, tmpDir, hooks)
-
-		err = applyHooksWithFS(hooksFile, &localFS{rootFS: tmpDir})
+		err = applyHooksWithFS(&hooks, &localFS{rootFS: tmpDir})
 		require.NoError(t, err)
 
 		content, err := os.ReadFile(ldConfPath)
@@ -200,9 +168,7 @@ func TestApplyHooksToContainer(t *testing.T) {
 			LDCacheUpdates: []string{"/usr/lib"},
 		}
 
-		hooksFile := writeHooksFile(t, tmpDir, hooks)
-
-		err := applyHooksWithFS(hooksFile, &localFS{rootFS: tmpDir})
+		err := applyHooksWithFS(&hooks, &localFS{rootFS: tmpDir})
 		require.NoError(t, err)
 
 		// Verify symlink
@@ -226,24 +192,10 @@ func TestApplyHooksToContainer(t *testing.T) {
 			},
 		}
 
-		hooksFile := writeHooksFile(t, tmpDir, hooks)
-
-		err := applyHooksWithFS(hooksFile, &localFS{rootFS: tmpDir})
+		err := applyHooksWithFS(&hooks, &localFS{rootFS: tmpDir})
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "Failed resolving a CDI symlink")
 	})
-}
-
-func writeHooksFile(t *testing.T, dir string, hooks Hooks) string {
-	t.Helper()
-	data, err := json.Marshal(hooks)
-	require.NoError(t, err)
-
-	path := filepath.Join(dir, "hooks.json")
-	err = os.WriteFile(path, data, 0644)
-	require.NoError(t, err)
-
-	return path
 }
 
 func TestResolveTargetRelativeToLink(t *testing.T) {
