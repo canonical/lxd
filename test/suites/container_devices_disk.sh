@@ -49,6 +49,33 @@ _container_devices_disk_path_validation() {
   # A normal path is still accepted.
   lxc config device add foo mnt-ok disk source=/tmp path=/mnt/ok
   lxc config device remove foo mnt-ok
+
+  sub_test "Verify a pool-backed disk on a path that is no longer valid can still be stopped and removed"
+  # Attach a custom volume to the running instance, then rewrite its path in the database to a
+  # relative path that an older LXD accepted. The device fails validation but must still stop.
+  POOL="lxdtest-$(basename "${LXD_DIR}")"
+  lxc storage volume create "${POOL}" vol-legacy
+  lxc config device add foo mnt-legacy disk pool="${POOL}" source=vol-legacy path=/mnt/legacy
+  lxc start foo
+  lxd sql global "UPDATE instances_devices_config SET value='mnt/legacy' WHERE key='path' AND value='/mnt/legacy'"
+  [ "$(lxc config device get foo mnt-legacy path)" = "mnt/legacy" ]
+
+  # Stopping the instance runs the disk stop hooks for the invalid device.
+  lxc stop -f foo
+  [ "$(lxc list -f csv -c s foo)" = "STOPPED" ]
+
+  # The instance does not start until the user corrects the path.
+  err="$(! lxc start foo 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must be an absolute path"
+
+  # Removing the invalid device from a running instance runs the same stop hooks.
+  lxc config device set foo mnt-legacy path=/mnt/legacy
+  lxc start foo
+  lxd sql global "UPDATE instances_devices_config SET value='mnt/legacy' WHERE key='path' AND value='/mnt/legacy'"
+  lxc config device remove foo mnt-legacy
+  lxc stop -f foo
+  lxc storage volume delete "${POOL}" vol-legacy
 }
 
 _container_devices_idmapped_mounts_supported() {
