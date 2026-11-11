@@ -1372,6 +1372,41 @@ run_projects_restrictions() {
   ! lxc profile device add default eth0 nic nictype=bridged parent="${netManaged}" || false
   ! lxc profile device add default eth0 nic nictype=bridged parent="${netUnmanaged}" || false
 
+  # Check that the foo network cannot be created via project p1, even though it is specified in the access list
+  ! lxc network create foo || false
+
+  # Check that once foo does exist, it can be viewed and accessed but cannot be modified via project p1
+  lxc network create local:foo --project default ipv4.address=none ipv6.address=none
+  lxc network list | grep -wF "foo"
+  lxc network show foo
+  lxc network info foo
+  lxc network get foo ipv4.address
+
+  # Cannot modify or delete the foo network via p1
+  ! lxc network set foo user.foo=bah || false
+  ! lxc network delete foo || false
+  ! lxc network rename foo bar || false
+
+  # Restricted and fine-grained identities also cannot modify the foo network via the default project
+  if [ "${remote}" = "restricted" ] || [ "${remote}" = "fine-grained" ]; then
+    ! lxc network set foo user.foo=bah --project default || false
+    ! lxc network delete foo --project default || false
+  fi
+
+  # Can use foo for instance devices
+  lxc profile device add default eth0 nic network=foo
+
+  if [ "${remote}" = "local" ] || [ "${remote}" = "localhost" ] || [ "${remote}" = "fine-grained" ]; then
+    # Can view when performing an --all-projects request because the network is actually defined in the default project,
+    # and the default project is not restricted.
+    lxc network list --all-projects | grep -wF "foo"
+  else
+    ! lxc network list --all-projects || false
+  fi
+
+  # Clean up
+  lxc profile device remove default eth0
+  lxc network delete local:foo --project default
   ip link delete "${netUnmanaged}"
 
   # Disable restrictions to allow devices to be added to profile.
