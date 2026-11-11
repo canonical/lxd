@@ -12,13 +12,23 @@ import (
 	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/lxd/sys"
+	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/validate"
 )
 
 type tpmTestInstance struct {
 	instance.Instance
+	name        string
 	path        string
 	devicesPath string
+}
+
+func (i tpmTestInstance) Name() string {
+	return i.name
+}
+
+func (i tpmTestInstance) Project() api.Project {
+	return api.Project{Name: "default"}
 }
 
 func (i tpmTestInstance) Path() string {
@@ -75,8 +85,9 @@ func TestTPMStopRemovesEncodedPIDFileForDashedName(t *testing.T) {
 	}
 
 	dev := tpm{deviceCommon: deviceCommon{
-		inst: tpmTestInstance{devicesPath: devicesPath},
-		name: name,
+		inst:  tpmTestInstance{name: name, devicesPath: devicesPath},
+		name:  name,
+		state: &state.State{OS: &sys.OS{}},
 	}}
 
 	_, err = dev.Stop()
@@ -110,7 +121,7 @@ func TestTPMStopDeletesContainerDeviceFiles(t *testing.T) {
 	}
 
 	dev := tpm{deviceCommon: deviceCommon{
-		inst:  tpmTestContainerInstance{tpmTestInstance{devicesPath: devicesPath}},
+		inst:  tpmTestContainerInstance{tpmTestInstance{name: "test-dev1", devicesPath: devicesPath}},
 		name:  "test-dev1",
 		state: &state.State{OS: &sys.OS{}},
 	}}
@@ -151,8 +162,9 @@ func TestTPMStopDoesNotRemoveOutsidePIDFile(t *testing.T) {
 	}
 
 	dev := tpm{deviceCommon: deviceCommon{
-		inst: tpmTestInstance{devicesPath: devicesPath},
-		name: name,
+		inst:  tpmTestInstance{name: name, devicesPath: devicesPath},
+		name:  name,
+		state: &state.State{OS: &sys.OS{}},
 	}}
 
 	_, err = dev.Stop()
@@ -188,8 +200,9 @@ func TestTPMRemoveDoesNotRemoveOutsideStateDirectory(t *testing.T) {
 	}
 
 	dev := tpm{deviceCommon: deviceCommon{
-		inst: tpmTestInstance{path: instancePath},
-		name: name,
+		inst:  tpmTestInstance{name: name, path: instancePath},
+		name:  name,
+		state: &state.State{OS: &sys.OS{}},
 	}}
 
 	err = dev.Remove()
@@ -225,8 +238,9 @@ func TestTPMRemoveDeletesEncodedStateDirectoryForDashedName(t *testing.T) {
 	}
 
 	dev := tpm{deviceCommon: deviceCommon{
-		inst: tpmTestInstance{path: instancePath},
-		name: name,
+		inst:  tpmTestInstance{name: name, path: instancePath},
+		name:  name,
+		state: &state.State{OS: &sys.OS{}},
 	}}
 
 	err = dev.Remove()
