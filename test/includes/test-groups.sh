@@ -260,6 +260,7 @@ readonly test_group_snap=(
 
 readonly test_group_standalone_storage=(
     "backup_import"
+    "backup_import_device_node"
     "backup_export"
     "backup_rename"
     "backup_volume_export"
