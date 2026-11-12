@@ -979,7 +979,14 @@ func (d *qemu) restoreState(monitor *qmp.Monitor) error {
 		d.logger.Debug("Stateful checkpoint restore starting", logger.Ctx{"source": statePath})
 		defer d.logger.Debug("Stateful checkpoint restore finished", logger.Ctx{"source": statePath})
 
-		stateFile, err := os.Open(statePath)
+		instanceRoot, err := d.OpenRoot()
+		if err != nil {
+			return fmt.Errorf("Failed opening instance root: %w", err)
+		}
+
+		defer func() { _ = instanceRoot.Close() }()
+
+		stateFile, err := filesystem.OpenRegularInRoot(instanceRoot, filepath.Base(statePath))
 		if err != nil {
 			return fmt.Errorf("Failed opening state file %q: %w", statePath, err)
 		}
@@ -1043,11 +1050,24 @@ func (d *qemu) saveState(monitor *qmp.Monitor) error {
 	d.logger.Debug("Stateful checkpoint starting", logger.Ctx{"target": statePath})
 	defer d.logger.Debug("Stateful checkpoint finished", logger.Ctx{"target": statePath})
 
-	// Save the checkpoint to state file.
-	_ = os.Remove(statePath)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
+	}
 
-	// Prepare the state file.
-	stateFile, err := os.Create(statePath)
+	defer func() { _ = instanceRoot.Close() }()
+
+	stateFileName := filepath.Base(statePath)
+
+	// Save the checkpoint to state file, creating it exclusively through the confined instance root so that
+	// a planted symlink is never written through.
+	// No user other than the owner should have access to the state file.
+	err = instanceRoot.Remove(stateFileName)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	stateFile, err := filesystem.OpenRegularFileInRoot(instanceRoot, stateFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
