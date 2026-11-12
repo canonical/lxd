@@ -2554,10 +2554,22 @@ func (d *qemu) generateQemuConfigFile(mountInfo *storagePools.MountInfo, busName
 		return "", nil, err
 	}
 
+	// UEFI only on x86_64 and aarch64.
+	nvramPath := ""
+	if shared.IntInSlice(d.architecture, []int{osarch.ARCH_64BIT_INTEL_X86, osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN}) {
+		// Open the UEFI NVRAM file through the confined instance root and pass it via file descriptor to QEMU.
+		nvRAMFile, err := d.openNvram(os.O_RDONLY)
+		if err != nil {
+			return "", nil, errors.Wrapf(err, "Failed opening NVRAM file")
+		}
+
+		nvramPath = fmt.Sprintf("/dev/fd/%d", d.addFileDescriptor(fdFiles, nvRAMFile))
+	}
+
 	err = qemuDriveFirmware.Execute(sb, map[string]interface{}{
 		"architecture": d.architectureName,
 		"roPath":       filepath.Join(d.ovmfPath(), "OVMF_CODE.fd"),
-		"nvramPath":    d.nvramPath(),
+		"nvramPath":    nvramPath,
 	})
 	if err != nil {
 		return "", nil, err
