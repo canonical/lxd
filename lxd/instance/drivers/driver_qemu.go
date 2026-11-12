@@ -2577,7 +2577,14 @@ func (d *qemu) RegisterDevices() {
 }
 
 func (d *qemu) saveConnectionInfo(connInfo *agentAPI.API10Put) error {
-	f, err := os.Create(filepath.Join(d.Path(), "config", "agent.conf"))
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	f, err := filesystem.OpenRegularFileInRoot(configRoot, "agent.conf", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 	if err != nil {
 		return err
 	}
