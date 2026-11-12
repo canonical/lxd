@@ -890,9 +890,16 @@ func (d *qemu) killQemuProcess(pid int) error {
 
 // restoreState restores the saved state of the VM.
 func (d *qemu) restoreState(monitor *qmp.Monitor) error {
-	stateFile, err := os.Open(d.StatePath())
+	instanceRoot, err := d.OpenRoot()
 	if err != nil {
-		return err
+		return errors.Wrapf(err, "Failed opening instance root")
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	stateFile, err := filesystem.OpenRegularInRoot(instanceRoot, filepath.Base(d.StatePath()))
+	if err != nil {
+		return errors.Wrapf(err, "Failed opening state file %q", d.StatePath())
 	}
 
 	uncompressedState, err := gzip.NewReader(stateFile)
@@ -932,10 +939,24 @@ func (d *qemu) restoreState(monitor *qmp.Monitor) error {
 // saveState dumps the current VM state to disk.
 // Once dumped, the VM is in a paused state and it's up to the caller to resume or kill it.
 func (d *qemu) saveState(monitor *qmp.Monitor) error {
-	os.Remove(d.StatePath())
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
+	}
 
-	// Prepare the state file.
-	stateFile, err := os.Create(d.StatePath())
+	defer func() { _ = instanceRoot.Close() }()
+
+	stateFileName := filepath.Base(d.StatePath())
+
+	// Save the checkpoint to state file, creating it exclusively through the confined instance root so that
+	// a planted symlink is never written through.
+	// No user other than the owner should have access to the state file.
+	err = instanceRoot.Remove(stateFileName)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	stateFile, err := filesystem.OpenRegularFileInRoot(instanceRoot, stateFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
