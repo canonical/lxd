@@ -2005,7 +2005,7 @@ func (d *qemu) architectureSupportsUEFI(arch int) bool {
 	return shared.IntInSlice(arch, []int{osarch.ARCH_64BIT_INTEL_X86, osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN})
 }
 
-func (d *qemu) setupNvram() error {
+func (d *qemu) setupNvram(instanceRoot *os.Root) error {
 	var err error
 
 	d.logger.Debug("Generating NVRAM")
@@ -2013,7 +2013,7 @@ func (d *qemu) setupNvram() error {
 	// Cleanup existing variables.
 	for _, firmwares := range [][]ovmfFirmware{ovmfGenericFirmwares, ovmfSecurebootFirmwares, ovmfCSMFirmwares} {
 		for _, firmware := range firmwares {
-			err := os.Remove(filepath.Join(d.Path(), firmware.vars))
+			err := instanceRoot.Remove(firmware.vars)
 			if err != nil && !os.IsNotExist(err) {
 				return err
 			}
@@ -2050,7 +2050,19 @@ func (d *qemu) setupNvram() error {
 	}
 
 	// Copy the template.
-	err = shared.FileCopy(ovmfVarsPath, filepath.Join(d.Path(), ovmfVarsName))
+	varsFile, err := os.Open(ovmfVarsPath)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = varsFile.Close() }()
+
+	varsInfo, err := varsFile.Stat()
+	if err != nil {
+		return err
+	}
+
+	err = filesystem.CopyToRegularFileInRoot(instanceRoot, ovmfVarsName, varsFile, varsInfo.Mode().Perm())
 	if err != nil {
 		return err
 	}
@@ -2060,8 +2072,9 @@ func (d *qemu) setupNvram() error {
 	// The real file name is then used to determine what firmware must be selected.
 	// Always refresh the symlink so that regenerating the NVRAM (e.g. when
 	// transitioning to a different firmware) points it at the new vars file.
-	_ = os.Remove(d.nvramPath())
-	err = os.Symlink(ovmfVarsName, d.nvramPath())
+	nvramName := filepath.Base(d.nvramPath())
+	_ = instanceRoot.Remove(nvramName)
+	err = instanceRoot.Symlink(ovmfVarsName, nvramName)
 	if err != nil {
 		return err
 	}
@@ -2453,15 +2466,31 @@ func (d *qemu) monitorPath() string {
 // openNvram opens the UEFI firmware variables file through the confined instance root.
 // The nvram path is a symlink to a file inside the instance directory, resolving any other target fails.
 // The caller must close the returned file.
-func (d *qemu) openNvram(flag int) (*os.File, error) {
-	instanceRoot, err := d.OpenRoot()
+func (d *qemu) openNvram(root *os.Root, flag int) (*os.File, error) {
+	return filesystem.OpenRegularFileInRoot(root, filepath.Base(d.nvramPath()), flag, 0)
+}
+
+// chownNvram makes the UEFI firmware variables file writable by the unprivileged QEMU user.
+// The file is opened through the confined instance root (the nvram path is a symlink to a file next to it)
+// and the ownership and mode are changed through the file descriptor. A missing file is not an error.
+func (d *qemu) chownNvram(root *os.Root) error {
+	nvRAMFile, err := d.openNvram(root, os.O_RDONLY)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
+		return err
 	}
 
-	defer func() { _ = instanceRoot.Close() }()
+	defer func() { _ = nvRAMFile.Close() }()
 
-	return filesystem.OpenRegularFileInRoot(instanceRoot, filepath.Base(d.nvramPath()), flag, 0)
+	err = nvRAMFile.Chown(int(d.state.OS.UnprivUID), -1)
+	if err != nil {
+		return err
+	}
+
+	return nvRAMFile.Chmod(0600)
 }
 
 func (d *qemu) nvramPath() string {
