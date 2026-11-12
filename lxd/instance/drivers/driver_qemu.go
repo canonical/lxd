@@ -3822,7 +3822,7 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 	return nil
 }
 
-func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) error {
+func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, outputRoot *os.Root) error {
 	instanceRoot, err := d.OpenRoot()
 	if err != nil {
 		return err
@@ -3874,16 +3874,6 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 	}
 
 	defer func() { _ = templatesRoot.Close() }()
-
-	// Open the output directory as a confined *os.Root so that a template's
-	// attacker-influenced source name cannot be used to escape the config
-	// drive's files directory when computing the ".out" target path.
-	outputRoot, err := os.OpenRoot(path)
-	if err != nil {
-		return err
-	}
-
-	defer func() { _ = outputRoot.Close() }()
 
 	// Go through the templates.
 	for tplPath, tpl := range metadata.Templates {
