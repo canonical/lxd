@@ -508,7 +508,12 @@ func (d *qemu) unmount() error {
 // stray files get shadowed once the config volume is mounted over them, and
 // resurface at deletion time as "Failed removing ... directory not empty".
 func (d *qemu) readAgentCert() (agentCert string, clientCert string, clientKey string, err error) {
-	instancePath := d.Path()
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return "", "", "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
 
 	for _, f := range []struct {
 		out  *string
@@ -518,7 +523,7 @@ func (d *qemu) readAgentCert() (agentCert string, clientCert string, clientKey s
 		{&clientCert, "agent-client.crt"},
 		{&clientKey, "agent-client.key"},
 	} {
-		contents, err := os.ReadFile(filepath.Join(instancePath, f.name))
+		contents, err := filesystem.ReadRegularFileInRoot(instanceRoot, f.name)
 		if err != nil {
 			return "", "", "", fmt.Errorf("Failed reading agent TLS material %q (the instance's config volume may not be mounted in this mount namespace): %w", f.name, err)
 		}
@@ -562,19 +567,21 @@ func (d *qemu) findOrGenCertRoot(root *os.Root, certFile string, keyFile string,
 // Callers that merely need to read the certificates of a running instance must
 // use readAgentCert instead.
 func (d *qemu) generateAgentCert() (agentCert string, agentKey string, clientCert string, clientKey string, err error) {
-	agentCertFile := filepath.Join(d.Path(), "agent.crt")
-	agentKeyFile := filepath.Join(d.Path(), "agent.key")
-	clientCertFile := filepath.Join(d.Path(), "agent-client.crt")
-	clientKeyFile := filepath.Join(d.Path(), "agent-client.key")
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
 
 	// Create server certificate.
-	err = shared.FindOrGenCert(agentCertFile, agentKeyFile, false, shared.CertOptions{})
+	err = d.findOrGenCertRoot(instanceRoot, "agent.crt", "agent.key", false)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
 	// Create client certificate.
-	err = shared.FindOrGenCert(clientCertFile, clientKeyFile, true, shared.CertOptions{})
+	err = d.findOrGenCertRoot(instanceRoot, "agent-client.crt", "agent-client.key", true)
 	if err != nil {
 		return "", "", "", "", err
 	}
@@ -586,7 +593,7 @@ func (d *qemu) generateAgentCert() (agentCert string, agentKey string, clientCer
 		return "", "", "", "", err
 	}
 
-	agentKeyBytes, err := os.ReadFile(agentKeyFile)
+	agentKeyBytes, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent.key")
 	if err != nil {
 		return "", "", "", "", err
 	}
@@ -2079,12 +2086,26 @@ func (d *qemu) advertiseVsockAddress() error {
 
 // AgentCertificate returns the server certificate of the lxd-agent.
 func (d *qemu) AgentCertificate() *x509.Certificate {
-	agentCert := filepath.Join(d.Path(), "config", "agent.crt")
-	if !shared.PathExists(agentCert) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
 		return nil
 	}
 
-	cert, err := shared.ReadCert(agentCert)
+	defer func() { _ = instanceRoot.Close() }()
+
+	configRoot, err := filesystem.OpenDirInRoot(instanceRoot, "config")
+	if err != nil {
+		return nil
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	agentCert, err := filesystem.ReadRegularFileInRoot(configRoot, "agent.crt")
+	if err != nil {
+		return nil
+	}
+
+	cert, err := shared.ParseCert(agentCert)
 	if err != nil {
 		return nil
 	}
