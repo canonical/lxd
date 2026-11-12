@@ -1,8 +1,6 @@
 package apparmor
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"text/template"
 
@@ -31,22 +29,14 @@ func FeatureCheck(sysOS *sys.OS, feature string) (bool, error) {
 	randomUUID := uuid.New().String()
 	name := "<" + randomUUID + "-" + feature + ">"
 	profileName := profileName("featurecheck", name)
-	profilePath := filepath.Join(aaPath, "profiles", profileName)
-	content, err := os.ReadFile(profilePath)
-	if err != nil && !os.IsNotExist(err) {
-		return false, err
-	}
-
 	updated, err := featureCheckProfile(profileName, feature)
 	if err != nil {
 		return false, err
 	}
 
-	if string(content) != string(updated) {
-		err = os.WriteFile(profilePath, []byte(updated), 0600)
-		if err != nil {
-			return false, err
-		}
+	err = writeProfile(profileName, updated)
+	if err != nil {
+		return false, err
 	}
 
 	defer func() {

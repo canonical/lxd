@@ -2,7 +2,6 @@ package apparmor
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -147,8 +146,6 @@ func rsyncProfileLoad(sysOS *sys.OS, sourcePath string, dstPath string) (string,
 
 	// Generate a temporary profile name.
 	name := profileName("rsync", uuid.New().String())
-	profilePath := filepath.Join(aaPath, "profiles", name)
-
 	// Generate the profile
 	content, err := rsyncProfile(sysOS, name, sourcePath, dstPath)
 	if err != nil {
@@ -156,12 +153,12 @@ func rsyncProfileLoad(sysOS *sys.OS, sourcePath string, dstPath string) (string,
 	}
 
 	// Write it to disk.
-	err = os.WriteFile(profilePath, []byte(content), 0600)
+	err = writeProfile(name, content)
 	if err != nil {
 		return "", err
 	}
 
-	revert.Add(func() { os.Remove(profilePath) })
+	revert.Add(func() { _ = removeProfileFile(name) })
 
 	// Load it.
 	err = loadProfile(sysOS, name)

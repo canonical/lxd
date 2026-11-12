@@ -2,7 +2,6 @@ package apparmor
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -103,8 +102,6 @@ func nbdServerProfileLoad(sysOS *sys.OS, command string, socketPath string, read
 
 	// Generate a temporary profile name.
 	name := profileName(command, uuid.New().String())
-	profilePath := filepath.Join(aaPath, "profiles", name)
-
 	// Generate the profile
 	content, err := nbdServerProfile(name, command, socketPath, readPaths, writePaths)
 	if err != nil {
@@ -112,12 +109,12 @@ func nbdServerProfileLoad(sysOS *sys.OS, command string, socketPath string, read
 	}
 
 	// Write it to disk.
-	err = os.WriteFile(profilePath, []byte(content), 0600)
+	err = writeProfile(name, content)
 	if err != nil {
 		return "", err
 	}
 
-	revert.Add(func() { _ = os.Remove(profilePath) })
+	revert.Add(func() { _ = removeProfileFile(name) })
 
 	// Load it.
 	err = loadProfile(sysOS, name)

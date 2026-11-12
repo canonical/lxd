@@ -2,7 +2,6 @@ package apparmor
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -64,22 +63,14 @@ func ArchiveLoad(s *state.State, outputPath string, allowedCommandPaths []string
 		return fmt.Errorf("Invalid profile name %q", profileFileName)
 	}
 
-	profile := filepath.Join(aaPath, "profiles", profileFileName)
-	content, err := os.ReadFile(profile)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-
 	updated, err := archiveProfile(s, outputPath, allowedCommandPaths)
 	if err != nil {
 		return err
 	}
 
-	if string(content) != string(updated) {
-		err = os.WriteFile(profile, []byte(updated), 0600)
-		if err != nil {
-			return err
-		}
+	err = writeProfile(profileFileName, updated)
+	if err != nil {
+		return err
 	}
 
 	err = loadProfile(s.OS, profileFileName)
@@ -304,8 +295,6 @@ func compressProfileLoad(sysOS *sys.OS, allowedCommandPaths []string, dstPath st
 
 	// Generate a temporary profile name.
 	name := profileName("compress", uuid.New().String())
-	profilePath := filepath.Join(aaPath, "profiles", name)
-
 	// Generate the profile
 	content, err := compressProfile(name, allowedCommandPaths, dstPath)
 	if err != nil {
@@ -313,12 +302,12 @@ func compressProfileLoad(sysOS *sys.OS, allowedCommandPaths []string, dstPath st
 	}
 
 	// Write it to disk.
-	err = os.WriteFile(profilePath, []byte(content), 0600)
+	err = writeProfile(name, content)
 	if err != nil {
 		return "", err
 	}
 
-	revert.Add(func() { os.Remove(profilePath) })
+	revert.Add(func() { _ = removeProfileFile(name) })
 
 	// Load it.
 	err = loadProfile(sysOS, name)

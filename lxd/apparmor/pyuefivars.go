@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"text/template"
 
@@ -125,22 +124,14 @@ func PythonUEFIVars(sysOS *sys.OS, stdin io.Reader, stdout io.Writer, efiVarsPat
 func pythonUEFIVarsProfileLoad(sysOS *sys.OS, efiVarsPath string) (string, error) {
 	name := fmt.Sprintf("<%s>", strings.ReplaceAll(strings.Trim(efiVarsPath, "/"), "/", "-"))
 	profileName := profileName("pyuefivars", name)
-	profilePath := filepath.Join(aaPath, "profiles", profileName)
-	content, err := os.ReadFile(profilePath)
-	if err != nil && !os.IsNotExist(err) {
-		return "", err
-	}
-
 	updated, err := pythonUEFIVarsProfile(profileName)
 	if err != nil {
 		return "", err
 	}
 
-	if string(content) != string(updated) {
-		err = os.WriteFile(profilePath, []byte(updated), 0600)
-		if err != nil {
-			return "", err
-		}
+	err = writeProfile(profileName, updated)
+	if err != nil {
+		return "", err
 	}
 
 	err = loadProfile(sysOS, profileName)

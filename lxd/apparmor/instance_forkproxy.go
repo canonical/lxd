@@ -211,22 +211,14 @@ func ForkproxyLoad(sysOS *sys.OS, inst instance, dev device) error {
 	 * version out so that the new changes are reflected and we definitely
 	 * force a recompile.
 	 */
-	profile := filepath.Join(aaPath, "profiles", forkproxyProfileFilename(inst, dev))
-	content, err := os.ReadFile(profile)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-
 	updated, err := forkproxyProfile(inst, dev)
 	if err != nil {
 		return err
 	}
 
-	if string(content) != string(updated) {
-		err = os.WriteFile(profile, []byte(updated), 0600)
-		if err != nil {
-			return err
-		}
+	err = writeProfile(forkproxyProfileFilename(inst, dev), updated)
+	if err != nil {
+		return err
 	}
 
 	err = loadProfile(sysOS, forkproxyProfileFilename(inst, dev))
