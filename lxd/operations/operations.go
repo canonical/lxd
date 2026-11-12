@@ -462,9 +462,22 @@ func (op *Operation) mayCancel() bool {
 	return false
 }
 
-// Render renders the operation structure.
+// Render renders the operation structure for events and operation queries.
+// Websocket connection secrets are removed from the rendered metadata.
 // Returns URL of operation and operation info.
 func (op *Operation) Render() (string, *api.Operation, error) {
+	return op.render(false)
+}
+
+// RenderWithSecrets renders the operation structure with its websocket connection secrets.
+// Only the synchronous response to the request that created the operation uses it.
+// Returns URL of operation and operation info.
+func (op *Operation) RenderWithSecrets() (string, *api.Operation, error) {
+	return op.render(true)
+}
+
+// render renders the operation structure. Websocket connection secrets are kept only when withSecrets is true.
+func (op *Operation) render(withSecrets bool) (string, *api.Operation, error) {
 	// Setup the resource URLs
 	renderedResources := make(map[string][]string)
 	resources := op.resources
@@ -485,6 +498,19 @@ func (op *Operation) Render() (string, *api.Operation, error) {
 	// Local server name
 
 	op.lock.Lock()
+
+	// Make a copy of the metadata so that the render does not change the operation.
+	metadata := make(map[string]any, len(op.metadata))
+	for key, value := range op.metadata {
+		metadata[key] = value
+	}
+
+	if !withSecrets && op.class == OperationClassWebsocket {
+		for _, key := range api.WebsocketSecretKeys {
+			delete(metadata, key)
+		}
+	}
+
 	retOp := &api.Operation{
 		ID:          op.id,
 		Class:       op.class.String(),
@@ -494,7 +520,7 @@ func (op *Operation) Render() (string, *api.Operation, error) {
 		Status:      op.status.String(),
 		StatusCode:  op.status,
 		Resources:   renderedResources,
-		Metadata:    op.metadata,
+		Metadata:    metadata,
 		MayCancel:   op.mayCancel(),
 	}
 
