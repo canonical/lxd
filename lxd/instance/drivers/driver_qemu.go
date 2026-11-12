@@ -2828,8 +2828,14 @@ func (d *qemu) generateQemuConfigFile(mountInfo *storagePools.MountInfo, busName
 		return "", nil, errors.Wrapf(err, "Failed marshalling agent mounts to JSON")
 	}
 
-	agentMountFile := filepath.Join(d.Path(), "config", "agent-mounts.json")
-	err = ioutil.WriteFile(agentMountFile, agentMountJSON, 0400)
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return "", nil, errors.Wrapf(err, "Failed opening instance config directory")
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	err = filesystem.WriteRegularFileInRoot(configRoot, "agent-mounts.json", agentMountJSON, 0400)
 	if err != nil {
 		return "", nil, errors.Wrapf(err, "Failed writing agent mounts file")
 	}
