@@ -57,6 +57,7 @@ import (
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/logging"
 	"github.com/canonical/lxd/shared/osarch"
+	"github.com/canonical/lxd/shared/osroot"
 	"github.com/canonical/lxd/shared/subprocess"
 	"github.com/canonical/lxd/shared/units"
 	"github.com/canonical/lxd/shared/version"
@@ -2199,11 +2200,18 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 		return err
 	}
 
+	templateFilesRoot, err := osroot.OpenRoot(templateFilesPath)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = templateFilesRoot.Close() }()
+
 	// Template anything that needs templating.
 	key := "volatile.apply_template"
 	if d.localConfig[key] != "" {
 		// Run any template that needs running.
-		err = d.templateApplyNow(instance.TemplateTrigger(d.localConfig[key]), templateFilesPath)
+		err = d.templateApplyNow(instance.TemplateTrigger(d.localConfig[key]), templateFilesRoot)
 		if err != nil {
 			return err
 		}
@@ -2215,7 +2223,7 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 		}
 	}
 
-	err = d.templateApplyNow("start", templateFilesPath)
+	err = d.templateApplyNow("start", templateFilesRoot)
 	if err != nil {
 		return err
 	}
@@ -2232,23 +2240,29 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 	return nil
 }
 
-func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) error {
-	// If there's no metadata, just return.
-	fname := filepath.Join(d.Path(), "metadata.yaml")
-	if !shared.PathExists(fname) {
-		return nil
+func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, outputRoot *osroot.Root) error {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
 	}
 
-	// Parse the metadata.
-	content, err := ioutil.ReadFile(fname)
+	defer func() { _ = instanceRoot.Close() }()
+
+	metadataFile, err := filesystem.ReadRegularFileInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
+		// If there's no metadata, just return.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
 		return errors.Wrap(err, "Failed to read metadata")
 	}
 
+	// Parse the metadata.
 	metadata := new(api.ImageMetadata)
-	err = yaml.Unmarshal(content, &metadata)
+	err = yaml.Unmarshal(metadataFile, &metadata)
 	if err != nil {
-		return errors.Wrapf(err, "Could not parse %s", fname)
+		return errors.Wrap(err, "Could not parse metadata.yaml")
 	}
 
 	// Figure out the instance architecture.
@@ -2272,10 +2286,12 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 		instanceMeta["ephemeral"] = "false"
 	}
 
-	templatesPath, err := d.TemplatesPath()
+	templatesRoot, err := d.OpenTemplates()
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = templatesRoot.Close() }()
 
 	// Sort template keys to ensure deterministic iteration order.
 	tplPaths := make([]string, 0, len(metadata.Templates))
@@ -2303,25 +2319,27 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 				return nil
 			}
 
-			// Read the template, ensuring the template file cannot escape the templates directory.
-			tplFullPath, err := shared.SecurePathJoin(templatesPath, tpl.Template, true)
+			// Create the file itself. The confined root prevents the target
+			// path from escaping the output directory.
+			relPath := filepath.Clean(tpl.Template + ".out")
+
+			w, err = filesystem.OpenRegularFileInRoot(outputRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 			if err != nil {
-				return fmt.Errorf("Invalid template file path: %w", err)
+				return fmt.Errorf("Failed creating template file %q: %w", tpl.Template, err)
 			}
 
-			// Create the file itself.
-			w, err = os.Create(filepath.Join(path, fmt.Sprintf("%s.out", tpl.Template)))
+			defer func() { _ = w.Close() }()
+
+			// Fix ownership and mode.
+			err = w.Chmod(0644)
 			if err != nil {
 				return err
 			}
 
-			// Fix ownership and mode.
-			w.Chmod(0644)
-			defer w.Close()
-
-			tplString, err := ioutil.ReadFile(tplFullPath)
+			// Read the template, the confined root prevents the template file from escaping the templates directory.
+			tplString, err := filesystem.ReadRegularFileInRoot(templatesRoot, tpl.Template)
 			if err != nil {
-				return errors.Wrap(err, "Failed to read template file")
+				return fmt.Errorf("Failed to read template file: %w", err)
 			}
 
 			configGet := func(confKey, confDefault *pongo2.Value) *pongo2.Value {
@@ -2348,7 +2366,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 				return fmt.Errorf("Failed rendering template: %w", err)
 			}
 
-			return nil
+			return w.Close()
 		}(tplPath, tpl)
 		if err != nil {
 			return err
