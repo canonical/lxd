@@ -1368,25 +1368,44 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) error {
 
 		// Check if nvram path and its target exist.
 		nvramMissing := false
-		nvramPath := d.nvramPath()
-		nvramTarget, err := filepath.EvalSymlinks(nvramPath)
+		nvramTarget := ""
+
+		instanceRoot, err := d.OpenRoot()
+		if err != nil {
+			op.Done(err)
+			return err
+		}
+
+		// Stat follows the symlink inside the confined root, so a dangling link counts as missing.
+		_, err = instanceRoot.Stat(filepath.Base(d.nvramPath()))
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
+				_ = instanceRoot.Close()
 				op.Done(err)
 				return err
 			}
 
 			nvramMissing = true
-		}
-
-		// Decide if nvram file needs to be setup/refreshed.
-		if nvramMissing || shared.IsTrue(d.localConfig["volatile.apply_nvram"]) || ovmfNeedsUpdate(nvramTarget) {
-			err = d.setupNvram()
+		} else {
+			nvramTarget, err = d.nvramTargetName(instanceRoot)
 			if err != nil {
+				_ = instanceRoot.Close()
 				op.Done(err)
 				return err
 			}
 		}
+
+		// Decide if nvram file needs to be setup/refreshed.
+		if nvramMissing || shared.IsTrue(d.localConfig["volatile.apply_nvram"]) || ovmfNeedsUpdate(nvramTarget) {
+			err = d.setupNvram(instanceRoot)
+			if err != nil {
+				_ = instanceRoot.Close()
+				op.Done(err)
+				return err
+			}
+		}
+
+		_ = instanceRoot.Close()
 	}
 
 	// Clear volatile.apply_nvram if set.
@@ -1682,18 +1701,18 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) error {
 			qemuCmd = append(qemuCmd, "-runas", d.state.OS.UnprivUser)
 		}
 
-		nvRAMPath := d.nvramPath()
-		if d.architectureSupportsUEFI(d.architecture) && shared.PathExists(nvRAMPath) {
+		if d.architectureSupportsUEFI(d.architecture) {
 			// Ensure UEFI nvram file is writable by the QEMU process.
 			// This is needed when doing stateful snapshots because the QEMU process will reopen the
 			// file for writing.
-			err = os.Chown(nvRAMPath, int(d.state.OS.UnprivUID), -1)
+			nvramRoot, err := d.OpenRoot()
 			if err != nil {
 				op.Done(err)
 				return err
 			}
 
-			err = os.Chmod(nvRAMPath, 0600)
+			err = d.chownNvram(nvramRoot)
+			_ = nvramRoot.Close()
 			if err != nil {
 				op.Done(err)
 				return err
@@ -1707,19 +1726,13 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) error {
 		// to the VM. In order to ensure that non-root users in the VM cannot access these
 		// files be sure to mount the 9P share in the VM with the "access=0" option to allow
 		// only root user in VM to access the mounted share.
-		err := filepath.Walk(filepath.Join(d.Path(), "config"),
-			func(path string, _ os.FileInfo, err error) error {
-				if err != nil {
-					return err
-				}
+		err := fs.WalkDir(configRoot.FS(), ".", func(path string, _ fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
 
-				err = os.Chown(path, int(d.state.OS.UnprivUID), -1)
-				if err != nil {
-					return err
-				}
-
-				return nil
-			})
+			return configRoot.Lchown(path, int(d.state.OS.UnprivUID), -1)
+		})
 		if err != nil {
 			op.Done(err)
 			return err
