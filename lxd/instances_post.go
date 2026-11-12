@@ -1640,6 +1640,15 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		req.Source.Refresh = refreshTarget != nil
 	}
 
+	// A refresh overwrites an existing instance, so require permission to edit it.
+	// Cluster notifications were already authorized by the forwarding member.
+	if req.Source.Refresh && !clusterNotification {
+		err = instancesPostCheckRefreshTarget(r.Context(), s, targetProjectName, &req)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	if req.InstanceType != "" {
 		conf, err := instanceParseType(req.InstanceType)
 		if err != nil {
@@ -2139,6 +2148,23 @@ func instancesPostLoadRefreshTarget(ctx context.Context, s *state.State, project
 	}
 
 	return target, nil
+}
+
+// instancesPostCheckRefreshTarget checks that the caller can edit the refresh target, and start it if requested.
+func instancesPostCheckRefreshTarget(ctx context.Context, s *state.State, projectName string, req *api.InstancesPost) error {
+	targetURL := entity.InstanceURL(projectName, req.Name)
+
+	err := s.Authorizer.CheckPermission(ctx, targetURL, auth.EntitlementCanEdit)
+	if err != nil {
+		return err
+	}
+
+	// A live migration starts the target as well.
+	if !req.Start && !req.Source.Live {
+		return nil
+	}
+
+	return s.Authorizer.CheckPermission(ctx, targetURL, auth.EntitlementCanUpdateState)
 }
 
 // instancesPostSelectClusterMember determines which cluster member to use for placing an instance during creation or migration.
