@@ -1630,8 +1630,18 @@ func (d *qemu) start(ctx context.Context, stateful bool, op *operationlock.Insta
 
 	// Mount the config drive device as readonly. This way it will be readonly irrespective of whether its
 	// exported via 9p for virtio-fs.
-	configSrcPath := filepath.Join(d.Path(), "config")
-	err = device.DiskMount(configSrcPath, configMntPath, false, "", []string{"ro"}, "none")
+	// Open the config directory as confined root first, this fails if it is not a real directory
+	// (e.g. a symlink planted through an imported backup) and would otherwise expose arbitrary host paths.
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		err = fmt.Errorf("Failed opening config drive directory: %w", err)
+		op.Done(err)
+		return err
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	err = device.DiskMount(configRoot.Name(), configMntPath, false, "", []string{"ro"}, "none")
 	if err != nil {
 		err = fmt.Errorf("Failed mounting device mount path %q for config drive: %w", configMntPath, err)
 		op.Done(err)
@@ -3483,14 +3493,22 @@ func (d *qemu) lxdAgentSourcePath() (string, error) {
 // inside the VM's config volume so that it can be restricted by quota.
 // Requires the instance be mounted before calling this function.
 func (d *qemu) generateConfigShare(lxdAgentSrcPath string) error {
-	configDrivePath := filepath.Join(d.Path(), "config")
-
-	// Create config drive dir if doesn't exist, if it does exist, leave it around so we don't regenerate all
-	// files causing unnecessary config drive snapshot usage.
-	err := os.MkdirAll(configDrivePath, 0500)
+	instanceRoot, err := d.OpenRoot()
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	// Create config drive dir if doesn't exist, if it does exist, leave it around so we don't regenerate all
+	// files causing unnecessary config drive snapshot usage.
+	// All following operations are confined to this directory, symlinks leaving the instance directory are rejected.
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return fmt.Errorf("Failed opening config drive directory: %w", err)
+	}
+
+	defer func() { _ = configRoot.Close() }()
 
 	// Keep only a placeholder here; the real binary is bind-mounted over it in start() so it
 	// never occupies the quota'd config volume. Only touch it when a host agent exists to mount
@@ -3499,10 +3517,9 @@ func (d *qemu) generateConfigShare(lxdAgentSrcPath string) error {
 		d.logger.Warn("lxd-agent not found, skipping its inclusion in the VM config drive")
 	} else {
 		// O_TRUNC reclaims the space used by a full binary copied by an older LXD version.
-		lxdAgentInstallPath := filepath.Join(configDrivePath, "lxd-agent")
-		f, err := os.OpenFile(lxdAgentInstallPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0500)
+		f, err := filesystem.OpenRegularFileInRoot(configRoot, "lxd-agent", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0500)
 		if err != nil {
-			return fmt.Errorf("Failed creating lxd-agent placeholder %q: %w", lxdAgentInstallPath, err)
+			return fmt.Errorf("Failed creating lxd-agent placeholder: %w", err)
 		}
 
 		_ = f.Close()
@@ -3513,27 +3530,28 @@ func (d *qemu) generateConfigShare(lxdAgentSrcPath string) error {
 		return err
 	}
 
-	err = os.WriteFile(filepath.Join(configDrivePath, "server.crt"), []byte(clientCert), 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "server.crt", []byte(clientCert), 0400)
 	if err != nil {
 		return err
 	}
 
-	err = os.WriteFile(filepath.Join(configDrivePath, "agent.crt"), []byte(agentCert), 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "agent.crt", []byte(agentCert), 0400)
 	if err != nil {
 		return err
 	}
 
-	err = os.WriteFile(filepath.Join(configDrivePath, "agent.key"), []byte(agentKey), 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "agent.key", []byte(agentKey), 0400)
 	if err != nil {
 		return err
 	}
 
 	// Systemd units.
-	systemdPath := filepath.Join(configDrivePath, "systemd")
-	err = os.MkdirAll(systemdPath, 0500)
+	systemdRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, "systemd", 0500)
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = systemdRoot.Close() }()
 
 	lxdAgentServiceUnit := `# Systemd unit for lxd-agent. It ensures the lxd-agent is copied from the shared filesystem before
 # it is started. The service is triggered dynamically when the lxd-agent-generator is run inside a
@@ -3567,7 +3585,7 @@ StartLimitBurst=10
 	// is ineffective as there are other means to access their content. This is
 	// not an issue as the lxd-agent.service unit doesn't contain any sensitive
 	// information.
-	err = os.WriteFile(filepath.Join(systemdPath, "lxd-agent.service"), []byte(lxdAgentServiceUnit), 0644)
+	err = filesystem.WriteRegularFileInRoot(systemdRoot, "lxd-agent.service", []byte(lxdAgentServiceUnit), 0644)
 	if err != nil {
 		return err
 	}
@@ -3616,7 +3634,7 @@ rmdir "${PREFIX}/.mnt"
 restorecon -R "${PREFIX}" >/dev/null 2>&1 || true
 `
 
-	err = os.WriteFile(filepath.Join(systemdPath, "lxd-agent-setup"), []byte(lxdAgentSetupScript), 0500)
+	err = filesystem.WriteRegularFileInRoot(systemdRoot, "lxd-agent-setup", []byte(lxdAgentSetupScript), 0500)
 	if err != nil {
 		return err
 	}
@@ -3628,11 +3646,12 @@ restorecon -R "${PREFIX}" >/dev/null 2>&1 || true
 	// (like s390x) do not support DMI, so udev rules are used to trigger
 	// the `lxd-agent.service` when either of the virtio ports is detected.
 	// Udev rules are deployed unconditionally as a fallback for all architectures.
-	udevPath := filepath.Join(configDrivePath, "udev")
-	err = os.MkdirAll(udevPath, 0500)
+	udevRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, "udev", 0500)
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = udevRoot.Close() }()
 
 	// udev conditions are evaluated sequentially so the order matters.
 	// The SUBSYSTEM is part of the event so it is the cheapest check to perform.
@@ -3648,7 +3667,7 @@ TAG+="systemd", \
 ENV{SYSTEMD_WANTS}+="lxd-agent.service"
 `
 
-	err = os.WriteFile(filepath.Join(udevPath, "99-lxd-agent.rules"), []byte(lxdAgentRules), 0400)
+	err = filesystem.WriteRegularFileInRoot(udevRoot, "99-lxd-agent.rules", []byte(lxdAgentRules), 0400)
 	if err != nil {
 		return err
 	}
@@ -3677,7 +3696,7 @@ fi
 `
 
 	// System generators need to be executable as they are executed directly by systemd to determine which units to enable.
-	err = os.WriteFile(filepath.Join(systemdPath, "lxd-agent-generator"), []byte(lxdAgentGenerator), 0500)
+	err = filesystem.WriteRegularFileInRoot(systemdRoot, "lxd-agent-generator", []byte(lxdAgentGenerator), 0500)
 	if err != nil {
 		return err
 	}
@@ -3752,26 +3771,30 @@ echo "LXD agent has been installed, reboot to confirm setup."
 echo "To start it now, unmount this filesystem and run: systemctl start lxd-agent"
 `
 
-	err = os.WriteFile(filepath.Join(configDrivePath, "install.sh"), []byte(lxdConfigShareInstall), 0700)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "install.sh", []byte(lxdConfigShareInstall), 0700)
 	if err != nil {
 		return err
 	}
 
 	// Templated files.
-	templateFilesPath := filepath.Join(configDrivePath, "files")
-
 	// Clear path and recreate.
-	_ = os.RemoveAll(templateFilesPath)
-	err = os.MkdirAll(templateFilesPath, 0500)
+	err = configRoot.RemoveAll("files")
 	if err != nil {
 		return err
 	}
+
+	templateFilesRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, "files", 0500)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = templateFilesRoot.Close() }()
 
 	// Template anything that needs templating.
 	key := "volatile.apply_template"
 	if d.localConfig[key] != "" {
 		// Run any template that needs running.
-		err = d.templateApplyNow(instance.TemplateTrigger(d.localConfig[key]), templateFilesPath)
+		err = d.templateApplyNow(instance.TemplateTrigger(d.localConfig[key]), templateFilesRoot)
 		if err != nil {
 			return fmt.Errorf("Failed applying template: %w", err)
 		}
@@ -3785,22 +3808,31 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 		}
 	}
 
-	err = d.templateApplyNow("start", templateFilesPath)
+	err = d.templateApplyNow("start", templateFilesRoot)
 	if err != nil {
 		return fmt.Errorf("Failed applying template: %w", err)
 	}
 
 	// Copy the template metadata itself too.
-	metaPath := filepath.Join(d.Path(), "metadata.yaml")
-	err = shared.FileCopy(metaPath, filepath.Join(templateFilesPath, "metadata.yaml"))
-	if err != nil && !os.IsNotExist(err) {
+	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
+	if err == nil {
+		defer func() { _ = metadataFile.Close() }()
+
+		err = filesystem.CopyToRegularFileInRoot(templateFilesRoot, "metadata.yaml", metadataFile, 0644)
+		if err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 
 	// Clear NICConfigDir to ensure that no leftover configuration is erroneously applied by the agent.
-	nicConfigPath := filepath.Join(configDrivePath, deviceConfig.NICConfigDir)
-	_ = os.RemoveAll(nicConfigPath)
-	err = os.MkdirAll(nicConfigPath, 0500)
+	err = configRoot.RemoveAll(deviceConfig.NICConfigDir)
+	if err != nil {
+		return err
+	}
+
+	err = configRoot.Mkdir(deviceConfig.NICConfigDir, 0500)
 	if err != nil {
 		return err
 	}
