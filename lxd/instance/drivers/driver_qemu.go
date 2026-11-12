@@ -1653,8 +1653,34 @@ func (d *qemu) setupNvram() error {
 		return missingEFIFirmwareErr
 	}
 
-	os.Remove(d.nvramPath())
-	err = shared.FileCopy(srcOvmfFile, d.nvramPath())
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	// Copy the template through the confined instance root. Any existing entry is removed first so that
+	// a planted symlink or other non-regular file is never written through.
+	varsFile, err := os.Open(srcOvmfFile)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = varsFile.Close() }()
+
+	varsInfo, err := varsFile.Stat()
+	if err != nil {
+		return err
+	}
+
+	nvramName := filepath.Base(d.nvramPath())
+	err = instanceRoot.Remove(nvramName)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	err = filesystem.CopyToRegularFileInRoot(instanceRoot, nvramName, varsFile, varsInfo.Mode().Perm())
 	if err != nil {
 		return err
 	}
