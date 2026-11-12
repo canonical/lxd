@@ -659,6 +659,7 @@ if [ "${1:-"all"}" != "snap" ] && [ "${1:-"all"}" != "cluster" ]; then
     run_test test_query "query"
     run_test test_storage_local_volume_handling "storage local volume handling"
     run_test test_backup_import "backup import"
+    run_test test_backup_import_device_node "backup import with device nodes"
     run_test test_backup_export "backup export"
     run_test test_backup_rename "backup rename"
     run_test test_backup_volume_export "backup volume export"
