@@ -99,14 +99,24 @@ func (d *tpm) Start() (*deviceConfig.RunConfig, error) {
 		return nil, fmt.Errorf("Failed validating environment: %w", err)
 	}
 
-	tpmDevPath := filepath.Join(d.inst.Path(), "tpm."+filesystem.PathNameEncode(d.name))
+	tpmDevName := "tpm." + filesystem.PathNameEncode(d.name)
+	tpmDevPath := filepath.Join(d.inst.Path(), tpmDevName)
 
-	if !shared.PathExists(tpmDevPath) {
-		err := os.Mkdir(tpmDevPath, 0700)
-		if err != nil {
-			return nil, fmt.Errorf("Failed creating device path %q: %w", tpmDevPath, err)
-		}
+	// Create the device directory through the confined instance root as swtpm writes its state into it.
+	// This fails if the entry exists but is not a directory or is a symlink.
+	instanceRoot, err := d.inst.OpenRoot()
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening instance path: %w", err)
 	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	tpmDevRoot, err := filesystem.OpenOrCreateDirInRoot(instanceRoot, tpmDevName, 0700)
+	if err != nil {
+		return nil, fmt.Errorf("Failed creating device path %q: %w", tpmDevPath, err)
+	}
+
+	_ = tpmDevRoot.Close()
 
 	if d.inst.Type() == instancetype.VM {
 		return d.startVM()
