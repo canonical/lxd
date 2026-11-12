@@ -3397,10 +3397,22 @@ func (d *qemu) UEFIVars() (*api.InstanceUEFIVars, error) {
 		return nil, errors.New("UEFI is disabled when BIOS boot mode is active")
 	}
 
-	uefiVarsPath := d.nvramPath()
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	nvramName := filepath.Base(d.nvramPath())
 
 	// Initialise the NVRAM file if it doesn't exist so we return the default variables.
-	if !shared.PathExists(uefiVarsPath) {
+	_, err = instanceRoot.Stat(nvramName)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("Failed checking NVRAM file: %w", err)
+		}
+
 		// Ensure that a VM start or update isn't in progress.
 		instOp, err := d.LockExclusive()
 		if err != nil {
@@ -3408,8 +3420,9 @@ func (d *qemu) UEFIVars() (*api.InstanceUEFIVars, error) {
 		}
 
 		// Re-check under lock to avoid racing with another goroutine.
-		if !shared.PathExists(uefiVarsPath) {
-			err = d.setupNvram()
+		_, err = instanceRoot.Stat(nvramName)
+		if errors.Is(err, fs.ErrNotExist) {
+			err = d.setupNvram(instanceRoot)
 			if err != nil {
 				instOp.Done(err)
 				return nil, fmt.Errorf("Failed setting up NVRAM: %w", err)
@@ -3420,7 +3433,7 @@ func (d *qemu) UEFIVars() (*api.InstanceUEFIVars, error) {
 	}
 
 	// Open the NVRAM file through the confined instance root so a symlink cannot escape the instance path.
-	nvramFile, err := d.openNvram(os.O_RDONLY)
+	nvramFile, err := d.openNvram(instanceRoot, os.O_RDONLY)
 	if err != nil {
 		return nil, fmt.Errorf("Failed opening NVRAM file: %w", err)
 	}
@@ -3451,7 +3464,14 @@ func (d *qemu) UEFIVarsUpdate(newUEFIVarsSet api.InstanceUEFIVars) error {
 	}
 
 	// Open the NVRAM file through the confined instance root so a symlink cannot escape the instance path.
-	nvramFile, err := d.openNvram(os.O_WRONLY)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	nvramFile, err := d.openNvram(instanceRoot, os.O_WRONLY)
 	if err != nil {
 		return fmt.Errorf("Failed opening NVRAM file: %w", err)
 	}
