@@ -1939,6 +1939,20 @@ func (d *qemu) monitorPath() string {
 	return filepath.Join(d.LogPath(), "qemu.monitor")
 }
 
+// openNvram opens the UEFI firmware variables file through the confined instance root.
+// The nvram file must be a regular file inside the instance directory, symlinks resolving outside of it fail.
+// The caller must close the returned file.
+func (d *qemu) openNvram(flag int) (*os.File, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenRegularFileInRoot(instanceRoot, filepath.Base(d.nvramPath()), flag, 0)
+}
+
 func (d *qemu) nvramPath() string {
 	return filepath.Join(d.Path(), "qemu.nvram")
 }
