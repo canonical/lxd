@@ -1086,3 +1086,56 @@ func Test_IsDeviceMountPath(t *testing.T) {
 		})
 	}
 }
+
+func Test_IsCompressionAlgorithm(t *testing.T) {
+	tests := []struct {
+		value    string
+		expected string // Expected error. Empty when the value is valid.
+	}{
+		// Valid values. These need gzip on the host.
+		{"none", ""},
+		{"gzip", ""},
+		{"gzip -1", ""},
+		{"gzip -9 --rsyncable", ""},
+		{"gzip -1 -9", ""},
+		{`gzip "-9"`, ""},
+
+		// Invalid command.
+		{"", "No compression algorithm specified"},
+		{"   ", "No compression algorithm specified"},
+		{"ls", `Invalid compression algorithm "ls"`},
+		{"none -1", `Invalid compression algorithm "none"`},
+		{"/usr/bin/gzip", `Invalid compression algorithm "/usr/bin/gzip"`},
+
+		// Invalid argument.
+		{"gzip --keep", `Invalid compression argument "--keep"`},
+		{"gzip -1 --keep", `Invalid compression argument "--keep"`},
+		{`gzip "-1 --keep"`, `Invalid compression argument "-1 --keep"`},
+		{"gzip -0", `Invalid compression argument "-0"`},
+		{"gzip -10", `Invalid compression argument "-10"`},
+		{"gzip -1x", `Invalid compression argument "-1x"`},
+		{"bzip2 --rsyncable", `Invalid compression argument "--rsyncable"`},
+		{"lzma -10", `Invalid compression argument "-10"`},
+		{"pigz -11", `Invalid compression argument "-11"`},
+		{"pzstd -20", `Invalid compression argument "-20"`},
+		{"pzstd --rsyncable", `Invalid compression argument "--rsyncable"`},
+		{"xz -19", `Invalid compression argument "-19"`},
+		{"xz --rsyncable", `Invalid compression argument "--rsyncable"`},
+		{"zstd -0", `Invalid compression argument "-0"`},
+		{"zstd -20", `Invalid compression argument "-20"`},
+		{"zstd -T0", `Invalid compression argument "-T0"`},
+		{"squashfs -9", `Invalid compression argument "-9"`},
+	}
+
+	for _, test := range tests {
+		got := ""
+		err := validate.IsCompressionAlgorithm(test.value)
+		if err != nil {
+			got = err.Error()
+		}
+
+		if got != test.expected {
+			t.Errorf("IsCompressionAlgorithm(%q) error = %q, want %q", test.value, got, test.expected)
+		}
+	}
+}
