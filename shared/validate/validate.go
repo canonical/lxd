@@ -557,6 +557,19 @@ var validCompressionCommands = []string{
 	"zstd",
 }
 
+// validCompressionArguments lists the arguments accepted after each compression command name.
+// Only a compression level and `--rsyncable` are accepted because neither can name a file.
+// A command without an entry takes no arguments.
+var validCompressionArguments = map[string]*regexp.Regexp{
+	"bzip2": regexp.MustCompile(`^-[1-9]$`),
+	"gzip":  regexp.MustCompile(`^(-[1-9]|--rsyncable)$`),
+	"lzma":  regexp.MustCompile(`^-[0-9]$`),
+	"pigz":  regexp.MustCompile(`^(-[1-9]|--rsyncable)$`),
+	"pzstd": regexp.MustCompile(`^-(1[0-9]|[1-9])$`),
+	"xz":    regexp.MustCompile(`^-[0-9]$`),
+	"zstd":  regexp.MustCompile(`^(-(1[0-9]|[1-9])|--rsyncable)$`),
+}
+
 // IsCompressionAlgorithm validates whether a value is a valid compression algorithm and is available on the system.
 func IsCompressionAlgorithm(value string) error {
 	if value == "none" {
@@ -578,6 +591,14 @@ func IsCompressionAlgorithm(value string) error {
 
 	if !slices.Contains(validCompressionCommands, cmd) {
 		return fmt.Errorf("Invalid compression algorithm %q", cmd)
+	}
+
+	// Any other argument could change where the command reads or writes.
+	validArgument := validCompressionArguments[cmd]
+	for _, arg := range fields[1:] {
+		if validArgument == nil || !validArgument.MatchString(arg) {
+			return fmt.Errorf("Invalid compression argument %q", arg)
+		}
 	}
 
 	// Going to look up tar2sqfs executable binary
