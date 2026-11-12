@@ -664,6 +664,107 @@ _backup_import_with_project() {
   fi
 }
 
+test_backup_import_device_node() {
+  local pool lxd_backend tmpDir mode kind out
+  local -a modes exportFlags
+
+  pool="lxdtest-$(basename "${LXD_DIR}")"
+  lxd_backend="$(storage_backend "${LXD_DIR}")"
+  tmpDir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+
+  ensure_import_testimage
+
+  modes=("non-optimized")
+  if storage_backend_optimized_backup "${lxd_backend}"; then
+    modes+=("optimized")
+  fi
+
+  # Device nodes are created from within a privileged container, in both its root disk and an attached custom volume.
+  lxc init testimage c1 -d "${SMALL_ROOT_DISK}" -c security.privileged=true
+  lxc storage volume create "${pool}" vol1 size=1MiB
+  lxc storage volume attach "${pool}" vol1 c1 /mnt
+
+  lxc start c1
+  lxc exec c1 -- mknod /root/devnode c 1 3
+  lxc exec c1 -- mknod /mnt/devnode c 1 3
+  lxc stop -f c1
+
+  # Export the volumes with the device nodes present in the main volume.
+  for mode in "${modes[@]}"; do
+    exportFlags=(--compression none)
+    if [ "${mode}" = "optimized" ]; then
+      exportFlags+=(--optimized-storage)
+    fi
+
+    lxc export c1 "${tmpDir}/c1-main-${mode}.tar" --instance-only "${exportFlags[@]}"
+    lxc storage volume export "${pool}" vol1 "${tmpDir}/vol1-main-${mode}.tar" --volume-only "${exportFlags[@]}"
+  done
+
+  # Snapshot the volumes then remove the device nodes so that they are only present in the snapshots.
+  lxc snapshot c1 snap0
+  lxc storage volume snapshot "${pool}" vol1 snap0
+  lxc start c1
+  lxc exec c1 -- rm /root/devnode /mnt/devnode
+  lxc stop -f c1
+
+  for mode in "${modes[@]}"; do
+    exportFlags=(--compression none)
+    if [ "${mode}" = "optimized" ]; then
+      exportFlags+=(--optimized-storage)
+    fi
+
+    lxc export c1 "${tmpDir}/c1-snapshot-${mode}.tar" "${exportFlags[@]}"
+    lxc storage volume export "${pool}" vol1 "${tmpDir}/vol1-snapshot-${mode}.tar" "${exportFlags[@]}"
+    lxc export c1 "${tmpDir}/c1-clean-${mode}.tar" --instance-only "${exportFlags[@]}"
+    lxc storage volume export "${pool}" vol1 "${tmpDir}/vol1-clean-${mode}.tar" --volume-only "${exportFlags[@]}"
+  done
+
+  for mode in "${modes[@]}"; do
+    for kind in main snapshot; do
+      sub_test "Reject importing a ${mode} instance backup containing a device node in the ${kind} volume"
+      if out="$(lxc import "${tmpDir}/c1-${kind}-${mode}.tar" c2 2>&1)"; then
+        echo "ERROR: Importing a ${mode} instance backup with a device node in the ${kind} volume unexpectedly succeeded" >&2
+        exit 1
+      fi
+
+      # When using btrfs or zfs optimized storage, the device node is not caught until the
+      # subsequent security scan, so the error message is from the scan, not apparmor.
+      backup_import_err="Cannot mknod: Operation not permitted"
+      if storage_backend_optimized_backup "$lxd_backend" && [ "${mode}" = "optimized" ]; then
+        backup_import_err='Untrusted file tree contains device node'
+      fi
+
+      echo "${out}" | grep -F "${backup_import_err}"
+      if lxc info c2 > /dev/null 2>&1; then
+        echo "ERROR: Instance c2 unexpectedly exists after a rejected import" >&2
+        exit 1
+      fi
+
+      sub_test "Reject importing a ${mode} custom volume backup containing a device node in the ${kind} volume"
+      if out="$(lxc storage volume import "${pool}" "${tmpDir}/vol1-${kind}-${mode}.tar" vol2 2>&1)"; then
+        echo "ERROR: Importing a ${mode} custom volume backup with a device node in the ${kind} volume unexpectedly succeeded" >&2
+        exit 1
+      fi
+
+      echo "${out}" | grep -F "${backup_import_err}"
+      if lxc storage volume show "${pool}" vol2 > /dev/null 2>&1; then
+        echo "ERROR: Custom volume vol2 unexpectedly exists after a rejected import" >&2
+        exit 1
+      fi
+    done
+
+    sub_test "Import ${mode} backups without device nodes"
+    lxc import "${tmpDir}/c1-clean-${mode}.tar" c2
+    lxc delete c2
+    lxc storage volume import "${pool}" "${tmpDir}/vol1-clean-${mode}.tar" vol2
+    lxc storage volume delete "${pool}" vol2
+  done
+
+  lxc delete c1
+  lxc storage volume delete "${pool}" vol1
+  rm -rf "${tmpDir}"
+}
+
 test_backup_export() {
   _backup_export_with_project
   _backup_export_with_project fooproject
