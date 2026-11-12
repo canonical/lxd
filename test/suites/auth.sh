@@ -1001,6 +1001,100 @@ fine_grained_authorization() {
   lxc storage volume delete "${pool_name}" copy-target-vol-notype
   lxc storage volume delete "${pool_name}" copy-source-vol
 
+  sub_test "Instance refresh requires can_edit on the existing target"
+  lxc init --empty refresh-source
+  lxc init --empty refresh-target
+  lxc snapshot refresh-target snap0
+
+  # Send the target's own config and architecture so that only the permission check can refuse the refresh.
+  refresh_config="$(lxc query /1.0/instances/refresh-target | jq --exit-status --compact-output '.config')"
+  refresh_arch="$(lxc query /1.0/instances/refresh-target | jq --exit-status --raw-output '.architecture')"
+  refresh_body='{"name":"refresh-target","config":'"${refresh_config}"',"source":{"type":"copy","source":"refresh-source","project":"default","refresh":true}}'
+  refresh_start_body='{"name":"refresh-target","start":true,"config":'"${refresh_config}"',"source":{"type":"copy","source":"refresh-source","project":"default","refresh":true}}'
+  refresh_migration_body='{"name":"refresh-target","architecture":"'"${refresh_arch}"'","config":'"${refresh_config}"',"source":{"type":"migration","mode":"push","refresh":true}}'
+  refresh_live_body='{"name":"refresh-target","architecture":"'"${refresh_arch}"'","config":'"${refresh_config}"',"source":{"type":"migration","mode":"push","live":true,"refresh":true}}'
+
+  lxc auth group permission add test-group project default can_view
+  lxc auth group permission add test-group project default can_create_instances
+  lxc auth group permission add test-group instance refresh-source can_view project=default
+
+  # Without permission on the target, a migration refresh is refused before any operation is created.
+  [ "$("${_LXC}" query -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_migration_body}" 2>&1 >/dev/null)" = 'Error: Not Found' ]
+
+  # Viewing the target is not enough to refresh it, for either source type.
+  lxc auth group permission add test-group instance refresh-target can_view project=default
+  [ "$("${_LXC}" query --wait -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+  [ "$("${_LXC}" query -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_migration_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+
+  # The snapshot is still there, so the target was not refreshed.
+  lxc query /1.0/instances/refresh-target/snapshots | jq --exit-status '. == ["/1.0/instances/refresh-target/snapshots/snap0"]'
+
+  # A refresh towards an unused name is a plain create.
+  lxc_remote query --wait -X POST "${remote}:/1.0/instances?project=default" -d '{"name":"refresh-new","source":{"type":"copy","source":"refresh-source","project":"default","refresh":true}}'
+  lxc query /1.0/instances/refresh-new | jq --exit-status '.name == "refresh-new"'
+
+  # With can_edit the refresh is allowed, but starting the target also needs can_update_state.
+  lxc auth group permission add test-group instance refresh-target can_edit project=default
+  [ "$("${_LXC}" query --wait -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_start_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+
+  # A live migration starts the target as well.
+  [ "$("${_LXC}" query -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_live_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+  lxc query /1.0/instances/refresh-target/snapshots | jq --exit-status '. == ["/1.0/instances/refresh-target/snapshots/snap0"]'
+
+  lxc_remote query --wait -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_body}"
+  lxc query /1.0/instances/refresh-target/snapshots | jq --exit-status '. == []'
+
+  lxc auth group permission remove test-group instance refresh-target can_edit project=default
+  lxc auth group permission remove test-group instance refresh-target can_view project=default
+  lxc auth group permission remove test-group instance refresh-source can_view project=default
+  lxc auth group permission remove test-group project default can_create_instances
+  lxc auth group permission remove test-group project default can_view
+  lxc delete refresh-new refresh-target refresh-source
+
+  sub_test "Storage volume refresh requires can_edit on the existing target"
+  pool_name="$(lxc storage list -f csv | cut -d, -f1)"
+  lxc storage volume create "${pool_name}" refresh-source-vol
+  lxc storage volume create "${pool_name}" refresh-target-vol
+  lxc storage volume snapshot "${pool_name}" refresh-target-vol snap0
+
+  refresh_vol_url="/1.0/storage-pools/${pool_name}/volumes/custom?project=default"
+  refresh_vol_body='{"name":"refresh-target-vol","type":"custom","source":{"name":"refresh-source-vol","type":"copy","pool":"'"${pool_name}"'","project":"default","refresh":true}}'
+  refresh_vol_migration_body='{"name":"refresh-target-vol","type":"custom","source":{"type":"migration","mode":"push","refresh":true}}'
+
+  lxc auth group permission add test-group project default can_view
+  lxc auth group permission add test-group project default can_create_storage_volumes
+  lxc auth group permission add test-group storage_volume refresh-source-vol can_view project=default pool="${pool_name}" type=custom
+
+  # Without permission on the target, a migration refresh is refused before any operation is created.
+  [ "$("${_LXC}" query -X POST "${remote}:${refresh_vol_url}" -d "${refresh_vol_migration_body}" 2>&1 >/dev/null)" = 'Error: Not Found' ]
+
+  # Viewing the target is not enough to refresh it, for either source type.
+  lxc auth group permission add test-group storage_volume refresh-target-vol can_view project=default pool="${pool_name}" type=custom
+  [ "$("${_LXC}" query --wait -X POST "${remote}:${refresh_vol_url}" -d "${refresh_vol_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+  [ "$("${_LXC}" query -X POST "${remote}:${refresh_vol_url}" -d "${refresh_vol_migration_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+  lxc storage volume show "${pool_name}" refresh-target-vol/snap0
+
+  # A refresh towards an unused name is a plain create.
+  lxc_remote query --wait -X POST "${remote}:${refresh_vol_url}" -d '{"name":"refresh-new-vol","type":"custom","source":{"name":"refresh-source-vol","type":"copy","pool":"'"${pool_name}"'","project":"default","refresh":true}}'
+  lxc storage volume show "${pool_name}" refresh-new-vol
+
+  # With can_edit the refresh is allowed and removes the target-only snapshot.
+  lxc auth group permission add test-group storage_volume refresh-target-vol can_edit project=default pool="${pool_name}" type=custom
+  lxc_remote query --wait -X POST "${remote}:${refresh_vol_url}" -d "${refresh_vol_body}"
+  if lxc storage volume show "${pool_name}" refresh-target-vol/snap0; then
+    echo "ERROR: the allowed refresh left the target snapshot in place, so it did not run"
+    exit 1
+  fi
+
+  lxc auth group permission remove test-group storage_volume refresh-target-vol can_edit project=default pool="${pool_name}" type=custom
+  lxc auth group permission remove test-group storage_volume refresh-target-vol can_view project=default pool="${pool_name}" type=custom
+  lxc auth group permission remove test-group storage_volume refresh-source-vol can_view project=default pool="${pool_name}" type=custom
+  lxc auth group permission remove test-group project default can_create_storage_volumes
+  lxc auth group permission remove test-group project default can_view
+  lxc storage volume delete "${pool_name}" refresh-new-vol
+  lxc storage volume delete "${pool_name}" refresh-target-vol
+  lxc storage volume delete "${pool_name}" refresh-source-vol
+
   echo "==> Checking 'can_view_warnings' entitlement..."
   # Delete previous warnings
   lxc query --wait /1.0/warnings\?recursion=1 | jq --exit-status --raw-output '.[].uuid' | xargs -n1 lxc warning delete
