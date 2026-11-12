@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
 	"github.com/canonical/lxd/shared/entity"
@@ -146,4 +147,51 @@ func (s *operationsSuite) Test_deleteInternalParentWithChildren() {
 	s.ErrorIs(op1Child.finished.Err(), context.Canceled)
 	s.False(op2.readonly.Load())
 	s.NoError(op2.finished.Err())
+}
+
+// Test_RenderWebsocketSecrets checks that Render removes the websocket connection secrets of a websocket operation
+// and that RenderWithSecrets keeps them.
+func (s *operationsSuite) Test_RenderWebsocketSecrets() {
+	metadata := map[string]any{
+		api.SecretNameControl:    "control-secret",
+		api.SecretNameFilesystem: "fs-secret",
+		api.SecretNameState:      "state-secret",
+		api.MetadataFDs:          map[string]string{"0": "fd-secret"},
+		api.MetadataEntityURL:    "/1.0/instances/c1",
+		"fs_progress":            "rootfs: 10% (1.00MB/s)",
+	}
+
+	op := newTestOp(s.Require())
+	op.class = operationtype.OperationClassWebsocket
+	op.metadata.Store(&metadata)
+
+	_, rendered := op.Render()
+	for _, key := range api.WebsocketSecretKeys {
+		s.NotContains(rendered.Metadata, key)
+	}
+
+	s.Equal("/1.0/instances/c1", rendered.Metadata[api.MetadataEntityURL])
+	s.Equal("rootfs: 10% (1.00MB/s)", rendered.Metadata["fs_progress"])
+
+	_, rendered = op.RenderWithSecrets()
+	s.Equal(metadata, rendered.Metadata)
+
+	// The operation keeps its secrets for the connect hook.
+	s.Equal(metadata, op.Metadata())
+}
+
+// Test_RenderNonWebsocketMetadata checks that Render keeps the metadata of an operation that is not a websocket
+// operation, including the "secret" key of a token operation.
+func (s *operationsSuite) Test_RenderNonWebsocketMetadata() {
+	metadata := map[string]any{
+		"secret":              "token-secret",
+		api.SecretNameControl: "not-a-connection-secret",
+	}
+
+	op := newTestOp(s.Require())
+	op.class = operationtype.OperationClassToken
+	op.metadata.Store(&metadata)
+
+	_, rendered := op.Render()
+	s.Equal(metadata, rendered.Metadata)
 }
