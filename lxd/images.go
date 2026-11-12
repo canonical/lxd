@@ -320,7 +320,7 @@ func compressFile(sysOS *sys.OS, compress string, infile io.Reader, outfile io.W
 		return err
 	}
 
-	err = validate.IsCompressionAlgorithm(fields[0])
+	err = validate.IsCompressionAlgorithm(compress)
 	if err != nil {
 		return err
 	}
