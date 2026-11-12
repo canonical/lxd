@@ -10462,17 +10462,24 @@ func (d *qemu) generateAgentMountsFile() error {
 		return fmt.Errorf("Failed marshalling agent mounts to JSON: %w", err)
 	}
 
-	agentMountFile := filepath.Join(d.Path(), "config", "agent-mounts.json")
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return fmt.Errorf("Failed opening instance config directory: %w", err)
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	const agentMountFile = "agent-mounts.json"
 
 	// Check if agent mounts file already exists and if it matches the new one.
-	curAgentMountJSON, _ := os.ReadFile(agentMountFile)
+	curAgentMountJSON, _ := filesystem.ReadRegularFileInRoot(configRoot, agentMountFile)
 	if bytes.Equal(curAgentMountJSON, newAgentMountJSON) {
 		return nil // No change, nothing to do.
 	}
 
 	// Write the agent mount config.
 	d.logger.Debug("Writing agent mounts config", logger.Ctx{"file": agentMountFile})
-	err = os.WriteFile(agentMountFile, newAgentMountJSON, 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, agentMountFile, newAgentMountJSON, 0400)
 	if err != nil {
 		return fmt.Errorf("Failed writing agent mounts file: %w", err)
 	}
