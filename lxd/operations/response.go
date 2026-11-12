@@ -21,13 +21,15 @@ func OperationResponse(op *Operation) response.Response {
 	return &operationResponse{op}
 }
 
+// Render builds operationResponse and writes it to http.ResponseWriter.
+// The response goes only to the creator of the operation, so it includes the connection secrets.
 func (r *operationResponse) Render(w http.ResponseWriter) error {
 	err := r.op.Start()
 	if err != nil {
 		return err
 	}
 
-	url, md, err := r.op.Render()
+	url, md, err := r.op.RenderWithSecrets()
 	if err != nil {
 		return err
 	}
