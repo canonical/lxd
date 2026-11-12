@@ -1876,7 +1876,31 @@ local-hostname: %s
 	// templates on first boot. The vendor-data template then modifies the system so that the
 	// config drive is mounted and the agent is started on subsequent boots.
 	isoPath := filepath.Join(d.inst.Path(), "config.iso")
-	_, err = shared.RunCommand(mkisofsPath, "-J", "-R", "-V", "cidata", "-o", isoPath, scratchDir)
+
+	// Create the ISO file through the confined instance root. Any existing entry is removed first and the file
+	// is created exclusively, so that a planted symlink is never written through. mkisofs then writes to the
+	// created file through its file descriptor.
+	instanceRoot, err := d.inst.OpenRoot()
+	if err != nil {
+		return "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	err = instanceRoot.Remove("config.iso")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", errors.Wrapf(err, "Failed removing existing %s file", diskSourceCloudInit)
+	}
+
+	isoFile, err := filesystem.OpenRegularFileInRoot(instanceRoot, "config.iso", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", errors.Wrapf(err, "Failed creating %s file", diskSourceCloudInit)
+	}
+
+	defer func() { _ = isoFile.Close() }()
+
+	// The inherited file shows up as file descriptor 3 in the child.
+	_, err = shared.RunCommandInheritFds([]*os.File{isoFile}, mkisofsPath, "-J", "-R", "-V", "cidata", "-o", "/dev/fd/3", scratchDir)
 	if err != nil {
 		return "", err
 	}
