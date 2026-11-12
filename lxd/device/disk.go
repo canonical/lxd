@@ -2690,7 +2690,31 @@ func (d *disk) generateVMConfigDrive() (string, error) {
 	// templates on first boot. The vendor-data template then modifies the system so that the
 	// config drive is mounted and the agent is started on subsequent boots.
 	isoPath := filepath.Join(d.inst.Path(), "config.iso")
-	_, err = shared.RunCommand(context.TODO(), mkisofsPath, "-joliet", "-rock", "-input-charset", "utf8", "-output-charset", "utf8", "-volid", "cidata", "-o", isoPath, scratchDir)
+
+	// Create the ISO file through the confined instance root. Any existing entry is removed first and the file
+	// is created exclusively, so that a planted symlink is never written through. mkisofs then writes to the
+	// created file through its file descriptor.
+	instanceRoot, err := d.inst.OpenRoot()
+	if err != nil {
+		return "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	err = instanceRoot.Remove("config.iso")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("Failed removing existing %s file: %w", diskSourceCloudInit, err)
+	}
+
+	isoFile, err := filesystem.OpenRegularFileInRoot(instanceRoot, "config.iso", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", fmt.Errorf("Failed creating %s file: %w", diskSourceCloudInit, err)
+	}
+
+	defer func() { _ = isoFile.Close() }()
+
+	// The inherited file shows up as file descriptor 3 in the child.
+	_, err = shared.RunCommandInheritFds(context.TODO(), []*os.File{isoFile}, mkisofsPath, "-joliet", "-rock", "-input-charset", "utf8", "-output-charset", "utf8", "-volid", "cidata", "-o", "/dev/fd/3", scratchDir)
 	if err != nil {
 		return "", err
 	}
@@ -2733,8 +2757,14 @@ func (d *disk) Remove() error {
 
 		defer func() { _ = pool.UnmountInstance(d.inst, nil) }()
 
-		isoPath := filepath.Join(d.inst.Path(), "config.iso")
-		err = os.Remove(isoPath)
+		instanceRoot, err := d.inst.OpenRoot()
+		if err != nil {
+			return err
+		}
+
+		defer func() { _ = instanceRoot.Close() }()
+
+		err = instanceRoot.Remove("config.iso")
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("Failed removing %s file: %w", diskSourceCloudInit, err)
 		}
