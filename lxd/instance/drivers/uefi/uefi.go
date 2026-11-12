@@ -93,7 +93,7 @@ func Validate(e api.InstanceUEFIVars) error {
 // UEFIVars reads UEFI Variables for instance.
 func UEFIVars(sysOS *sys.OS, uefiVarsPath string) (*api.InstanceUEFIVars, error) {
 	var stdout bytes.Buffer
-	err := apparmor.PythonUEFIVars(sysOS, nil, &stdout, uefiVarsPath)
+	err := apparmor.PythonUEFIVars(sysOS, nil, &stdout, uefiVars)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func UEFIVarsUpdate(sysOS *sys.OS, newUEFIVarsSet api.InstanceUEFIVars, uefiVars
 		return err
 	}
 
-	err = apparmor.PythonUEFIVars(sysOS, strings.NewReader(string(pyUEFIVarsJSON)), nil, uefiVarsPath)
+	err = apparmor.PythonUEFIVars(sysOS, strings.NewReader(string(pyUEFIVarsJSON)), nil, uefiVars)
 	if err != nil {
 		return err
 	}
