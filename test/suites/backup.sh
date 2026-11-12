@@ -1119,6 +1119,15 @@ test_backup_volume_expiry() {
   # Create custom volume.
   lxc storage volume create "${poolName}" vol1 size=1MiB
 
+  # Check that a volume backup refuses an unknown compression argument.
+  local output
+  if output="$(CLIENT_DEBUG="" SHELL_TRACING="" lxc query --request POST --data '{"compression_algorithm":"gzip --keep"}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups 2>&1)"; then
+    echo "ERROR: Volume backup accepted an unknown compression argument" >&2
+    exit 1
+  fi
+
+  echo "${output}" | grep -F 'Invalid compression argument "--keep"'
+
   # Create storage volume backups using the API directly.
   # The first one is created with an expiry date, the second one never expires.
   lxc query -X POST -d '{"expires_at":"2023-07-17T00:00:00Z"}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups
