@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/google/uuid"
@@ -91,7 +92,7 @@ func Validate(e api.InstanceUEFIVars) error {
 }
 
 // UEFIVars reads UEFI Variables for instance.
-func UEFIVars(sysOS *sys.OS, uefiVarsPath string) (*api.InstanceUEFIVars, error) {
+func UEFIVars(sysOS *sys.OS, uefiVars *os.File) (*api.InstanceUEFIVars, error) {
 	var stdout bytes.Buffer
 	err := apparmor.PythonUEFIVars(sysOS, nil, &stdout, uefiVars)
 	if err != nil {
@@ -125,7 +126,7 @@ func UEFIVars(sysOS *sys.OS, uefiVarsPath string) (*api.InstanceUEFIVars, error)
 }
 
 // UEFIVarsUpdate updates UEFI Variables for instance.
-func UEFIVarsUpdate(sysOS *sys.OS, newUEFIVarsSet api.InstanceUEFIVars, uefiVarsPath string) error {
+func UEFIVarsUpdate(sysOS *sys.OS, newUEFIVarsSet api.InstanceUEFIVars, uefiVars *os.File) error {
 	err := Validate(newUEFIVarsSet)
 	if err != nil {
 		return err
