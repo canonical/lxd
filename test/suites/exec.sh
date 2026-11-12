@@ -36,7 +36,32 @@ test_exec() {
   stdOutURL="$(lxc query "/1.0/operations/${opID}" | jq --raw-output --exit-status '.metadata.output["1"]')"
   [ "$(lxc query "${stdOutURL}")" = "hello" ]
 
+  exec_secrets
+
   lxc delete --force x1
+}
+
+# exec_secrets checks that the websocket secrets of an exec operation reach only the creator of the operation.
+exec_secrets() {
+  sub_test "Exec websocket secrets stay out of events and operation queries"
+
+  local monfile="${TEST_DIR}/exec-secrets.jsonl"
+  lxc_monitor_start "${monfile}" --type=operation --format=json
+  local mon_pid="${LXC_MONITOR_PID}"
+
+  # The create response carries the connection secrets to the creator.
+  local created op_id
+  created="$(lxc query -X POST /1.0/instances/x1/exec -d '{"command":["true"],"wait-for-websocket":true,"interactive":false}')"
+  op_id="$(echo "${created}" | jq --exit-status -r '.id')"
+  echo "${created}" | jq --exit-status '.class == "websocket" and (.metadata.fds.control | type == "string") and (.metadata.fds["0"] | type == "string")'
+
+  # Operation queries and operation events do not carry the secrets.
+  secrets_check_operation "${op_id}" "${monfile}" '["fds"]'
+
+  # The exec waits 10 seconds for websocket connections that never come, then it ends.
+  lxc query "/1.0/operations/${op_id}/wait?timeout=30" > /dev/null || true
+  kill_go_proc "${mon_pid}" || true
+  rm -f "${monfile}"
 }
 
 test_concurrent_exec() {
