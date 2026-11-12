@@ -535,6 +535,25 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 			if err != nil {
 				return nil, nil, err
 			}
+
+			// Scan the received filesystem volume and its snapshots (including VM config volumes).
+			isImage := v.volType != VolumeTypeCustom
+			scan := func(mountPath string, _ *operations.Operation) error {
+				return filesystem.SecurityScan(mountPath, isImage)
+			}
+
+			for _, snapName := range srcBackup.Snapshots {
+				snapVol := NewVolume(d, d.name, v.volType, v.contentType, GetSnapshotVolumeName(v.name, snapName), v.config, v.poolConfig)
+				err = snapVol.MountTask(scan, op)
+				if err != nil {
+					return nil, nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+				}
+			}
+
+			err = v.MountTask(scan, op)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 
 		// Only mount instance filesystem volumes for backup.yaml access.
