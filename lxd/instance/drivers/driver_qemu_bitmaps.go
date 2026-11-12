@@ -79,17 +79,11 @@ const qemuMetadataImageSuffix = ".qcow2"
 // qemuOverlaySuffix is the file name suffix of the overlay of a volume, which is stored next to its metadata image.
 const qemuOverlaySuffix = ".overlay.qcow2"
 
-// openBitmapsDir opens the bitmaps directory as a root beneath the instance path, which rejects a
-// symlink on the config volume that resolves outside the directory. The caller closes the root.
-func (d *qemu) openBitmapsDir() (*os.Root, error) {
-	return d.openSubPath(qemuBitmapsDir)
-}
-
 // withBitmapsDir runs task with the bitmaps directory opened as a root.
 // The config volume must be mounted.
 // When the directory does not exist, it returns nil without running task, as there is no file for task to act on.
 func (d *qemu) withBitmapsDir(task func(root *os.Root) error) error {
-	root, err := d.openBitmapsDir()
+	root, err := d.OpenBitmaps()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -221,7 +215,7 @@ func (d *qemu) writeSnapshotBitmapFile(file *snapshotBitmapFile) error {
 		return err
 	}
 
-	root, err := d.openBitmapsDir()
+	root, err := d.OpenBitmaps()
 	if err != nil {
 		return err
 	}
@@ -737,9 +731,9 @@ func (d *qemu) addMetadataDiskNode(monitor *qmp.Monitor, disk bitmapDisk, create
 	var root *os.Root
 	var err error
 	if create {
-		root, err = d.openOrCreateSubPath(qemuBitmapsDir, 0700)
+		root, err = d.OpenOrCreateBitmaps()
 	} else {
-		root, err = d.openBitmapsDir()
+		root, err = d.OpenBitmaps()
 	}
 
 	if err != nil {
@@ -2312,7 +2306,7 @@ func (d *qemu) CreateSnapshotBitmaps(snapshotUUID string, deviceNames []string, 
 		return nil, err
 	}
 
-	root, err := d.openBitmapsDir()
+	root, err := d.OpenBitmaps()
 	if err != nil {
 		return nil, err
 	}
