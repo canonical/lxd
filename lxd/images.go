@@ -143,7 +143,7 @@ func compressFile(s *state.State, compress string, infile io.Reader, outfile io.
 		return err
 	}
 
-	err = validate.IsCompressionAlgorithm(fields[0])
+	err = validate.IsCompressionAlgorithm(compress)
 	if err != nil {
 		return err
 	}
