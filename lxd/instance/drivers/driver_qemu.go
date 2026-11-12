@@ -3071,7 +3071,13 @@ func (d *qemu) generateQemuConfigFile(cpuInfo *cpuTopology, mountInfo *storagePo
 	} else if d.architectureSupportsUEFI(d.architecture) {
 		// Open the UEFI NVRAM file and pass it via file descriptor to QEMU.
 		// This is so the QEMU process can still read/write the file after it has dropped its user privs.
-		nvRAMFile, err := os.Open(d.nvramPath())
+		instanceRoot, err := d.OpenRoot()
+		if err != nil {
+			return "", nil, err
+		}
+
+		nvRAMFile, err := d.openNvram(instanceRoot, os.O_RDONLY)
+		_ = instanceRoot.Close()
 		if err != nil {
 			return "", nil, fmt.Errorf("Failed opening NVRAM file: %w", err)
 		}
@@ -4271,9 +4277,23 @@ func (d *qemu) writeNICDevConfig(mtuStr string, devName string, nicName string, 
 		return fmt.Errorf("Failed encoding NIC config: %w", err)
 	}
 
-	nicFile := filepath.Join(d.Path(), "config", deviceConfig.NICConfigDir, fmt.Sprintf("%s.json", filesystem.PathNameEncode(nicConfig.DeviceName)))
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return fmt.Errorf("Failed opening instance config directory: %w", err)
+	}
 
-	err = os.WriteFile(nicFile, nicConfigBytes, 0700)
+	defer func() { _ = configRoot.Close() }()
+
+	nicConfigRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, deviceConfig.NICConfigDir, 0500)
+	if err != nil {
+		return fmt.Errorf("Failed opening NIC config directory: %w", err)
+	}
+
+	defer func() { _ = nicConfigRoot.Close() }()
+
+	nicFile := filesystem.PathNameEncode(nicConfig.DeviceName) + ".json"
+
+	err = filesystem.WriteRegularFileInRoot(nicConfigRoot, nicFile, nicConfigBytes, 0700)
 	if err != nil {
 		return fmt.Errorf("Failed writing NIC config: %w", err)
 	}
