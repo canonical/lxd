@@ -581,6 +581,32 @@ func (d *qemu) readAgentCert() (agentCert string, clientCert string, clientKey s
 	return agentCert, clientCert, clientKey, nil
 }
 
+// findOrGenCertRoot generates the certificate and key files inside root unless both already exist.
+func (d *qemu) findOrGenCertRoot(root *os.Root, certFile string, keyFile string, client bool) error {
+	_, certErr := root.Stat(certFile)
+	_, keyErr := root.Stat(keyFile)
+	if certErr == nil && keyErr == nil {
+		return nil
+	}
+
+	certBytes, keyBytes, err := shared.GenerateMemCert(client, shared.CertOptions{})
+	if err != nil {
+		return err
+	}
+
+	err = filesystem.WriteRegularFileInRoot(root, certFile, certBytes, 0644)
+	if err != nil {
+		return fmt.Errorf("Failed writing cert file: %w", err)
+	}
+
+	err = filesystem.WriteRegularFileInRoot(root, keyFile, keyBytes, 0600)
+	if err != nil {
+		return fmt.Errorf("Failed writing key file: %w", err)
+	}
+
+	return nil
+}
+
 // generateAgentCert creates the necessary server key and certificate if needed.
 //
 // This writes into the instance's directory, so it must only be called on paths
