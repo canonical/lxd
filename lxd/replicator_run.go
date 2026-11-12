@@ -670,7 +670,7 @@ func replicatorRunInstanceRestoreDurableOperationHook(ctx context.Context, op *o
 		return fmt.Errorf("Failed scheduling migration sink operation for instance %q: %w", instName, err)
 	}
 
-	_, sinkOpAPI := sinkOp.Render()
+	_, sinkOpAPI := sinkOp.RenderWithSecrets()
 	sinkSecrets, err := sinkOpAPI.WebsocketSecrets()
 	if err != nil {
 		return fmt.Errorf("Failed getting websocket secrets from local sink for instance %q: %w", instName, err)
