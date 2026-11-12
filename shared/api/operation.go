@@ -34,7 +34,15 @@ const (
 	// MetadataOriginalEntityURL is set in operation metadata when renaming a resource.
 	// Callers are expected to set both MetadataOriginalEntityURL and MetadataEntityURL in operation metadata.
 	MetadataOriginalEntityURL = "original_entity_url"
+
+	// MetadataFDs is the websocket operation metadata key that holds the exec and console connection secrets.
+	MetadataFDs = "fds"
 )
+
+// WebsocketSecretKeys are the websocket operation metadata keys that hold per-connection secrets.
+// A server returns these keys only in the synchronous response to the request that created the operation
+// and removes them from every other render of the operation (events and operation queries).
+var WebsocketSecretKeys = []string{SecretNameControl, SecretNameFilesystem, SecretNameState, MetadataFDs}
 
 // Operation represents a LXD background operation
 //
