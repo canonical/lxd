@@ -2947,6 +2947,28 @@ func (d *qemu) nvramPath() string {
 	return filepath.Join(d.Path(), "qemu.nvram")
 }
 
+// nvramTargetName returns the bare file name the NVRAM path resolves to, read through the confined root.
+// If the NVRAM path is a regular file (older LXD versions) its own name is returned.
+func (d *qemu) nvramTargetName(root *os.Root) (string, error) {
+	nvramName := filepath.Base(d.nvramPath())
+
+	target, err := root.Readlink(nvramName)
+	if err != nil {
+		// EINVAL means the path is not a symlink (older LXD copied the template directly).
+		if errors.Is(err, unix.EINVAL) {
+			return nvramName, nil
+		}
+
+		return "", fmt.Errorf("Failed reading NVRAM symlink: %w", err)
+	}
+
+	if target != filepath.Base(target) {
+		return "", fmt.Errorf("Invalid NVRAM symlink target %q", target)
+	}
+
+	return target, nil
+}
+
 // UEFIVars reads UEFI Variables for instance.
 func (d *qemu) UEFIVars() (*api.InstanceUEFIVars, error) {
 	if !d.architectureSupportsUEFI(d.architecture) {
