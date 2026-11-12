@@ -1,3 +1,17 @@
+# _compression_argument_refused runs a command and checks that it fails on the given compression argument.
+_compression_argument_refused() {
+  local expected="${1}"
+  shift
+
+  local output
+  if output="$(DEBUG="" "$@" 2>&1)"; then
+    echo "ERROR: Compression argument ${expected} was accepted by: $*" >&2
+    exit 1
+  fi
+
+  echo "${output}" | grep -F "Invalid compression argument \"${expected}\""
+}
+
 test_basic_usage() {
   # shellcheck disable=2039,3043
   local lxd_backend
@@ -189,6 +203,16 @@ test_basic_usage() {
   # Ensure invalid compression algorithm is rejected.
   ! lxc publish bar --compression=ls || false
 
+  # Ensure only the arguments known for each compression command are accepted.
+  _compression_argument_refused "--keep" lxc publish bar --compression="gzip --keep"
+  _compression_argument_refused "-T0" lxc publish bar --compression="zstd -T0"
+  _compression_argument_refused "-9" lxc publish bar --compression="squashfs -9"
+  _compression_argument_refused "--keep" lxc query --request POST --data '{\"name\":\"b1\",\"compression_algorithm\":\"gzip --keep\"}' /1.0/instances/bar/backups
+  _compression_argument_refused "--keep" lxc config set backups.compression_algorithm "gzip --keep"
+  _compression_argument_refused "--keep" lxc config set images.compression_algorithm "gzip --keep"
+  _compression_argument_refused "-T0" lxc project set default backups.compression_algorithm "zstd -T0"
+  _compression_argument_refused "-T0" lxc project set default images.compression_algorithm "zstd -T0"
+
   # Test image compression on publish
   lxc publish bar --alias=foo-image-compressed --compression=bzip2 prop=val1
   lxc image show foo-image-compressed | grep val1
@@ -197,6 +221,8 @@ test_basic_usage() {
 
   # Test compression options
   lxc publish bar --alias=foo-image-compressed --compression="gzip --rsyncable" prop=val1
+  lxc image delete foo-image-compressed
+  lxc publish bar --alias=foo-image-compressed --compression="gzip -1" prop=val1
   lxc image delete foo-image-compressed
 
   # Test privileged container publish
