@@ -25,6 +25,11 @@ test_migration() {
 
   migration "$LXD2_DIR"
 
+  # The secrets check does not depend on the storage driver, so run it once.
+  if [ "${lxd_backend}" = "dir" ]; then
+    migration_secrets
+  fi
+
   # This should only run on lvm and when the backend is not random. Otherwise
   # we might perform existence checks for files or dirs that won't be available
   # since the logical volume is not mounted when the container is not running.
@@ -878,4 +883,32 @@ migration() {
 
   # Cleanup
   lxc_remote delete --force l2:migratee l1:migratee-new-name
+}
+
+# migration_secrets checks that the websocket secrets of a migration operation reach only the creator of the operation.
+migration_secrets() {
+  sub_test "Migration websocket secrets stay out of events and operation queries"
+
+  lxc_remote init testimage l1:secrets
+
+  local monfile="${TEST_DIR}/migration-secrets.jsonl"
+  lxc_monitor_start "${monfile}" --type=operation --format=json
+  local mon_pid="${LXC_MONITOR_PID}"
+
+  # The create response carries the connection secrets to the creator.
+  local created op_id
+  created="$(lxc query -X POST /1.0/instances/secrets -d '{"migration": true}')"
+  op_id="$(echo "${created}" | jq --exit-status -r '.id')"
+  echo "${created}" | jq --exit-status '.class == "websocket" and (.metadata.control | type == "string") and (.metadata.fs | type == "string")'
+
+  # Operation queries and operation events do not carry the secrets.
+  secrets_check_operation "${op_id}" "${monfile}" '["control","fs","criu"]'
+
+  # The source waits 10 seconds for a control connection that never comes. Cancel the operation when it still runs,
+  # then wait for it to end.
+  lxc query -X DELETE "/1.0/operations/${op_id}" || true
+  lxc query "/1.0/operations/${op_id}/wait?timeout=30" > /dev/null || true
+  kill_go_proc "${mon_pid}" || true
+  rm -f "${monfile}"
+  lxc_remote delete l1:secrets
 }
