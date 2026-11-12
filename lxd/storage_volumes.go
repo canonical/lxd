@@ -1123,6 +1123,19 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		return response.Conflict(errors.New("Volume by that name already exists"))
 	}
 
+	if dbVolume != nil {
+		// A refresh overwrites an existing volume, so require permission to edit it.
+		targetURL := entity.StorageVolumeURL(dbVolume.Project, dbVolume.Location, dbVolume.Pool, dbVolume.Type, dbVolume.Name)
+
+		err = s.Authorizer.CheckPermission(r.Context(), targetURL, auth.EntitlementCanEdit)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	} else {
+		// Nothing to refresh, so the request can only create a volume.
+		req.Source.Refresh = false
+	}
+
 	// Check if we need to switch to migration
 	serverName := s.ServerName
 	var nodeAddress string
