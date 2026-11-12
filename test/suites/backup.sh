@@ -399,6 +399,77 @@ test_backup_import_with_project() {
   fi
 }
 
+test_backup_import_device_node() {
+  # shellcheck disable=SC2039,SC3043
+  local lxd_backend tmpDir modes mode kind out exportFlags
+
+  lxd_backend="$(storage_backend "${LXD_DIR}")"
+  tmpDir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+
+  ensure_import_testimage
+
+  modes="non-optimized"
+  if [ "${lxd_backend}" = "btrfs" ] || [ "${lxd_backend}" = "zfs" ]; then
+    modes="${modes} optimized"
+  fi
+
+  # Device nodes are created from within a privileged container.
+  lxc launch testimage c1 -c security.privileged=true
+  lxc exec c1 -- sh -c 'mkdir -p /root && mknod /root/devnode c 1 3'
+  lxc stop -f c1
+
+  # Export the instance with the device node present in the main volume.
+  for mode in ${modes}; do
+    exportFlags="--compression none"
+    if [ "${mode}" = "optimized" ]; then
+      exportFlags="${exportFlags} --optimized-storage"
+    fi
+
+    lxc export c1 "${tmpDir}/c1-main-${mode}.tar" --instance-only ${exportFlags}
+  done
+
+  # Snapshot the instance then remove the device node so that it is only present in the snapshot.
+  lxc snapshot c1 snap0
+  lxc start c1
+  lxc exec c1 -- rm /root/devnode
+  lxc stop -f c1
+
+  for mode in ${modes}; do
+    exportFlags="--compression none"
+    if [ "${mode}" = "optimized" ]; then
+      exportFlags="${exportFlags} --optimized-storage"
+    fi
+
+    lxc export c1 "${tmpDir}/c1-snapshot-${mode}.tar" ${exportFlags}
+    lxc export c1 "${tmpDir}/c1-clean-${mode}.tar" --instance-only ${exportFlags}
+  done
+
+  # Backups are imported using the original instance name.
+  lxc delete c1
+
+  for mode in ${modes}; do
+    for kind in main snapshot; do
+      echo "==> Reject importing a ${mode} instance backup containing a device node in the ${kind} volume"
+      if out="$(lxc import "${tmpDir}/c1-${kind}-${mode}.tar" 2>&1)"; then
+        echo "ERROR: Importing a ${mode} instance backup with a device node in the ${kind} volume unexpectedly succeeded" >&2
+        exit 1
+      fi
+
+      echo "${out}" | grep -F 'Untrusted file tree contains device node'
+      if lxc info c1 > /dev/null 2>&1; then
+        echo "ERROR: Instance c1 unexpectedly exists after a rejected import" >&2
+        exit 1
+      fi
+    done
+
+    echo "==> Import ${mode} backups without device nodes"
+    lxc import "${tmpDir}/c1-clean-${mode}.tar"
+    lxc delete c1
+  done
+
+  rm -rf "${tmpDir}"
+}
+
 test_backup_export() {
   test_backup_export_with_project
   test_backup_export_with_project fooproject
