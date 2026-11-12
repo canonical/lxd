@@ -3266,7 +3266,15 @@ func (d *qemu) UEFIVars() (*api.InstanceUEFIVars, error) {
 		instOp.Done(nil)
 	}
 
-	instanceUEFI, err := uefi.UEFIVars(d.state.OS, uefiVarsPath)
+	// Open the NVRAM file through the confined instance root so a symlink cannot escape the instance path.
+	nvramFile, err := d.openNvram(os.O_RDONLY)
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening NVRAM file: %w", err)
+	}
+
+	defer func() { _ = nvramFile.Close() }()
+
+	instanceUEFI, err := uefi.UEFIVars(d.state.OS, nvramFile)
 	if err != nil {
 		return nil, err
 	}
@@ -3289,9 +3297,15 @@ func (d *qemu) UEFIVarsUpdate(newUEFIVarsSet api.InstanceUEFIVars) error {
 		return errors.New("UEFI is disabled when BIOS boot mode is active")
 	}
 
-	uefiVarsPath := d.nvramPath()
+	// Open the NVRAM file through the confined instance root so a symlink cannot escape the instance path.
+	nvramFile, err := d.openNvram(os.O_WRONLY)
+	if err != nil {
+		return fmt.Errorf("Failed opening NVRAM file: %w", err)
+	}
 
-	err := uefi.UEFIVarsUpdate(d.state.OS, newUEFIVarsSet, uefiVarsPath)
+	defer func() { _ = nvramFile.Close() }()
+
+	err = uefi.UEFIVarsUpdate(d.state.OS, newUEFIVarsSet, nvramFile)
 	if err != nil {
 		return err
 	}
