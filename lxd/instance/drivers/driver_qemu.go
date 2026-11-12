@@ -2474,14 +2474,15 @@ func networkFamilyIncludes(networkFamily, pxeFamily string) bool {
 //   - OVMF-named arm64 EDK2 -> AAVMF rename (both are AArch64 EDK2 builds)
 //
 // Returns true if the rename was performed successfully.
-func (d *qemu) renameNvram(nvramTarget string) (bool, error) {
+func (d *qemu) renameNvram(instanceRoot *os.Root, nvramBasename string) (bool, error) {
 	if !shared.InSnap() {
 		return false, nil
 	}
 
+	nvramName := filepath.Base(d.nvramPath())
+
 	// Only applicable to OVMF 4MB variants: the 4MB size is the content-compatible
 	// baseline used across all renames handled here (x86_64 _4M and arm64 AAVMF).
-	nvramBasename := filepath.Base(nvramTarget)
 	if !strings.Contains(nvramBasename, "OVMF") || !strings.Contains(nvramBasename, "4MB") {
 		return false, nil
 	}
@@ -2507,18 +2508,16 @@ func (d *qemu) renameNvram(nvramTarget string) (bool, error) {
 		return false, nil
 	}
 
-	newVarsPath := filepath.Join(d.Path(), newVarsName)
-
 	// If the destination already exists the file was previously migrated (e.g. by an earlier
 	// LXD start that failed mid-way). Skip the rename to avoid overwriting current NVRAM state.
-	_, err := os.Stat(newVarsPath)
+	_, err := instanceRoot.Lstat(newVarsName)
 	if err == nil {
 		d.logger.Info("Skipping NVRAM vars file rename, destination already exists", logger.Ctx{"source": nvramBasename, "destination": newVarsName})
 		return false, nil
 	}
 
-	if !os.IsNotExist(err) {
-		return false, fmt.Errorf("Failed checking existing NVRAM vars file %q: %w", newVarsPath, err)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("Failed checking existing NVRAM vars file %q: %w", newVarsName, err)
 	}
 
 	// Rename the vars file and update the symlink atomically so that a failure mid-way
@@ -2526,26 +2525,25 @@ func (d *qemu) renameNvram(nvramTarget string) (bool, error) {
 	rev := revert.New()
 	defer rev.Fail()
 
-	err = os.Rename(nvramTarget, newVarsPath)
+	err = instanceRoot.Rename(nvramBasename, newVarsName)
 	if err != nil {
-		return false, fmt.Errorf("Failed renaming NVRAM vars file %q to %q: %w", nvramTarget, newVarsPath, err)
+		return false, fmt.Errorf("Failed renaming NVRAM vars file %q to %q: %w", nvramBasename, newVarsName, err)
 	}
 
-	rev.Add(func() { _ = os.Rename(newVarsPath, nvramTarget) })
+	rev.Add(func() { _ = instanceRoot.Rename(newVarsName, nvramBasename) })
 
 	// Update the symlink via a temporary name so the replacement is atomic.
-	nvramPath := d.nvramPath()
-	tmpNvramPath := nvramPath + ".tmp"
-	_ = os.Remove(tmpNvramPath)
+	tmpNvramName := nvramName + ".tmp"
+	_ = instanceRoot.Remove(tmpNvramName)
 
-	err = os.Symlink(newVarsName, tmpNvramPath)
+	err = instanceRoot.Symlink(newVarsName, tmpNvramName)
 	if err != nil {
 		return false, fmt.Errorf("Failed creating temporary NVRAM symlink to %q: %w", newVarsName, err)
 	}
 
-	err = os.Rename(tmpNvramPath, nvramPath)
+	err = instanceRoot.Rename(tmpNvramName, nvramName)
 	if err != nil {
-		_ = os.Remove(tmpNvramPath)
+		_ = instanceRoot.Remove(tmpNvramName)
 		return false, fmt.Errorf("Failed updating NVRAM symlink to %q: %w", newVarsName, err)
 	}
 
@@ -2555,15 +2553,12 @@ func (d *qemu) renameNvram(nvramTarget string) (bool, error) {
 	return true, nil
 }
 
-func (d *qemu) setupNvram() error {
-	var err error
-
+func (d *qemu) setupNvram(instanceRoot *os.Root) error {
 	d.logger.Debug("Generating NVRAM")
 
 	// Cleanup existing variables file.
-	instancePath := d.Path()
 	for _, varsName := range edk2.GetArchitectureFirmwareVarsCandidates(d.architecture) {
-		err := os.Remove(filepath.Join(instancePath, varsName))
+		err := instanceRoot.Remove(varsName)
 		if err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("Failed removing firmware vars file %q: %w", varsName, err)
 		}
@@ -2606,7 +2601,19 @@ func (d *qemu) setupNvram() error {
 	}
 
 	// Copy the template.
-	err = shared.FileCopy(vmFirmwarePath, filepath.Join(instancePath, vmFirmwareName))
+	varsFile, err := os.Open(vmFirmwarePath)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = varsFile.Close() }()
+
+	varsInfo, err := varsFile.Stat()
+	if err != nil {
+		return err
+	}
+
+	err = filesystem.CopyToRegularFileInRoot(instanceRoot, vmFirmwareName, varsFile, varsInfo.Mode().Perm())
 	if err != nil {
 		return err
 	}
@@ -2614,9 +2621,9 @@ func (d *qemu) setupNvram() error {
 	// Generate a symlink.
 	// This is so qemu.nvram can always be assumed to be the EDK2 vars file.
 	// The real file name is then used to determine what firmware must be selected.
-	nvramPath := d.nvramPath()
-	_ = os.Remove(nvramPath)
-	err = os.Symlink(vmFirmwareName, nvramPath)
+	nvramName := filepath.Base(d.nvramPath())
+	_ = instanceRoot.Remove(nvramName)
+	err = instanceRoot.Symlink(vmFirmwareName, nvramName)
 	if err != nil {
 		return err
 	}
@@ -3428,8 +3435,31 @@ func (d *qemu) monitorPath() string {
 // openNvram opens the UEFI firmware variables file through the confined instance root.
 // The nvram path is a symlink to a file inside the instance directory, resolving any other target fails.
 // The caller must close the returned file.
-func (d *qemu) openNvram(flag int) (*os.File, error) {
-	return d.openInstanceFileFlag(filepath.Base(d.nvramPath()), flag)
+func (d *qemu) openNvram(root *os.Root, flag int) (*os.File, error) {
+	return filesystem.OpenRegularFileInRoot(root, filepath.Base(d.nvramPath()), flag, 0)
+}
+
+// chownNvram makes the UEFI firmware variables file writable by the unprivileged QEMU user.
+// The file is opened through the confined instance root (the nvram path is a symlink to a file next to it)
+// and the ownership and mode are changed through the file descriptor. A missing file is not an error.
+func (d *qemu) chownNvram(root *os.Root) error {
+	nvRAMFile, err := d.openNvram(root, os.O_RDONLY)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	defer func() { _ = nvRAMFile.Close() }()
+
+	err = nvRAMFile.Chown(int(d.state.OS.UnprivUID), -1)
+	if err != nil {
+		return err
+	}
+
+	return nvRAMFile.Chmod(0600)
 }
 
 // nvramPath returns the path to the UEFI firmware variables file.
