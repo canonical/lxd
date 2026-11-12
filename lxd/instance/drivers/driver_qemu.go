@@ -6841,7 +6841,14 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 		}
 
 		// Re-generate the NVRAM.
-		err = d.setupNvram()
+		instanceRoot, err := d.OpenRoot()
+		if err != nil {
+			return err
+		}
+
+		defer func() { _ = instanceRoot.Close() }()
+
+		err = d.setupNvram(instanceRoot)
 		if err != nil {
 			return err
 		}
