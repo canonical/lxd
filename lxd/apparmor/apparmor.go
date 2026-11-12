@@ -281,16 +281,59 @@ func deleteProfile(sysOS *sys.OS, fullName string, name string) error {
 		return err
 	}
 
-	cachePath := filepath.Join(sysOS.AppArmorCacheDir, name)
-	err = os.Remove(cachePath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("Failed removing %q: %w", cachePath, err)
+	err = removeFileInDir(sysOS.AppArmorCacheDir, name)
+	if err != nil {
+		return err
 	}
 
-	profilePath := filepath.Join(aaPath, "profiles", name)
-	err = os.Remove(profilePath)
+	return removeProfileFile(name)
+}
+
+// writeProfile writes content to the named file in the profiles directory, unless it already has that content.
+// The name can't lead outside of the profiles directory.
+func writeProfile(name string, content string) error {
+	root, err := os.OpenRoot(filepath.Join(aaPath, "profiles"))
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	current, err := root.ReadFile(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("Failed removing %q: %w", profilePath, err)
+		return err
+	}
+
+	// Rewriting an unchanged profile would update its mtime and invalidate AppArmor's binary policy cache.
+	if err == nil && string(current) == content {
+		return nil
+	}
+
+	return root.WriteFile(name, []byte(content), 0600)
+}
+
+// removeProfileFile removes the named file from the profiles directory.
+// The name can't lead outside of the profiles directory.
+func removeProfileFile(name string) error {
+	return removeFileInDir(filepath.Join(aaPath, "profiles"), name)
+}
+
+// removeFileInDir removes the named file from dir, if both exist. The name can't lead outside of dir.
+func removeFileInDir(dir string, name string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	err = root.Remove(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("Failed removing %q: %w", filepath.Join(dir, name), err)
 	}
 
 	return nil

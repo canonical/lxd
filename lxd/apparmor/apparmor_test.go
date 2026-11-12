@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestLDLibraryPaths(t *testing.T) {
@@ -203,5 +204,86 @@ func TestProfileLibraryPaths(t *testing.T) {
 	got := profileLibraryPaths(filepath.Join(t.TempDir(), "missing"))
 	if !slices.Equal(got, []string{"/a", "/b"}) {
 		t.Errorf("profileLibraryPaths() = %q, want %q", got, []string{"/a", "/b"})
+	}
+}
+
+func TestWriteProfile(t *testing.T) {
+	oldAAPath := aaPath
+	t.Cleanup(func() { aaPath = oldAAPath })
+
+	aaPath = t.TempDir()
+	profilesDir := filepath.Join(aaPath, "profiles")
+	err := os.Mkdir(profilesDir, 0700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = writeProfile("lxd-test", "profile")
+	if err != nil {
+		t.Fatalf("Failed writing profile: %v", err)
+	}
+
+	path := filepath.Join(profilesDir, "lxd-test")
+	content, err := os.ReadFile(path)
+	if err != nil || string(content) != "profile" {
+		t.Fatalf("Unexpected profile content %q: %v", content, err)
+	}
+
+	// An unchanged profile is left alone so that its cached binary policy stays valid.
+	past := time.Now().Add(-time.Hour)
+	err = os.Chtimes(path, past, past)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = writeProfile("lxd-test", "profile")
+	if err != nil {
+		t.Fatalf("Failed writing profile: %v", err)
+	}
+
+	fi, err := os.Stat(path)
+	if err != nil || !fi.ModTime().Equal(past) {
+		t.Errorf("Expected an unchanged profile not to be rewritten: %v", err)
+	}
+
+	// Names leading outside of the profiles directory are rejected.
+	err = writeProfile("../escaped", "profile")
+	if err == nil {
+		t.Error("Expected writing a profile outside of the profiles directory to fail")
+	}
+
+	err = os.Symlink(filepath.Join(aaPath, "escaped"), filepath.Join(profilesDir, "lxd-link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = writeProfile("lxd-link", "profile")
+	if err == nil {
+		t.Error("Expected writing a profile through a symlink leading outside of the profiles directory to fail")
+	}
+
+	_, err = os.Stat(filepath.Join(aaPath, "escaped"))
+	if !os.IsNotExist(err) {
+		t.Errorf("Expected no file outside of the profiles directory: %v", err)
+	}
+
+	err = os.WriteFile(filepath.Join(aaPath, "outside"), nil, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = removeProfileFile("../outside")
+	if err == nil {
+		t.Error("Expected removing a file outside of the profiles directory to fail")
+	}
+
+	err = removeProfileFile("lxd-test")
+	if err != nil {
+		t.Fatalf("Failed removing profile: %v", err)
+	}
+
+	err = removeProfileFile("lxd-test")
+	if err != nil {
+		t.Errorf("Expected removing a missing profile to succeed: %v", err)
 	}
 }
