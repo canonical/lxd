@@ -815,8 +815,11 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	// Override instance name.
+	// The instance name in the backup config must also be updated as it is used to identify the root
+	// volume in the backup config.
 	if instanceName != "" {
 		bInfo.Name = instanceName
+		bInfo.Config.Instance.Name = instanceName
 		rootVol.Name = instanceName
 	}
 
