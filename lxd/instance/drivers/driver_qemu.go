@@ -526,40 +526,42 @@ func (d *qemu) generateAgentCert() (string, string, string, string, error) {
 	}
 	defer d.unmount()
 
-	agentCertFile := filepath.Join(d.Path(), "agent.crt")
-	agentKeyFile := filepath.Join(d.Path(), "agent.key")
-	clientCertFile := filepath.Join(d.Path(), "agent-client.crt")
-	clientKeyFile := filepath.Join(d.Path(), "agent-client.key")
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
 
 	// Create server certificate.
-	err = shared.FindOrGenCert(agentCertFile, agentKeyFile, false, false)
+	err = d.findOrGenCertRoot(instanceRoot, "agent.crt", "agent.key", false)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
 	// Create client certificate.
-	err = shared.FindOrGenCert(clientCertFile, clientKeyFile, true, false)
+	err = d.findOrGenCertRoot(instanceRoot, "agent-client.crt", "agent-client.key", true)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
 	// Read all the files
-	agentCert, err := ioutil.ReadFile(agentCertFile)
+	agentCert, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent.crt")
 	if err != nil {
 		return "", "", "", "", err
 	}
 
-	agentKey, err := ioutil.ReadFile(agentKeyFile)
+	agentKey, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent.key")
 	if err != nil {
 		return "", "", "", "", err
 	}
 
-	clientCert, err := ioutil.ReadFile(clientCertFile)
+	clientCert, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent-client.crt")
 	if err != nil {
 		return "", "", "", "", err
 	}
 
-	clientKey, err := ioutil.ReadFile(clientKeyFile)
+	clientKey, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent-client.key")
 	if err != nil {
 		return "", "", "", "", err
 	}
