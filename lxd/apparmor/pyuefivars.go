@@ -58,39 +58,26 @@ func (*nopWriteCloser) Close() error {
 	return nil
 }
 
-// PythonUEFIVars runs pyuefivars with an AppArmor profile based on the efiVarsPath supplied.
-func PythonUEFIVars(sysOS *sys.OS, stdin io.Reader, stdout io.Writer, efiVarsPath string) error {
+// PythonUEFIVars runs pyuefivars with an AppArmor profile based on the name of the supplied efiVars file.
+// The file must already be opened by the caller (readable when stdin is nil, writable otherwise).
+func PythonUEFIVars(sysOS *sys.OS, stdin io.Reader, stdout io.Writer, efiVars *os.File) error {
 	var input io.ReadCloser
 	var output io.WriteCloser
 
 	cmd := []string{"uefivars.py"}
 	if stdin == nil {
-		f, err := os.OpenFile(efiVarsPath, os.O_RDONLY, 0)
-		if err != nil {
-			return err
-		}
-
-		defer func() { _ = f.Close() }()
-
 		// read from file
-		input = f
+		input = io.NopCloser(efiVars)
 		output = &nopWriteCloser{stdout}
 		cmd = append(cmd, "-o", "json", "-i", "edk2")
 	} else {
-		f, err := os.OpenFile(efiVarsPath, os.O_WRONLY, 0)
-		if err != nil {
-			return err
-		}
-
-		defer func() { _ = f.Close() }()
-
 		input = io.NopCloser(stdin)
 		// write to file
-		output = f
+		output = &nopWriteCloser{efiVars}
 		cmd = append(cmd, "-i", "json", "-o", "edk2")
 	}
 
-	profileName, err := pythonUEFIVarsProfileLoad(sysOS, efiVarsPath)
+	profileName, err := pythonUEFIVarsProfileLoad(sysOS, efiVars.Name())
 	if err != nil {
 		return fmt.Errorf("Failed loading pyuefivars profile: %w", err)
 	}
