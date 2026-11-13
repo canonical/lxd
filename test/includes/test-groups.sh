@@ -219,6 +219,7 @@ readonly test_group_standalone=(
     "remote_url"
     "remote_url_with_token"
     "remote_usage"
+    "request_body_limit"
     "resources"
     "resources_bcache"
     "security"
