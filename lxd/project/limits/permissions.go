@@ -274,6 +274,18 @@ func checkSourceAllowed(projectConfig map[string]string, sourceType api.SourceTy
 	return nil
 }
 
+// AllowPushModeMigration returns an error if any of the given project configs is restricted. Push mode
+// migration makes the server connect to a client-chosen target URL, so it is denied for restricted projects.
+func AllowPushModeMigration(projectConfigs ...map[string]string) error {
+	for _, projectConfig := range projectConfigs {
+		if shared.IsTrue(projectConfig["restricted"]) {
+			return errors.New("Restricted projects are not allowed to use push mode migration")
+		}
+	}
+
+	return nil
+}
+
 // AllowVolumeCreation returns an error if any project-specific limit or
 // restriction is violated when creating a new custom volume in a project.
 func AllowVolumeCreation(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName string, poolName string, req api.StorageVolumesPost) error {
