@@ -6738,6 +6738,18 @@ func (b *lxdBackend) CreateCustomVolumeSnapshot(projectName, volName string, new
 		return nil, errors.New("Snapshot name is not a valid snapshot name")
 	}
 
+	// The name names the snapshot's mount path and, for automatic snapshots, comes from the volume's
+	// snapshots.pattern rather than from the API handler's validation, so check it here.
+	// ValidVolumeName accepts ".", which would resolve to the snapshot directory itself.
+	if newSnapshotName == "." {
+		return nil, fmt.Errorf("Invalid snapshot name %q: Cannot be \".\"", newSnapshotName)
+	}
+
+	err := drivers.ValidVolumeName(newSnapshotName)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid snapshot name %q: %w", newSnapshotName, err)
+	}
+
 	fullSnapshotName := drivers.GetSnapshotVolumeName(volName, newSnapshotName)
 
 	// Check snapshot volume doesn't exist already.
@@ -6867,8 +6879,20 @@ func (b *lxdBackend) RenameCustomVolumeSnapshot(projectName, volName string, new
 		return errors.New("Invalid new snapshot name")
 	}
 
+	// The new name names the snapshot's mount path, so refuse any name the snapshot API would not accept
+	// rather than relying on the caller having done so.
+	// ValidVolumeName accepts ".", which would resolve to the snapshot directory itself.
+	if newSnapshotName == "." {
+		return fmt.Errorf("Invalid snapshot name %q: Cannot be \".\"", newSnapshotName)
+	}
+
+	err := drivers.ValidVolumeName(newSnapshotName)
+	if err != nil {
+		return fmt.Errorf("Invalid snapshot name %q: %w", newSnapshotName, err)
+	}
+
 	// Check if a snapshot already exists with the same name
-	_, err := VolumeDBGet(b, projectName, drivers.GetSnapshotVolumeName(parentName, newSnapshotName), drivers.VolumeTypeCustom)
+	_, err = VolumeDBGet(b, projectName, drivers.GetSnapshotVolumeName(parentName, newSnapshotName), drivers.VolumeTypeCustom)
 	if err == nil {
 		return api.StatusErrorf(http.StatusConflict, "Storage volume snapshot %q already exists for volume %q", newSnapshotName, parentName)
 	}
