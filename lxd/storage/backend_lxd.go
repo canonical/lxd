@@ -4838,6 +4838,13 @@ func (b *lxdBackend) CreateCustomVolumeSnapshot(projectName, volName string, new
 		return fmt.Errorf("Snapshot name is not a valid snapshot name")
 	}
 
+	// The name names the snapshot's mount path and, for automatic snapshots, comes from the volume's
+	// snapshots.pattern rather than from the API handler's validation, so check it here.
+	err := drivers.ValidVolumeName(newSnapshotName)
+	if err != nil {
+		return fmt.Errorf("Invalid snapshot name %q: %w", newSnapshotName, err)
+	}
+
 	fullSnapshotName := drivers.GetSnapshotVolumeName(volName, newSnapshotName)
 
 	// Check snapshot volume doesn't exist already.
@@ -4922,6 +4929,13 @@ func (b *lxdBackend) RenameCustomVolumeSnapshot(projectName, volName string, new
 
 	if shared.IsSnapshot(newSnapshotName) {
 		return fmt.Errorf("Invalid new snapshot name")
+	}
+
+	// The new name names the snapshot's mount path, so refuse any name the snapshot API would not accept
+	// rather than relying on the caller having done so.
+	err := drivers.ValidVolumeName(newSnapshotName)
+	if err != nil {
+		return fmt.Errorf("Invalid snapshot name %q: %w", newSnapshotName, err)
 	}
 
 	volume, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
