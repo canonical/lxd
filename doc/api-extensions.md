@@ -3955,3 +3955,10 @@ Changing the value from `none` to any other value revokes all OIDC sessions.
 
 OVN networks now apply the egress rules of network ACLs and the egress default rules of instance NICs as the traffic leaves the instance NIC, rather than as it reaches its destination.
 This extension does not change the API. In a cluster, it makes the upgraded members wait until all members are upgraded, as the members of a cluster running different versions would apply conflicting rules.
+
+(extension-server-config-redacted)=
+## `server_config_redacted`
+
+Adds a `redacted` query parameter to `GET /1.0`. When set to `true`, the values of secret server configuration keys (`loki.auth.password`, `network.ovn.client_key` and `oidc.client.secret`) are replaced with `[redacted]` in the response. Passwords embedded in the proxy URLs set in `core.proxy_http` and `core.proxy_https` are also replaced with `[redacted]`.
+
+This makes it possible to share the output of `lxc info --redacted` without leaking credentials.
