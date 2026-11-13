@@ -538,7 +538,7 @@ func instanceMetadataTemplatesPost(d *Daemon, r *http.Request) response.Response
 	if err != nil {
 		_ = template.Close()
 		_ = templatesRoot.Remove(templateName)
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	err = template.Close()

@@ -1478,7 +1478,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	_, err = io.Copy(shared.NewQuotaWriter(post, budget), r.Body)
 	if err != nil {
 		logger.Errorf("Store image POST data to disk: %v", err)
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	// Is this a container request?
@@ -3979,7 +3979,7 @@ func imagePatch(d *Daemon, r *http.Request) response.Response {
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	rdr1 := io.NopCloser(bytes.NewBuffer(body))
