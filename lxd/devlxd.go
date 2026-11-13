@@ -544,6 +544,9 @@ func registerDevLXDEndpoint(d *Daemon, apiRouter *http.ServeMux, apiVersion stri
 		// Track request metrics
 		metrics.TrackStartedRequest(r, ep.MetricsType)
 
+		// Limit the request body size. No devLXD endpoint accepts large uploads.
+		limitRequestBody(w, r, nil)
+
 		// Indicate whether the devLXD is being accessed over vsock. This allows the handler
 		// to determine the correct response type. The responses over vsock are always
 		// in api.Response format, while the responses over Unix socket are in devLXDResponse format.

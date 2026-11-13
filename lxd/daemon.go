@@ -253,6 +253,29 @@ type APIEndpointAction struct {
 	ContentTypes    []string // Client content types to allow.
 }
 
+// requestSizeLimit is the maximum size of an API request body for endpoints that do not stream it to disk.
+// It bounds the memory the daemon allocates for a single request body. The limit leaves room for an exec
+// request, whose body carries the command and environment of the process up to the execve limits.
+const requestSizeLimit = 8 * 1024 * 1024
+
+// limitRequestBody caps the request body at requestSizeLimit, unless the endpoint streams the request body
+// to disk for its content type.
+func limitRequestBody(w http.ResponseWriter, r *http.Request, allowedContentTypes []string) {
+	contentType := r.Header.Get("Content-Type")
+
+	// Exempt the content types whose handlers stream the body to disk, comparing a lowercased,
+	// parameter-stripped media type so a header with a charset or a multipart boundary is still exempt.
+	// Handlers that also decode JSON bound that decode, so an exempt body that reaches a JSON decoder
+	// is still limited.
+	mediaType := strings.ToLower(shared.SplitNTrimSpace(contentType, ";", 2, false)[0])
+	streamsToDisk := mediaType == "application/octet-stream" || mediaType == "multipart/form-data"
+	if streamsToDisk && slices.Contains(allowedContentTypes, mediaType) {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, requestSizeLimit)
+}
+
 // allProjectsMode dictates how the all-projects query parameter is handled if present.
 type allProjectsMode uint8
 
@@ -853,6 +876,9 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, version string, c APIEndpoint
 			_ = response.NotImplemented(nil).Render(w, r)
 			return
 		}
+
+		// Limit the request body size for endpoints that do not accept large uploads.
+		limitRequestBody(w, r, endpointAction.ContentTypes)
 
 		// Authentication
 		oidcVerifier := d.oidcVerifier.Load()

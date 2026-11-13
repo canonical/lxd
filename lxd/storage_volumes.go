@@ -1026,8 +1026,9 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 
 	req := api.StorageVolumesPost{}
 
-	// Parse the request.
-	err = json.NewDecoder(r.Body).Decode(&req)
+	// Parse the request. The router exempts octet-stream uploads from the body size limit, so bound
+	// the JSON decode here to limit a parameterized octet-stream body that reaches this decoder.
+	err = json.NewDecoder(shared.MaxBytesReader(r.Body, requestSizeLimit)).Decode(&req)
 	if err != nil {
 		return response.BadRequest(err)
 	}
