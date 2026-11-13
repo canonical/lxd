@@ -496,7 +496,7 @@ func snapshotPut(s *state.State, r *http.Request, snapInst instance.Instance) re
 
 	err = json.NewDecoder(r.Body).Decode(&rj)
 	if err != nil {
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	var do func(ctx context.Context, op *operations.Operation) error
@@ -659,7 +659,7 @@ func snapshotGet(s *state.State, _ *http.Request, snapInst instance.Instance) re
 func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) response.Response {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	rdr1 := io.NopCloser(bytes.NewBuffer(body))

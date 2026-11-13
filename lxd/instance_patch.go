@@ -83,7 +83,7 @@ func instancePatch(d *Daemon, r *http.Request) response.Response {
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	rdr1 := io.NopCloser(bytes.NewBuffer(body))

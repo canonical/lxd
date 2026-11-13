@@ -551,7 +551,7 @@ func instanceFilePost(ctx context.Context, s *state.State, inst instance.Instanc
 		// Transfer the file into the instance.
 		_, err = io.Copy(file, r.Body)
 		if err != nil {
-			return response.InternalError(err)
+			return response.SmartError(err)
 		}
 
 		/* backwards-compat: the permissions headers did not modify permissions
@@ -594,12 +594,7 @@ func instanceFilePost(ctx context.Context, s *state.State, inst instance.Instanc
 		// binary file uploads.
 		targetBytes, err := io.ReadAll(shared.MaxBytesReader(r.Body, requestSizeLimit))
 		if err != nil {
-			maxBytesErr := &shared.MaxBytesError{}
-			if errors.As(err, &maxBytesErr) {
-				return response.BadRequest(err)
-			}
-
-			return response.InternalError(err)
+			return response.SmartError(err)
 		}
 
 		target := string(targetBytes)
