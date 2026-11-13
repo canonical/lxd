@@ -1487,7 +1487,9 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
-	decoder := json.NewDecoder(post)
+	// Bound the JSON decode attempt. A binary upload fails this decode within the first bytes and
+	// falls back below, so the limit only rejects an oversized JSON control body.
+	decoder := json.NewDecoder(shared.MaxBytesReader(post, requestSizeLimit))
 	imageUpload := false
 
 	req := api.ImagesPost{}

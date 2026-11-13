@@ -589,9 +589,16 @@ func instanceFilePost(ctx context.Context, s *state.State, inst instance.Instanc
 		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFilePushed.Event(ctx, inst, logger.Ctx{"path": path}))
 		return response.EmptySyncResponse
 	case "symlink":
-		// Figure out target.
-		targetBytes, err := io.ReadAll(r.Body)
+		// Figure out target. Bound the read to prevent a client from making the daemon allocate
+		// memory proportional to an arbitrarily large body on this endpoint, which accepts large
+		// binary file uploads.
+		targetBytes, err := io.ReadAll(shared.MaxBytesReader(r.Body, requestSizeLimit))
 		if err != nil {
+			maxBytesErr := &shared.MaxBytesError{}
+			if errors.As(err, &maxBytesErr) {
+				return response.BadRequest(err)
+			}
+
 			return response.InternalError(err)
 		}
 

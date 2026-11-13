@@ -1584,9 +1584,10 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		return createFromBackup(s, r, targetProjectName, r.Body, r.Header.Get("X-LXD-pool"), r.Header.Get("X-LXD-name"), deviceMap)
 	}
 
-	// Parse the request
+	// Parse the request. The router exempts octet-stream uploads from the body size limit, so bound
+	// the JSON decode here to limit a parameterized octet-stream body that reaches this decoder.
 	req := api.InstancesPost{}
-	err = json.NewDecoder(r.Body).Decode(&req)
+	err = json.NewDecoder(shared.MaxBytesReader(r.Body, requestSizeLimit)).Decode(&req)
 	if err != nil {
 		return response.BadRequest(err)
 	}
