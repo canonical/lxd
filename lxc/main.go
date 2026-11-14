@@ -347,6 +347,10 @@ For help with any of those, simply call them with --help.`)
 		}
 	}
 
+	// Wrap all completions with a safety wrapper.
+	// This prevents completions from appearing when they contain unsafe characters.
+	omitUnsafeCompletions(app)
+
 	// Run the main command and handle errors
 	err = app.Execute()
 	if err != nil {
