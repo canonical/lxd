@@ -221,12 +221,16 @@ func (o *oidcClient) getProvider(issuer string, clientID string, scopes []string
 		return nil, err
 	}
 
+	// The identity provider is not the LXD server, so do not use the transport that only trusts the LXD server.
+	httpClient := *o.httpClient
+	httpClient.Transport = o.oidcTransport
+
 	cookieHandler := httphelper.NewCookieHandler(hashKey, encryptKey)
 	options := []rp.Option{
 		rp.WithCookieHandler(cookieHandler),
 		rp.WithVerifierOpts(rp.WithIssuedAtOffset(5 * time.Second)),
 		rp.WithPKCE(cookieHandler),
-		rp.WithHTTPClient(o.httpClient),
+		rp.WithHTTPClient(&httpClient),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -275,14 +279,7 @@ func (o *oidcClient) refresh(issuer string, clientID string, scopes []string) er
 // It presents a user code for the end user to input in the device that has web access and waits for them to complete the authentication,
 // subsequently updating the client's tokens upon successful authentication.
 func (o *oidcClient) authenticate(issuer string, clientID string, audience string, scopes []string) error {
-	// Store the old transport and restore it in the end.
-	oldTransport := o.httpClient.Transport
 	o.oidcTransport.audience = audience
-	o.httpClient.Transport = o.oidcTransport
-
-	defer func() {
-		o.httpClient.Transport = oldTransport
-	}()
 
 	provider, err := o.getProvider(issuer, clientID, scopes)
 	if err != nil {
