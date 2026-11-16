@@ -214,6 +214,12 @@ func (c *cmdRemoteAdd) addRemoteFromToken(addr string, server string, token stri
 	var certificate *x509.Certificate
 	var err error
 
+	// The token fingerprint can only be checked over TLS.
+	remoteURL, err := url.Parse(addr)
+	if err != nil || remoteURL.Scheme != "https" {
+		return fmt.Errorf("Trust token cannot be used with non-HTTPS address %q", addr)
+	}
+
 	conf.Remotes[server] = config.Remote{Addr: addr, Protocol: c.flagProtocol, AuthType: c.flagAuthType}
 
 	_, err = conf.GetInstanceServer(server)
