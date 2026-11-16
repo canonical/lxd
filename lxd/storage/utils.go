@@ -37,6 +37,7 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/storage/block"
 	"github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -1525,7 +1526,7 @@ func qcow2CreateFile(root *os.Root, name string) (*os.File, error) {
 		return nil, err
 	}
 
-	return root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	return filesystem.OpenRegularFileInRoot(root, name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 }
 
 // Qcow2Create creates an empty qcow2 image of the given virtual size with the given name in root,
@@ -1669,7 +1670,7 @@ func qcow2ImageInfo(image *os.File, imageArgs ...string) (*qcow2Info, error) {
 
 // Qcow2VirtualSize returns the virtual size of the metadata image with the given name in root.
 func Qcow2VirtualSize(root *os.Root, name string) (int64, error) {
-	image, err := root.Open(name)
+	image, err := filesystem.OpenRegularInRoot(root, name)
 	if err != nil {
 		return 0, err
 	}
@@ -1686,7 +1687,7 @@ func Qcow2VirtualSize(root *os.Root, name string) (int64, error) {
 
 // Qcow2Bitmaps returns the bitmaps stored in the metadata image with the given name in root.
 func Qcow2Bitmaps(root *os.Root, name string) ([]Qcow2Bitmap, error) {
-	image, err := root.Open(name)
+	image, err := filesystem.OpenRegularInRoot(root, name)
 	if err != nil {
 		return nil, err
 	}
@@ -1703,7 +1704,7 @@ func Qcow2Bitmaps(root *os.Root, name string) ([]Qcow2Bitmap, error) {
 
 // Qcow2RemoveBitmap removes the named bitmap from the metadata image with the given name in root.
 func Qcow2RemoveBitmap(root *os.Root, name string, bitmapName string) error {
-	image, err := root.OpenFile(name, os.O_RDWR, 0)
+	image, err := filesystem.OpenRegularFileInRoot(root, name, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
@@ -1731,7 +1732,7 @@ func Qcow2Commit(root *os.Root, overlayName string, devicePath string) error {
 		backingDriver = "host_device"
 	}
 
-	overlay, err := root.OpenFile(overlayName, os.O_RDWR, 0)
+	overlay, err := filesystem.OpenRegularFileInRoot(root, overlayName, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}

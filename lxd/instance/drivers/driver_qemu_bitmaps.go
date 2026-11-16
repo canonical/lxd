@@ -26,6 +26,7 @@ import (
 	"github.com/canonical/lxd/lxd/project"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/warnings"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -222,7 +223,7 @@ func (d *qemu) writeSnapshotBitmapFile(file *snapshotBitmapFile) error {
 
 	defer func() { _ = root.Close() }()
 
-	return root.WriteFile(fileName, data, 0600)
+	return filesystem.WriteRegularFileInRoot(root, fileName, data, 0600)
 }
 
 // readSnapshotBitmapFile returns the snapshot bitmap file of the bitmaps directory that records
@@ -240,7 +241,7 @@ func (d *qemu) readSnapshotBitmapFile(snapshotUUID string) (*snapshotBitmapFile,
 
 	var found *snapshotBitmapFile
 	err = d.withBitmapsDir(func(root *os.Root) error {
-		data, err := root.ReadFile(fileName)
+		data, err := filesystem.ReadRegularFileInRoot(root, fileName)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil
@@ -373,7 +374,7 @@ func (d *qemu) qcow2BlockDev(monitor *qmp.Monitor, nodeName string, fdSetName st
 		flags = unix.O_RDONLY
 	}
 
-	file, err := root.OpenFile(name, flags, 0)
+	file, err := filesystem.OpenRegularFileInRoot(root, name, flags, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed opening image %q: %w", filepath.Join(root.Name(), name), err)
 	}
@@ -391,7 +392,7 @@ func (d *qemu) qcow2BlockDev(monitor *qmp.Monitor, nodeName string, fdSetName st
 	// The reopen fails without it after the persistent bitmaps of the node were already marked
 	// read-only, and QEMU then rejects every write to the node.
 	if !readOnly {
-		roFile, err := root.OpenFile(name, unix.O_RDONLY, 0)
+		roFile, err := filesystem.OpenRegularFileInRoot(root, name, unix.O_RDONLY, 0)
 		if err != nil {
 			_ = monitor.RemoveFDFromFDSet(fdSetName)
 			return nil, nil, fmt.Errorf("Failed opening image %q: %w", file.Name(), err)

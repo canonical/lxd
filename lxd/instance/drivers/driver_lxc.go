@@ -4599,7 +4599,7 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		_ = tarWriter.Close()
 		d.logger.Error("Failed exporting instance", ctxMap)
@@ -5637,7 +5637,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -5761,7 +5761,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 			// O_CREATE|O_EXCL lets us determine existence at open time without a
 			// separate stat, avoiding a time-of-check to time-of-use race. The
 			// enclosing *os.Root prevents the path from escaping the container rootfs.
-			w, err = rootfsRoot.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+			w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 			if errors.Is(err, fs.ErrNotExist) {
 				// A parent directory is missing, create the tree and retry.
 				err = filesystem.MkdirAllOwner(rootfsRoot, path.Dir(relPath), 0755, int(rootUID), int(rootGID))
@@ -5769,7 +5769,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 					return err
 				}
 
-				w, err = rootfsRoot.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+				w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 			}
 
 			switch {
@@ -5795,7 +5795,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 
 				// Open the existing file for writing, truncating it. Opening a
 				// directory for writing fails atomically with EISDIR.
-				w, err = rootfsRoot.OpenFile(relPath, os.O_WRONLY|os.O_TRUNC, 0)
+				w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_TRUNC, 0)
 				if err != nil {
 					if errors.Is(err, syscall.EISDIR) {
 						return fmt.Errorf("Template target path %q is a directory, not a regular file", tplPath)
@@ -5811,7 +5811,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 			}
 
 			// Read the template
-			tplString, err := templatesRoot.ReadFile(tpl.Template)
+			tplString, err := filesystem.ReadRegularFileInRoot(templatesRoot, tpl.Template)
 			if err != nil {
 				return fmt.Errorf("Failed reading template file: %w", err)
 			}

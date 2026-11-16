@@ -14,6 +14,7 @@ import (
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -203,7 +204,8 @@ func ConvertFormat(backupConf *config.Config, version uint32) (*config.Config, e
 
 // ParseConfigYamlFile reads and decodes the backup.yaml file within root into a Config.
 func ParseConfigYamlFile(root *os.Root) (*config.Config, error) {
-	f, err := root.Open("backup.yaml")
+	// The file may come from an untrusted source. It must resolve to a regular file (no FIFO or device).
+	f, err := filesystem.OpenRegularInRoot(root, "backup.yaml")
 	if err != nil {
 		return nil, err
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -92,7 +93,7 @@ func instanceMetadataGet(d *Daemon, r *http.Request) response.Response {
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return response.SyncResponse(true, api.ImageMetadata{})
@@ -178,7 +179,7 @@ func instanceMetadataPatch(d *Daemon, r *http.Request) response.Response {
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return response.SmartError(err)
 	}
@@ -297,7 +298,7 @@ func doInstanceMetadataUpdate(s *state.State, inst instance.Instance, metadata a
 	defer func() { _ = instanceRoot.Close() }()
 
 	// Update the metadata.
-	err = instanceRoot.WriteFile("metadata.yaml", data, 0600)
+	err = filesystem.WriteRegularFileInRoot(instanceRoot, "metadata.yaml", data, 0600)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -416,7 +417,7 @@ func instanceMetadataTemplatesGet(d *Daemon, r *http.Request) response.Response 
 
 	// Create a temporary file with the template content (since the container
 	// storage might not be available when the file is read from FileResponse)
-	template, err := templatesRoot.Open(templateName)
+	template, err := filesystem.OpenRegularInRoot(templatesRoot, templateName)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return response.NotFound(fmt.Errorf("Template %q not found", templateName))
@@ -528,7 +529,7 @@ func instanceMetadataTemplatesPost(d *Daemon, r *http.Request) response.Response
 	defer func() { _ = templatesRoot.Close() }()
 
 	// Write the new template
-	template, err := templatesRoot.OpenFile(templateName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	template, err := filesystem.OpenRegularFileInRoot(templatesRoot, templateName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return response.SmartError(err)
 	}
