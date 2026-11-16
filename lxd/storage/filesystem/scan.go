@@ -73,7 +73,7 @@ func securityScan(root string, isImage bool, isDeviceNode func(info fs.FileInfo)
 func checkMetadataFilesAreRegular(root *os.Root) error {
 	// Some metadata files (e.g. backup.yaml) are not present right after unpack.
 	// Therefore accept if they are missing.
-	for _, name := range []string{"metadata.yaml", "backup.yaml"} {
+	for _, name := range []string{"metadata.yaml", "backup.yaml", "root.img"} {
 		info, err := root.Lstat(name)
 		if err != nil {
 			if os.IsNotExist(err) {
