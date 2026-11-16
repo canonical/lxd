@@ -2879,7 +2879,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, outputRoot *os
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.ReadFile("metadata.yaml")
+	metadataFile, err := filesystem.ReadRegularFileInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
 		// If there's no metadata, just return.
 		if errors.Is(err, fs.ErrNotExist) {
@@ -2946,7 +2946,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, outputRoot *os
 			// path from escaping the output directory.
 			relPath := filepath.Clean(tpl.Template + ".out")
 
-			w, err = outputRoot.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+			w, err = filesystem.OpenRegularFileInRoot(outputRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 			if err != nil {
 				return fmt.Errorf("Failed creating template file %q: %w", tpl.Template, err)
 			}
@@ -2960,7 +2960,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, outputRoot *os
 			}
 
 			// Read the template.
-			tplString, err := templatesRoot.ReadFile(tpl.Template)
+			tplString, err := filesystem.ReadRegularFileInRoot(templatesRoot, tpl.Template)
 			if err != nil {
 				return fmt.Errorf("Failed to read template file: %w", err)
 			}
@@ -5965,7 +5965,7 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		_ = tarWriter.Close()
 		d.logger.Error("Failed exporting instance", ctxMap)
