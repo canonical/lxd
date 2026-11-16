@@ -101,7 +101,8 @@ For help with any of those, simply call them with --help.`))
 	app.PersistentFlags().BoolVarP(&globalCmd.flagQuiet, "quiet", "q", false, i18n.G("Don't show progress information"))
 	app.PersistentFlags().BoolVar(&globalCmd.flagSubCmds, "sub-commands", false, i18n.G("Use with help or --help to view sub-commands"))
 
-	_ = app.RegisterFlagCompletionFunc("project", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	// Project completion
+	projectCompletionFunc := func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		// Default
 		remote := globalCmd.conf.DefaultRemote
 
@@ -132,7 +133,9 @@ For help with any of those, simply call them with --help.`))
 		}
 
 		return nil, cobra.ShellCompDirectiveError
-	})
+	}
+
+	_ = app.RegisterFlagCompletionFunc("project", safeCompletionWrapper(projectCompletionFunc))
 
 	// Wrappers
 	app.PersistentPreRunE = globalCmd.PreRun
