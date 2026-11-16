@@ -405,7 +405,7 @@ func (d *gpuPhysical) Stop() (*deviceConfig.RunConfig, error) {
 	if cdiID != nil {
 		// This is more efficient than GenerateFromCDI as we don't need to re-generate a CDI
 		// specification to parse it again.
-		configDevices, err := cdi.ReloadConfigDevicesFromDisk(cdiConfigDevicesFilePath(d.inst.DevicesPath(), d.name))
+		configDevices, err := cdiReloadConfigDevices(&d.deviceCommon)
 		if err != nil {
 			return nil, err
 		}

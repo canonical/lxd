@@ -389,13 +389,13 @@ func GenerateFromCDI(isCore bool, inst instance.Instance, cdiID ID) (*ConfigDevi
 	return configDevices, hooks, nil
 }
 
-// ReloadConfigDevicesFromDisk reads the paths to the CDI configuration devices file from the disk.
-// This is useful in order to cache the CDI configuration devices file so that wee don't have to re-generate a CDI spec whhen stopping the container.
-func ReloadConfigDevicesFromDisk(pathsToConfigDevicesFilePath string) (ConfigDevices, error) {
+// ReloadConfigDevicesFromDisk reads the CDI configuration devices file named configDevicesFileName beneath root.
+// This is useful in order to cache the CDI configuration devices file so that we don't have to re-generate a CDI spec when stopping the container.
+func ReloadConfigDevicesFromDisk(root *os.Root, configDevicesFileName string) (ConfigDevices, error) {
 	// Load the config devices file from the disk
-	pathsToCDIConfigDevicesFile, err := os.Open(pathsToConfigDevicesFilePath)
+	pathsToCDIConfigDevicesFile, err := root.Open(configDevicesFileName)
 	if err != nil {
-		return ConfigDevices{}, fmt.Errorf("Failed opening the paths to CDI conf file at %q: %w", pathsToConfigDevicesFilePath, err)
+		return ConfigDevices{}, fmt.Errorf("Failed opening the CDI config devices file %q: %w", configDevicesFileName, err)
 	}
 
 	defer pathsToCDIConfigDevicesFile.Close()
@@ -403,7 +403,7 @@ func ReloadConfigDevicesFromDisk(pathsToConfigDevicesFilePath string) (ConfigDev
 	configDevices := &ConfigDevices{}
 	err = json.NewDecoder(pathsToCDIConfigDevicesFile).Decode(configDevices)
 	if err != nil {
-		return ConfigDevices{}, fmt.Errorf("Failed decoding the paths to CDI conf file at %q: %w", pathsToConfigDevicesFilePath, err)
+		return ConfigDevices{}, fmt.Errorf("Failed decoding the CDI config devices file %q: %w", configDevicesFileName, err)
 	}
 
 	return *configDevices, nil
