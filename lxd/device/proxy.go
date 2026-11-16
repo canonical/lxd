@@ -303,13 +303,26 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 				return nil // Don't proceed with forkproxy setup.
 			}
 
+			devices, err := d.inst.OpenDevices()
+			if err != nil {
+				return fmt.Errorf("Failed starting device %q: %w", d.name, err)
+			}
+
+			defer func() { _ = devices.Close() }()
+
+			logs, err := d.inst.OpenLogs()
+			if err != nil {
+				return fmt.Errorf("Failed starting device %q: %w", d.name, err)
+			}
+
+			defer func() { _ = logs.Close() }()
+
 			proxyValues, err := d.setupProxyProcInfo()
 			if err != nil {
 				return err
 			}
 
 			devFileName := "proxy." + deviceConfig.FileName(d.name)
-			pidPath := filepath.Join(d.inst.DevicesPath(), devFileName)
 			logFileName := fmt.Sprintf("proxy.%s.log", deviceConfig.FileName(d.name))
 			logPath := filepath.Join(d.inst.LogPath(), logFileName)
 
@@ -337,7 +350,7 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 				proxyValues.proxyProtocol,
 			}
 
-			p, err := subprocess.NewProcess(command, forkproxyargs, logPath, logPath)
+			p, err := subprocess.NewProcessInRoot(command, forkproxyargs, logs, logFileName, logFileName)
 			if err != nil {
 				return fmt.Errorf("Failed starting device %q: Failed creatinging subprocess: %w", d.name, err)
 			}
@@ -355,14 +368,14 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 
 			// Poll log file a few times until we see "Started" to indicate successful start.
 			for range 10 {
-				started, err := d.checkProcStarted(logPath)
+				started, err := d.checkProcStarted(logs, logFileName)
 				if err != nil {
 					_ = p.Stop()
 					return fmt.Errorf("Error occurred when starting proxy device: %s", err)
 				}
 
 				if started {
-					err = p.Save(pidPath)
+					err = p.SaveInRoot(devices, devFileName)
 					if err != nil {
 						// Kill Process if started, but could not save the file
 						err2 := p.Stop()
@@ -389,8 +402,8 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 
 // checkProcStarted checks for the "Started" line in the log file. Returns true if found, false
 // if not, and error if any other error occurs.
-func (d *proxy) checkProcStarted(logPath string) (bool, error) {
-	file, err := os.Open(logPath)
+func (d *proxy) checkProcStarted(logs *os.Root, logFileName string) (bool, error) {
+	file, err := logs.Open(logFileName)
 	if err != nil {
 		return false, err
 	}
@@ -437,17 +450,30 @@ func (d *proxy) Stop() (*deviceConfig.RunConfig, error) {
 		logger.Errorf("Failed removing proxy NAT filters: %v", err)
 	}
 
-	devFileName := "proxy." + deviceConfig.FileName(d.name)
-	devPath := filepath.Join(d.inst.DevicesPath(), devFileName)
+	devices, err := d.inst.OpenDevices()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
 
-	if !shared.PathExists(devPath) {
-		// There's no proxy process if NAT is enabled
-		return nil, nil
+		return nil, err
 	}
 
-	err = d.killProxyProc(devPath)
-	if err != nil {
-		return nil, err
+	defer func() { _ = devices.Close() }()
+
+	devFileName := "proxy." + deviceConfig.FileName(d.name)
+
+	_, err = devices.Stat(devFileName)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("Failed checking pid file %q: %w", devFileName, err)
+	}
+
+	// No pid file if NAT is enabled or the proxy never started.
+	if err == nil {
+		err = d.killProxyProc(devices, devFileName)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Unload apparmor profile.
@@ -659,12 +685,17 @@ func (d *proxy) setupProxyProcInfo() (*proxyProcInfo, error) {
 	return p, nil
 }
 
-func (d *proxy) killProxyProc(pidPath string) error {
+func (d *proxy) killProxyProc(devices *os.Root, pidFileName string) error {
 	// If the pid file doesn't exist, there is no process to kill.
-	if shared.PathExists(pidPath) {
-		p, err := subprocess.ImportProcess(pidPath)
+	_, err := devices.Stat(pidFileName)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("Failed checking pid file %q: %w", pidFileName, err)
+	}
+
+	if err == nil {
+		p, err := subprocess.ImportProcessFromRoot(devices, pidFileName)
 		if err != nil {
-			return fmt.Errorf("Could not read pid file %q: %w", pidPath, err)
+			return fmt.Errorf("Could not read pid file %q: %w", pidFileName, err)
 		}
 
 		err = p.Stop()
@@ -672,9 +703,9 @@ func (d *proxy) killProxyProc(pidPath string) error {
 			return fmt.Errorf("Cannot kill forkproxy: %w", err)
 		}
 
-		err = os.Remove(pidPath)
+		err = devices.Remove(pidFileName)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("Failed removing pid file %q: %w", pidPath, err)
+			return fmt.Errorf("Failed removing pid file %q: %w", pidFileName, err)
 		}
 	}
 
