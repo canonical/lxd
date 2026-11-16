@@ -39,6 +39,14 @@ func (i tpmTestInstance) DevicesPath() string {
 	return i.devicesPath
 }
 
+func (i tpmTestInstance) OpenDevices() (*os.Root, error) {
+	return os.OpenRoot(i.devicesPath)
+}
+
+func (i tpmTestInstance) OpenRoot() (*os.Root, error) {
+	return os.OpenRoot(i.path)
+}
+
 func (i tpmTestInstance) Type() instancetype.Type {
 	return instancetype.VM
 }
@@ -175,6 +183,42 @@ func TestTPMStopDoesNotRemoveOutsidePIDFile(t *testing.T) {
 	_, err = os.Stat(canaryPath)
 	if err != nil {
 		t.Fatalf("PID canary was removed: %v", err)
+	}
+}
+
+func TestTPMStopFailsOnEscapingPIDFile(t *testing.T) {
+	root := t.TempDir()
+	devicesPath := filepath.Join(root, "devices")
+	err := os.Mkdir(devicesPath, 0700)
+	if err != nil {
+		t.Fatalf("Failed creating devices directory: %v", err)
+	}
+
+	canaryPath := filepath.Join(root, "outside.pid")
+	err = os.WriteFile(canaryPath, []byte("not a process file"), 0600)
+	if err != nil {
+		t.Fatalf("Failed creating PID canary: %v", err)
+	}
+
+	pidPath := filepath.Join(devicesPath, "tpm0.pid")
+	err = os.Symlink(canaryPath, pidPath)
+	if err != nil {
+		t.Fatalf("Failed creating PID file symlink: %v", err)
+	}
+
+	dev := tpm{deviceCommon: deviceCommon{
+		inst: tpmTestInstance{devicesPath: devicesPath},
+		name: "tpm0",
+	}}
+
+	_, err = dev.Stop()
+	if err == nil {
+		t.Fatal("Expected stopping a TPM device with an escaping PID file to fail")
+	}
+
+	_, err = os.Lstat(pidPath)
+	if err != nil {
+		t.Fatalf("Escaping PID file was removed: %v", err)
 	}
 }
 

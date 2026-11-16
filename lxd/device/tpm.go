@@ -122,6 +122,7 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 	escapedDeviceName := filesystem.PathNameEncode(d.name)
 	tpmDevPath := filepath.Join(d.inst.Path(), "tpm."+escapedDeviceName)
 	logFileName := fmt.Sprintf("tpm.%s.log", escapedDeviceName)
+
 	logPath := filepath.Join(d.inst.LogPath(), logFileName)
 
 	profile, err := apparmor.SwtpmLoad(d.state.OS, d.inst, d, tpmDevPath, logPath)
@@ -131,7 +132,14 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 
 	revert.Add(func() { _ = apparmor.SwtpmUnload(d.state.OS, d.inst, d) })
 
-	proc, err := subprocess.NewProcess("swtpm", []string{"chardev", "--tpm2", "--tpmstate", "dir=" + tpmDevPath, "--vtpm-proxy"}, logPath, "")
+	logs, err := d.inst.OpenLogs()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = logs.Close() }()
+
+	proc, err := subprocess.NewProcessInRoot("swtpm", []string{"chardev", "--tpm2", "--tpmstate", "dir=" + tpmDevPath, "--vtpm-proxy"}, logs, logFileName, "")
 	if err != nil {
 		return nil, fmt.Errorf("Failed creating new process: %w", err)
 	}
@@ -146,9 +154,7 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 	// Stop the TPM emulator if anything goes wrong.
 	revert.Add(func() { _ = proc.Stop() })
 
-	pidPath := filepath.Join(d.inst.DevicesPath(), escapedDeviceName+".pid")
-
-	err = proc.Save(pidPath)
+	err = d.saveProcess(proc, escapedDeviceName+".pid")
 	if err != nil {
 		return nil, fmt.Errorf("Failed saving swtpm state for device %q: %w", d.name, err)
 	}
@@ -161,9 +167,9 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 	// that, we wait until something has been written to the log file (stdout redirect), and then
 	// read it.
 	for range 20 {
-		fi, err := os.Stat(logPath)
+		fi, err := logs.Stat(logFileName)
 		if err != nil {
-			return nil, fmt.Errorf("Failed statting %q: %w", logPath, err)
+			return nil, fmt.Errorf("Failed statting %q: %w", logFileName, err)
 		}
 
 		if fi.Size() > 0 {
@@ -173,9 +179,9 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	line, err := os.ReadFile(logPath)
+	line, err := logs.ReadFile(logFileName)
 	if err != nil {
-		return nil, fmt.Errorf("Failed reading %q: %w", logPath, err)
+		return nil, fmt.Errorf("Failed reading %q: %w", logFileName, err)
 	}
 
 	// The output will be something like:
@@ -305,9 +311,7 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 
 	revert.Add(func() { _ = proc.Stop() })
 
-	pidPath := filepath.Join(d.inst.DevicesPath(), escapedDeviceName+".pid")
-
-	err = proc.Save(pidPath)
+	err = d.saveProcess(proc, escapedDeviceName+".pid")
 	if err != nil {
 		return nil, fmt.Errorf("Failed saving swtpm state for device %q: %w", d.name, err)
 	}
@@ -318,30 +322,56 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 	return &runConf, nil
 }
 
+// saveProcess saves the swtpm process details to the named file in the instance's devices directory.
+func (d *tpm) saveProcess(proc *subprocess.Process, pidFileName string) error {
+	devices, err := d.inst.OpenDevices()
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = devices.Close() }()
+
+	return proc.SaveInRoot(devices, pidFileName)
+}
+
 // Stop terminates the TPM emulator.
 func (d *tpm) Stop() (*deviceConfig.RunConfig, error) {
 	escapedDeviceName := filesystem.PathNameEncode(d.name)
-	pidPath := filepath.Join(d.inst.DevicesPath(), escapedDeviceName+".pid")
+	pidFileName := escapedDeviceName + ".pid"
 	runConf := deviceConfig.RunConfig{}
 
-	defer func() { _ = os.Remove(pidPath) }()
+	devices, err := d.inst.OpenDevices()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 
-	if shared.PathExists(pidPath) {
-		proc, err := subprocess.ImportProcess(pidPath)
-		if err != nil {
-			return nil, fmt.Errorf("Failed importing process %q: %w", pidPath, err)
+	if devices != nil {
+		defer func() { _ = devices.Close() }()
+
+		_, err = devices.Stat(pidFileName)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("Failed checking process file %q: %w", pidFileName, err)
 		}
 
-		// The TPM emulator will usually exit automatically when the tpm device is no longer in use,
-		// i.e. the instance is stopped. Therefore, we only fail if the running process couldn't
-		// be stopped.
-		err = proc.Stop()
-		if err != nil && err != subprocess.ErrNotRunning {
-			return nil, fmt.Errorf("Failed stopping imported process %q: %w", pidPath, err)
+		if err == nil {
+			defer func() { _ = devices.Remove(pidFileName) }()
+
+			proc, err := subprocess.ImportProcessFromRoot(devices, pidFileName)
+			if err != nil {
+				return nil, fmt.Errorf("Failed importing process %q: %w", pidFileName, err)
+			}
+
+			// The TPM emulator will usually exit automatically when the tpm device is no longer in use,
+			// i.e. the instance is stopped. Therefore, we only fail if the running process couldn't
+			// be stopped.
+			err = proc.Stop()
+			if err != nil && err != subprocess.ErrNotRunning {
+				return nil, fmt.Errorf("Failed stopping imported process %q: %w", pidFileName, err)
+			}
 		}
 	}
 
-	err := apparmor.SwtpmUnload(d.state.OS, d.inst, d)
+	err = apparmor.SwtpmUnload(d.state.OS, d.inst, d)
 	if err != nil {
 		return nil, fmt.Errorf("Failed unloading AppArmor profile for swtpm: %w", err)
 	}
@@ -373,7 +403,17 @@ func (d *tpm) Remove() error {
 	}
 
 	escapedDeviceName := filesystem.PathNameEncode(d.name)
-	tpmDevPath := filepath.Join(d.inst.Path(), "tpm."+escapedDeviceName)
 
-	return os.RemoveAll(tpmDevPath)
+	root, err := d.inst.OpenRoot()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	return root.RemoveAll("tpm." + escapedDeviceName)
 }
