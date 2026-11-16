@@ -2087,6 +2087,52 @@ test_clustering_update_cert_token() {
   lxc cluster list cluster:
   lxc remote remove cluster
 
+  sub_test "Token fingerprint is enforced for a cluster certificate signed by a CA the client trusts"
+  local ca_dir conf_dir name
+  ca_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  conf_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+
+  # Create a CA and two cluster certificates signed by it. The members verify each other against the first DNS name.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 -nodes -days 1 -subj "/CN=test-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "${ca_dir}/ca.key" -out "${ca_dir}/ca.crt"
+  printf 'subjectAltName=DNS:lxd-cluster.test,IP:100.64.1.101,IP:100.64.1.102\nextendedKeyUsage=serverAuth,clientAuth\n' > "${ca_dir}/ext.cnf"
+  for name in old new; do
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -subj "/CN=lxd-cluster.test" \
+      -keyout "${ca_dir}/${name}.key" -out "${ca_dir}/${name}.csr"
+    openssl x509 -req -in "${ca_dir}/${name}.csr" -CA "${ca_dir}/ca.crt" -CAkey "${ca_dir}/ca.key" -CAcreateserial \
+      -days 1 -sha384 -extfile "${ca_dir}/ext.cnf" -out "${ca_dir}/${name}.crt"
+  done
+
+  # The client trusts the CA, so it verifies the cluster certificate without storing it.
+  cp "${ca_dir}/ca.crt" "${conf_dir}/client.ca"
+  LXD_CONF="${conf_dir}" gen_cert_and_key client
+
+  # The first client run prints a hint that must not end up in the output compared below.
+  LXD_CONF="${conf_dir}" lxc remote list
+
+  # Get a token embedding the fingerprint of the first certificate, then move the cluster to the second one.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${ca_dir}/old.crt" "${ca_dir}/old.key" -q
+  token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name ca-pinned --quiet)"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${ca_dir}/new.crt" "${ca_dir}/new.key" -q
+
+  # The certificate verifies but is not the one the token was issued for, so the token must not be sent.
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_CONF="${conf_dir}" lxc remote add cluster "${token}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_CONF="${conf_dir}" lxc remote add cluster --token "${token}" "${url}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
+
+  # A token is single use, so it still being listed shows that it never reached the cluster.
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust list-tokens -f json | jq --exit-status '[.[] | select(.ClientName == "ca-pinned")] | length == 1'
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust revoke-token ca-pinned
+
+  # A token issued for the current certificate works, and no server certificate is stored as the CA is trusted.
+  token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name ca-pinned --quiet)"
+  LXD_CONF="${conf_dir}" lxc remote add cluster "${token}"
+  LXD_CONF="${conf_dir}" lxc cluster list cluster:
+  [ ! -e "${conf_dir}/servercerts/cluster.crt" ]
+  LXD_CONF="${conf_dir}" lxc remote remove cluster
+
+  rm -rf "${ca_dir}" "${conf_dir}"
+
   LXD_DIR="${LXD_TWO_DIR}" lxd shutdown
   LXD_DIR="${LXD_ONE_DIR}" lxd shutdown
   sleep 0.5
