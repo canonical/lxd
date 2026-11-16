@@ -16,11 +16,20 @@ import (
 // NewProcess is a constructor for a process object. Represents a process with argument config.
 // stdoutPath and stderrPath arguments are optional. Returns an address to process.
 func NewProcess(name string, args []string, stdoutPath string, stderrPath string) (*Process, error) {
+	return newProcess(name, args, stdoutPath, stderrPath, os.Create)
+}
+
+// NewProcessInRoot is like NewProcess but creates the stdoutName and stderrName files beneath root.
+func NewProcessInRoot(name string, args []string, root *os.Root, stdoutName string, stderrName string) (*Process, error) {
+	return newProcess(name, args, stdoutName, stderrName, root.Create)
+}
+
+func newProcess(name string, args []string, stdoutPath string, stderrPath string, create func(string) (*os.File, error)) (*Process, error) {
 	var stdout, stderr io.WriteCloser
 	var err error
 	// Setup output capture.
 	if stdoutPath != "" {
-		stdout, err = os.Create(stdoutPath)
+		stdout, err = create(stdoutPath)
 		if err != nil {
 			return nil, fmt.Errorf("Cannot open stdout file %q: %w", stdoutPath, err)
 		}
@@ -28,7 +37,7 @@ func NewProcess(name string, args []string, stdoutPath string, stderrPath string
 	if stderrPath == stdoutPath {
 		stderr = stdout
 	} else if stderrPath != "" {
-		stderr, err = os.Create(stderrPath)
+		stderr, err = create(stderrPath)
 		if err != nil {
 			return nil, fmt.Errorf("Cannot open stderr file %q: %w", stderrPath, err)
 		}
@@ -62,8 +71,24 @@ func ImportProcess(path string) (*Process, error) {
 
 	defer func() { _ = file.Close() }()
 
+	return importProcess(file, path)
+}
+
+// ImportProcessFromRoot is like ImportProcess but opens the PID file name beneath root.
+func ImportProcessFromRoot(root *os.Root, name string) (*Process, error) {
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, fmt.Errorf("Cannot read PID file %q: %w", name, err)
+	}
+
+	defer func() { _ = file.Close() }()
+
+	return importProcess(file, name)
+}
+
+func importProcess(file io.Reader, path string) (*Process, error) {
 	proc := Process{}
-	err = yaml.NewDecoder(util.MaxBytesReader(file, util.MaxYAMLFileBytes)).Decode(&proc)
+	err := yaml.NewDecoder(util.MaxBytesReader(file, util.MaxYAMLFileBytes)).Decode(&proc)
 	if err != nil {
 		return nil, fmt.Errorf("Cannot parse YAML in PID file %q: %w", path, err)
 	}

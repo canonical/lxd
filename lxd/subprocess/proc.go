@@ -245,12 +245,21 @@ func (p *Process) Reload() error {
 
 // Save will save the given process object to a YAML file. Can be imported at a later point.
 func (p *Process) Save(path string) error {
+	return p.save(path, os.WriteFile)
+}
+
+// SaveInRoot is like Save but writes the file name beneath root.
+func (p *Process) SaveInRoot(root *os.Root, name string) error {
+	return p.save(name, root.WriteFile)
+}
+
+func (p *Process) save(path string, writeFile func(string, []byte, os.FileMode) error) error {
 	dat, err := yaml.Marshal(p)
 	if err != nil {
 		return fmt.Errorf("Cannot serialize process struct to YAML: %w", err)
 	}
 
-	err = os.WriteFile(path, dat, 0600)
+	err = writeFile(path, dat, 0600)
 	if err != nil {
 		return fmt.Errorf("Cannot write to file %q: %w", path, err)
 	}
