@@ -173,6 +173,8 @@ type Instance interface {
 	ConsoleBufferLogPath() string
 	LogPath() string
 	DevicesPath() string
+	OpenLogs() (*os.Root, error)
+	OpenDevices() (*os.Root, error)
 
 	// Storage.
 	StoragePool() (string, error)
