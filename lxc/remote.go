@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -214,6 +215,44 @@ func (c *cmdRemoteAdd) runToken(addr string, server string, token string, rawTok
 	return nil
 }
 
+// tokenPinnedTransport implements lxd.HTTPTransporter for a transport pinned to a trust token fingerprint.
+type tokenPinnedTransport struct {
+	transport *http.Transport
+}
+
+// RoundTrip implements http.RoundTripper.
+func (t *tokenPinnedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	// The fingerprint is checked in the TLS handshake, so a redirect to plain HTTP would go unchecked.
+	if r.URL.Scheme != "https" {
+		return nil, fmt.Errorf(i18n.G("Trust token cannot be used with non-HTTPS address %q"), r.URL.Host)
+	}
+
+	return t.transport.RoundTrip(r)
+}
+
+// Transport returns the wrapped transport.
+func (t *tokenPinnedTransport) Transport() *http.Transport {
+	return t.transport
+}
+
+// tokenPinArgs returns connection arguments that reject any server not presenting the certificate with the given
+// fingerprint. The check runs on every TLS handshake, after the normal chain and hostname verification.
+func tokenPinArgs(fingerprint string) *lxd.ConnectionArgs {
+	return &lxd.ConnectionArgs{
+		TransportWrapper: func(t *http.Transport) lxd.HTTPTransporter {
+			t.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+				if len(state.PeerCertificates) == 0 || shared.CertFingerprint(state.PeerCertificates[0]) != fingerprint {
+					return errors.New(i18n.G("Server certificate does not match the trust token fingerprint"))
+				}
+
+				return nil
+			}
+
+			return &tokenPinnedTransport{transport: t}
+		},
+	}
+}
+
 func (c *cmdRemoteAdd) addRemoteFromToken(addr string, server string, token string, rawToken api.CertificateAddToken) error {
 	conf := c.global.conf
 
@@ -228,7 +267,10 @@ func (c *cmdRemoteAdd) addRemoteFromToken(addr string, server string, token stri
 
 	conf.Remotes[server] = config.Remote{Addr: addr, Protocol: c.flagProtocol, AuthType: c.flagAuthType}
 
-	_, err = conf.GetInstanceServer(server)
+	// A certificate trusted by the system CA must still be the one the token was issued for.
+	pin := tokenPinArgs(rawToken.Fingerprint)
+
+	_, err = conf.GetInstanceServerWithConnectionArgs(server, pin)
 	if err != nil {
 		certificate, err = shared.GetRemoteCertificate(context.Background(), addr, c.global.conf.UserAgent)
 		if err != nil {
@@ -265,7 +307,7 @@ func (c *cmdRemoteAdd) addRemoteFromToken(addr string, server string, token stri
 	}
 
 	// Implicitly runs GetServer which updates the servers extensions.
-	d, err := conf.GetInstanceServer(server)
+	d, err := conf.GetInstanceServerWithConnectionArgs(server, pin)
 	if err != nil {
 		return api.StatusErrorf(http.StatusServiceUnavailable, "%s: %w", i18n.G("Unavailable remote server"), err)
 	}
