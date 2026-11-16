@@ -705,7 +705,14 @@ func (b *lxdBackend) GetInstanceSnapshotNBD(snapInst instance.Instance, deviceNa
 			continue
 		}
 
-		metadataImage, err := snapRoot.Open(image.Path)
+		// Open the parent directory without following symlinks, then the image itself through it.
+		imageDirRoot, err := filesystem.OpenDirInRoot(snapRoot, filepath.Dir(image.Path))
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("Failed opening snapshot metadata image directory of disk %q: %w", deviceName, err)
+		}
+
+		metadataImage, err := filesystem.OpenRegularInRoot(imageDirRoot, filepath.Base(image.Path))
+		_ = imageDirRoot.Close()
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("Failed opening snapshot metadata image of disk %q: %w", deviceName, err)
 		}

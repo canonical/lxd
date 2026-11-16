@@ -565,18 +565,50 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 				return fmt.Errorf(errMsg+": %w", err)
 			}
 
-			// Get size of disk block device for tarball header.
-			blockDiskSize, err := block.DiskSizeBytes(blockPath)
-			if err != nil {
-				return fmt.Errorf("Error getting block device size %q: %w", blockPath, err)
-			}
-
+			var from *os.File
+			var blockDiskSize int64
 			var exclude []string // Files to exclude from filesystem volume backup.
-			if !shared.IsBlockdevPath(blockPath) {
+
+			if filepath.Dir(blockPath) != mountPath {
+				// Driver-provided device path (e.g. /dev/vg/lv), not derived from volume content.
+				// Get size of disk block device for tarball header.
+				blockDiskSize, err = block.DiskSizeBytes(blockPath)
+				if err != nil {
+					return fmt.Errorf("Error getting block device size %q: %w", blockPath, err)
+				}
+
+				from, err = os.Open(blockPath)
+				if err != nil {
+					return fmt.Errorf("Error opening file for reading %q: %w", blockPath, err)
+				}
+			} else {
+				// Image file inside the volume, which may contain untrusted content.
+				// Open confined to the volume mount path and ensure it is a regular file.
+				root, err := os.OpenRoot(mountPath)
+				if err != nil {
+					return fmt.Errorf("Error opening file for reading %q: %w", blockPath, err)
+				}
+
+				from, err = filesystem.OpenRegularFileInRoot(root, filepath.Base(blockPath), os.O_RDONLY|unix.O_NOFOLLOW, 0)
+				_ = root.Close()
+				if err != nil {
+					return fmt.Errorf("Error opening file for reading %q: %w", blockPath, err)
+				}
+
+				fileInfo, err := from.Stat()
+				if err != nil {
+					_ = from.Close()
+					return fmt.Errorf("Error getting file size %q: %w", blockPath, err)
+				}
+
+				blockDiskSize = fileInfo.Size()
+
 				// Exclude the volume root disk file from the filesystem volume backup.
-				// We will read it as a block device later instead.
+				// We will read it as a block file later instead.
 				exclude = append(exclude, blockPath)
 			}
+
+			defer func() { _ = from.Close() }()
 
 			if v.IsVMBlock() {
 				logMsg := "Copying virtual machine config volume"
@@ -615,12 +647,6 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 			}
 
 			d.Logger().Debug(logMsg, logger.Ctx{"sourcePath": blockPath, "file": name, "size": blockDiskSize})
-			from, err := os.Open(blockPath)
-			if err != nil {
-				return fmt.Errorf("Error opening file for reading %q: %w", blockPath, err)
-			}
-
-			defer func() { _ = from.Close() }()
 
 			fi := instancewriter.FileInfo{
 				FileName:    name,
@@ -797,12 +823,33 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 				var allowUnsafeResize bool
 
 				// Open block file (use O_CREATE to support drivers that use image files).
-				to, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0644)
-				if err != nil {
-					return fmt.Errorf("Error opening file for writing %q: %w", targetPath, err)
-				}
+				var to *os.File
 
-				defer to.Close()
+				volMountPath := vol.MountPath()
+				if filepath.Dir(targetPath) != volMountPath {
+					// Driver-provided device path (e.g. /dev/vg/lv), not derived from volume content.
+					to, err = os.OpenFile(targetPath, os.O_WRONLY, 0)
+					if err != nil {
+						return fmt.Errorf("Error opening file for writing %q: %w", targetPath, err)
+					}
+
+					defer to.Close()
+				} else {
+					// Image file inside the volume, which may contain untrusted unpacked content.
+					// Open confined to the volume mount path. Truncation happens after the file type check.
+					root, err := os.OpenRoot(volMountPath)
+					if err != nil {
+						return fmt.Errorf("Error opening file for writing %q: %w", targetPath, err)
+					}
+
+					to, err = filesystem.OpenRegularFileInRoot(root, filepath.Base(targetPath), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW, 0644)
+					_ = root.Close()
+					if err != nil {
+						return fmt.Errorf("Error opening file for writing %q: %w", targetPath, err)
+					}
+
+					defer to.Close()
+				}
 
 				// Restore original size of volume from raw block backup file size.
 				d.Logger().Debug("Setting volume size from source", logger.Ctx{"source": srcFile, "target": targetPath, "size": size})
