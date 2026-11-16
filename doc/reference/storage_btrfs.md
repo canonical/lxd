@@ -25,8 +25,9 @@ The `btrfs` driver in LXD uses a subvolume per instance, image and snapshot.
 When creating a new entity (for example, launching a new instance), it creates a Btrfs snapshot.
 
 Btrfs doesn't natively support storing block devices.
-Therefore, when using Btrfs for VMs, LXD creates a big file on disk to store the VM.
-This approach is not very efficient and might cause issues when creating snapshots.
+Therefore, when using Btrfs for VMs or custom block volumes, LXD creates a large file on disk to store the volume.
+To limit fragmentation, LXD disables COW for these files, and this makes the creation of snapshots of block volumes more costly in terms of time and disk space.
+COW can be enabled by mounting the storage pool with compression or `datacow` enabled (see {config:option}`storage-btrfs-pool-conf:btrfs.mount_options`), but random writes then cause fragmentation, and retained old extents count toward the volume's quota, so the quota can be reached before the block file is full.
 
 Btrfs can be used as a storage backend inside a container in a nested LXD environment.
 In this case, the parent container itself must use Btrfs.
