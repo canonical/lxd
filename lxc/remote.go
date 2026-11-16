@@ -643,6 +643,16 @@ func (c *cmdRemoteAdd) Run(cmd *cobra.Command, args []string) error {
 				c.flagPassword = string(pwd)
 			}
 
+			// The password may be a trust token. A trust token is only sent to the server it was issued for,
+			// however its certificate was accepted.
+			rawToken, _ := shared.CertificateTokenDecode(c.flagPassword)
+			if rawToken != nil {
+				d, err = conf.GetInstanceServerWithConnectionArgs(server, tokenPinArgs(rawToken.Fingerprint))
+				if err != nil {
+					return err
+				}
+			}
+
 			// Add client certificate to trust store
 			req := api.CertificatesPost{
 				Password: c.flagPassword,
