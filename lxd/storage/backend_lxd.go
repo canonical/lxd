@@ -7316,7 +7316,7 @@ func (b *lxdBackend) UpdateInstanceBackupFile(inst instance.Instance, snapshots 
 		}
 
 		// Write the YAML.
-		err = instRoot.WriteFile("backup.yaml", data, 0400)
+		err = filesystem.WriteRegularFileInRoot(instRoot, "backup.yaml", data, 0400)
 		if err != nil {
 			return fmt.Errorf("Failed writing backup.yaml: %w", err)
 		}
