@@ -467,6 +467,18 @@ func (d *common) OpenRoot() (*os.Root, error) {
 	return root, nil
 }
 
+// OpenLogs opens the instance's log directory as a confined *os.Root.
+// Caller must close the returned Root.
+func (d *common) OpenLogs() (*os.Root, error) {
+	return os.OpenRoot(d.LogPath())
+}
+
+// OpenDevices opens the instance's devices directory as a confined *os.Root.
+// Caller must close the returned Root.
+func (d *common) OpenDevices() (*os.Root, error) {
+	return os.OpenRoot(d.DevicesPath())
+}
+
 // ShmountsPath returns the instance's shared mounts path.
 func (d *common) ShmountsPath() string {
 	name := project.Instance(d.project.Name, d.name)
