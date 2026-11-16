@@ -79,6 +79,13 @@ test_completions() {
       touch bar.txt fizz.tar buzz.tar.gz bazz.tar.xz
       [ "$(complete import '')" = 'bazz.tar.xz,buzz.tar.gz,foo/,localhost:' ] # Correct file extensions, directories, and non-default remotes
       [ "$(complete import localhost: '')" = 'bazz.tar.xz,buzz.tar.gz,foo/' ]
+
+      # Files and directories containing unsafe characters are omitted.
+      mkdir 'unsafe dir' 'unsafe;dir'
+      # shellcheck disable=SC2016 # Expansion characters are intentionally literal.
+      touch 'unsafe file.tar.gz' 'unsafe$file.tar.gz' 'unsafe`file`.tar.gz' "unsafe'file.tar.gz" 'unsafe"file.tar.gz' 'unsafe*file.tar.gz' 'unsafe\file.tar.gz' 'unsafe,file.tar.gz' $'unsafe\nfile.tar.gz' $'unsafe\x01file.tar.gz'
+      [ "$(complete import '')" = 'bazz.tar.xz,buzz.tar.gz,foo/,localhost:' ]
+      [ "$(complete import unsafe || echo fail)" = '' ]
       rm -rf "${import_wd}"
     )
 
@@ -367,6 +374,28 @@ test_completions() {
     [ "$(complete image alias rename '')" = 'localhost:,testimage' ]
     [ "$(complete image alias delete '')" = 'localhost:,testimage' ]
     [ "$(complete image alias rename '')" = 'localhost:,testimage' ]
+
+    echo '  unsafe completions'
+    # Image alias names are not validated, so they can be used to check that completions containing unsafe characters are omitted.
+    # shellcheck disable=SC2016 # Expansion characters are intentionally literal.
+    unsafe_aliases=('unsafe alias' $'unsafe\talias' $'unsafe\nalias' $'unsafe\x01alias' "unsafe'alias" 'unsafe"alias' 'unsafe$alias' 'unsafe$(id)' 'unsafe`id`' 'unsafe&alias' 'unsafe;alias' 'unsafe|alias' 'unsafe<alias>' 'unsafe?alias' 'unsafe*alias' 'unsafe[alias]' 'unsafe{alias}' 'unsafe#alias' 'unsafe\alias' 'unsafe~alias' 'unsafe@alias' 'unsafe,alias' 'unsafe!alias')
+    for alias in "${unsafe_aliases[@]}"; do
+      lxc image alias create "${alias}" "${testimage_fingerprint}"
+    done
+
+    lxc image alias create unsafe-but-not-really "${testimage_fingerprint}"
+    [ "$(complete image alias delete unsafe)" = 'unsafe-but-not-really' ]
+    [ "$(complete image alias rename unsafe)" = 'unsafe-but-not-really' ]
+    [ "$(complete image delete unsafe)" = 'unsafe-but-not-really' ]
+    [ "$(complete image show unsafe)" = 'unsafe-but-not-really' ]
+    [ "$(complete image show localhost:unsafe)" = 'localhost:unsafe-but-not-really' ]
+    [ "$(complete launch unsafe)" = 'unsafe-but-not-really' ]
+    [ "$(complete image alias delete '')" = 'localhost:,testimage,unsafe-but-not-really' ]
+    lxc image alias delete unsafe-but-not-really
+
+    for alias in "${unsafe_aliases[@]}"; do
+      lxc image alias delete "${alias}"
+    done
 
     lxc delete c1 c2 -f
 }
