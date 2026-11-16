@@ -3689,22 +3689,17 @@ func (b *lxdBackend) UpdateInstanceBackupFile(inst instance.Instance, op *operat
 
 	// Update pool information in the backup.yaml file.
 	err = vol.MountTask(func(mountPath string, op *operations.Operation) error {
-		// Write the YAML
-		path := filepath.Join(inst.Path(), "backup.yaml")
-		f, err := os.Create(path)
+		instRoot, err := inst.OpenRoot()
 		if err != nil {
-			return errors.Wrapf(err, "Failed to create file %q", path)
-		}
-		defer f.Close()
-
-		err = f.Chmod(0400)
-		if err != nil {
-			return err
+			return errors.Wrapf(err, "Failed opening instance path %q", inst.Path())
 		}
 
-		err = shared.WriteAll(f, data)
+		defer func() { _ = instRoot.Close() }()
+
+		// Write the YAML.
+		err = filesystem.WriteRegularFileInRoot(instRoot, "backup.yaml", data, 0400)
 		if err != nil {
-			return err
+			return errors.Wrap(err, "Failed writing backup.yaml")
 		}
 
 		return nil

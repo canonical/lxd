@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"io/ioutil"
 	"net"
 	"net/http"
@@ -46,6 +47,7 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -4769,9 +4771,48 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 		return nil
 	}
 
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		tarWriter.Close()
+		d.logger.Error("Failed exporting instance", ctxMap)
+		return meta, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
 	// Look for metadata.yaml.
-	fnam := filepath.Join(cDir, "metadata.yaml")
-	if !shared.PathExists(fnam) {
+	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		tarWriter.Close()
+		d.logger.Error("Failed exporting instance", ctxMap)
+		return meta, err
+	}
+
+	var fnam string
+	var existingMetadata *api.ImageMetadata
+
+	if metadataFile != nil {
+		defer func() { _ = metadataFile.Close() }()
+
+		metadataFileContents, err := io.ReadAll(metadataFile)
+		if err != nil {
+			tarWriter.Close()
+			d.logger.Error("Failed exporting instance", ctxMap)
+			return meta, err
+		}
+
+		// Parse the metadata file.
+		err = yaml.Unmarshal(metadataFileContents, &existingMetadata)
+		if err != nil {
+			tarWriter.Close()
+			d.logger.Error("Failed exporting instance", ctxMap)
+			return meta, err
+		}
+
+		fnam = filepath.Join(instanceRoot.Name(), "metadata.yaml")
+	}
+
+	if existingMetadata == nil {
 		// Generate a new metadata.yaml.
 		tempDir, err := ioutil.TempDir("", "lxd_lxd_metadata_")
 		if err != nil {
@@ -4836,28 +4877,15 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 			return meta, err
 		}
 
-		tmpOffset := len(path.Dir(fnam)) + 1
-		if err := tarWriter.WriteFile(fnam[tmpOffset:], fnam, fi, false); err != nil {
+		err = tarWriter.WriteFile("metadata.yaml", fnam, fi, false)
+		if err != nil {
 			tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", log.Ctx{"err": err})
 			d.logger.Error("Failed exporting instance", ctxMap)
 			return meta, err
 		}
 	} else {
-		// Parse the metadata.
-		content, err := ioutil.ReadFile(fnam)
-		if err != nil {
-			tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		err = yaml.Unmarshal(content, &meta)
-		if err != nil {
-			tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
+		meta = *existingMetadata
 
 		if !expiration.IsZero() {
 			meta.ExpiryDate = expiration.UTC().Unix()
@@ -4895,7 +4923,13 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 		}
 
 		// Include metadata.yaml in the tarball.
-		fi, err := os.Lstat(fnam)
+		var fi os.FileInfo
+		if properties != nil || !expiration.IsZero() {
+			fi, err = os.Lstat(fnam)
+		} else {
+			fi, err = metadataFile.Stat()
+		}
+
 		if err != nil {
 			tarWriter.Close()
 			d.logger.Debug("Error statting during export", log.Ctx{"fileName": fnam})
@@ -4903,12 +4937,8 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 			return meta, err
 		}
 
-		if properties != nil || !expiration.IsZero() {
-			tmpOffset := len(path.Dir(fnam)) + 1
-			err = tarWriter.WriteFile(fnam[tmpOffset:], fnam, fi, false)
-		} else {
-			err = tarWriter.WriteFile(fnam[offset:], fnam, fi, false)
-		}
+		// In both sub-cases the desired tar entry name is always "metadata.yaml".
+		err = tarWriter.WriteFile("metadata.yaml", fnam, fi, false)
 		if err != nil {
 			tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", log.Ctx{"err": err})
@@ -5186,23 +5216,28 @@ func (d *lxc) Migrate(args *instance.CriuMigrationArgs) error {
 }
 
 func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
-	// If there's no metadata, just return
-	fname := filepath.Join(d.Path(), "metadata.yaml")
-	if !shared.PathExists(fname) {
-		return nil
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
 	}
 
-	// Parse the metadata
-	content, err := ioutil.ReadFile(fname)
+	defer func() { _ = instanceRoot.Close() }()
+
+	metadataFile, err := filesystem.ReadRegularFileInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
+		// If there's no metadata, just return.
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
 		return errors.Wrap(err, "Failed to read metadata")
 	}
 
+	// Parse the metadata
 	metadata := new(api.ImageMetadata)
-	err = yaml.Unmarshal(content, &metadata)
-
+	err = yaml.Unmarshal(metadataFile, &metadata)
 	if err != nil {
-		return errors.Wrapf(err, "Could not parse %s", fname)
+		return errors.Wrap(err, "Could not parse metadata.yaml")
 	}
 
 	// Find rootUID and rootGID
@@ -5246,14 +5281,31 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 		containerMeta["privileged"] = "false"
 	}
 
-	rootfsPath, err := d.RootfsPath()
+	rootfsRoot, err := d.OpenRootfs()
 	if err != nil {
 		return err
 	}
 
-	templatesPath, err := d.TemplatesPath()
+	defer func() { _ = rootfsRoot.Close() }()
+
+	templatesRoot, err := d.OpenTemplates()
 	if err != nil {
 		return err
+	}
+
+	defer func() { _ = templatesRoot.Close() }()
+
+	checkTemplateSource := func(templateFile string) error {
+		tplFileStat, err := templatesRoot.Lstat(templateFile)
+		if err != nil {
+			return errors.Wrap(err, "Could not access template file")
+		}
+
+		if tplFileStat.Mode()&os.ModeSymlink == os.ModeSymlink {
+			return errors.New("Template file is a symlink")
+		}
+
+		return nil
 	}
 
 	// Sort template keys to ensure deterministic iteration order.
@@ -5282,45 +5334,73 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 				return nil
 			}
 
-			// Open the file to template, create if needed
-			fullpath, err := shared.SecurePathJoin(rootfsPath, tplPath, false)
+			// Perform security checks on the template source file.
+			err := checkTemplateSource(tpl.Template)
 			if err != nil {
-				return fmt.Errorf("Invalid template output path: %w", err)
+				return errors.Wrapf(err, "Template security check failed for %q", tplPath)
 			}
 
-			if shared.PathExists(fullpath) {
-				if tpl.CreateOnly {
-					return nil
-				}
+			// Convert to relative path and clean.
+			relPath := path.Clean(strings.TrimLeft(tplPath, "/"))
+			if relPath == "." {
+				return fmt.Errorf("Invalid template target path %q", tplPath)
+			}
 
-				// Open the existing file
-				w, err = os.Create(fullpath)
-				if err != nil {
-					return errors.Wrap(err, "Failed to create template file")
-				}
-			} else {
-				// Create the directories leading to the file
-				shared.MkdirAllOwner(path.Dir(fullpath), 0755, int(rootUID), int(rootGID))
-
-				// Create the file itself
-				w, err = os.Create(fullpath)
+			// Atomically create the target file if it doesn't already exist. Using
+			// O_CREATE|O_EXCL lets us determine existence at open time without a
+			// separate stat, avoiding a time-of-check to time-of-use race. The
+			// enclosing root prevents the path from escaping the container rootfs.
+			w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+			if errors.Is(err, fs.ErrNotExist) {
+				// A parent directory is missing, create the tree and retry.
+				err = filesystem.MkdirAllOwner(rootfsRoot, path.Dir(relPath), 0755, int(rootUID), int(rootGID))
 				if err != nil {
 					return err
 				}
 
-				// Fix ownership and mode
-				w.Chown(int(rootUID), int(rootGID))
-				w.Chmod(0644)
-			}
-			defer w.Close()
-
-			// Read the template, ensuring the template file cannot escape the templates directory.
-			tplFullPath, err := shared.SecurePathJoin(templatesPath, tpl.Template, true)
-			if err != nil {
-				return fmt.Errorf("Invalid template file path: %w", err)
+				w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 			}
 
-			tplString, err := ioutil.ReadFile(tplFullPath)
+			switch {
+			case err == nil:
+				defer func() { _ = w.Close() }()
+
+				// The file was newly created, fix ownership and mode.
+				err = w.Chown(int(rootUID), int(rootGID))
+				if err != nil {
+					return err
+				}
+
+				err = w.Chmod(0644)
+				if err != nil {
+					return err
+				}
+
+			case errors.Is(err, fs.ErrExist):
+				// The target already exists.
+				if tpl.CreateOnly {
+					return nil
+				}
+
+				// Open the existing file for writing, truncating it. Opening a
+				// directory for writing fails atomically with EISDIR.
+				w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_TRUNC, 0)
+				if err != nil {
+					if errors.Is(err, unix.EISDIR) {
+						return fmt.Errorf("Template target path %q is a directory, not a regular file", tplPath)
+					}
+
+					return errors.Wrapf(err, "Failed opening template file %q", tplPath)
+				}
+
+				defer func() { _ = w.Close() }()
+
+			default:
+				return errors.Wrapf(err, "Failed creating template file %q", tplPath)
+			}
+
+			// Read the template
+			tplString, err := filesystem.ReadRegularFileInRoot(templatesRoot, tpl.Template)
 			if err != nil {
 				return errors.Wrap(err, "Failed to read template file")
 			}

@@ -2,12 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"io/ioutil"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/gorilla/mux"
@@ -19,8 +20,8 @@ import (
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/util"
-	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -100,15 +101,21 @@ func instanceMetadataGet(d *Daemon, r *http.Request) response.Response {
 	}
 	defer storagePools.InstanceUnmount(pool, c, nil)
 
-	// If missing, just return empty result
-	metadataPath := filepath.Join(c.Path(), "metadata.yaml")
-	if !shared.PathExists(metadataPath) {
-		return response.SyncResponse(true, api.ImageMetadata{})
+	instanceRoot, err := c.OpenRoot()
+	if err != nil {
+		return response.SmartError(err)
 	}
 
+	defer func() { _ = instanceRoot.Close() }()
+
 	// Read the metadata
-	metadataFile, err := os.Open(metadataPath)
+	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
+		// If missing, just return empty result
+		if errors.Is(err, fs.ErrNotExist) {
+			return response.SyncResponse(true, api.ImageMetadata{})
+		}
+
 		return response.InternalError(err)
 	}
 	defer metadataFile.Close()
@@ -200,14 +207,21 @@ func instanceMetadataPatch(d *Daemon, r *http.Request) response.Response {
 	}
 	defer storagePools.InstanceUnmount(pool, inst, nil)
 
+	instanceRoot, err := inst.OpenRoot()
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
 	// Read the existing data.
-	metadataPath := filepath.Join(inst.Path(), "metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return response.InternalError(err)
+	}
+
 	metadata := api.ImageMetadata{}
-	if shared.PathExists(metadataPath) {
-		metadataFile, err := os.Open(metadataPath)
-		if err != nil {
-			return response.InternalError(err)
-		}
+	if metadataFile != nil {
 		defer metadataFile.Close()
 
 		data, err := ioutil.ReadAll(metadataFile)
@@ -325,9 +339,15 @@ func doInstanceMetadataUpdate(d *Daemon, inst instance.Instance, metadata api.Im
 		return response.BadRequest(err)
 	}
 
+	instanceRoot, err := inst.OpenRoot()
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
 	// Update the metadata.
-	metadataPath := filepath.Join(inst.Path(), "metadata.yaml")
-	err = ioutil.WriteFile(metadataPath, data, 0644)
+	err = filesystem.WriteRegularFileInRoot(instanceRoot, "metadata.yaml", data, 0600)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -421,49 +441,53 @@ func instanceMetadataTemplatesGet(d *Daemon, r *http.Request) response.Response 
 	}
 	defer storagePools.InstanceUnmount(pool, c, nil)
 
+	templatesRoot, err := c.OpenTemplates()
+	if err != nil {
+		return response.InternalError(err)
+	}
+
+	defer func() { _ = templatesRoot.Close() }()
+
 	// Look at the request
 	templateName := r.FormValue("path")
 	if templateName == "" {
 		templates := []string{}
 
-		templatesPath, err := c.TemplatesPath()
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		if !shared.PathExists(templatesPath) {
-			return response.SyncResponse(true, templates)
-		}
-
 		// List templates
-		filesInfo, err := ioutil.ReadDir(templatesPath)
+		templatesDir, err := templatesRoot.Open(".")
 		if err != nil {
 			return response.InternalError(err)
 		}
 
-		for _, info := range filesInfo {
-			if !info.IsDir() {
-				templates = append(templates, info.Name())
+		defer func() { _ = templatesDir.Close() }()
+
+		entries, err := templatesDir.ReadDir(-1)
+		if err != nil {
+			return response.InternalError(err)
+		}
+
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				templates = append(templates, entry.Name())
 			}
 		}
 
 		return response.SyncResponse(true, templates)
 	}
 
-	// Check if the template exists
-	templatePath, err := getContainerTemplatePath(c, templateName)
+	err = validateTemplateName(templateName)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	if !shared.PathExists(templatePath) {
-		return response.NotFound(fmt.Errorf("Template '%s' not found", templateName))
-	}
-
 	// Create a temporary file with the template content (since the container
 	// storage might not be available when the file is read from FileResponse)
-	template, err := os.Open(templatePath)
+	template, err := filesystem.OpenRegularInRoot(templatesRoot, templateName)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return response.NotFound(fmt.Errorf("Template %q not found", templateName))
+		}
+
 		return response.SmartError(err)
 	}
 	defer template.Close()
@@ -567,32 +591,31 @@ func instanceMetadataTemplatesPost(d *Daemon, r *http.Request) response.Response
 		return response.BadRequest(fmt.Errorf("missing path argument"))
 	}
 
-	templatesPath, err := c.TemplatesPath()
+	err = validateTemplateName(templateName)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	if !shared.PathExists(templatesPath) {
-		err := os.MkdirAll(templatesPath, 0711)
-		if err != nil {
-			return response.SmartError(err)
-		}
-	}
-
-	// Check if the template already exists
-	templatePath, err := getContainerTemplatePath(c, templateName)
+	templatesRoot, err := c.OpenTemplates()
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	defer func() { _ = templatesRoot.Close() }()
 
 	// Write the new template
-	template, err := os.OpenFile(templatePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	template, err := filesystem.OpenRegularFileInRoot(templatesRoot, templateName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return response.SmartError(err)
 	}
 	defer template.Close()
 
 	_, err = io.Copy(template, r.Body)
+	if err != nil {
+		return response.InternalError(err)
+	}
+
+	err = template.Close()
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -676,18 +699,25 @@ func instanceMetadataTemplatesDelete(d *Daemon, r *http.Request) response.Respon
 		return response.BadRequest(fmt.Errorf("missing path argument"))
 	}
 
-	templatePath, err := getContainerTemplatePath(c, templateName)
+	err = validateTemplateName(templateName)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	if !shared.PathExists(templatePath) {
-		return response.NotFound(fmt.Errorf("Template '%s' not found", templateName))
+	templatesRoot, err := c.OpenTemplates()
+	if err != nil {
+		return response.SmartError(err)
 	}
 
+	defer func() { _ = templatesRoot.Close() }()
+
 	// Delete the template
-	err = os.Remove(templatePath)
+	err = templatesRoot.Remove(templateName)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return response.NotFound(fmt.Errorf("Template %q not found", templateName))
+		}
+
 		return response.InternalError(err)
 	}
 
@@ -696,16 +726,11 @@ func instanceMetadataTemplatesDelete(d *Daemon, r *http.Request) response.Respon
 	return response.EmptySyncResponse
 }
 
-// Return the full path of a container template.
-func getContainerTemplatePath(c instance.Instance, filename string) (string, error) {
-	if strings.Contains(filename, "/") {
-		return "", fmt.Errorf("Invalid template filename")
+// validateTemplateName checks that the template name is a plain file name.
+func validateTemplateName(filename string) error {
+	if filename == "" || filename == "." || filename == ".." || strings.Contains(filename, "/") {
+		return fmt.Errorf("Invalid template filename")
 	}
 
-	templatesPath, err := c.TemplatesPath()
-	if err != nil {
-		return "", err
-	}
-
-	return filepath.Join(templatesPath, filename), nil
+	return nil
 }

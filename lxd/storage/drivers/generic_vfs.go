@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+	"golang.org/x/sys/unix"
 	log "gopkg.in/inconshreveable/log15.v2"
 
 	"github.com/canonical/lxd/lxd/migration"
@@ -24,6 +25,7 @@ import (
 	"github.com/canonical/lxd/shared/instancewriter"
 	"github.com/canonical/lxd/shared/ioprogress"
 	"github.com/canonical/lxd/shared/logger"
+	"github.com/canonical/lxd/shared/osroot"
 )
 
 // genericVolumeBlockExtension extension used for generic block volume disk files.
@@ -478,18 +480,50 @@ func genericVFSBackupVolume(d Driver, vol Volume, tarWriter *instancewriter.Inst
 					return errors.Wrapf(err, errMsg)
 				}
 
-				// Get size of disk block device for tarball header.
-				blockDiskSize, err := BlockDiskSizeBytes(blockPath)
-				if err != nil {
-					return errors.Wrapf(err, "Error getting block device size %q", blockPath)
-				}
-
+				var from *os.File
+				var blockDiskSize int64
 				var exclude []string // Files to exclude from filesystem volume backup.
-				if !shared.IsBlockdevPath(blockPath) {
+
+				if filepath.Dir(blockPath) != mountPath {
+					// Driver-provided device path (e.g. /dev/vg/lv), not derived from volume content.
+					// Get size of disk block device for tarball header.
+					blockDiskSize, err = BlockDiskSizeBytes(blockPath)
+					if err != nil {
+						return errors.Wrapf(err, "Error getting block device size %q", blockPath)
+					}
+
+					from, err = os.Open(blockPath)
+					if err != nil {
+						return errors.Wrapf(err, "Error opening file for reading %q", blockPath)
+					}
+				} else {
+					// Image file inside the volume, which may contain untrusted content.
+					// Open confined to the volume mount path and ensure it is a regular file.
+					root, err := osroot.OpenRoot(mountPath)
+					if err != nil {
+						return errors.Wrapf(err, "Error opening file for reading %q", blockPath)
+					}
+
+					from, err = filesystem.OpenRegularFileInRoot(root, filepath.Base(blockPath), os.O_RDONLY|unix.O_NOFOLLOW, 0)
+					_ = root.Close()
+					if err != nil {
+						return errors.Wrapf(err, "Error opening file for reading %q", blockPath)
+					}
+
+					fileInfo, err := from.Stat()
+					if err != nil {
+						_ = from.Close()
+						return errors.Wrapf(err, "Error getting file size %q", blockPath)
+					}
+
+					blockDiskSize = fileInfo.Size()
+
 					// Exclude the volume root disk file from the filesystem volume backup.
-					// We will read it as a block device later instead.
+					// We will read it as a block file later instead.
 					exclude = append(exclude, blockPath)
 				}
+
+				defer func() { _ = from.Close() }()
 
 				if v.IsVMBlock() {
 					logMsg := "Copying virtual machine config volume"
@@ -526,11 +560,6 @@ func genericVFSBackupVolume(d Driver, vol Volume, tarWriter *instancewriter.Inst
 				}
 
 				d.Logger().Debug(logMsg, log.Ctx{"sourcePath": blockPath, "file": name, "size": blockDiskSize})
-				from, err := os.Open(blockPath)
-				if err != nil {
-					return errors.Wrapf(err, "Error opening file for reading %q", blockPath)
-				}
-				defer from.Close()
 
 				fi := instancewriter.FileInfo{
 					FileName:    name,
@@ -725,11 +754,33 @@ func genericVFSBackupUnpack(d Driver, vol Volume, snapshots []string, srcData io
 					var allowUnsafeResize bool
 
 					// Open block file (use O_CREATE to support drivers that use image files).
-					to, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0644)
-					if err != nil {
-						return errors.Wrapf(err, "Error opening file for writing %q", targetPath)
+					var to *os.File
+
+					volMountPath := vol.MountPath()
+					if filepath.Dir(targetPath) != volMountPath {
+						// Driver-provided device path (e.g. /dev/vg/lv), not derived from volume content.
+						to, err = os.OpenFile(targetPath, os.O_WRONLY, 0)
+						if err != nil {
+							return errors.Wrapf(err, "Error opening file for writing %q", targetPath)
+						}
+
+						defer to.Close()
+					} else {
+						// Image file inside the volume, which may contain untrusted unpacked content.
+						// Open confined to the volume mount path. Truncation happens after the file type check.
+						root, err := osroot.OpenRoot(volMountPath)
+						if err != nil {
+							return errors.Wrapf(err, "Error opening file for writing %q", targetPath)
+						}
+
+						to, err = filesystem.OpenRegularFileInRoot(root, filepath.Base(targetPath), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW, 0644)
+						_ = root.Close()
+						if err != nil {
+							return errors.Wrapf(err, "Error opening file for writing %q", targetPath)
+						}
+
+						defer to.Close()
 					}
-					defer to.Close()
 
 					// Restore original size of volume from raw block backup file size.
 					d.Logger().Debug("Setting volume size from source", log.Ctx{"source": srcFile, "target": targetPath, "size": hdr.Size})
