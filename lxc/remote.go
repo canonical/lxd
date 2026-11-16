@@ -698,6 +698,7 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) error {
 	if srv.Auth != api.AuthTrusted {
 		if c.flagAuthType == api.AuthenticationMethodTLS {
 			var gainTrust func() error
+			var rawToken *api.CertificateAddToken
 
 			// If the password flag isn't provided and the server supports the explicit_trust_token extension,
 			// use the token instead and prompt for it if not present.
@@ -713,6 +714,8 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) error {
 				if err != nil {
 					return err
 				}
+
+				rawToken = certificateAddToken
 
 				// If the type field is set it's for use with the auth API. Otherwise it's for use with the certificates API.
 				if certificateAddToken.Type == "" {
@@ -744,11 +747,22 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) error {
 					c.flagPassword = string(pwd)
 				}
 
+				// The password may be a trust token.
+				rawToken, _ = shared.CertificateTokenDecode(c.flagPassword)
+
 				gainTrust = func() error {
 					return d.(lxd.InstanceServer).CreateCertificate(api.CertificatesPost{
 						Type:     api.CertificateTypeClient,
 						Password: c.flagPassword, //nolint:staticcheck
 					})
+				}
+			}
+
+			// A trust token is only sent to the server it was issued for, however its certificate was accepted.
+			if rawToken != nil {
+				d, err = conf.GetInstanceServerWithConnectionArgs(server, tokenPinArgs(rawToken.Fingerprint))
+				if err != nil {
+					return err
 				}
 			}
 
