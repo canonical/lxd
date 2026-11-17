@@ -775,6 +775,13 @@ migration() {
   lxc_remote storage volume delete l2:"$remote_pool2" pull-vol-source
   lxc_remote project delete l1:restricted
 
+  sub_test "Migration request refuses a source instance name"
+  # The source instance can be set for a migration only during cluster move.
+  local source_err
+  source_err="$(! CLIENT_DEBUG="" SHELL_TRACING="" lxc_remote query l1:/1.0/instances -X POST -d '{"name": "named-source", "source": {"type": "migration", "mode": "push", "source": "other"}}' 2>&1 || echo fail)"
+  grep -F "Cannot specify a source instance for a migration" <<< "${source_err}"
+  ! lxc_remote info l1:named-source || false
+
   sub_test "Restricted project blocks snapshots arriving through migration"
   # The migration receive paths create a record per received snapshot, so they must enforce
   # restricted.snapshots=block the same way the copy and move paths do.
