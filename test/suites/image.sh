@@ -102,20 +102,15 @@ test_image_with_rootfs_symlink() {
     )
 
     lxc image import "${imgTar}" --alias image-rootfs-symlink
-    lxc init image-rootfs-symlink c-rootfs-symlink
 
-    # Place a file on the host FS that a symlinked rootfs would expose.
-    echo "This is a file on the host FS" > "${tmpDir}/hostfs.txt"
-
-    # Pulling a file must reject the symlinked rootfs, not follow it onto the host FS.
-    if out=$(lxc file pull "c-rootfs-symlink/hostfs.txt" "${tmpDir}/pulled.txt" 2>&1); then
-        echo "ERROR: Pulling a file through a symlinked rootfs unexpectedly succeeded" >&2
+    # Creating an instance from the image must reject the symlinked rootfs, not follow it onto the host FS.
+    if out=$(lxc init image-rootfs-symlink c-rootfs-symlink 2>&1); then
+        echo "ERROR: Creating an instance with a top-level rootfs symlink unexpectedly succeeded" >&2
         exit 1
     fi
 
-    echo "${out}" | grep -q "is a symlink"
+    echo "${out}" | grep -q "Entry \"rootfs\" is not a directory"
 
-    lxc delete -f c-rootfs-symlink
     lxc image delete image-rootfs-symlink
     rm -rf "${tmpDir}"
 }
@@ -151,7 +146,7 @@ test_image_with_templates_symlink() {
         exit 1
     fi
 
-    echo "${out}" | grep -q "is a symlink"
+    echo "${out}" | grep -q "Entry \"templates\" is not a directory"
 
     lxc delete -f c-templates-symlink
     lxc image delete image-templates-symlink
@@ -171,6 +166,7 @@ test_image_with_template_escape() {
     mkdir -p "${imgDir}/templates"
 
     echo "This is rootfs" > "${imgDir}/rootfs/rootfs.txt"
+    echo "This is a template" > "${imgDir}/templates/hostname.tpl"
     cat > "${imgDir}/metadata.yaml" <<EOF
 architecture: $(uname -m)
 creation_date: 1
@@ -194,12 +190,12 @@ EOF
 
     # The CLI only reports the forkstart exit status, so verify the rejection reason in the daemon log.
     # shellcheck disable=SC2153
-    grep -q "Invalid template file path:.*attempts to escape the base directory" "${LXD_DIR}/lxd.log"
+    grep -q "Template security check failed for.*path escapes from parent" "${LXD_DIR}/lxd.log"
 
-    # Now update the instance metadata in-place to test that a malicious template output path
+    # Now replace the instance metadata to test that a malicious template output path
     # (targeting the rootfs escape) is also rejected.
-    # Update the metadata to reference a valid template file with an escaping output path.
-    lxc query -X PATCH -d "{\\\"templates\\\":{\\\"/nonexistent/../../../../../../../../../../../../../tmp/ROOT_OWNED_TARGET\\\":{\\\"when\\\":[\\\"create\\\"],\\\"template\\\":\\\"hostname.tpl\\\"}}}" \
+    # The metadata references a valid template file with an escaping output path.
+    lxc query -X PUT -d "{\\\"architecture\\\":\\\"$(uname -m)\\\",\\\"creation_date\\\":1,\\\"templates\\\":{\\\"/nonexistent/../../../../../../../../../../../../..${tmpDir}/ROOT_OWNED_TARGET\\\":{\\\"when\\\":[\\\"create\\\"],\\\"template\\\":\\\"hostname.tpl\\\"}}}" \
         "/1.0/instances/c-template-escape/metadata"
 
     if lxc start c-template-escape; then
@@ -208,7 +204,10 @@ EOF
     fi
 
     # shellcheck disable=SC2153
-    grep -q "Invalid template output path:.*attempts to escape the base directory" "${LXD_DIR}/lxd.log"
+    grep -q "Failed creating template file.*path escapes from parent" "${LXD_DIR}/lxd.log"
+
+    # Ensure nothing was written outside the instance rootfs.
+    [ ! -e "${tmpDir}/ROOT_OWNED_TARGET" ]
 
     lxc delete -f c-template-escape
     lxc image delete image-template-escape
@@ -250,6 +249,34 @@ test_image_import_metadata() {
   # Check the rejected image was not imported.
   ! lxc image list -f csv -c l | grep -qF "image-invalid-metadata" || false
 
+  rm -rf "${tmpDir}"
+
+  echo "Reject split image whose metadata tarball has a rootfs symlink"
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+  mkdir -p "${tmpDir}/meta" "${tmpDir}/rootfs" "${tmpDir}/target"
+  cat > "${tmpDir}/meta/metadata.yaml" << EOF
+architecture: $(uname -m)
+creation_date: 1
+EOF
+  ln -s "${tmpDir}/target" "${tmpDir}/meta/rootfs"
+  touch "${tmpDir}/rootfs/pwned"
+  tar -cf "${tmpDir}/meta.tar" -C "${tmpDir}/meta" .
+  tar -cf "${tmpDir}/rootfs.tar" -C "${tmpDir}/rootfs" .
+
+  lxc image import "${tmpDir}/meta.tar" "${tmpDir}/rootfs.tar" --alias rootfs-symlink
+
+  if out="$(lxc init rootfs-symlink c-rootfs-symlink 2>&1)"; then
+    echo "ERROR: Instance creation from image with symlinked rootfs succeeded"
+    exit 1
+  fi
+
+  echo "${out}" | grep -F 'Entry "rootfs" is not a directory'
+
+  # Ensure nothing was written outside the instance volume.
+  [ ! -e "${tmpDir}/target/pwned" ]
+
+  lxc image delete rootfs-symlink
   rm -rf "${tmpDir}"
 }
 
