@@ -6272,16 +6272,27 @@ test_clustering_replicator_basic() {
   LXD_DIR="${LXD_TWO_DIR}" lxc list --project replicator-project -f csv -c ns | grep -xF 'c2,STOPPED'
   LXD_DIR="${LXD_TWO_DIR}" lxc list --project replicator-project -f csv -c ns | grep -xF 'c3,STOPPED'
 
-  sub_test "Verify replicator succeeds when standby project has restricted=true"
+  sub_test "Verify replicator fails when standby project has restricted=true and blocks snapshots"
+
+  # restricted=true sets restricted.snapshots to block by default, and each run sends the snapshot it takes
+  # for replication.
+  LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project restricted=true
+  LXD_DIR="${LXD_TWO_DIR}" lxc delete c1 c2 c3 --project replicator-project
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --project replicator-project 2>&1)" = 'Error: One or more child operations failed' ]
+  bulk_op="$(LXD_DIR="${LXD_ONE_DIR}" lxc query -X GET '/1.0/operations?project=replicator-project&recursion=2' | jq --exit-status '[.. | objects | select(.description == "Running replicator")] | max_by(.created_at)')"
+  jq --exit-status '.status == "Failure" and ([.children[] | select(.description == "Replicating instance")] | length == 3 and all(.[]; .err | contains("Project \"replicator-project\" does not allow for snapshot creation")))' <<< "${bulk_op}"
+  [ "$(LXD_DIR="${LXD_TWO_DIR}" lxc list --project replicator-project -f csv -c n || echo fail)" = "" ]
+
+  sub_test "Verify replicator succeeds when standby project has restricted=true and allows snapshots"
 
   # restricted=true blocks pull-mode migrations (the standby would be initiating a
   # connection back to the source, which restricted projects disallow).
-  LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project restricted=true
-  LXD_DIR="${LXD_TWO_DIR}" lxc delete c1 c2 c3 --project replicator-project
+  LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project restricted.snapshots=allow
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --project replicator-project
   bulk_op="$(LXD_DIR="${LXD_ONE_DIR}" lxc query -X GET '/1.0/operations?project=replicator-project&recursion=2' | jq --exit-status '[.. | objects | select(.description == "Running replicator")] | max_by(.created_at)')"
   jq --exit-status '([., (.children? // [])[]] | length) == 8 and .status == "Success" and .child_count == 7 and (all(.children[]; .status == "Success"))' <<< "${bulk_op}"
   LXD_DIR="${LXD_TWO_DIR}" lxc project unset replicator-project restricted
+  LXD_DIR="${LXD_TWO_DIR}" lxc project unset replicator-project restricted.snapshots
 
   sub_test "Verify concurrent replicator runs are rejected"
 
