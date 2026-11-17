@@ -135,6 +135,22 @@ If the server certificate is valid and signed by the CA, then the connection con
 
 Note that the generated certificates are not automatically trusted. You must still add them to the server in one of the ways described in {ref}`authentication-trusted-clients`.
 
+To revoke certificates via the PKI, place a certificate revocation list in the server's configuration directory as `ca.crl` and restart the LXD daemon.
+A client with a CA-signed certificate that has been revoked, and is present in `ca.crl`, will not be able to authenticate with LXD.
+
+A certificate revocation list is valid for a limited time, from the date it was issued until the date its next update is due.
+LXD relies on `ca.crl` only during that time.
+If the list has expired or is not valid yet, LXD cannot rely on it to tell which certificates have been revoked, and rejects all clients that authenticate with a TLS certificate.
+This includes clients that are already [trusted](authentication-trusted-clients) and clients that use a {ref}`metrics certificate <metrics>`.
+New client certificates cannot be added to the server's trust store either, until the list is replaced.
+A list that does not include a next update date does not expire.
+
+```{important}
+Replace `ca.crl` with a newly issued list and restart the LXD daemon before the list in use expires.
+In a cluster, do this on every cluster member.
+Other ways to access LXD, such as the local Unix socket and [Candid](authentication-candid), are not affected by an expired list, and neither is the communication between cluster members.
+```
+
 (authentication-candid)=
 ## Candid-based authentication
 
