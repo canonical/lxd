@@ -26,6 +26,19 @@ EOF
     echo "yes" | ./easyrsa revoke prior-revoked
     ./easyrsa gen-crl
     cp pki/crl.pem keys/
+
+    # easy-rsa cannot issue a CRL that is already expired, so use openssl directly.
+    cat << EOF > crl.cnf
+[ca]
+default_ca = lxd
+[lxd]
+database = ${TEST_DIR}/pki/pki/index.txt
+default_md = sha256
+crl_extensions = crl_ext
+[crl_ext]
+authorityKeyIdentifier = keyid:always
+EOF
+    openssl ca -config crl.cnf -gencrl -keyfile pki/private/ca.key -cert pki/ca.crt -crl_lastupdate 20200101000000Z -crl_nextupdate 20200102000000Z -out keys/crl-expired.pem
   )
 
   # Setup the daemon.
@@ -81,6 +94,29 @@ EOF
     # The certificate was not restricted, so should be able to view server config
     [ "$(lxc_remote config get pki-lxd: core.https_address)" != "" ]
     curl -s --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0" | jq --exit-status '.metadata.config."core.https_address"'
+
+    sub_test "Verify an expired CRL rejects a trusted client certificate that it does not list"
+
+    # Restart LXD with the expired CRL.
+    shutdown_lxd "${LXD5_DIR}"
+    cp "${TEST_DIR}/pki/keys/crl-expired.pem" "${LXD5_DIR}/ca.crl"
+    respawn_lxd "${LXD5_DIR}" true
+
+    lxc_remote info pki-lxd: | grep -F 'auth: untrusted'
+    ! lxc_remote ls pki-lxd: || false
+    curl -s --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0/instances" | jq --exit-status '.error == "Forbidden"'
+
+    # The warning is not repeated for every rejected request.
+    [ "$(grep -cF 'certificate revocation list is outside of its validity period' "${LXD5_DIR}/lxd.log")" = 1 ]
+
+    # The local unix socket is not affected.
+    lxc query /1.0 | jq --exit-status '.auth == "trusted"'
+
+    # Restart LXD with the current CRL to restore access.
+    shutdown_lxd "${LXD5_DIR}"
+    cp "${TEST_DIR}/pki/keys/crl.pem" "${LXD5_DIR}/ca.crl"
+    respawn_lxd "${LXD5_DIR}" true
+    [ "$(lxc_remote config get pki-lxd: core.https_address)" = "${LXD5_ADDR}" ]
 
     # Revoke the client certificate
     cd "${TEST_DIR}/pki" && "${TEST_DIR}/pki/easyrsa" --batch revoke unrestricted keyCompromise && "${TEST_DIR}/pki/easyrsa" gen-crl && cd -
