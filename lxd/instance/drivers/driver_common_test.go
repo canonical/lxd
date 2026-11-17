@@ -1,0 +1,127 @@
+package drivers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	backupConfig "github.com/canonical/lxd/lxd/backup/config"
+	"github.com/canonical/lxd/lxd/db"
+	"github.com/canonical/lxd/lxd/migration"
+	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/shared/api"
+	"github.com/canonical/lxd/shared/revert"
+)
+
+// sourceConn plays a migration source that sends the given frames. Each frame ends with io.EOF, as the
+// migration websocket wrapper ends a message. Writing fails, so a receive stops at its response to the offer,
+// after the project check and before any volume or record is created.
+type sourceConn struct {
+	frames [][]byte
+	frame  *bytes.Reader
+}
+
+func (c *sourceConn) Read(p []byte) (int, error) {
+	if c.frame == nil {
+		if len(c.frames) == 0 {
+			return 0, io.EOF
+		}
+
+		c.frame = bytes.NewReader(c.frames[0])
+		c.frames = c.frames[1:]
+	}
+
+	n, err := c.frame.Read(p)
+	if errors.Is(err, io.EOF) {
+		c.frame = nil
+	}
+
+	return n, err
+}
+
+func (c *sourceConn) Write(p []byte) (int, error) {
+	return 0, errors.New("Response not accepted")
+}
+
+func (c *sourceConn) Close() error {
+	return nil
+}
+
+func TestMigrateReceiveCustomVolumesSnapshotRestriction(t *testing.T) {
+	s, cleanup := state.NewTestState(t)
+	defer cleanup()
+
+	// The mock pool backend has no volume records to look up, so the pool is loaded from its record.
+	s.OS.MockMode = false
+
+	err := s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		_, err := tx.CreateStoragePool(ctx, "pool1", "", "dir", map[string]string{"source": t.TempDir()})
+		return err
+	})
+	require.NoError(t, err)
+
+	inst := &lxc{common: common{
+		state: s,
+		name:  "c1",
+		project: api.Project{
+			Name:   api.ProjectDefaultName,
+			Config: map[string]string{"restricted": "true", "restricted.snapshots": "block"},
+		},
+	}}
+
+	snap := migration.VolumeSnapshotToProtobuf(&api.StorageVolumeSnapshot{Name: "snap0"})
+
+	tests := []struct {
+		name          string
+		snapshots     []*migration.Snapshot
+		snapshotNames []string
+		wantErr       string
+	}{
+		{
+			name:          "Snapshots with names",
+			snapshots:     []*migration.Snapshot{snap},
+			snapshotNames: []string{snap.GetName()},
+			wantErr:       "does not allow for snapshot creation",
+		},
+		{
+			// The legacy offer lists the names only, and the records are created from the names.
+			name:          "Names only",
+			snapshotNames: []string{snap.GetName()},
+			wantErr:       "does not allow for snapshot creation",
+		},
+		{
+			name:    "No snapshots",
+			wantErr: "Failed sending migration response",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			indexHeader, err := json.Marshal(migration.Info{Config: &backupConfig.Config{
+				Volumes: []*backupConfig.Volume{{
+					StorageVolume: api.StorageVolume{Name: "vol1", Pool: "pool1", Type: "custom", ContentType: "filesystem"},
+				}},
+			}})
+			require.NoError(t, err)
+
+			offer := migration.TypesToHeader(migration.Type{FSType: migration.MigrationFSType_RSYNC, Features: []string{"xattrs", "delete", "compress", "bidirectional"}})
+			offer.Snapshots = tt.snapshots
+			offer.SnapshotNames = tt.snapshotNames
+
+			offerFrame, err := proto.Marshal(offer)
+			require.NoError(t, err)
+
+			conn := &sourceConn{frames: [][]byte{indexHeader, offerFrame}}
+			attachedVolumes := map[string]struct{}{"pool1/vol1": {}}
+
+			err = inst.migrateReceiveCustomVolumes(context.Background(), inst, conn, migration.IndexHeaderVersionCustomVolumes, true, attachedVolumes, revert.New(), nil)
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
