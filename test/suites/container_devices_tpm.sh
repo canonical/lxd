@@ -30,15 +30,13 @@ test_container_devices_tpm() {
   ! lxc exec "${ctName}" -- stat /dev/tpmrm0 || false
   [ -z "$(find "${LXD_DIR}/security/apparmor/profiles/" -name 'lxd_swtpm-*' || echo fail)" ]
 
-  # Check that no swtpm process is left behind
-  if pgrep -x swtpm; then
-    echo "::error:: 'swtpm' process left behind pointing to invalid cleanup"
-
-    echo "::info:: Workaround for https://github.com/canonical/lxd/issues/16569"
-    pkill -x swtpm || exit 1
-
-    check_empty "${LXD_DIR}/devices/" || echo "::info::Ignoring device leftovers"
+  # Check that no swtpm process or device files are left behind for this instance.
+  if pgrep -a -x swtpm | grep -F -- "${ctName}" >/dev/null; then
+    echo "::error:: 'swtpm' process left behind for ${ctName}"
+    false
   fi
+
+  check_empty "${LXD_DIR}/devices/${ctName}/"
 
   # Clean up
   lxc delete -f "${ctName}"
