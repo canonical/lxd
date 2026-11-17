@@ -27,7 +27,9 @@ export SNAP_CURRENT="$(realpath "${SNAP}/..")/current"
 LIB_ARCH="$(readlink -f "${SNAP_CURRENT}"/lib/*-linux-gnu*/)"
 export ARCH="${LIB_ARCH##*/}"
 
-export HOME="/tmp/"
+# Root tools load configuration from HOME, so only root may write to it.
+export HOME="${SNAP_COMMON}/home"
+install -d -m 0700 "${HOME}"
 export LXD_DIR="${SNAP_COMMON}/lxd/"
 export LXD_LXC_TEMPLATE_CONFIG="${SNAP_CURRENT}/lxc/config/"
 export LXD_LXC_HOOK="${SNAP_CURRENT}/lxc/hooks/"
