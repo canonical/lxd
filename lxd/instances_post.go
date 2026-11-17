@@ -1653,6 +1653,11 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
+	// The source instance can be set for a migration only during cluster move.
+	if req.Source.Type == api.SourceTypeMigration && req.Source.Source != "" && !clusterNotification {
+		return response.BadRequest(errors.New("Cannot specify a source instance for a migration"))
+	}
+
 	if req.InstanceType != "" {
 		conf, err := instanceParseType(req.InstanceType)
 		if err != nil {
