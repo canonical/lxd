@@ -292,6 +292,34 @@ test_image_import_metadata() {
   [ "$(lxc image list -f csv -c f | wc -l)" -eq 0 ]
 
   rm -rf "${tmpDir}"
+
+  sub_test "Reject split image whose metadata tarball has a rootfs symlink"
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+  mkdir -p "${tmpDir}/meta" "${tmpDir}/rootfs" "${tmpDir}/target"
+  cat > "${tmpDir}/meta/metadata.yaml" << EOF
+architecture: $(uname -m)
+creation_date: 1
+EOF
+  ln -s "${tmpDir}/target" "${tmpDir}/meta/rootfs"
+  touch "${tmpDir}/rootfs/pwned"
+  tar -cf "${tmpDir}/meta.tar" -C "${tmpDir}/meta" .
+  tar -cf "${tmpDir}/rootfs.tar" -C "${tmpDir}/rootfs" .
+
+  lxc image import "${tmpDir}/meta.tar" "${tmpDir}/rootfs.tar" --alias rootfs-symlink
+
+  if out="$(lxc init rootfs-symlink c-rootfs-symlink 2>&1)"; then
+    echo "ERROR: Instance creation from image with symlinked rootfs succeeded"
+    exit 1
+  fi
+
+  echo "${out}" | grep -F 'Entry "rootfs" is not a directory'
+
+  # Ensure nothing was written outside the instance volume.
+  [ ! -e "${tmpDir}/target/pwned" ]
+
+  lxc image delete rootfs-symlink
+  rm -rf "${tmpDir}"
 }
 
 test_image_metadata_confined() {
@@ -301,8 +329,8 @@ test_image_metadata_confined() {
   ct_name="c1"
 
   # The full error the client receives from any confined os.Root operation on the escaping symlink.
-  err_msg="Error: openat metadata.yaml: path escapes from parent"
-  start_err_msg="Error: Failed applying template: openat metadata.yaml: path escapes from parent"
+  err_msg="Error: statat metadata.yaml: path escapes from parent"
+  start_err_msg="Error: Failed applying template: statat metadata.yaml: path escapes from parent"
 
   ensure_import_testimage
 
@@ -471,7 +499,7 @@ test_image_backup_confined() {
   local ct_name ct_backup_path err_msg pool_driver pool_name
 
   ct_name="c1"
-  err_msg="openat backup.yaml: path escapes from parent"
+  err_msg="statat backup.yaml: path escapes from parent"
 
   ensure_import_testimage
 
@@ -930,7 +958,7 @@ test_image_cached() {
 }
 
 test_image_with_rootfs_symlink() {
-  local tmpDir imgDir imgTar format out
+  local imgDir imgTar format out
 
   for format in gnu ustar pax; do
     sub_test "Reject top-level symlink during rootfs unpack (${format})"
@@ -939,25 +967,18 @@ test_image_with_rootfs_symlink() {
     imgTar="${imgDir}/image.tar"
 
     lxc image import "${imgTar}" --alias image-rootfs-symlink
-    lxc init image-rootfs-symlink c-symlink
 
-    # Once instance is created, create file on host FS.
-    tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
-    echo "This is a file on the host FS" > "${imgDir}/hostfs.txt"
-
-    # Try pulling the file from the instance and ensure the injected symlink is not followed.
-    if out=$(lxc file pull c-symlink/hostfs.txt "${tmpDir}/hostfs.txt" 2>&1); then
-      echo "ERROR: Pulling file with a top-level rootfs symlink unexpectedly succeeded" >&2
+    # Try creating an instance from the image and ensure the injected symlink is not followed.
+    if out=$(lxc init image-rootfs-symlink c-symlink 2>&1); then
+      echo "ERROR: Creating instance with a top-level rootfs symlink unexpectedly succeeded" >&2
       exit 1
     fi
 
-    echo "${out}" | grep -q "path escapes from parent"
+    echo "${out}" | grep -q "Entry \"rootfs\" is not a directory"
 
     # Cleanup.
-    lxc delete -f c-symlink
     lxc image delete image-rootfs-symlink
 
-    rm -rf "${tmpDir}"
     rm -rf "${imgDir}"
   done
 }
@@ -993,7 +1014,7 @@ create_image_with_rootfs_symlink() {
 
 test_image_with_templates_symlink() {
   local tmpDir imgDir format tplListOut tplShowOut tplCreateOut tplDeleteOut expectErr
-  expectErr="openat templates: path escapes from parent"
+  expectErr="Entry \"templates\" is not a directory"
 
   for format in gnu ustar pax; do
     sub_test "Reject top-level symlink for templates directory (${format})"
@@ -1094,7 +1115,7 @@ test_image_with_exec_output_symlink() {
 
   op=$(lxc query "/1.0/operations/${opID}")
   echo "${op}" | jq --exit-status '.status == "Failure"'
-  echo "${op}" | jq --exit-status '.err | contains("openat exec-output: path escapes from parent")'
+  echo "${op}" | jq --exit-status '.err | contains("Entry \"exec-output\" is not a directory")'
 
   lxc delete -f c-repack
   lxc image delete image-repack
