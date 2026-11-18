@@ -328,20 +328,16 @@ func instanceCreateAsCopy(ctx context.Context, s *state.State, opts instanceCrea
 	defer revert.Fail()
 
 	if opts.refresh {
-		// Load the target instance.
+		// Load the target instance, as the caller only asks for a refresh of an existing one.
 		inst, err = instance.LoadByProjectAndName(s, opts.targetInstance.Project, opts.targetInstance.Name)
 		if err != nil {
-			if !api.StatusErrorCheck(err, http.StatusNotFound) {
-				return nil, err
-			}
+			return nil, err
+		}
 
-			opts.refresh = false // Instance doesn't exist, so switch to copy mode.
-		} else {
-			// Validate and apply refresh target config before the storage refresh.
-			err = inst.Update(ctx, opts.targetInstance, instance.UpdateActionUserRefresh)
-			if err != nil {
-				return nil, fmt.Errorf("Failed applying refresh target instance config: %w", err)
-			}
+		// Validate and apply refresh target config before the storage refresh.
+		err = inst.Update(ctx, opts.targetInstance, instance.UpdateActionUserRefresh)
+		if err != nil {
+			return nil, fmt.Errorf("Failed applying refresh target instance config: %w", err)
 		}
 	}
 

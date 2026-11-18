@@ -372,15 +372,12 @@ func prepareInstanceMigrationSink(ctx context.Context, s *state.State, projectNa
 	if req.Source.Refresh || (clusterMoveSourceName != "" && clusterMoveSourceName == req.Name) {
 		inst, err = instance.LoadByProjectAndName(s, projectName, req.Name)
 		if err != nil {
-			if !response.IsNotFoundError(err) {
-				return nil, err
-			}
-
-			if clusterMoveSourceName != "" {
+			if response.IsNotFoundError(err) && clusterMoveSourceName != "" {
 				return nil, errors.New("Cluster move does not allow renaming")
 			}
 
-			req.Source.Refresh = false
+			// The caller only asks for a refresh of an existing instance.
+			return nil, err
 		}
 	}
 
@@ -1632,6 +1629,17 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
+	// A refresh onto a missing instance is a plain create, which is decided once here.
+	var refreshTarget *dbCluster.Instance
+	if req.Source.Refresh {
+		refreshTarget, err = instancesPostLoadRefreshTarget(r.Context(), s, targetProjectName, req.Name)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		req.Source.Refresh = refreshTarget != nil
+	}
+
 	if req.InstanceType != "" {
 		conf, err := instanceParseType(req.InstanceType)
 		if err != nil {
@@ -1810,17 +1818,10 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 				// populate the targetMemberInfo based on the target instance's location.
 				// This ensures the instance isn't moved across the cluster after refresh and
 				// we don't try to identify a different eligible cluster member.
-				if req.Source.Refresh {
-					targetInst, err := instance.LoadInstanceDatabaseObject(ctx, tx, targetProjectName, req.Name)
-					if err != nil {
-						if !response.IsNotFoundError(err) {
-							return fmt.Errorf("Failed loading target instance %q: %w", req.Name, err)
-						}
-					} else {
-						targetMemberInfo = clusterMemberByName(allMembers, targetInst.Node)
-						if targetMemberInfo == nil {
-							return fmt.Errorf("Failed finding target cluster member %q", targetInst.Node)
-						}
+				if refreshTarget != nil {
+					targetMemberInfo = clusterMemberByName(allMembers, refreshTarget.Node)
+					if targetMemberInfo == nil {
+						return fmt.Errorf("Failed finding target cluster member %q", refreshTarget.Node)
 					}
 				}
 
@@ -1885,17 +1886,10 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		case api.SourceTypeMigration:
 			// When performing a migration with refresh, route the request to the cluster member
 			// that owns the existing instance rather than triggering new placement logic.
-			if s.ServerClustered && !clusterNotification && req.Source.Refresh && targetMemberInfo == nil {
-				targetInst, err := instance.LoadInstanceDatabaseObject(ctx, tx, targetProjectName, req.Name)
-				if err != nil {
-					if !response.IsNotFoundError(err) {
-						return fmt.Errorf("Failed loading target instance %q: %w", req.Name, err)
-					}
-				} else {
-					targetMemberInfo = clusterMemberByName(allMembers, targetInst.Node)
-					if targetMemberInfo == nil {
-						return fmt.Errorf("Failed finding target cluster member %q", targetInst.Node)
-					}
+			if s.ServerClustered && !clusterNotification && refreshTarget != nil && targetMemberInfo == nil {
+				targetMemberInfo = clusterMemberByName(allMembers, refreshTarget.Node)
+				if targetMemberInfo == nil {
+					return fmt.Errorf("Failed finding target cluster member %q", refreshTarget.Node)
 				}
 			}
 		}
@@ -2113,6 +2107,28 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	default:
 		return response.BadRequest(fmt.Errorf("Unknown source type %s", req.Source.Type))
 	}
+}
+
+// instancesPostLoadRefreshTarget loads the database record of the instance that a refresh would overwrite.
+// It returns nil if there is no such instance.
+func instancesPostLoadRefreshTarget(ctx context.Context, s *state.State, projectName string, instanceName string) (*dbCluster.Instance, error) {
+	var target *dbCluster.Instance
+
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		target, err = dbCluster.GetInstance(ctx, tx.Tx(), projectName, instanceName)
+		if err != nil && !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return fmt.Errorf("Failed loading refresh target instance: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return target, nil
 }
 
 // instancesPostSelectClusterMember determines which cluster member to use for placing an instance during creation or migration.
