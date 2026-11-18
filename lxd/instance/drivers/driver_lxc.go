@@ -7522,36 +7522,54 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		defer func() { _ = stderr.Close() }()
 	}
 
-	// Prepare the subcommand
-	cname := project.Instance(d.Project().Name, d.Name())
-	args := []string{
+	// Prepare the environment and command arguments. These are passed through a
+	// sealed memfd rather than the command line so they are not exposed in
+	// /proc/<pid>/cmdline and are not limited by ARG_MAX.
+	args := make([]string, 0, 2+len(envSlice)+2+len(req.Command))
+
+	// Environment
+	args = append(args, "--", "env")
+	args = append(args, envSlice...)
+
+	// Command
+	args = append(args, "--", "cmd")
+	args = append(args, req.Command...)
+
+	var argsBuf bytes.Buffer
+	for _, arg := range args {
+		if strings.IndexByte(arg, '\x00') >= 0 {
+			return nil, errors.New("Exec arguments cannot contain NUL bytes")
+		}
+
+		argsBuf.WriteString(arg)
+		argsBuf.WriteByte(0)
+	}
+
+	argsFile, err := linux.CreateSealedMemfd("forkexec-args", argsBuf.Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("Failed creating forkexec arguments memfd: %w", err)
+	}
+
+	defer func() { _ = argsFile.Close() }()
+
+	coresched := "0"
+	if d.state.OS.CoreScheduling && !d.state.OS.ContainerCoreScheduling {
+		coresched = "1"
+	}
+
+	cmd := exec.Cmd{}
+	cmd.Path = d.state.OS.ExecPath
+	cmd.Args = []string{
 		d.state.OS.ExecPath,
 		"forkexec",
-		cname,
+		project.Instance(d.Project().Name, d.Name()),
 		d.state.OS.LxcPath,
 		filepath.Join(d.LogPath(), "lxc.conf"),
 		req.Cwd,
 		strconv.FormatUint(uint64(req.User), 10),
 		strconv.FormatUint(uint64(req.Group), 10),
+		coresched,
 	}
-
-	if d.state.OS.CoreScheduling && !d.state.OS.ContainerCoreScheduling {
-		args = append(args, "1")
-	} else {
-		args = append(args, "0")
-	}
-
-	args = append(args, "--")
-	args = append(args, "env")
-	args = append(args, envSlice...)
-
-	args = append(args, "--")
-	args = append(args, "cmd")
-	args = append(args, req.Command...)
-
-	cmd := exec.Cmd{}
-	cmd.Path = d.state.OS.ExecPath
-	cmd.Args = args
 
 	cmd.Stdin = nil
 	cmd.Stdout = logFile
@@ -7581,9 +7599,10 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		return nil, err
 	}
 
-	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus}
+	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, argsFile}
 	err = cmd.Start()
 	_ = wStatus.Close()
+	_ = argsFile.Close()
 	if err != nil {
 		return nil, err
 	}
