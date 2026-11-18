@@ -30,6 +30,14 @@ test_exec() {
   sleep 0.1
   lxc query "/1.0/operations/${opID}" | jq --exit-status '.metadata.return == 127'
 
+  sub_test "Non-recorded exec output does not reach host log files"
+  opID="$(lxc query -X POST -d '{"command":["sh","-c","echo EXEC_STDOUT_LEAK; echo EXEC_STDERR_LEAK >&2"],"record-output":false}' /1.0/instances/x1/exec | jq --raw-output --exit-status .id)"
+  lxc query "/1.0/operations/${opID}/wait" | jq --exit-status '.metadata.return == 0'
+  if grep -rF -e EXEC_STDOUT_LEAK -e EXEC_STDERR_LEAK "${LXD_DIR}/logs/x1/"; then
+    echo "ERROR: Non-recorded exec output was written to the instance log files"
+    exit 1
+  fi
+
   echo "hello" | lxc exec x1 -- tee /root/foo1
   opID="$(lxc query -X POST -d '{"command":["cat","/root/foo1"],"record-output":true}' /1.0/instances/x1/exec | jq --raw-output --exit-status .id)"
   sleep 0.1
