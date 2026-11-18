@@ -988,7 +988,12 @@ func (c *cmdFile) recursivePullFile(d lxd.InstanceServer, inst string, p string,
 			childRelDir = "."
 		}
 
+		// Filter entries for strange or invalid names.
 		for _, ent := range resp.Entries {
+			if !filepath.IsLocal(ent) || ent == "." || ent != filepath.Base(ent) || strings.IndexByte(ent, 0) >= 0 {
+				return fmt.Errorf("Invalid directory entry %q", ent)
+			}
+
 			nextP := path.Join(p, ent)
 
 			err := c.recursivePullFile(d, inst, nextP, childRoot, childRelDir)
