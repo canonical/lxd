@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -52,6 +53,60 @@ type configMetadata struct {
 	lastModified time.Time
 }
 
+// BackupStoragePool wraps an [api.StoragePool] and omits any configuration when writing yaml or json.
+type BackupStoragePool struct {
+	*api.StoragePool
+}
+
+// MarshalJSON implements [json.Marshaler] for [BackupStoragePool].
+// It replaces pool configuration with an empty map before marshaling.
+func (b *BackupStoragePool) MarshalJSON() ([]byte, error) {
+	if b.StoragePool == nil {
+		// Preserve serializability if the pool is unset by representing it as JSON null.
+		return []byte("null"), nil
+	}
+
+	p := *b.StoragePool
+	p.Config = make(map[string]string)
+	return json.Marshal(p)
+}
+
+// UnmarshalJSON implements [json.Unmarshaler] for [BackupStoragePool].
+func (b *BackupStoragePool) UnmarshalJSON(data []byte) error {
+	var p api.StoragePool
+	err := json.Unmarshal(data, &p)
+	if err != nil {
+		return err
+	}
+
+	b.StoragePool = &p
+	return nil
+}
+
+// MarshalYAML implements [yaml.Marshaler] for [BackupStoragePool].
+// It replaces pool configuration with an empty map before marshaling.
+func (b *BackupStoragePool) MarshalYAML() (any, error) {
+	if b.StoragePool == nil {
+		return nil, errors.New("Storage pool details missing")
+	}
+
+	p := *b.StoragePool
+	p.Config = make(map[string]string)
+	return p, nil
+}
+
+// UnmarshalYAML implements [yaml.Unmarshaler] for [BackupStoragePool].
+func (b *BackupStoragePool) UnmarshalYAML(unmarshal func(any) error) error {
+	var p api.StoragePool
+	err := unmarshal(&p)
+	if err != nil {
+		return err
+	}
+
+	b.StoragePool = &p
+	return nil
+}
+
 // Config represents the config of a backup that can be stored in a backup.yaml file (or embedded in index.yaml).
 type Config struct {
 	// Unexported fields.
@@ -63,14 +118,14 @@ type Config struct {
 	Version   uint32                  `json:"Version" yaml:"version,omitempty"`
 	Instance  *api.Instance           `json:"Instance" yaml:"instance,omitempty"`
 	Snapshots []*api.InstanceSnapshot `json:"Snapshots" yaml:"snapshots,omitempty"`
-	Pools     []*api.StoragePool      `json:"Pools" yaml:"pools,omitempty"`
+	Pools     []*BackupStoragePool    `json:"Pools" yaml:"pools,omitempty"`
 	Profiles  []*api.Profile          `json:"Profiles" yaml:"profiles,omitempty"`
 	Volumes   []*Volume               `json:"Volumes" yaml:"volumes,omitempty"`
 	Bucket    *Bucket                 `json:"Bucket" yaml:"bucket,omitempty"`
 	// Deprecated: Use Instance instead.
 	Container *api.Instance `json:"Container" yaml:"container,omitempty"`
 	// Deprecated: Use Pools instead.
-	Pool *api.StoragePool `json:"Pool" yaml:"pool,omitempty"`
+	Pool *BackupStoragePool `json:"Pool" yaml:"pool,omitempty"`
 	// Deprecated: Use Volumes instead.
 	Volume *api.StorageVolume `json:"Volume" yaml:"volume,omitempty"`
 	// Deprecated: Use the list of Snapshots under Volumes.
@@ -135,7 +190,7 @@ func (c *Config) RootVolumePool() (*api.StoragePool, error) {
 	var rootVolPool *api.StoragePool
 	for _, pool := range c.Pools {
 		if pool.Name == rootVolPoolName {
-			rootVolPool = pool
+			rootVolPool = pool.StoragePool
 			break
 		}
 	}
@@ -156,13 +211,13 @@ func (c *Config) UpdateRootVolumePool(pool *api.StoragePool) error {
 
 	// Create the pool if it not yet exists.
 	if c.Pools == nil {
-		c.Pools = []*api.StoragePool{pool}
+		c.Pools = []*BackupStoragePool{{StoragePool: pool}}
 		return nil
 	}
 
 	for i, existingPool := range c.Pools {
 		if existingPool.Name == rootVolPoolName {
-			c.Pools[i] = pool
+			c.Pools[i] = &BackupStoragePool{StoragePool: pool}
 			return nil
 		}
 	}
@@ -238,7 +293,7 @@ func (c *Config) CustomVolumePool() (*api.StoragePool, error) {
 		return nil, fmt.Errorf("Pool config name %q does not match pool %q of the custom volume", poolConfigName, customVolPoolName)
 	}
 
-	return c.Pools[0], nil
+	return c.Pools[0].StoragePool, nil
 }
 
 // LastModified returns the backup config's immutable last modification time.
