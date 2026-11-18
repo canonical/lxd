@@ -7398,7 +7398,7 @@ func (b *lxdBackend) GenerateCustomVolumeBackupConfig(projectName string, volNam
 	return &backupConfig.Config{
 		Version: api.BackupMetadataVersion2,
 		Volumes: []*backupConfig.Volume{volConfig},
-		Pools:   []*api.StoragePool{&b.db},
+		Pools:   []*backupConfig.BackupStoragePool{{StoragePool: &b.db}},
 	}, nil
 }
 
@@ -7427,7 +7427,7 @@ func (b *lxdBackend) GenerateInstanceBackupConfig(inst instance.Instance, snapsh
 
 	config := &backupConfig.Config{
 		Version: api.BackupMetadataVersion2,
-		Pools:   []*api.StoragePool{&b.db},
+		Pools:   []*backupConfig.BackupStoragePool{{StoragePool: &b.db}},
 		Volumes: []*backupConfig.Volume{rootVolumeConfig},
 	}
 
@@ -8033,7 +8033,7 @@ func (b *lxdBackend) detectUnknownInstanceAndCustomVolumes(vol *drivers.Volume, 
 		// Fetch the custom volume's corresponding pool representation from the backup config's list of pools.
 		for _, pool := range backupConf.Pools {
 			if pool.Name == customVol.Pool {
-				customVolConfigPool = pool
+				customVolConfigPool = pool.StoragePool
 				break
 			}
 		}
@@ -8098,7 +8098,7 @@ func (b *lxdBackend) detectUnknownInstanceAndCustomVolumes(vol *drivers.Volume, 
 		backupConf := backupConfig.NewConfig(backupConf.LastModified())
 		backupConf.Volumes = []*backupConfig.Volume{customVol}
 
-		backupConf.Pools = []*api.StoragePool{customVolConfigPool}
+		backupConf.Pools = []*backupConfig.BackupStoragePool{{StoragePool: customVolConfigPool}}
 
 		// Add custom volume to unknown volumes list for the project.
 		if projectVols[customVol.Project] == nil {
@@ -8261,7 +8261,7 @@ func (b *lxdBackend) detectUnknownCustomVolume(vol *drivers.Volume, projectVols 
 	// itself and its respective pool in the lists of volumes and pools.
 	backupConf := &backupConfig.Config{
 		Volumes: []*backupConfig.Volume{customVol},
-		Pools:   []*api.StoragePool{&b.db},
+		Pools:   []*backupConfig.BackupStoragePool{{StoragePool: &b.db}},
 	}
 
 	// Add to volume to unknown volumes list for the project.
@@ -8966,7 +8966,7 @@ func (b *lxdBackend) GenerateInstanceCustomVolumeBackupConfig(inst instance.Inst
 		// Append vol pool to the backup config if it doesn't yet exist.
 		if !poolFound {
 			apiPool := volPool.ToAPI()
-			instanceBackupConf.Pools = append(instanceBackupConf.Pools, &apiPool)
+			instanceBackupConf.Pools = append(instanceBackupConf.Pools, &backupConfig.BackupStoragePool{StoragePool: &apiPool})
 		}
 	}
 
