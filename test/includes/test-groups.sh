@@ -167,6 +167,7 @@ readonly test_group_standalone=(
     "authorization"
     "ui_initial_access_link"
     "backup_nullable_fields"
+    "backup_metadata_pool_config"
     "basic_usage"
     "basic_version"
     "certificate_edit"

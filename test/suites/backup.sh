@@ -1355,6 +1355,79 @@ test_backup_metadata() {
   rmdir "${tmpDir}"
 }
 
+# _assert_backup_file_has_no_pool_config checks that the given pool is present in the backup metadata file
+# but does not contain any configuration. The root argument is the yq path of the backup config within the
+# file (empty for backup.yaml, ".config" for index.yaml). Both the current (pools) and old (pool) formats are checked.
+_assert_backup_file_has_no_pool_config() {
+  local file="${1}"
+  local root="${2}"
+  local pool="${3}"
+  local sentinel="${4}"
+  local pool_selector="((${root}.pools // [])[], ${root}.pool) | select(. != null)"
+  local key
+
+  cat "${file}"
+
+  # The pool itself must still be listed.
+  yq --exit-status "[${pool_selector} | select(.name == \"${pool}\")] | length == 1" < "${file}"
+  yq --exit-status "${pool_selector} | select(.name == \"${pool}\") | .driver == \"$(storage_backend "${LXD_DIR}")\"" < "${file}"
+
+  # The pool must not carry any configuration.
+  yq --exit-status "${pool_selector} | select(.name == \"${pool}\") | (.config // {}) | length == 0" < "${file}"
+
+  # None of the keys of the actual pool configuration must be present.
+  for key in $(lxc query "/1.0/storage-pools/${pool}" | jq --exit-status --raw-output '.config | keys[]'); do
+    yq --exit-status "${pool_selector} | select(.name == \"${pool}\") | (.config // {}) | has(\"${key}\") | not" < "${file}"
+  done
+
+  # The pool's sentinel configuration value must not appear anywhere in the file.
+  if grep -F -- "${sentinel}" "${file}"; then
+    echo "ERROR: Backup metadata file ${file} contains storage pool configuration"
+    exit 1
+  fi
+}
+
+test_backup_metadata_pool_config() {
+  ensure_import_testimage
+
+  local poolName
+  poolName="lxdtest-$(basename "${LXD_DIR}")"
+
+  # Set a recognizable value in the pool configuration so its presence can be detected anywhere in the backup files.
+  local sentinel="backup-pool-config-sentinel-$$"
+  lxc storage set "${poolName}" user.backup-test="${sentinel}"
+  lxc query "/1.0/storage-pools/${poolName}" | jq --exit-status '.config | length > 1'
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" pool-config-XXX)
+
+  lxc init testimage c1 -d "${SMALL_ROOT_DISK}"
+  lxc snapshot c1
+
+  sub_test "Verify the instance's backup.yaml file does not contain pool configuration"
+  # The instance's volume must be mounted to access its backup.yaml file.
+  lxc start c1
+  _assert_backup_file_has_no_pool_config "${LXD_DIR}/containers/c1/backup.yaml" "" "${poolName}" "${sentinel}"
+  lxc stop -f c1
+
+  # The backup.yaml file is never included in export tarballs, the backup config is embedded in index.yaml instead.
+  sub_test "Verify the backup index.yaml file of the latest format does not contain pool configuration"
+  lxc export c1 "${tmpDir}/c1.tar.gz"
+  tar --warning=no-timestamp -xzf "${tmpDir}/c1.tar.gz" -C "${tmpDir}" --occurrence=1 backup/index.yaml
+  _assert_backup_file_has_no_pool_config "${tmpDir}/backup/index.yaml" ".config" "${poolName}" "${sentinel}"
+  rm -rf "${tmpDir}/backup" "${tmpDir}/c1.tar.gz"
+
+  sub_test "Verify the backup index.yaml file of the oldest format does not contain pool configuration"
+  lxc export c1 "${tmpDir}/c1.tar.gz" --export-version 1
+  tar --warning=no-timestamp -xzf "${tmpDir}/c1.tar.gz" -C "${tmpDir}" --occurrence=1 backup/index.yaml
+  yq --exit-status '.config.pool != null' < "${tmpDir}/backup/index.yaml"
+  _assert_backup_file_has_no_pool_config "${tmpDir}/backup/index.yaml" ".config" "${poolName}" "${sentinel}"
+  rm -rf "${tmpDir}/backup" "${tmpDir}/c1.tar.gz"
+
+  lxc delete c1
+  lxc storage unset "${poolName}" user.backup-test
+  rmdir "${tmpDir}"
+}
+
 test_backup_inconsistent_config() {
   local poolName
   poolName="lxdtest-$(basename "${LXD_DIR}")"
