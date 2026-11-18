@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -272,6 +273,166 @@ func TestRecursivePullFileSymlinks(t *testing.T) {
 			assert.Equal(t, "outside-original", string(outsideData))
 
 			tc.verify(t, targetDir)
+		})
+	}
+}
+
+func TestRecursivePullFileStaysInsidePulledDirectory(t *testing.T) {
+	tests := []struct {
+		name        string
+		pullPath    string
+		skipWindows bool
+		onlyWindows bool
+		files       map[string][]fakeFileEntry
+		wantErr     string
+		check       func(t *testing.T, target string)
+	}{
+		{
+			name:     "Parent directory entry is rejected",
+			pullPath: "source",
+			files: map[string][]fakeFileEntry{
+				"source":     {{fileType: "directory", mode: 0o755, entries: []string{".."}}},
+				".":          {{fileType: "directory", mode: 0o755, entries: []string{".."}}},
+				"..":         {{fileType: "directory", mode: 0o755, entries: []string{".bashrc"}}},
+				"../.bashrc": {{fileType: "file", mode: 0o644, content: "payload"}},
+			},
+			wantErr: `Invalid directory entry ".."`,
+		},
+		{
+			name:     "Parent directory entry is rejected when pulling instance root",
+			pullPath: "",
+			files: map[string][]fakeFileEntry{
+				"": {{fileType: "directory", mode: 0o755, entries: []string{".."}}},
+			},
+			wantErr: `Invalid directory entry ".."`,
+		},
+		{
+			name:     "Current directory entry is rejected",
+			pullPath: "source",
+			files: map[string][]fakeFileEntry{
+				"source": {{fileType: "directory", mode: 0o755, entries: []string{"."}}},
+			},
+			wantErr: `Invalid directory entry "."`,
+		},
+		{
+			name:     "Empty directory entry is rejected",
+			pullPath: "source",
+			files: map[string][]fakeFileEntry{
+				"source": {{fileType: "directory", mode: 0o755, entries: []string{""}}},
+			},
+			wantErr: `Invalid directory entry ""`,
+		},
+		{
+			name:     "Root slash directory entry is rejected",
+			pullPath: "source",
+			files: map[string][]fakeFileEntry{
+				"source": {{fileType: "directory", mode: 0o755, entries: []string{"/"}}},
+			},
+			wantErr: `Invalid directory entry "/"`,
+		},
+		{
+			name:     "Subpath directory entry is rejected",
+			pullPath: "source",
+			files: map[string][]fakeFileEntry{
+				"source": {{fileType: "directory", mode: 0o755, entries: []string{"a/b"}}},
+			},
+			wantErr: `Invalid directory entry "a/b"`,
+		},
+		{
+			name:     "NUL byte directory entry is rejected",
+			pullPath: "source",
+			files: map[string][]fakeFileEntry{
+				"source": {{fileType: "directory", mode: 0o755, entries: []string{"a\x00b"}}},
+			},
+			wantErr: `Invalid directory entry "a\x00b"`,
+		},
+		{
+			name:     "Hidden files and nested directories are pulled",
+			pullPath: "source",
+			files: map[string][]fakeFileEntry{
+				"source":               {{fileType: "directory", mode: 0o755, entries: []string{".bashrc", "sub"}}},
+				"source/.bashrc":       {{fileType: "file", mode: 0o644, content: "nested"}},
+				"source/sub":           {{fileType: "directory", mode: 0o755, entries: []string{"hello.txt"}}},
+				"source/sub/hello.txt": {{fileType: "file", mode: 0o644, content: "hello"}},
+			},
+			check: func(t *testing.T, target string) {
+				data, err := os.ReadFile(filepath.Join(target, "source", ".bashrc"))
+				require.NoError(t, err)
+				assert.Equal(t, "nested", string(data))
+
+				data, err = os.ReadFile(filepath.Join(target, "source", "sub", "hello.txt"))
+				require.NoError(t, err)
+				assert.Equal(t, "hello", string(data))
+			},
+		},
+		{
+			name:        "Backslash is a valid filename on Unix",
+			pullPath:    "source",
+			skipWindows: true,
+			files: map[string][]fakeFileEntry{
+				"source":         {{fileType: "directory", mode: 0o755, entries: []string{"sub"}}},
+				"source/sub":     {{fileType: "directory", mode: 0o755, entries: []string{`a\b`}}},
+				`source/sub/a\b`: {{fileType: "file", mode: 0o644, content: "backslash"}},
+			},
+			check: func(t *testing.T, target string) {
+				data, err := os.ReadFile(filepath.Join(target, "source", "sub", `a\b`))
+				require.NoError(t, err)
+				assert.Equal(t, "backslash", string(data))
+			},
+		},
+		{
+			name:        "Backslash is rejected as a separator on Windows",
+			pullPath:    "source",
+			onlyWindows: true,
+			files: map[string][]fakeFileEntry{
+				"source": {{fileType: "directory", mode: 0o755, entries: []string{`a\b`}}},
+			},
+			wantErr: `Invalid directory entry "a\\b"`,
+		},
+		{
+			name:        "Reserved device name is rejected on Windows",
+			pullPath:    "source",
+			onlyWindows: true,
+			files: map[string][]fakeFileEntry{
+				"source": {{fileType: "directory", mode: 0o755, entries: []string{"NUL"}}},
+			},
+			wantErr: `Invalid directory entry "NUL"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipWindows && runtime.GOOS == "windows" {
+				t.Skip("Not applicable on Windows")
+			}
+
+			if tc.onlyWindows && runtime.GOOS != "windows" {
+				t.Skip("Windows-specific behavior")
+			}
+
+			target := t.TempDir()
+			bashrc := filepath.Join(target, ".bashrc")
+			require.NoError(t, os.WriteFile(bashrc, []byte("original"), 0o600))
+
+			root, err := os.OpenRoot(target)
+			require.NoError(t, err)
+			defer func() { _ = root.Close() }()
+
+			c := &cmdFile{global: &cmdGlobal{flagQuiet: true}, flagRecursive: true}
+			err = c.recursivePullFile(&fakeInstanceFileServer{files: tc.files}, "c1", tc.pullPath, root, "")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			if tc.check != nil {
+				tc.check(t, target)
+			}
+
+			data, err := os.ReadFile(bashrc)
+			require.NoError(t, err)
+			assert.Equal(t, "original", string(data))
 		})
 	}
 }
