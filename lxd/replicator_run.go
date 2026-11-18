@@ -636,7 +636,7 @@ func replicatorRunInstanceRestoreDurableOperationHook(ctx context.Context, op *o
 		Source: api.InstanceSource{
 			Type:            api.SourceTypeMigration,
 			Mode:            "push",
-			Refresh:         true,
+			Refresh:         inst != nil, // The sink only refreshes an existing instance.
 			DiskVolumesMode: diskVolumesMode,
 		},
 	}
