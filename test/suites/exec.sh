@@ -45,8 +45,92 @@ test_exec() {
   [ "$(lxc query "${stdOutURL}")" = "hello" ]
 
   exec_secrets
+  exec_args
 
   lxc delete --force x1
+}
+
+# exec_args checks that forkexec arguments reach the instance intact and stay off the host command line.
+exec_args() {
+  sub_test "Exec environment values with special characters round-trip"
+  local value
+  value="$(printf 'a=b;c#d [e]\n  f  ')"
+  # shellcheck disable=SC2016
+  [ "$(lxc exec x1 --env "FOO=${value}" -- sh -c 'printf %s "${FOO}"')" = "${value}" ]
+
+  sub_test "Exec command arguments containing -- and empty strings are preserved"
+  [ "$(lxc exec x1 -- printf '%s|' a -- '' b)" = "a|--||b|" ]
+
+  sub_test "Exec cwd, user and group are honored"
+  [ "$(lxc exec x1 --cwd /root -- pwd)" = "/root" ]
+  [ "$(lxc exec x1 --user 1234 --group 5678 -- id -u)" = "1234" ]
+  [ "$(lxc exec x1 --user 1234 --group 5678 -- id -g)" = "5678" ]
+
+  sub_test "Exec handles large multi-page argument payloads"
+  # The payload must stay within the kernel execve limits that still apply inside the instance.
+  local chunk
+  chunk="$(head -c 65536 /dev/zero | tr '\0' 'x')"
+  local env_args=()
+  local i
+  for i in $(seq 16); do
+    env_args+=(--env "BIG${i}=${chunk}")
+  done
+
+  # shellcheck disable=SC2016
+  [ "$(lxc exec x1 "${env_args[@]}" -- sh -c 'n=0; for i in $(seq 16); do eval "n=\$((n + \${#BIG${i}}))"; done; printf %s "${n}"')" = "1048576" ]
+
+  sub_test "Exec environment and command are not exposed in the forkexec command line"
+  local secret
+  secret="secret-$(uuidgen)"
+  lxc exec x1 --env "SECRET=${secret}" -- sh -c 'sleep 10' "${secret}" &
+  local exec_pid=$!
+
+  local lxd_pid
+  lxd_pid="$(cat "${LXD_DIR}/lxd.pid")"
+
+  local forkexec_pids=""
+  for _ in $(seq 50); do
+    forkexec_pids="$(pgrep -P "${lxd_pid}" -f '(^|/)lxd forkexec x1 ' || true)"
+    [ -n "${forkexec_pids}" ] && break
+    sleep 0.1
+  done
+
+  if [ -z "${forkexec_pids}" ]; then
+    echo "ERROR: forkexec process not found"
+    exit 1
+  fi
+
+  local pid
+  for pid in ${forkexec_pids}; do
+    # Only "forkexec" and its six positional arguments may follow argv[0].
+    [ "$(tr -cd '\0' < "/proc/${pid}/cmdline" | wc -c)" = "8" ]
+    [ "$(tr '\0' '\n' < "/proc/${pid}/cmdline" | sed -n 2p)" = "forkexec" ]
+    if tr '\0' '\n' < "/proc/${pid}/cmdline" | grep -xF -e "--" -e "env" -e "cmd" >/dev/null; then
+      echo "ERROR: env or cmd section found in forkexec command line"
+      exit 1
+    fi
+
+    if tr '\0' '\n' < "/proc/${pid}/cmdline" | grep -F "${secret}" >/dev/null; then
+      echo "ERROR: secret found in forkexec command line"
+      exit 1
+    fi
+  done
+
+  wait "${exec_pid}"
+
+  sub_test "Exec rejects arguments containing NUL bytes"
+  ! lxc query -X POST --wait /1.0/instances/x1/exec -d '{"command":["echo","foo\u0000bar"]}' || false
+  ! lxc query -X POST --wait /1.0/instances/x1/exec -d '{"command":["echo","ok"],"environment":{"FOO":"bar\u0000baz"}}' || false
+
+  sub_test "Exec arguments are passed intact to privileged containers"
+  # Privileged containers use LXC_MEMFD_REXEC, so forkexec is re-executed before parsing its arguments.
+  lxc config set x1 security.privileged=true
+  lxc restart x1 --force
+  # shellcheck disable=SC2016
+  [ "$(lxc exec x1 --env "FOO=${value}" -- sh -c 'printf %s "${FOO}"')" = "${value}" ]
+  [ "$(lxc exec x1 -- printf '%s|' a -- '' b)" = "a|--||b|" ]
+  lxc config unset x1 security.privileged
+  lxc restart x1 --force
 }
 
 # exec_secrets checks that the websocket secrets of an exec operation reach only the creator of the operation.
