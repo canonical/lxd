@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -674,6 +675,43 @@ func (c *cmdFilePush) Run(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// windowsReservedNames are the device names that Windows reserves in every directory.
+var windowsReservedNames = []string{"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+	"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+	"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
+
+// isLocalPathEntry reports whether ent is a local path in the sense of Go 1.20's
+// filepath.IsLocal: non-empty, not absolute, not escaping its directory via "..",
+// and on Windows neither containing a volume name or ":" nor naming a reserved device.
+func isLocalPathEntry(ent string) bool {
+	if ent == "" || filepath.IsAbs(ent) || filepath.VolumeName(ent) != "" {
+		return false
+	}
+
+	clean := filepath.Clean(ent)
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return false
+	}
+
+	if runtime.GOOS == "windows" {
+		if ent[0] == '/' || ent[0] == '\\' || strings.ContainsRune(ent, ':') {
+			return false
+		}
+
+		for _, part := range strings.FieldsFunc(ent, func(r rune) bool { return r == '/' || r == '\\' }) {
+			// Reserved names also apply with an extension and with trailing spaces.
+			base := strings.TrimRight(strings.SplitN(part, ".", 2)[0], " ")
+			for _, reserved := range windowsReservedNames {
+				if strings.EqualFold(base, reserved) {
+					return false
+				}
+			}
+		}
+	}
+
+	return true
+}
+
 // removeExistingSymlink removes relTarget within root if it exists as a symlink.
 func removeExistingSymlink(root *fileRoot, relTarget string) error {
 	fi, err := root.Lstat(relTarget)
@@ -742,7 +780,12 @@ func (c *cmdFile) recursivePullFile(d lxd.InstanceServer, inst string, p string,
 			childRelDir = "."
 		}
 
+		// Filter entries for strange or invalid names.
 		for _, ent := range resp.Entries {
+			if !isLocalPathEntry(ent) || ent == "." || ent != filepath.Base(ent) || strings.IndexByte(ent, 0) >= 0 {
+				return fmt.Errorf("Invalid directory entry %q", ent)
+			}
+
 			nextP := path.Join(p, ent)
 
 			err := c.recursivePullFile(d, inst, nextP, childRoot, childRelDir)
