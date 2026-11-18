@@ -6352,19 +6352,10 @@ func (d *lxc) Exec(ctx context.Context, req api.InstanceExecPost, stdin *os.File
 		defer func() { _ = stderr.Close() }()
 	}
 
-	// Prepare the subcommand
-	cname := project.Instance(d.Project().Name, d.Name())
-	args := make([]string, 0, 8+2+len(envSlice)+2+len(req.Command))
-	args = append(args,
-		d.state.OS.ExecPath,
-		"forkexec",
-		cname,
-		d.state.OS.LxcPath,
-		configPath,
-		req.Cwd,
-		strconv.FormatUint(uint64(req.User), 10),
-		strconv.FormatUint(uint64(req.Group), 10),
-	)
+	// Prepare the environment and command arguments. These are passed through a
+	// sealed memfd rather than the command line so they are not exposed in
+	// /proc/<pid>/cmdline and are not limited by ARG_MAX.
+	args := make([]string, 0, 2+len(envSlice)+2+len(req.Command))
 
 	// Environment
 	args = append(args, "--", "env")
@@ -6374,9 +6365,35 @@ func (d *lxc) Exec(ctx context.Context, req api.InstanceExecPost, stdin *os.File
 	args = append(args, "--", "cmd")
 	args = append(args, req.Command...)
 
+	var argsBuf bytes.Buffer
+	for _, arg := range args {
+		if strings.IndexByte(arg, '\x00') >= 0 {
+			return nil, errors.New("Exec arguments cannot contain NUL bytes")
+		}
+
+		argsBuf.WriteString(arg)
+		argsBuf.WriteByte(0)
+	}
+
+	argsFile, err := linux.CreateSealedMemfd("forkexec-args", argsBuf.Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("Failed creating forkexec arguments memfd: %w", err)
+	}
+
+	defer func() { _ = argsFile.Close() }()
+
 	cmd := exec.Cmd{}
 	cmd.Path = d.state.OS.ExecPath
-	cmd.Args = args
+	cmd.Args = []string{
+		d.state.OS.ExecPath,
+		"forkexec",
+		project.Instance(d.Project().Name, d.Name()),
+		d.state.OS.LxcPath,
+		configPath,
+		req.Cwd,
+		strconv.FormatUint(uint64(req.User), 10),
+		strconv.FormatUint(uint64(req.Group), 10),
+	}
 
 	cmd.Stdin = nil
 	cmd.Stdout = logFile
@@ -6412,10 +6429,11 @@ func (d *lxc) Exec(ctx context.Context, req api.InstanceExecPost, stdin *os.File
 		return nil, err
 	}
 
-	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, rAck}
+	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, rAck, argsFile}
 	err = cmd.Start()
 	_ = wStatus.Close()
 	_ = rAck.Close()
+	_ = argsFile.Close()
 	if err != nil {
 		_ = wAck.Close()
 		return nil, err
