@@ -141,7 +141,96 @@ restart:
 #define EXEC_STDERR_FD 5
 #define EXEC_PIPE_FD 6
 #define EXEC_ACK_FD 7
+#define EXEC_ARGS_FD 8
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+
+#ifndef F_LINUX_SPECIFIC_BASE
+#define F_LINUX_SPECIFIC_BASE 1024
+#endif
+
+#ifndef F_GET_SEALS
+#define F_GET_SEALS (F_LINUX_SPECIFIC_BASE + 10)
+#endif
+
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+
+#ifndef F_SEAL_WRITE
+#define F_SEAL_WRITE 0x0008
+#endif
+
+#define EXEC_ARGS_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE)
+
+// Reads the NUL-separated forkexec arguments from the sealed memfd passed by LXD.
+// pread() is used so the payload can be read again from the start (e.g. after
+// liblxc re-executes us when LXC_MEMFD_REXEC is set).
+static char *read_exec_args(int fd, size_t *len)
+{
+	__do_free char *buf = NULL;
+	struct stat st;
+	size_t size, off = 0;
+	int seals;
+
+	seals = fcntl(fd, F_GET_SEALS);
+	if (seals < 0)
+		return log_errno(NULL, "Failed getting seals of arguments file descriptor %d", fd);
+
+	if ((seals & EXEC_ARGS_SEALS) != EXEC_ARGS_SEALS)
+		return log_error(NULL, "Arguments file descriptor %d is not sealed", fd);
+
+	if (fstat(fd, &st) < 0)
+		return log_errno(NULL, "Failed getting size of arguments file descriptor %d", fd);
+
+	if (st.st_size <= 0)
+		return log_error(NULL, "Arguments file descriptor %d is empty", fd);
+
+	size = (size_t)st.st_size;
+	buf = malloc(size);
+	if (!buf)
+		return log_error(NULL, "Failed allocating %zu bytes for arguments", size);
+
+	while (off < size) {
+		ssize_t n;
+
+		n = pread(fd, buf + off, size - off, (off_t)off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+
+			return log_errno(NULL, "Failed reading arguments file descriptor %d", fd);
+		}
+
+		if (n == 0)
+			return log_error(NULL, "Unexpected end of arguments file descriptor %d", fd);
+
+		off += (size_t)n;
+	}
+
+	// Every argument, including the last one, must be NUL-terminated.
+	if (buf[size - 1] != '\0')
+		return log_error(NULL, "Arguments are not NUL-terminated");
+
+	*len = size;
+	return move_ptr(buf);
+}
+
+// Returns the next NUL-terminated argument from buf, or NULL if there are none left.
+static char *next_exec_arg(char *buf, size_t len, size_t *off)
+{
+	char *arg;
+
+	if (*off >= len)
+		return NULL;
+
+	arg = buf + *off;
+	*off += strlen(arg) + 1;
+	return arg;
+}
 
 // We use a separate function because cleanup macros are called during stack
 // unwinding if I'm not mistaken and if the compiler knows it exits it won't
@@ -152,6 +241,7 @@ __attribute__ ((noinline)) static int __forkexec(void)
 {
 	__do_close int status_pipe = EXEC_PIPE_FD;
 	__do_close int ack_pipe = EXEC_ACK_FD;
+	__do_free char *args_buf = NULL;
 	__do_free_string_list char **argvp = NULL, **envvp = NULL;
 	call_cleaner(lxc_container_put) struct lxc_container *c = NULL;
 	const char *config_path = NULL, *lxcpath = NULL, *name = NULL;
@@ -161,6 +251,7 @@ __attribute__ ((noinline)) static int __forkexec(void)
 		.program = NULL,
 	};
 	int fds_to_ignore[] = {EXEC_STDIN_FD, EXEC_STDOUT_FD, EXEC_STDERR_FD, EXEC_PIPE_FD, EXEC_ACK_FD};
+	size_t args_len = 0, args_off = 0;
 	ssize_t ret;
 	char ack;
 	pid_t attached_pid;
@@ -186,7 +277,20 @@ __attribute__ ((noinline)) static int __forkexec(void)
 	if (gid < 0)
 		gid = (gid_t) - 1;
 
-	for (char *arg = NULL, *section = NULL; (arg = advance_arg(false)); ) {
+	// The environment and command are passed through EXEC_ARGS_FD rather
+	// than the command line.
+	if (advance_arg(false) != NULL)
+		return log_error(EXIT_FAILURE, "Error: unexpected command line arguments, env and cmd must be passed via file descriptor %d", EXEC_ARGS_FD);
+
+	args_buf = read_exec_args(EXEC_ARGS_FD, &args_len);
+	if (!args_buf)
+		return EXIT_FAILURE;
+
+	// The arguments have been copied, close the memfd so it is never passed
+	// into the container.
+	close(EXEC_ARGS_FD);
+
+	for (char *arg = NULL, *section = NULL; (arg = next_exec_arg(args_buf, args_len, &args_off)); ) {
 		if (!strcmp(arg, "--") && (!section || strcmp(section, "cmd"))) {
 			section = NULL;
 			continue;
@@ -310,13 +414,17 @@ type cmdForkexec struct {
 func (c *cmdForkexec) command() *cobra.Command {
 	// Main subcommand
 	cmd := &cobra.Command{}
-	cmd.Use = "forkexec <container name> <containers path> <config> <cwd> <uid> <gid> -- env [key=value...] -- cmd <args...>"
+	cmd.Use = "forkexec <container name> <containers path> <config> <cwd> <uid> <gid>"
 	cmd.Short = "Execute a task inside the container"
 	cmd.Long = `Description:
   Execute a task inside the container
 
   This internal command is used to spawn a task inside the container and
   allow LXD to interact with it.
+
+  The environment and command are read from a sealed memfd on file
+  descriptor 8 as a list of NUL-terminated strings:
+    -- env [key=value...] -- cmd <args...>
 `
 	cmd.RunE = c.run
 	cmd.Hidden = true
