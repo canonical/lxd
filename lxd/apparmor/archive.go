@@ -38,7 +38,6 @@ profile "{{.name}}" {
   capability dac_read_search,
   capability fowner,
   capability fsetid,
-  capability mknod,
   capability setfcap,
 
 {{- if .snap }}
