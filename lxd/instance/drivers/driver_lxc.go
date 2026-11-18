@@ -7476,6 +7476,42 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 
 	defer func() { _ = logFile.Close() }()
 
+	openDevNull := func(flag int) (*os.File, error) {
+		f, err := os.OpenFile(os.DevNull, flag, 0)
+		if err != nil {
+			return nil, fmt.Errorf("Failed opening %q: %w", os.DevNull, err)
+		}
+
+		return f, nil
+	}
+
+	if stdin == nil {
+		stdin, err = openDevNull(os.O_RDONLY)
+		if err != nil {
+			return nil, err
+		}
+
+		defer func() { _ = stdin.Close() }()
+	}
+
+	if stdout == nil {
+		stdout, err = openDevNull(os.O_WRONLY)
+		if err != nil {
+			return nil, err
+		}
+
+		defer func() { _ = stdout.Close() }()
+	}
+
+	if stderr == nil {
+		stderr, err = openDevNull(os.O_WRONLY)
+		if err != nil {
+			return nil, err
+		}
+
+		defer func() { _ = stderr.Close() }()
+	}
+
 	// Prepare the subcommand
 	cname := project.Instance(d.Project().Name, d.Name())
 	args := []string{
