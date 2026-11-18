@@ -7183,7 +7183,7 @@ func (b *lxdBackend) GenerateInstanceBackupConfig(inst instance.Instance, snapsh
 
 	config := &backupConfig.Config{
 		Version: api.BackupMetadataVersion2,
-		Pools:   []*api.StoragePool{&b.db},
+		Pools:   []*backupConfig.BackupStoragePool{{StoragePool: &b.db}},
 	}
 
 	// Add profiles from instance.
