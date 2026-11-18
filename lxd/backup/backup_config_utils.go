@@ -170,7 +170,7 @@ func ConvertFormat(backupConf *config.Config, version uint32) (*config.Config, e
 				return nil, errors.New("Pool is missing")
 			}
 
-			copyBackupConf.Pools = []*api.StoragePool{copyBackupConf.Pool} //nolint:staticcheck
+			copyBackupConf.Pools = []*config.BackupStoragePool{copyBackupConf.Pool} //nolint:staticcheck
 		}
 
 		// Rewrite the volumes only in case the old format is used.
