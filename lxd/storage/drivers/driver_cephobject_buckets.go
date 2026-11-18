@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -193,6 +194,40 @@ func (d *cephobject) UpdateBucket(bucket Volume, changedConfig map[string]string
 		if err != nil {
 			return err
 		}
+	}
+
+	return nil
+}
+
+// cephobjectBucketKeyNameRegex matches valid bucket key names.
+// Colons are excluded because radosgw treats "<uid>:<subuser>" as a fully qualified sub user ID.
+var cephobjectBucketKeyNameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+
+// cephobjectBucketAccessKeyRegex matches valid user supplied S3 access keys.
+// It is identical to the key name regex, but defined separately for clarity.
+var cephobjectBucketAccessKeyRegex = cephobjectBucketKeyNameRegex
+
+// cephobjectBucketSecretKeyRegex matches valid user supplied S3 secret keys (printable ASCII without whitespace).
+// A leading hyphen is excluded so that the value cannot be interpreted as a radosgw-admin option.
+var cephobjectBucketSecretKeyRegex = regexp.MustCompile(`^[\x21-\x2c\x2e-\x7e][\x21-\x7e]*$`)
+
+// ValidateBucketKey validates the supplied bucket key config.
+func (d *cephobject) ValidateBucketKey(keyName string, creds S3Credentials, roleName string) error {
+	err := d.common.ValidateBucketKey(keyName, creds, roleName)
+	if err != nil {
+		return err
+	}
+
+	if !cephobjectBucketKeyNameRegex.MatchString(keyName) {
+		return errors.New("Key name must only contain letters, numbers, periods, hyphens or underscores and must start with a letter or number")
+	}
+
+	if creds.AccessKey != "" && !cephobjectBucketAccessKeyRegex.MatchString(creds.AccessKey) {
+		return errors.New("Access key must only contain letters, numbers, periods, hyphens or underscores and must start with a letter or number")
+	}
+
+	if creds.SecretKey != "" && !cephobjectBucketSecretKeyRegex.MatchString(creds.SecretKey) {
+		return errors.New("Secret key must only contain printable non-whitespace ASCII characters and cannot start with a hyphen")
 	}
 
 	return nil
