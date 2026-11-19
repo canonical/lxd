@@ -1216,8 +1216,8 @@ func (d *Daemon) init() error {
 	}
 
 	// Setup AppArmor wrapper.
-	rsync.RunWrapper = func(cmd *exec.Cmd, source string, destination string) (func(), error) {
-		return apparmor.RsyncWrapper(d.os, cmd, source, destination, "")
+	rsync.RunWrapper = func(cmd *exec.Cmd, source string, destination string, socket string) (func(), error) {
+		return apparmor.RsyncWrapper(d.os, cmd, source, destination, socket)
 	}
 
 	// Bump some kernel limits to avoid issues
