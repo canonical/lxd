@@ -849,6 +849,12 @@ func checkInstanceRestrictions(proj api.Project, instances []api.Instance, profi
 					if !entry.HostIDsCoveredBy(allowedIDMapHostUIDs, allowedIDMapHostGIDs) {
 						return fmt.Errorf(`Use of low-level "raw.idmap" element %d on %s %q of project %q is forbidden`, i, entityTypeLabel, entityName, proj.Name)
 					}
+
+					// The container side of the entry must not include root, as that would make the
+					// allowed host ID own the instance's files on the host.
+					if entry.Nsid <= 0 && entry.Nsid+entry.Maprange > 0 {
+						return fmt.Errorf(`Use of low-level "raw.idmap" element %d mapping to container root on %s %q of project %q is forbidden`, i, entityTypeLabel, entityName, proj.Name)
+					}
 				}
 
 				// Skip the other checks.
