@@ -6,6 +6,9 @@ CMD="${0##*/}"
 unset LD_LIBRARY_PATH
 unset PYTHONPATH
 unset PYTHONDONTWRITEBYTECODE
+# Prevent snap or inherited Python path overrides from affecting host tools.
+unset PYTHONHOME
+unset PYTHONSTARTUP
 # Only load Python modules from system paths.
 export PYTHONNOUSERSITE=1
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
