@@ -185,6 +185,10 @@ func storagePoolVolumeUpdateInstanceUser(ctx context.Context, s *state.State, pr
 	// Load the current instance state while holding the lock to avoid writing back a stale copy.
 	inst, err := instance.LoadByProjectAndName(s, projectName, instanceName)
 	if err != nil {
+		if api.StatusErrorCheck(err, http.StatusNotFound) {
+			return nil // The instance was deleted in the meantime.
+		}
+
 		return err
 	}
 
