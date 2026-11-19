@@ -19,42 +19,34 @@ var supportedVolumeTypesInstances = []int{db.StoragePoolVolumeTypeContainer, db.
 func storagePoolVolumeUpdateUsers(d *Daemon, projectName string, oldPoolName string, oldVol *api.StorageVolume, newPoolName string, newVol *api.StorageVolume) error {
 	s := d.State()
 
-	// Update all instances that are using the volume with a local (non-expanded) device.
-	err := storagePools.VolumeUsedByInstanceDevices(s, oldPoolName, projectName, oldVol, false, func(dbInst db.Instance, project db.Project, profiles []api.Profile, usedByDevices []string) error {
-		inst, err := instance.Load(s, db.InstanceToArgs(&dbInst), profiles)
-		if err != nil {
-			return err
-		}
+	type instanceUser struct {
+		projectName   string
+		instanceName  string
+		usedByDevices []string
+	}
 
-		localDevices := inst.LocalDevices()
-		for _, devName := range usedByDevices {
-			if _, exists := localDevices[devName]; exists {
-				localDevices[devName]["pool"] = newPoolName
-				localDevices[devName]["source"] = newVol.Name
-			}
-		}
+	var instanceUsers []instanceUser
 
-		args := db.InstanceArgs{
-			Architecture: inst.Architecture(),
-			Description:  inst.Description(),
-			Config:       inst.LocalConfig(),
-			Devices:      localDevices,
-			Ephemeral:    inst.IsEphemeral(),
-			Profiles:     inst.Profiles(),
-			Project:      inst.Project(),
-			Type:         inst.Type(),
-			Snapshot:     inst.IsSnapshot(),
-		}
-
-		err = inst.Update(args, false)
-		if err != nil {
-			return err
-		}
+	// Get all instances that are using the volume with a local (non-expanded) device.
+	err := storagePools.VolumeUsedByInstanceDevices(s, oldPoolName, projectName, oldVol, false, func(dbInst db.Instance, _ db.Project, _ []api.Profile, usedByDevices []string) error {
+		instanceUsers = append(instanceUsers, instanceUser{
+			projectName:   dbInst.Project,
+			instanceName:  dbInst.Name,
+			usedByDevices: usedByDevices,
+		})
 
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+
+	// Iterate over all instances and update their devices.
+	for _, user := range instanceUsers {
+		err = storagePoolVolumeUpdateInstanceUser(s, user.projectName, user.instanceName, user.usedByDevices, newPoolName, newVol.Name)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Update all profiles that are using the volume with a device.
@@ -83,6 +75,45 @@ func storagePoolVolumeUpdateUsers(d *Daemon, projectName string, oldPoolName str
 	}
 
 	return nil
+}
+
+// storagePoolVolumeUpdateInstanceUser updates the devices of a single instance that refer to a renamed or moved
+// custom volume. The instance operation lock is held while the instance is reloaded from the database and
+// updated, so that concurrent instance updates are neither lost nor overwritten by a stale copy.
+func storagePoolVolumeUpdateInstanceUser(s *state.State, projectName string, instanceName string, usedByDevices []string, newPoolName string, newVolName string) error {
+	unlock := instanceOperationLock(projectName, instanceName)
+	defer unlock()
+
+	// Load the current instance state while holding the lock to avoid writing back a stale copy.
+	inst, err := instance.LoadByProjectAndName(s, projectName, instanceName)
+	if err != nil {
+		return err
+	}
+
+	localDevices := inst.LocalDevices()
+	newDevices := localDevices.Clone()
+
+	for _, devName := range usedByDevices {
+		_, exists := newDevices[devName]
+		if exists {
+			newDevices[devName]["pool"] = newPoolName
+			newDevices[devName]["source"] = newVolName
+		}
+	}
+
+	args := db.InstanceArgs{
+		Architecture: inst.Architecture(),
+		Description:  inst.Description(),
+		Config:       inst.LocalConfig(),
+		Devices:      newDevices,
+		Ephemeral:    inst.IsEphemeral(),
+		Profiles:     inst.Profiles(),
+		Project:      inst.Project(),
+		Type:         inst.Type(),
+		Snapshot:     inst.IsSnapshot(),
+	}
+
+	return inst.Update(args, false)
 }
 
 // volumeUsedBy = append(volumeUsedBy, fmt.Sprintf("/%s/containers/%s", version.APIVersion, ct))
