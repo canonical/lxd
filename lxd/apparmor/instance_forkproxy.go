@@ -35,6 +35,7 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   capability fowner,
   capability fsetid,
   capability kill,
+  capability net_admin,
   capability net_bind_service,
   capability setgid,
   capability setuid,
