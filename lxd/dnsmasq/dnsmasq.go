@@ -16,6 +16,7 @@ import (
 	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/shared"
+	"github.com/canonical/lxd/shared/validate"
 )
 
 const staticAllocationDeviceSeparator = "."
@@ -35,6 +36,15 @@ var ConfigMutex sync.Mutex
 // With --dhcp-hostsdir, dnsmasq uses inotify to automatically detect new and changed files,
 // so no SIGHUP is required after calling this function.
 func UpdateStaticEntry(network string, projectName string, instanceName string, deviceName string, netConfig map[string]string, hwaddr string, ipv4Address string, ipv6Address string) error {
+	// Ensure the value cannot inject additional entries or options in the hosts file.
+	var err error
+	if hwaddr != "" {
+		err = validate.IsNetworkMAC(hwaddr)
+		if err != nil {
+			return fmt.Errorf("Invalid MAC address %q for DHCP static entry: %w", hwaddr, err)
+		}
+	}
+
 	hwaddr = strings.ToLower(hwaddr)
 	line := hwaddr
 
@@ -65,7 +75,7 @@ func UpdateStaticEntry(network string, projectName string, instanceName string, 
 		return nil
 	}
 
-	err := os.WriteFile(filePath, content, 0644)
+	err = os.WriteFile(filePath, content, 0644)
 	if err != nil {
 		return err
 	}
