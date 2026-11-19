@@ -500,17 +500,27 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 
 	// Policy header
 	policy := seccompHeader
-	allowlist := config["security.syscalls.allow"]
+	allowlistKey := "security.syscalls.allow"
+	allowlist := config[allowlistKey]
 	if allowlist == "" {
-		allowlist = config["security.syscalls.whitelist"]
+		allowlistKey = "security.syscalls.whitelist"
+		allowlist = config[allowlistKey]
 	}
 	if allowlist != "" {
+		err := shared.IsSeccompSyscallList(allowlist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid %s: %w", allowlistKey, err)
+		}
+
 		if s.OS.LXCFeatures["seccomp_allow_deny_syntax"] {
 			policy += "allowlist\n[all]\n"
 		} else {
 			policy += "whitelist\n[all]\n"
 		}
 		policy += allowlist
+		if !strings.HasSuffix(allowlist, "\n") {
+			policy += "\n"
+		}
 	} else {
 		if s.OS.LXCFeatures["seccomp_allow_deny_syntax"] {
 			policy += "denylist\n[all]\n"
@@ -573,11 +583,18 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 		policy += fmt.Sprintf(compatBlockingPolicy, arch)
 	}
 
-	denylist, ok := config["security.syscalls.deny"]
+	denylistKey := "security.syscalls.deny"
+	denylist, ok := config[denylistKey]
 	if !ok {
-		denylist = config["security.syscalls.blacklist"]
+		denylistKey = "security.syscalls.blacklist"
+		denylist = config[denylistKey]
 	}
 	if denylist != "" {
+		err := shared.IsSeccompSyscallList(denylist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid %s: %w", denylistKey, err)
+		}
+
 		policy += denylist
 	}
 

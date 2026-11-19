@@ -28,6 +28,44 @@ const (
 // ConfigVolatilePrefix indicates the prefix used for volatile config keys.
 const ConfigVolatilePrefix = "volatile."
 
+var seccompSyscallName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// IsSeccompSyscallList validates a `\n`-separated list of seccomp syscall rules as used by
+// security.syscalls.allow and security.syscalls.deny and their legacy whitelist and blacklist names.
+// Each line must be a plain syscall rule. Section headers (e.g. "[all]") and the "notify" action are
+// rejected, as they would allow the list to alter the structure of the generated seccomp policy or
+// enable syscall interception that was not configured through the dedicated keys.
+func IsSeccompSyscallList(value string) error {
+	for _, line := range strings.Split(value, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		if strings.HasPrefix(line, "[") {
+			return fmt.Errorf("Section headers are not allowed in syscall lists: %q", line)
+		}
+
+		fields := strings.Fields(line)
+		if !seccompSyscallName.MatchString(fields[0]) {
+			return fmt.Errorf("Invalid syscall rule %q: must start with a syscall name", line)
+		}
+
+		switch strings.ToLower(fields[0]) {
+		case "allowlist", "denylist", "whitelist", "blacklist", "reject_force_umount":
+			return fmt.Errorf("Policy keywords are not allowed in syscall lists: %q", line)
+		}
+
+		for _, field := range fields[1:] {
+			if strings.EqualFold(field, "notify") {
+				return fmt.Errorf("The %q action is not allowed in syscall lists: %q", field, line)
+			}
+		}
+	}
+
+	return nil
+}
+
 // IsRootDiskDevice returns true if the given device representation is configured as root disk for
 // an instance. It typically get passed a specific entry of api.Instance.Devices.
 func IsRootDiskDevice(device map[string]string) bool {
@@ -238,20 +276,20 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	"security.privileged":       validate.Optional(validate.IsBool),
 	"security.protection.shift": validate.Optional(validate.IsBool),
 
-	"security.syscalls.allow":                   validate.IsAny,
+	"security.syscalls.allow":                   IsSeccompSyscallList,
 	"security.syscalls.blacklist_default":       validate.Optional(validate.IsBool),
 	"security.syscalls.blacklist_compat":        validate.Optional(validate.IsBool),
-	"security.syscalls.blacklist":               validate.IsAny,
+	"security.syscalls.blacklist":               IsSeccompSyscallList,
 	"security.syscalls.deny_default":            validate.Optional(validate.IsBool),
 	"security.syscalls.deny_compat":             validate.Optional(validate.IsBool),
-	"security.syscalls.deny":                    validate.IsAny,
+	"security.syscalls.deny":                    IsSeccompSyscallList,
 	"security.syscalls.intercept.mknod":         validate.Optional(validate.IsBool),
 	"security.syscalls.intercept.mount":         validate.Optional(validate.IsBool),
 	"security.syscalls.intercept.mount.allowed": validate.IsAny,
 	"security.syscalls.intercept.mount.fuse":    validate.IsAny,
 	"security.syscalls.intercept.mount.shift":   validate.Optional(validate.IsBool),
 	"security.syscalls.intercept.setxattr":      validate.Optional(validate.IsBool),
-	"security.syscalls.whitelist":               validate.IsAny,
+	"security.syscalls.whitelist":               IsSeccompSyscallList,
 }
 
 // InstanceConfigKeysVM is a map of config key to validator. (keys applying to VM only)
