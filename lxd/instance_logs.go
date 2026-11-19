@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
@@ -393,8 +395,6 @@ func instanceExecOutputGet(d *Daemon, r *http.Request) response.Response {
 			logger.Warn("Failed unmounting instance", logger.Ctx{"project": projectName, "instance": name, "err": err})
 		}
 	})
-	cleanup := revert.Clone()
-	revert.Success()
 
 	execOutputRoot, err := inst.OpenExecOutput()
 	if err != nil {
@@ -403,10 +403,32 @@ func instanceExecOutputGet(d *Daemon, r *http.Request) response.Response {
 
 	defer func() { _ = execOutputRoot.Close() }()
 
+	// Open the file through the confined root so symlinks cannot escape the exec-output directory.
+	f, err := filesystem.OpenRegularInRoot(execOutputRoot, file)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return response.SmartError(err)
+		}
+
+		return response.BadRequest(err)
+	}
+
+	revert.Add(func() { _ = f.Close() })
+
+	fi, err := f.Stat()
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	cleanup := revert.Clone()
+	revert.Success()
+
 	ent := response.FileResponseEntry{
-		Path:     filepath.Join(execOutputRoot.Name(), file),
-		Filename: file,
-		Cleanup:  cleanup.Fail,
+		File:         f,
+		FileSize:     fi.Size(),
+		FileModified: fi.ModTime(),
+		Filename:     file,
+		Cleanup:      cleanup.Fail,
 	}
 
 	s.Events.SendLifecycle(projectName, lifecycle.InstanceLogRetrieved.Event(file, inst, request.CreateRequestor(r.Context()), nil))
