@@ -103,13 +103,15 @@ func (d *disk) CanMigrate() bool {
 }
 
 // sourceIsCephFs returns true if the disks source config setting is a CephFS share.
+// With a "pool" set the source is the name of a custom volume, even if it starts with "cephfs:".
 func (d *disk) sourceIsCephFs() bool {
-	return strings.HasPrefix(d.config["source"], "cephfs:")
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "cephfs:")
 }
 
 // sourceIsCeph returns true if the disks source config setting is a Ceph RBD.
+// With a "pool" set the source is the name of a custom volume, even if it starts with "ceph:".
 func (d *disk) sourceIsCeph() bool {
-	return strings.HasPrefix(d.config["source"], "ceph:")
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "ceph:")
 }
 
 // CanHotPlug returns whether the device can be managed whilst the instance is running.
