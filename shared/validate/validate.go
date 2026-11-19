@@ -273,6 +273,16 @@ func IsNetworkMAC(value string) error {
 	return nil
 }
 
+// IsNetworkHardwareAddress validates a hardware address (Ethernet, EUI-64 or InfiniBand) as accepted by net.ParseMAC.
+func IsNetworkHardwareAddress(value string) error {
+	_, err := net.ParseMAC(value)
+	if err != nil {
+		return fmt.Errorf("Invalid hardware address %q", value)
+	}
+
+	return nil
+}
+
 // IsNetworkAddress validates an IP (v4 or v6) address string.
 func IsNetworkAddress(value string) error {
 	ip := net.ParseIP(value)
