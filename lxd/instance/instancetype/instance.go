@@ -703,7 +703,9 @@ func ConfigKeyChecker(key string, instanceType Type) (func(value string) error, 
 
 	if strings.HasPrefix(key, ConfigVolatilePrefix) {
 		if strings.HasSuffix(key, ".hwaddr") {
-			return validate.IsAny, nil
+			// Accept any hardware address format (Ethernet or InfiniBand) but require it to be
+			// a valid hardware address, as it may be written into config files (e.g. dnsmasq).
+			return validate.Optional(validate.IsNetworkHardwareAddress), nil
 		}
 
 		if strings.HasSuffix(key, ".name") {
