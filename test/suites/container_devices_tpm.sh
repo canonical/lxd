@@ -16,6 +16,10 @@ test_container_devices_tpm() {
   # Check adding a device with no path
   ! lxc config device add "${ctName}" test-dev-invalid tpm || false
 
+  # Check that a path with a parent directory component is rejected
+  ! lxc config device add "${ctName}" test-dev-escape tpm path=/dev/../../etc/tpm0 || false
+  ! lxc config device add "${ctName}" test-dev-escape tpm path=/dev/tpm0 pathrm=/dev/../../etc/tpmrm0 || false
+
   # Add device
   lxc config device add "${ctName}" test-dev1 tpm path=/dev/tpm0 pathrm=/dev/tpmrm0
   lxc exec "${ctName}" -- stat /dev/tpm0

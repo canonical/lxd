@@ -55,8 +55,8 @@ func (d *tpm) validateConfig(instConf instance.ConfigReader) error {
 	//  required: for containers
 	//  shortdesc: Resource manager path inside the container
 	if instType == instancetype.Container {
-		rules["path"] = validate.IsNotEmpty
-		rules["pathrm"] = validate.IsNotEmpty
+		rules["path"] = validate.Required(validate.IsNotEmpty, validate.IsNoParentPathComponent)
+		rules["pathrm"] = validate.Required(validate.IsNotEmpty, validate.IsNoParentPathComponent)
 	} else {
 		rules["path"] = validate.IsAny
 		rules["pathrm"] = validate.IsAny

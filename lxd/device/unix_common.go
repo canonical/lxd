@@ -58,6 +58,12 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 				return nil
 			}
 
+			// The source is used as the path inside the container when "path" is not set.
+			err := validate.IsNoParentPathComponent(value)
+			if err != nil {
+				return err
+			}
+
 			prefixPath := d.state.DevMonitor.PrefixPath()
 			if strings.HasPrefix(value, prefixPath) {
 				return nil
@@ -72,7 +78,7 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 		//  type: string
 		//  required: either `source` or `path` must be set
 		//  shortdesc: Path inside the container
-		"path": validate.IsAny,
+		"path": validate.IsNoParentPathComponent,
 
 		// lxdmeta:generate(entities=device-unix-{char+block}; group=device-conf; key=major)
 		//
