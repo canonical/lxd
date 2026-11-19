@@ -481,6 +481,7 @@ import (
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/idmap"
 	_ "github.com/canonical/lxd/lxd/include" // Used by cgo
+	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/linux"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/state"
@@ -778,8 +779,16 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 	allowlist := config["security.syscalls.allow"]
 
 	if allowlist != "" {
+		err := instancetype.IsSeccompSyscallList(allowlist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid security.syscalls.allow: %w", err)
+		}
+
 		policy += "allowlist\n[all]\n"
 		policy += allowlist
+		if !strings.HasSuffix(allowlist, "\n") {
+			policy += "\n"
+		}
 	} else {
 		policy += "denylist\n[all]\n"
 
@@ -851,6 +860,11 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 
 	denylist := config["security.syscalls.deny"]
 	if denylist != "" {
+		err := instancetype.IsSeccompSyscallList(denylist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid security.syscalls.deny: %w", err)
+		}
+
 		policy += denylist
 	}
 
