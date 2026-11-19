@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 
+	"github.com/pkg/errors"
+
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/project"
@@ -87,6 +89,10 @@ func storagePoolVolumeUpdateInstanceUser(s *state.State, projectName string, ins
 	// Load the current instance state while holding the lock to avoid writing back a stale copy.
 	inst, err := instance.LoadByProjectAndName(s, projectName, instanceName)
 	if err != nil {
+		if errors.Cause(err) == db.ErrNoSuchObject {
+			return nil // The instance was deleted in the meantime.
+		}
+
 		return err
 	}
 
