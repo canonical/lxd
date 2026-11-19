@@ -15,16 +15,8 @@ import (
 )
 
 func doProfileUpdate(d *Daemon, projectName string, name string, id int64, profile *api.Profile, req api.ProfilePut) error {
-	// Check project limits.
-	err := d.cluster.Transaction(func(tx *db.ClusterTx) error {
-		return project.AllowProfileUpdate(tx, projectName, name, req)
-	})
-	if err != nil {
-		return err
-	}
-
 	// Quick checks.
-	err = instance.ValidConfig(d.os, req.Config, false, instancetype.Any)
+	err := instance.ValidConfig(d.os, req.Config, false, instancetype.Any)
 	if err != nil {
 		return err
 	}
@@ -79,6 +71,13 @@ func doProfileUpdate(d *Daemon, projectName string, name string, id int64, profi
 
 	// Update the database.
 	err = d.cluster.Transaction(func(tx *db.ClusterTx) error {
+		// Check project limits in the same transaction as the update, so that the profile
+		// being checked is guaranteed to be the one being updated.
+		err := project.AllowProfileUpdate(tx, projectName, name, req)
+		if err != nil {
+			return err
+		}
+
 		devices, err := db.APIToDevices(req.Devices)
 		if err != nil {
 			return err
