@@ -712,10 +712,20 @@ func IsAbsFilePath(value string) error {
 	return nil
 }
 
+// IsNoParentPathComponent checks that value has no ".." path component.
+func IsNoParentPathComponent(value string) error {
+	if slices.Contains(strings.Split(value, "/"), "..") {
+		return errors.New(`Must not contain ".." path components`)
+	}
+
+	return nil
+}
+
 // IsDeviceMountPath checks that value is valid for use as a disk device mount path.
 // An empty value is allowed, as block and ISO volumes have no path. A non-empty value must be
 // absolute and must not contain quotes or control characters, which otherwise break out of quoted
 // values in server-generated host pathnames and the generated QEMU configuration file.
+// It must not contain ".." path components, as the path is resolved on the host.
 func IsDeviceMountPath(value string) error {
 	if value == "" {
 		return nil
@@ -731,7 +741,7 @@ func IsDeviceMountPath(value string) error {
 		return errors.New("Must be an absolute path")
 	}
 
-	return nil
+	return IsNoParentPathComponent(value)
 }
 
 // ParseNetworkVLANRange parses a VLAN range in the form "number" or "start-end".
