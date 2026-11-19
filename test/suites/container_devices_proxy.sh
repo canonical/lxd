@@ -366,7 +366,8 @@ container_devices_proxy_unix() {
   NSENTER_PID=$!
   sleep 0.5
 
-  lxc config device add proxyTester proxyDev proxy "listen=unix:${HOST_SOCK}" uid=1234 gid=1234 security.uid=1234 security.gid=1234 connect=unix:/tmp/"lxdtest-$(basename "${LXD_DIR}").sock" bind=host
+  lxc config device add proxyTester proxyDev proxy "listen=unix:${HOST_SOCK}" uid=1234 gid=1234 mode=0660 security.uid=1234 security.gid=1234 connect=unix:/tmp/"lxdtest-$(basename "${LXD_DIR}").sock" bind=host
+  [ "$(stat -c '%u:%g:%a' "${HOST_SOCK}")" = "1234:1234:660" ]
 
   ECHO=$( (echo "${MESSAGE}" ; sleep 0.5) | socat - unix:"${HOST_SOCK#"$(pwd)"/}")
   kill "${NSENTER_PID}" 2>/dev/null || true
@@ -426,6 +427,11 @@ container_devices_proxy_unix() {
   fi
 
   rm -f "${HOST_SOCK}"
+
+  # Check the owner and mode of a socket in the instance.
+  lxc config device remove proxyTester proxyDev
+  lxc config device add proxyTester proxyDev proxy listen=unix:/tmp/proxy.sock uid=1234 gid=1234 mode=0660 connect=tcp:127.0.0.1:4321 bind=instance
+  [ "$(lxc exec proxyTester -- stat -c '%u:%g:%a' /tmp/proxy.sock)" = "1234:1234:660" ]
 
   # Cleanup
   lxc delete -f proxyTester
