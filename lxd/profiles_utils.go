@@ -187,6 +187,28 @@ func doProfileUpdateInstance(d *Daemon, name string, old api.ProfilePut, nodeNam
 		}
 	}
 
+	// The instance data was queried some time ago. Refresh the instance's own settings so that concurrent
+	// changes are not reverted, while keeping the old profile config for detecting the profile changes.
+	err = d.cluster.Transaction(func(tx *db.ClusterTx) error {
+		dbInst, err := tx.GetInstance(args.Project, args.Name)
+		if err != nil {
+			return err
+		}
+
+		fresh := db.InstanceToArgs(dbInst)
+		args.ID = fresh.ID
+		args.Architecture = fresh.Architecture
+		args.Config = fresh.Config
+		args.Description = fresh.Description
+		args.Devices = fresh.Devices
+		args.Ephemeral = fresh.Ephemeral
+
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("Failed refreshing instance %q in project %q: %w", args.Name, args.Project, err)
+	}
+
 	// Load the instance using the old profile config.
 	inst, err := instance.Load(d.State(), args, profiles)
 	if err != nil {
