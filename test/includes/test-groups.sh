@@ -123,6 +123,7 @@ readonly test_group_image=(
     "image_import_metadata"
     "image_import_metadata_not_regular_file"
     "image_import_device_node"
+    "image_import_vm_qcow2_external_file"
     "image_list_all_aliases"
     "image_list_all_projects"
     "image_list_remotes"
