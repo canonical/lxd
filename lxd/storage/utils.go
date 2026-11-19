@@ -714,19 +714,37 @@ func ImageUnpack(s *state.State, projectName string, imageFile string, vol drive
 			return -1, err
 		}
 
-		// Try unpacking a separate rootfs file if present.
-		err = os.MkdirAll(rootfsPath, 0755)
+		destRoot, err := os.OpenRoot(destPath)
 		if err != nil {
-			return -1, errors.New("Error creating rootfs directory")
+			return -1, fmt.Errorf("Failed opening volume mount path %q: %w", destPath, err)
 		}
 
+		defer func() { _ = destRoot.Close() }()
+
+		// Create the rootfs directory if missing and reject an existing "rootfs" entry from the
+		// metadata tarball that is not a directory (e.g. a symlink pointing outside the volume).
+		rootfsRoot, err := filesystem.OpenOrCreateDirInRoot(destRoot, "rootfs", 0755)
+		if err != nil {
+			return -1, fmt.Errorf("Failed opening image rootfs directory: %w", err)
+		}
+
+		defer func() { _ = rootfsRoot.Close() }()
+
+		// Try unpacking a separate rootfs file if present.
 		err = archive.UnpackImage(s, imageRootfsFile, rootfsPath, vol.IsBlockBacked(), progressHandler)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return -1, err
 		}
 
 		// Check that the container image unpack has resulted in a populated rootfs dir.
-		entries, err := os.ReadDir(rootfsPath)
+		rootfsDir, err := rootfsRoot.Open(".")
+		if err != nil {
+			return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
+		}
+
+		defer func() { _ = rootfsDir.Close() }()
+
+		entries, err := rootfsDir.ReadDir(1)
 		if err != nil || len(entries) == 0 {
 			return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
 		}
