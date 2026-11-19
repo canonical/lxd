@@ -79,6 +79,10 @@ test_container_devices_disk_restricted() {
   lxc config set c1 raw.idmap="gid 1000 1000"
   lxc config set c1 raw.idmap="both 1000 1000"
 
+  # Check an allowed host ID cannot be mapped onto container root.
+  ! lxc config set c1 raw.idmap="both 1000 0" || false
+  ! lxc config set c1 raw.idmap="uid 1000 0" || false
+
   # Check conflict detection works.
   ! lxc project unset restricted restricted.idmap.uid || false
   ! lxc project unset restricted restricted.idmap.gid || false
