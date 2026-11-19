@@ -159,6 +159,14 @@ func forkproxyProfile(inst instance, dev device) (string, error) {
 		}
 	}
 
+	// The socket paths come from the device config and from links on disk, neither of which is validated.
+	for _, socket := range sockets {
+		err := validateRulePath(socket)
+		if err != nil {
+			return "", err
+		}
+	}
+
 	execPath := util.GetExecPath()
 	execPathFull, err := filepath.EvalSymlinks(execPath)
 	if err == nil {
