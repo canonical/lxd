@@ -79,6 +79,22 @@ import (
 )
 
 // Helper functions.
+
+// lxcNewContainer returns a new go-lxc struct for the given container with an empty configuration.
+// liblxc automatically loads "<lxcpath>/<name>/config" if it exists. As that path is the root of the
+// instance's storage volume (whose content may come from untrusted images, backups or migrations),
+// any configuration loaded from it must be discarded so that it cannot inject LXC config (e.g. hooks).
+func lxcNewContainer(name string, lxcPath string) (*liblxc.Container, error) {
+	cc, err := liblxc.NewContainer(name, lxcPath)
+	if err != nil {
+		return nil, err
+	}
+
+	cc.ClearConfig()
+
+	return cc, nil
+}
+
 func lxcSetConfigItem(c *liblxc.Container, key string, value string) error {
 	if c == nil {
 		return fmt.Errorf("Uninitialized go-lxc struct")
@@ -659,7 +675,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 
 	// Load the go-lxc struct
 	cname := project.Instance(d.Project().Name, d.Name())
-	cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+	cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 	if err != nil {
 		return nil, err
 	}
@@ -1676,7 +1692,7 @@ func (d *lxc) deviceDetachNIC(configCopy map[string]string, netIF []deviceConfig
 	if instanceRunning {
 		// For some reason, having network config confuses detach, so get our own go-lxc struct.
 		cname := project.Instance(d.Project().Name, d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 		if err != nil {
 			return err
 		}
@@ -4375,7 +4391,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	if shared.StringInSlice("raw.lxc", changedConfig) && d.expandedConfig["raw.lxc"] != "" {
 		// Get a new liblxc instance.
 		cname := project.Instance(d.Project().Name, d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 		if err != nil {
 			return err
 		}
@@ -8187,7 +8203,7 @@ func (d *lxc) FillNetworkDevice(name string, m deviceConfig.Device) (deviceConfi
 
 		// Attempt to include all existing interfaces
 		cname := project.Instance(d.Project().Name, d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 		if err == nil {
 			defer func() { _ = cc.Release() }()
 
