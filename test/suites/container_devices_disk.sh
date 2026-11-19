@@ -32,6 +32,20 @@ _container_devices_disk_path_validation() {
   [ "$(tail -1 <<< "${err}")" != "fail" ]
   echo "${err}" | grep -qF "Must not contain quotes or control characters"
 
+  sub_test "Verify a disk or unix device path with a parent directory component is rejected"
+  err="$(! lxc config device add foo mnt-escape disk source=/tmp path=/mnt/../../etc 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  err="$(! lxc config device add foo unix-escape unix-char major=1 minor=3 path=/dev/../../etc/null 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  # The source is used as the path inside the container when path is not set.
+  err="$(! lxc config device add foo unix-escape unix-char major=1 minor=3 "source=${TEST_DIR}/dev/../../etc/null" 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
   # A normal path is still accepted.
   lxc config device add foo mnt-ok disk source=/tmp path=/mnt/ok
   lxc config device remove foo mnt-ok
