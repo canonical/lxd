@@ -135,6 +135,8 @@ type Instance interface {
 	// Paths.
 	Path() string
 	OpenRoot() (*osroot.Root, error)
+	OpenRootfs() (*osroot.Root, error)
+	OpenTemplates() (*osroot.Root, error)
 	RootfsPath() (string, error)
 	TemplatesPath() (string, error)
 	StatePath() string

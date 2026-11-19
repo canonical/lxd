@@ -27,6 +27,7 @@ import (
 	"github.com/canonical/lxd/lxd/revert"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
@@ -326,6 +327,45 @@ func (d *common) Path() string {
 // Caller must close the returned Root.
 func (d *common) OpenRoot() (*osroot.Root, error) {
 	return osroot.OpenRoot(d.Path())
+}
+
+// OpenRootfs opens the instance's rootfs directory as a confined *osroot.Root.
+// Caller must close the returned Root.
+func (d *common) OpenRootfs() (*osroot.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenDirInRoot(instanceRoot, "rootfs")
+}
+
+// OpenTemplates opens the instance's templates directory as a confined *osroot.Root, creating it if absent.
+// Caller must close the returned Root.
+func (d *common) OpenTemplates() (*osroot.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "templates", 0700)
+}
+
+// OpenConfig opens the instance's config directory as a confined *osroot.Root, creating it if absent.
+// Caller must close the returned Root.
+func (d *common) OpenConfig() (*osroot.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "config", 0500)
 }
 
 // RootfsPath returns the instance's rootfs path.
