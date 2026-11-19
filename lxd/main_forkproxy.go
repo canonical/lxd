@@ -455,6 +455,9 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 	if C.whoami == C.FORKPROXY_CHILD {
 		defer func() { _ = unix.Close(forkproxyUDSSockFDNum) }()
 
+		listenAddrGID := -1
+		listenAddrUID := -1
+
 		if lAddr.ConnType == "unix" && !lAddr.Abstract {
 			var listenDir *os.File
 			var listenName string
@@ -487,6 +490,30 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 			if err != nil && !os.IsNotExist(err) {
 				return err
 			}
+
+			if args[6] != "" {
+				listenAddrGID, err = strconv.Atoi(args[6])
+				if err != nil {
+					return err
+				}
+			}
+
+			if args[7] != "" {
+				listenAddrUID, err = strconv.Atoi(args[7])
+				if err != nil {
+					return err
+				}
+			}
+
+			if args[8] != "" {
+				listenAddrMode, err := strconv.ParseUint(args[8], 8, 32)
+				if err != nil {
+					return err
+				}
+
+				// Create the socket with its mode, as its path can be replaced before a later chmod.
+				unix.Umask(int(^listenAddrMode & 0777))
+			}
 		}
 
 		var listenAddresses []string
@@ -507,6 +534,13 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 				return err
 			}
 
+			if listenAddrGID != -1 || listenAddrUID != -1 {
+				err = chownUnixSocket(file, listenAddrUID, listenAddrGID)
+				if err != nil {
+					return err
+				}
+			}
+
 		sAgain:
 			err = netutils.AbstractUnixSendFd(forkproxyUDSSockFDNum, int(file.Fd()))
 			if err != nil {
@@ -519,47 +553,6 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 			}
 
 			_ = file.Close()
-		}
-
-		if lAddr.ConnType == "unix" && !lAddr.Abstract {
-			var err error
-
-			listenAddrGID := -1
-			if args[6] != "" {
-				listenAddrGID, err = strconv.Atoi(args[6])
-				if err != nil {
-					return err
-				}
-			}
-
-			listenAddrUID := -1
-			if args[7] != "" {
-				listenAddrUID, err = strconv.Atoi(args[7])
-				if err != nil {
-					return err
-				}
-			}
-
-			if listenAddrGID != -1 || listenAddrUID != -1 {
-				err = os.Chown(lAddr.Address, listenAddrUID, listenAddrGID)
-				if err != nil {
-					return err
-				}
-			}
-
-			var listenAddrMode os.FileMode
-			if args[8] != "" {
-				tmp, err := strconv.ParseUint(args[8], 8, 32)
-				if err != nil {
-					return err
-				}
-
-				listenAddrMode = os.FileMode(tmp)
-				err = os.Chmod(lAddr.Address, listenAddrMode)
-				if err != nil {
-					return err
-				}
-			}
 		}
 
 		return err
@@ -1150,6 +1143,27 @@ func tryListenUDP(protocol string, addr string) (*os.File, error) {
 	file, err := UDPConn.File()
 	_ = UDPConn.Close()
 	return file, err
+}
+
+// siocUnixFile is SIOCUNIXFILE from linux/un.h.
+const siocUnixFile = unix.SIOCPROTOPRIVATE
+
+// chownUnixSocket changes the owner of the socket file that the listener is bound to.
+func chownUnixSocket(listener *os.File, uid int, gid int) error {
+	// Get the socket file from the listener, as its path can be replaced. Needs CAP_NET_ADMIN.
+	fd, err := unix.IoctlRetInt(int(listener.Fd()), siocUnixFile)
+	if err != nil {
+		return fmt.Errorf("Failed opening socket file: %w", err)
+	}
+
+	defer func() { _ = unix.Close(fd) }()
+
+	err = unix.Fchownat(fd, "", uid, gid, unix.AT_EMPTY_PATH)
+	if err != nil {
+		return fmt.Errorf("Failed changing socket file owner: %w", err)
+	}
+
+	return nil
 }
 
 // listenNetwork returns the IPv4 only network for the IPv4 wildcard address, as Go
