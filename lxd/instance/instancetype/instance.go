@@ -3,6 +3,7 @@ package instancetype
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,44 @@ const (
 
 // ConfigVolatilePrefix indicates the prefix used for volatile config keys.
 const ConfigVolatilePrefix = "volatile."
+
+var seccompSyscallName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// IsSeccompSyscallList validates a `\n`-separated list of seccomp syscall rules as used by
+// security.syscalls.allow and security.syscalls.deny.
+// Each line must be a plain syscall rule. Section headers (e.g. "[all]") and the "notify" action are
+// rejected, as they would allow the list to alter the structure of the generated seccomp policy or
+// enable syscall interception that was not configured through the dedicated keys.
+func IsSeccompSyscallList(value string) error {
+	for _, line := range strings.Split(value, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		if strings.HasPrefix(line, "[") {
+			return fmt.Errorf("Section headers are not allowed in syscall lists: %q", line)
+		}
+
+		fields := strings.Fields(line)
+		if !seccompSyscallName.MatchString(fields[0]) {
+			return fmt.Errorf("Invalid syscall rule %q: must start with a syscall name", line)
+		}
+
+		switch strings.ToLower(fields[0]) {
+		case "allowlist", "denylist", "whitelist", "blacklist", "reject_force_umount":
+			return fmt.Errorf("Policy keywords are not allowed in syscall lists: %q", line)
+		}
+
+		for _, field := range fields[1:] {
+			if strings.EqualFold(field, "notify") {
+				return fmt.Errorf("The %q action is not allowed in syscall lists: %q", field, line)
+			}
+		}
+	}
+
+	return nil
+}
 
 // TargetClusterGroupPrefix indicates the prefix used for target cluster group names.
 const TargetClusterGroupPrefix = "@"
@@ -832,7 +871,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: List of syscalls to allow
-	"security.syscalls.allow": validate.IsAny,
+	"security.syscalls.allow": IsSeccompSyscallList,
 
 	// lxdmeta:generate(entities=instance; group=security; key=security.syscalls.deny_default)
 	//
@@ -863,7 +902,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: List of syscalls to deny
-	"security.syscalls.deny": validate.IsAny,
+	"security.syscalls.deny": IsSeccompSyscallList,
 
 	// lxdmeta:generate(entities=instance; group=security; key=security.syscalls.intercept.bpf)
 	//

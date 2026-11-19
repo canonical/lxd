@@ -88,3 +88,36 @@ func TestConfigKeyCheckerVolatileHwaddr(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigKeyCheckerSeccompSyscallList(t *testing.T) {
+	tests := []struct {
+		value string
+		valid bool
+	}{
+		{"", true},
+		{"keyctl", true},
+		{"keyctl\nmount\n", true},
+		{"keyctl errno 38\nadd_key kill\n", true},
+		{"keyctl\n[all]\nsched_setscheduler notify\n", false},
+		{"keyctl\n[x86_64]\nmount\n", false},
+		{"  [all]", false},
+		{"mknod notify", false},
+		{"mknod NOTIFY [1,8192,SCMP_CMP_MASKED_EQ,61440]", false},
+		{"allowlist", false},
+		{"mount-x", false},
+	}
+
+	for _, key := range []string{"security.syscalls.allow", "security.syscalls.deny"} {
+		checker, err := ConfigKeyChecker(key, Container)
+		require.NoError(t, err)
+
+		for _, tt := range tests {
+			err = checker(tt.value)
+			if tt.valid {
+				assert.NoError(t, err, "key %q value %q", key, tt.value)
+			} else {
+				assert.Error(t, err, "key %q value %q", key, tt.value)
+			}
+		}
+	}
+}
