@@ -274,3 +274,35 @@ func TestOpenListenDir(t *testing.T) {
 		sameDir(t, f, realDir)
 	})
 }
+
+func TestChownUnixSocket(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Changing the owner of a socket file requires root")
+	}
+
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "socket")
+	moved := filepath.Join(dir, "moved")
+	other := filepath.Join(dir, "other")
+
+	require.NoError(t, os.WriteFile(other, nil, 0600))
+
+	listener, err := getListenerFile("unix", socket)
+	require.NoError(t, err)
+
+	defer func() { _ = listener.Close() }()
+
+	// Replace the socket path with a link to another file.
+	require.NoError(t, os.Rename(socket, moved))
+	require.NoError(t, os.Symlink(other, socket))
+
+	require.NoError(t, chownUnixSocket(listener, 1234, 5678))
+
+	var st unix.Stat_t
+
+	require.NoError(t, unix.Lstat(moved, &st))
+	require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
+
+	require.NoError(t, unix.Lstat(other, &st))
+	require.Equal(t, []uint32{0, 0}, []uint32{st.Uid, st.Gid})
+}
