@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"strings"
 
 	"github.com/canonical/lxd/lxd/backup"
@@ -16,43 +17,34 @@ import (
 var supportedVolumeTypes = []int{db.StoragePoolVolumeTypeContainer, db.StoragePoolVolumeTypeVM, db.StoragePoolVolumeTypeCustom, db.StoragePoolVolumeTypeImage}
 
 func storagePoolVolumeUpdateUsers(s *state.State, projectName string, oldPoolName string, oldVol *api.StorageVolume, newPoolName string, newVol *api.StorageVolume) error {
-	// Update all instances that are using the volume with a local (non-expanded) device.
-	err := storagePools.VolumeUsedByInstanceDevices(s, oldPoolName, projectName, oldVol, false, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
-		inst, err := instance.Load(s, dbInst, project)
-		if err != nil {
-			return err
-		}
+	type instanceUser struct {
+		projectName   string
+		instanceName  string
+		usedByDevices []string
+	}
 
-		localDevices := inst.LocalDevices()
-		for _, devName := range usedByDevices {
-			_, exists := localDevices[devName]
-			if exists {
-				localDevices[devName]["pool"] = newPoolName
-				localDevices[devName]["source"] = newVol.Name
-			}
-		}
+	var instanceUsers []instanceUser
 
-		args := db.InstanceArgs{
-			Architecture: inst.Architecture(),
-			Description:  inst.Description(),
-			Config:       inst.LocalConfig(),
-			Devices:      localDevices,
-			Ephemeral:    inst.IsEphemeral(),
-			Profiles:     inst.Profiles(),
-			Project:      inst.Project().Name,
-			Type:         inst.Type(),
-			Snapshot:     inst.IsSnapshot(),
-		}
-
-		err = inst.Update(args, false)
-		if err != nil {
-			return err
-		}
+	// Get all instances that are using the volume with a local (non-expanded) device.
+	err := storagePools.VolumeUsedByInstanceDevices(s, oldPoolName, projectName, oldVol, false, func(dbInst db.InstanceArgs, _ api.Project, usedByDevices []string) error {
+		instanceUsers = append(instanceUsers, instanceUser{
+			projectName:   dbInst.Project,
+			instanceName:  dbInst.Name,
+			usedByDevices: usedByDevices,
+		})
 
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+
+	// Iterate over all instances and update their devices.
+	for _, user := range instanceUsers {
+		err = storagePoolVolumeUpdateInstanceUser(s.ShutdownCtx, s, user.projectName, user.instanceName, user.usedByDevices, newPoolName, newVol.Name)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Update all profiles that are using the volume with a device.
@@ -80,6 +72,49 @@ func storagePoolVolumeUpdateUsers(s *state.State, projectName string, oldPoolNam
 	}
 
 	return nil
+}
+
+// storagePoolVolumeUpdateInstanceUser updates the devices of a single instance that refer to a renamed or moved
+// custom volume. The instance operation lock is held while the instance is reloaded from the database and
+// updated, so that concurrent instance updates are neither lost nor overwritten by a stale copy.
+func storagePoolVolumeUpdateInstanceUser(ctx context.Context, s *state.State, projectName string, instanceName string, usedByDevices []string, newPoolName string, newVolName string) error {
+	unlock, err := instanceOperationLock(ctx, projectName, instanceName)
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	// Load the current instance state while holding the lock to avoid writing back a stale copy.
+	inst, err := instance.LoadByProjectAndName(s, projectName, instanceName)
+	if err != nil {
+		return err
+	}
+
+	localDevices := inst.LocalDevices()
+	newDevices := localDevices.Clone()
+
+	for _, devName := range usedByDevices {
+		_, exists := newDevices[devName]
+		if exists {
+			newDevices[devName]["pool"] = newPoolName
+			newDevices[devName]["source"] = newVolName
+		}
+	}
+
+	args := db.InstanceArgs{
+		Architecture: inst.Architecture(),
+		Description:  inst.Description(),
+		Config:       inst.LocalConfig(),
+		Devices:      newDevices,
+		Ephemeral:    inst.IsEphemeral(),
+		Profiles:     inst.Profiles(),
+		Project:      inst.Project().Name,
+		Type:         inst.Type(),
+		Snapshot:     inst.IsSnapshot(),
+	}
+
+	return inst.Update(args, false)
 }
 
 // storagePoolVolumeUsedByGet returns a list of URL resources that use the volume.
