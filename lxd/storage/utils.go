@@ -756,6 +756,12 @@ func ImageUnpack(s *state.State, projectName string, imageFile string, vol drive
 			return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
 		}
 
+		// Never keep an image provided LXC config file at the root of the volume as liblxc would load it.
+		err = filesystem.RemoveLXCConfigFile(destPath)
+		if err != nil {
+			return -1, err
+		}
+
 		// Done with this.
 		return 0, nil
 	}

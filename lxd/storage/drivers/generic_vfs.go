@@ -816,6 +816,15 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 			if err != nil {
 				return fmt.Errorf("Error starting unpack: %w", err)
 			}
+
+			if vol.Type() != VolumeTypeCustom {
+				// Never keep a backup provided LXC config file at the root of the volume as liblxc
+				// would load it.
+				err = filesystem.RemoveLXCConfigFile(mountPath)
+				if err != nil {
+					return err
+				}
+			}
 		}
 
 		// Extract block file to block volume.
