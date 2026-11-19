@@ -32,6 +32,7 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/storage/block"
 	"github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -703,12 +704,23 @@ func ImageUnpack(s *state.State, imageFile string, vol drivers.Volume, destBlock
 			return -1, err
 		}
 
+		destRoot, err := os.OpenRoot(destPath)
+		if err != nil {
+			return -1, fmt.Errorf("Failed opening volume mount path %q: %w", destPath, err)
+		}
+
+		defer func() { _ = destRoot.Close() }()
+
 		// Check for separate root file.
 		if shared.PathExists(imageRootfsFile) {
-			err = os.MkdirAll(rootfsPath, 0755)
+			// Create the rootfs directory if missing and reject an existing "rootfs" entry from the
+			// metadata tarball that is not a directory (e.g. a symlink pointing outside the volume).
+			rootfsRoot, err := filesystem.OpenOrCreateDirInRoot(destRoot, "rootfs", 0755)
 			if err != nil {
-				return -1, errors.New("Error creating rootfs directory")
+				return -1, fmt.Errorf("Failed opening image rootfs directory: %w", err)
 			}
+
+			_ = rootfsRoot.Close()
 
 			err = archive.UnpackImage(s, imageRootfsFile, rootfsPath, vol.IsBlockBacked(), tracker)
 			if err != nil {
@@ -717,9 +729,17 @@ func ImageUnpack(s *state.State, imageFile string, vol drivers.Volume, destBlock
 		}
 
 		// Check that the container image unpack has resulted in a rootfs dir.
-		if !shared.PathExists(rootfsPath) {
-			return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
+		// This rejects a "rootfs" entry that is not a directory (e.g. a symlink pointing outside the volume).
+		rootfsRoot, err := filesystem.OpenDirInRoot(destRoot, "rootfs")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
+			}
+
+			return -1, fmt.Errorf("Failed opening image rootfs directory: %w", err)
 		}
+
+		_ = rootfsRoot.Close()
 
 		// Done with this.
 		return 0, nil
