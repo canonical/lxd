@@ -13,6 +13,7 @@ import (
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/subprocess"
+	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
 )
 
@@ -29,6 +30,15 @@ var ConfigMutex sync.Mutex
 
 // UpdateStaticEntry writes a single dhcp-host line for a network/instance combination.
 func UpdateStaticEntry(network string, projectName string, instanceName string, deviceName string, netConfig map[string]string, hwaddr string, ipv4Address string, ipv6Address string) error {
+	// Ensure the value cannot inject additional entries or options in the hosts file.
+	var err error
+	if hwaddr != "" {
+		err = validate.IsNetworkMAC(hwaddr)
+		if err != nil {
+			return fmt.Errorf("Invalid MAC address %q for DHCP static entry: %w", hwaddr, err)
+		}
+	}
+
 	hwaddr = strings.ToLower(hwaddr)
 	line := hwaddr
 
@@ -50,7 +60,7 @@ func UpdateStaticEntry(network string, projectName string, instanceName string, 
 	}
 
 	entryFile := dnsMasqEntryFileName(projectName, instanceName, deviceName)
-	err := ioutil.WriteFile(shared.VarPath("networks", network, "dnsmasq.hosts", entryFile), []byte(line+"\n"), 0644)
+	err = ioutil.WriteFile(shared.VarPath("networks", network, "dnsmasq.hosts", entryFile), []byte(line+"\n"), 0644)
 	if err != nil {
 		return err
 	}
