@@ -1182,3 +1182,44 @@ import_device_node_image() {
 
   rm -rf "${outDir}"
 }
+
+test_image_import_vm_qcow2_external_file() {
+  local tmpDir out
+
+  if [ "${LXD_VM_TESTS}" = "0" ]; then
+    export TEST_UNMET_REQUIREMENT="VM test currently disabled due to LXD_VM_TESTS=0"
+    return 0
+  fi
+
+  check_dependencies qemu-img
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+
+  printf '%s\n' "architecture: $(uname -m)" "creation_date: 1" > "${tmpDir}/metadata.yaml"
+  tar -cf "${tmpDir}/metadata.tar" -C "${tmpDir}" metadata.yaml
+
+  sub_test "Reject unpacking a VM image whose qcow2 file has a backing file"
+  qemu-img create -q -f raw "${tmpDir}/backing.img" 1M
+  qemu-img create -q -f qcow2 -b "${tmpDir}/backing.img" -F raw "${tmpDir}/backing.qcow2"
+  lxc image import "${tmpDir}/metadata.tar" "${tmpDir}/backing.qcow2" --alias image-qcow2-backing
+  if out=$(lxc init image-qcow2-backing v1 --vm 2>&1); then
+    echo "ERROR: Initializing a VM from an image with a qcow2 backing file unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${out}"
+  lxc image delete image-qcow2-backing
+
+  sub_test "Reject unpacking a VM image whose qcow2 file has an external data file"
+  qemu-img create -q -f qcow2 -o "data_file=${tmpDir}/data.img" "${tmpDir}/data.qcow2" 1M
+  lxc image import "${tmpDir}/metadata.tar" "${tmpDir}/data.qcow2" --alias image-qcow2-data
+  if out=$(lxc init image-qcow2-data v1 --vm 2>&1); then
+    echo "ERROR: Initializing a VM from an image with a qcow2 data file unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${out}"
+  lxc image delete image-qcow2-data
+
+  rm -rf "${tmpDir}"
+}

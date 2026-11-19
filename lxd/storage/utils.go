@@ -938,14 +938,34 @@ func qemuImageInfo(sysOS *sys.OS, imagePath string, tracker *ioprogress.Progress
 		return "", -1, fmt.Errorf("qemu-img info: %v", err)
 	}
 
+	return parseQemuImageInfo(out)
+}
+
+// parseQemuImageInfo parses the JSON output of qemu-img info and returns the format and virtual size.
+// Images referring to other files are rejected, as qemu-img would open them as root on the host.
+func parseQemuImageInfo(out string) (format string, bytes int64, err error) {
 	imgInfo := struct {
-		Format      string `json:"format"`
-		VirtualSize int64  `json:"virtual-size"` // Image size after unpacking.
+		Format         string `json:"format"`
+		VirtualSize    int64  `json:"virtual-size"` // Image size after unpacking.
+		BackingFile    string `json:"backing-filename"`
+		FormatSpecific struct {
+			Data struct {
+				DataFile string `json:"data-file"`
+			} `json:"data"`
+		} `json:"format-specific"`
 	}{}
 
 	err = json.Unmarshal([]byte(out), &imgInfo)
 	if err != nil {
 		return "", -1, fmt.Errorf("Failed unmarshalling image info: %v", err)
+	}
+
+	if imgInfo.BackingFile != "" {
+		return "", -1, errors.New("Image with a backing file is not allowed")
+	}
+
+	if imgInfo.FormatSpecific.Data.DataFile != "" {
+		return "", -1, errors.New("Image with an external data file is not allowed")
 	}
 
 	return imgInfo.Format, imgInfo.VirtualSize, nil
