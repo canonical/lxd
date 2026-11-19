@@ -574,6 +574,37 @@ test_basic_usage() {
   ! lxc profile set clash environment.INVALID_ENV_VALUE="${invalidEnvValue}" || false
   ! lxc config set foo environment.INVALID_ENV_VALUE="${invalidEnvValue}" || false
 
+  # check that keys written to the LXC configuration cannot contain line breaks or "=" in their key or value
+  local key
+  for key in environment.INVALID linux.sysctl.net.ipv4.ip_forward limits.kernel.nofile; do
+    ! lxc profile set clash "${key}=${invalidEnvValue}" || false
+    ! lxc config set foo "${key}=${invalidEnvValue}" || false
+    ! lxc profile set clash "${key}${invalidEnvValue}=1" || false
+    ! lxc config set foo "${key}${invalidEnvValue}=1" || false
+  done
+
+  # Profile updates run as an operation, so check the result of the operation rather than the exit code of lxc query.
+  local op_id
+  op_id="$(lxc query -X PATCH /1.0/profiles/clash --data '{"config": {"environment.FOO=BAR": "1"}}' | jq --exit-status --raw-output '.id')"
+  lxc query "/1.0/operations/${op_id}/wait?timeout=30" | jq --exit-status '
+    .status == "Failure" and
+    .err_code == 500 and
+    (.err | contains("Invalid configuration key \"environment.FOO=BAR\": Key cannot contain \"=\""))
+  '
+
+  # Instance updates via PATCH are synchronous, so lxc query fails directly.
+  [ "$(! "${_LXC}" query -X PATCH /1.0/instances/foo --data '{"config": {"environment.FOO=BAR": "1"}}' 2>&1)" = 'Error: Invalid config: Invalid configuration key "environment.FOO=BAR": Key cannot contain "="' ]
+
+  # check that a line break in the key suffix is rejected
+  op_id="$(lxc query -X PATCH /1.0/profiles/clash --data '{"config": {"environment.FOO\nBAR": "1"}}' | jq --exit-status --raw-output '.id')"
+  lxc query "/1.0/operations/${op_id}/wait?timeout=30" | jq --exit-status '
+    .status == "Failure" and
+    .err_code == 500 and
+    (.err | contains("Invalid configuration key \"environment.FOO\\nBAR\": Key cannot contain control characters (including line breaks)"))
+  '
+
+  [ "$(! "${_LXC}" query -X PATCH /1.0/instances/foo --data '{"config": {"environment.FOO\nBAR": "1"}}' 2>&1)" = 'Error: Invalid config: Invalid configuration key "environment.FOO\nBAR": Key cannot contain control characters (including line breaks)' ]
+
   lxc profile set clash environment.BEST_BAND=clash
   lxc profile add foo clash
   lxc exec foo -- env | grep -xF BEST_BAND=clash
