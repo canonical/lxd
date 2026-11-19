@@ -53,6 +53,7 @@ import (
 	"github.com/canonical/lxd/shared/ioprogress"
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/osarch"
+	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
 )
@@ -586,6 +587,8 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 
 	sha256 := sha256.New()
 	var size int64
+	var imageTmpFilename string
+	var rootfsTmpFilename string
 
 	if ctype == "multipart/form-data" {
 		// Create a temporary file for the image tarball
@@ -595,6 +598,7 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 		}
 
 		defer func() { _ = os.Remove(imageTarf.Name()) }()
+		imageTmpFilename = imageTarf.Name()
 
 		// Parse the POST data
 		_, err = post.Seek(0, io.SeekStart)
@@ -646,6 +650,7 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 		}
 
 		defer func() { _ = os.Remove(rootfsTarf.Name()) }()
+		rootfsTmpFilename = rootfsTarf.Name()
 
 		size, err = io.Copy(io.MultiWriter(rootfsTarf, sha256), part)
 		info.Size += size
@@ -657,39 +662,6 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 		}
 
 		info.Filename = part.FileName()
-		info.Fingerprint = fmt.Sprintf("%x", sha256.Sum(nil))
-
-		expectedFingerprint := r.Header.Get("X-LXD-fingerprint")
-		if expectedFingerprint != "" && info.Fingerprint != expectedFingerprint {
-			err = fmt.Errorf("fingerprints don't match, got %s expected %s", info.Fingerprint, expectedFingerprint)
-			return nil, err
-		}
-
-		imageMeta, _, err = getImageMetadata(imageTarf.Name())
-		if err != nil {
-			l.Error("Failed to get image metadata", logger.Ctx{"err": err})
-			return nil, err
-		}
-
-		imgfname := shared.VarPath("images", info.Fingerprint)
-		err = shared.FileMove(imageTarf.Name(), imgfname)
-		if err != nil {
-			l.Error("Failed to move the image tarfile", logger.Ctx{
-				"err":    err,
-				"source": imageTarf.Name(),
-				"dest":   imgfname})
-			return nil, err
-		}
-
-		rootfsfname := shared.VarPath("images", info.Fingerprint+".rootfs")
-		err = shared.FileMove(rootfsTarf.Name(), rootfsfname)
-		if err != nil {
-			l.Error("Failed to move the rootfs tarfile", logger.Ctx{
-				"err":    err,
-				"source": rootfsTarf.Name(),
-				"dest":   imgfname})
-			return nil, err
-		}
 	} else {
 		_, err = post.Seek(0, io.SeekStart)
 		if err != nil {
@@ -705,35 +677,28 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 		info.Size = size
 
 		info.Filename = r.Header.Get("X-LXD-filename")
-		info.Fingerprint = fmt.Sprintf("%x", sha256.Sum(nil))
+		imageTmpFilename = post.Name()
+	}
 
-		expectedFingerprint := r.Header.Get("X-LXD-fingerprint")
-		if expectedFingerprint != "" && info.Fingerprint != expectedFingerprint {
-			l.Error("Fingerprints don't match", logger.Ctx{
-				"got":      info.Fingerprint,
-				"expected": expectedFingerprint})
-			err = fmt.Errorf("fingerprints don't match, got %s expected %s", info.Fingerprint, expectedFingerprint)
-			return nil, err
-		}
+	info.Fingerprint = fmt.Sprintf("%x", sha256.Sum(nil))
 
-		var imageType string
-		imageMeta, imageType, err = getImageMetadata(post.Name())
-		if err != nil {
-			l.Error("Failed to get image metadata", logger.Ctx{"err": err})
-			return nil, err
-		}
+	expectedFingerprint := r.Header.Get("X-LXD-fingerprint")
+	if expectedFingerprint != "" && info.Fingerprint != expectedFingerprint {
+		l.Error("Fingerprints don't match", logger.Ctx{
+			"got":      info.Fingerprint,
+			"expected": expectedFingerprint})
+		return nil, fmt.Errorf("fingerprints don't match, got %s expected %s", info.Fingerprint, expectedFingerprint)
+	}
 
+	var imageType string
+	imageMeta, imageType, err = getImageMetadata(imageTmpFilename)
+	if err != nil {
+		l.Error("Failed to get image metadata", logger.Ctx{"err": err})
+		return nil, err
+	}
+
+	if info.Type == "" {
 		info.Type = imageType
-
-		imgfname := shared.VarPath("images", info.Fingerprint)
-		err = shared.FileMove(post.Name(), imgfname)
-		if err != nil {
-			l.Error("Failed to move the tarfile", logger.Ctx{
-				"err":    err,
-				"source": post.Name(),
-				"dest":   imgfname})
-			return nil, err
-		}
 	}
 
 	info.Architecture = imageMeta.Architecture
@@ -771,13 +736,58 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 	if exists {
 		// Do not create a database entry if the request is coming from the internal
 		// cluster communications for image synchronization
-		if isClusterNotification(r) {
-			err := s.DB.Cluster.AddImageToLocalNode(project, info.Fingerprint)
-			if err != nil {
-				return nil, err
-			}
-		} else {
+		if !isClusterNotification(r) {
 			return &info, fmt.Errorf("Image with same fingerprint already exists")
+		}
+	}
+
+	imgfname := shared.VarPath("images", info.Fingerprint)
+	rootfsfname := imgfname + ".rootfs"
+	imageFileExisted := shared.PathExists(imgfname)
+	rootfsFileExisted := false
+	if rootfsTmpFilename != "" {
+		rootfsFileExisted = shared.PathExists(rootfsfname)
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	if !imageFileExisted {
+		reverter.Add(func() { _ = os.Remove(imgfname) })
+	}
+
+	if rootfsTmpFilename != "" && !rootfsFileExisted {
+		reverter.Add(func() { _ = os.Remove(rootfsfname) })
+	}
+
+	// The fingerprint covers the content, so with an existing image record (cluster sync) a file
+	// already in place (e.g. on shared image storage) is identical and must not be overwritten.
+	if !exists || !imageFileExisted {
+		err = shared.FileMove(imageTmpFilename, imgfname)
+		if err != nil {
+			l.Error("Failed moving the image tarfile", logger.Ctx{
+				"err":    err,
+				"source": imageTmpFilename,
+				"dest":   imgfname})
+			return nil, err
+		}
+	}
+
+	if rootfsTmpFilename != "" && (!exists || !rootfsFileExisted) {
+		err = shared.FileMove(rootfsTmpFilename, rootfsfname)
+		if err != nil {
+			l.Error("Failed moving the rootfs tarfile", logger.Ctx{
+				"err":    err,
+				"source": rootfsTmpFilename,
+				"dest":   rootfsfname})
+			return nil, err
+		}
+	}
+
+	if exists {
+		err = s.DB.Cluster.AddImageToLocalNode(project, info.Fingerprint)
+		if err != nil {
+			return nil, err
 		}
 	} else {
 		public, ok := metadata["public"]
@@ -791,6 +801,8 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 			return nil, err
 		}
 	}
+
+	reverter.Success()
 
 	return &info, nil
 }
