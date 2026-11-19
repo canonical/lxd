@@ -461,6 +461,26 @@ test_basic_usage() {
   ! lxc profile set clash environment.INVALID_ENV_VALUE="${invalidEnvValue}" || false
   ! lxc config set foo environment.INVALID_ENV_VALUE="${invalidEnvValue}" || false
 
+  # check that keys written to the LXC configuration cannot contain line breaks or "=" in their key or value
+  local key
+  for key in environment.INVALID linux.sysctl.net.ipv4.ip_forward limits.kernel.nofile; do
+    ! lxc profile set clash "${key}=${invalidEnvValue}" || false
+    ! lxc config set foo "${key}=${invalidEnvValue}" || false
+    ! lxc profile set clash "${key}${invalidEnvValue}=1" || false
+    ! lxc config set foo "${key}${invalidEnvValue}=1" || false
+  done
+
+  # Profile and instance updates via PATCH are synchronous, so lxc query fails directly.
+  # Call the lxc binary directly as the lxc shell wrapper would strip the JSON quotes.
+  local lxc_bin
+  lxc_bin="$(unset -f lxc; command -v lxc)"
+  [ "$(! "${lxc_bin}" query -X PATCH /1.0/profiles/clash --data '{"config": {"environment.FOO=BAR": "1"}}' 2>&1)" = 'Error: Invalid configuration key "environment.FOO=BAR": Key cannot contain "="' ]
+  [ "$(! "${lxc_bin}" query -X PATCH /1.0/instances/foo --data '{"config": {"environment.FOO=BAR": "1"}}' 2>&1)" = 'Error: Invalid config: Invalid configuration key "environment.FOO=BAR": Key cannot contain "="' ]
+
+  # check that a line break in the key suffix is rejected
+  [ "$(! "${lxc_bin}" query -X PATCH /1.0/profiles/clash --data '{"config": {"environment.FOO\nBAR": "1"}}' 2>&1)" = 'Error: Invalid configuration key "environment.FOO\nBAR": Key cannot contain control characters (including line breaks)' ]
+  [ "$(! "${lxc_bin}" query -X PATCH /1.0/instances/foo --data '{"config": {"environment.FOO\nBAR": "1"}}' 2>&1)" = 'Error: Invalid config: Invalid configuration key "environment.FOO\nBAR": Key cannot contain control characters (including line breaks)' ]
+
   lxc profile set clash environment.BEST_BAND=clash
   lxc profile add foo clash
   lxc exec foo -- env | grep -xF BEST_BAND=clash
