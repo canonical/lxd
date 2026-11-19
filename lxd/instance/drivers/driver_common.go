@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,6 +39,7 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
@@ -399,62 +399,83 @@ func (d *common) Path() string {
 	return storagePools.InstancePath(d.dbType, d.project.Name, d.name, d.isSnapshot)
 }
 
-// openSubPath opens name as a confined [os.Root] beneath [common.Path], rejecting any attempt to
-// escape the instance path.
-func (d *common) openSubPath(name string) (*os.Root, error) {
-	parent, err := os.OpenRoot(d.Path())
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = parent.Close() }()
-
-	root, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, fmt.Errorf("Failed opening %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	return root, nil
-}
-
-// openOrCreateSubPath is like openSubPath but also creates the name if it does not exist.
-func (d *common) openOrCreateSubPath(name string, mode os.FileMode) (*os.Root, error) {
-	parent, err := os.OpenRoot(d.Path())
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = parent.Close() }()
-
-	err = parent.Mkdir(name, mode)
-	if err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("Failed creating %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	root, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, fmt.Errorf("Failed opening %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	return root, nil
-}
-
 // OpenRootfs opens the instance's rootfs directory as a confined *os.Root.
 // Caller must close the returned Root.
 func (d *common) OpenRootfs() (*os.Root, error) {
-	return d.openSubPath("rootfs")
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenDirInRoot(instanceRoot, "rootfs")
 }
 
 // OpenExecOutput opens the instance's exec-output directory as a confined *os.Root, creating it if absent.
 // Caller must close the returned Root.
 func (d *common) OpenExecOutput() (*os.Root, error) {
-	return d.openOrCreateSubPath("exec-output", 0700)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "exec-output", 0700)
 }
 
 // OpenTemplates opens the instance's templates directory as a confined *os.Root, creating it if absent.
 // Caller must close the returned Root.
 func (d *common) OpenTemplates() (*os.Root, error) {
-	return d.openOrCreateSubPath("templates", 0700)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "templates", 0700)
+}
+
+// OpenConfig opens the instance's config directory as a confined *os.Root, creating it if absent.
+// Caller must close the returned Root.
+func (d *common) OpenConfig() (*os.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "config", 0500)
+}
+
+// OpenBitmaps opens the instance's bitmaps directory as a confined *os.Root.
+// It fails with an error wrapping fs.ErrNotExist if the directory is absent.
+// Caller must close the returned Root.
+func (d *common) OpenBitmaps() (*os.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenDirInRoot(instanceRoot, qemuBitmapsDir)
+}
+
+// OpenOrCreateBitmaps is like OpenBitmaps but creates the directory if absent.
+// Caller must close the returned Root.
+func (d *common) OpenOrCreateBitmaps() (*os.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, qemuBitmapsDir, 0700)
 }
 
 // OpenRoot opens the instance's root directory as a confined *os.Root.
