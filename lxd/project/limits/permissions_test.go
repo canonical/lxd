@@ -623,3 +623,75 @@ func TestAllowSnapshotImport_IgnoresInstanceLimits(t *testing.T) {
 	err = limits.AllowSnapshotImport(nil, *info, snapshot)
 	assert.NoError(t, err)
 }
+
+// If the instance being updated is no longer present in the project (e.g. it
+// was renamed or deleted concurrently), AllowInstanceUpdate must return a not
+// found error instead of panicking.
+func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
+	require.NoError(t, err)
+
+	_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1-renamed",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	require.NotPanics(t, func() {
+		err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", api.InstancePut{}, map[string]string{})
+	})
+
+	require.Error(t, err)
+	require.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
+}
+
+func setupRestrictedProfileProject(t *testing.T) (*db.ClusterTx, func()) {
+	tx, cleanup := db.NewTestClusterTx(t)
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true", "features.profiles": "true"})
+	require.NoError(t, err)
+
+	_, err = cluster.CreateProfile(ctx, tx.Tx(), cluster.Profile{Project: "p1", Name: "q"})
+	require.NoError(t, err)
+
+	return tx, cleanup
+}
+
+// Updating an existing profile with a restricted key must be rejected.
+func TestAllowProfileUpdate_RestrictedKeyRejected(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	req := api.ProfilePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd = /bin/sh"}}
+	err := limits.AllowProfileUpdate(context.Background(), nil, tx, "p1", "q", req)
+	assert.Error(t, err)
+
+	err = limits.AllowProfileUpdate(context.Background(), nil, tx, "p1", "q", api.ProfilePut{})
+	assert.NoError(t, err)
+}
+
+// If the profile being updated cannot be found (e.g. it was concurrently renamed),
+// the check must fail closed instead of silently passing.
+func TestAllowProfileUpdate_MissingProfileFails(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	req := api.ProfilePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd = /bin/sh"}}
+	err := limits.AllowProfileUpdate(context.Background(), nil, tx, "p1", "p", req)
+	assert.Error(t, err)
+	assert.True(t, api.StatusErrorCheck(err, 404))
+}

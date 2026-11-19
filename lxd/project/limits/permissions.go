@@ -1042,6 +1042,11 @@ func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config
 		updatedInstance = &info.Instances[i]
 	}
 
+	// The instance may have been renamed or deleted concurrently.
+	if updatedInstance == nil {
+		return api.StatusErrorf(http.StatusNotFound, "Instance %q not found in project %q", instanceName, projectName)
+	}
+
 	instType, err := instancetype.New(updatedInstance.Type)
 	if err != nil {
 		return err
@@ -1110,6 +1115,7 @@ func AllowProfileUpdate(ctx context.Context, globalConfig *clusterConfig.Config,
 	}
 
 	// Change the profile being updated.
+	found := false
 	for i, profile := range info.Profiles {
 		if profile.Name != profileName {
 			continue
@@ -1117,6 +1123,12 @@ func AllowProfileUpdate(ctx context.Context, globalConfig *clusterConfig.Config,
 
 		info.Profiles[i].Config = req.Config
 		info.Profiles[i].Devices = req.Devices
+		found = true
+	}
+
+	// Fail closed if the profile cannot be found, otherwise the new config would never be checked.
+	if !found {
+		return api.StatusErrorf(http.StatusNotFound, "Profile %q not found in project %q", profileName, projectName)
 	}
 
 	err = checkInstanceRestrictionsAndAggregateLimits(globalConfig, info)
