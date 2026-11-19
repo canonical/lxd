@@ -192,3 +192,16 @@ func MkdirAllOwner(root *osroot.Root, path string, perm os.FileMode, uid int, gi
 
 	return nil
 }
+
+// RemoveLXCConfigFile removes any "config" entry from the root of a container volume.
+// The container volume root is exposed to liblxc as "<lxcpath>/<name>", and liblxc automatically loads
+// "<lxcpath>/<name>/config" as the container configuration. As the volume content may come from untrusted
+// sources (images, backups), such a file must never be kept. The entry is removed without following symlinks.
+func RemoveLXCConfigFile(volMountPath string) error {
+	err := os.RemoveAll(filepath.Join(volMountPath, "config"))
+	if err != nil {
+		return fmt.Errorf("Failed removing LXC config file from volume %q: %w", volMountPath, err)
+	}
+
+	return nil
+}

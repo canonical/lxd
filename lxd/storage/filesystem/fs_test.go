@@ -7,6 +7,9 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/canonical/lxd/shared/osroot"
 )
 
@@ -175,4 +178,38 @@ func TestMkdirAllOwnerRootEscapeProtection(t *testing.T) {
 			t.Fatalf("Expected no outside directory at %q, got stat error: %v", outsidePaths[i], statErr)
 		}
 	}
+}
+
+// A "config" entry at the root of a container volume (which liblxc would load as "<lxcpath>/<name>/config")
+// must be removed without following symlinks and without touching anything else.
+func TestRemoveLXCConfigFile(t *testing.T) {
+	t.Run("regular file", func(t *testing.T) {
+		volPath := t.TempDir()
+		configPath := filepath.Join(volPath, "config")
+		rootfsFile := filepath.Join(volPath, "rootfs", "config")
+
+		require.NoError(t, os.WriteFile(configPath, []byte("lxc.hook.pre-start = /bin/evil\n"), 0o600))
+		require.NoError(t, os.MkdirAll(filepath.Dir(rootfsFile), 0o755))
+		require.NoError(t, os.WriteFile(rootfsFile, []byte("keep"), 0o600))
+
+		require.NoError(t, RemoveLXCConfigFile(volPath))
+		assert.NoFileExists(t, configPath)
+		assert.FileExists(t, rootfsFile)
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		volPath := t.TempDir()
+		target := filepath.Join(t.TempDir(), "target")
+
+		require.NoError(t, os.WriteFile(target, []byte("host file"), 0o600))
+		require.NoError(t, os.Symlink(target, filepath.Join(volPath, "config")))
+
+		require.NoError(t, RemoveLXCConfigFile(volPath))
+		assert.NoFileExists(t, filepath.Join(volPath, "config"))
+		assert.FileExists(t, target)
+	})
+
+	t.Run("missing", func(t *testing.T) {
+		require.NoError(t, RemoveLXCConfigFile(t.TempDir()))
+	})
 }
