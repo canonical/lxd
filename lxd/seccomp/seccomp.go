@@ -458,6 +458,7 @@ import (
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/idmap"
 	_ "github.com/canonical/lxd/lxd/include" // Used by cgo
+	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/linux"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/state"
@@ -730,12 +731,19 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 
 	// Policy header
 	policy := seccompHeader
-	allowlist := config["security.syscalls.allow"]
+	allowlistKey := "security.syscalls.allow"
+	allowlist := config[allowlistKey]
 	if allowlist == "" {
-		allowlist = config["security.syscalls.whitelist"]
+		allowlistKey = "security.syscalls.whitelist"
+		allowlist = config[allowlistKey]
 	}
 
 	if allowlist != "" {
+		err := instancetype.IsSeccompSyscallList(allowlist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid %s: %w", allowlistKey, err)
+		}
+
 		if s.OS.LXCFeatures["seccomp_allow_deny_syntax"] {
 			policy += "allowlist\n[all]\n"
 		} else {
@@ -743,6 +751,9 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 		}
 
 		policy += allowlist
+		if !strings.HasSuffix(allowlist, "\n") {
+			policy += "\n"
+		}
 	} else {
 		if s.OS.LXCFeatures["seccomp_allow_deny_syntax"] {
 			policy += "denylist\n[all]\n"
@@ -816,12 +827,19 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 		policy += fmt.Sprintf(compatBlockingPolicy, arch)
 	}
 
-	denylist, ok := config["security.syscalls.deny"]
+	denylistKey := "security.syscalls.deny"
+	denylist, ok := config[denylistKey]
 	if !ok {
-		denylist = config["security.syscalls.blacklist"]
+		denylistKey = "security.syscalls.blacklist"
+		denylist = config[denylistKey]
 	}
 
 	if denylist != "" {
+		err := instancetype.IsSeccompSyscallList(denylist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid %s: %w", denylistKey, err)
+		}
+
 		policy += denylist
 	}
 
