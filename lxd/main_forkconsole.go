@@ -71,6 +71,9 @@ func (c *cmdForkconsole) Run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Error initializing container: %q", err)
 	}
 
+	// Discard any config liblxc loaded from the (untrusted) instance volume.
+	d.ClearConfig()
+
 	err = d.LoadConfigFile(configPath)
 	if err != nil {
 		return fmt.Errorf("Error opening config file: %q", err)

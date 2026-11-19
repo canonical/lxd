@@ -756,6 +756,12 @@ func ImageUnpack(s *state.State, imageFile string, vol drivers.Volume, destBlock
 			}
 		}
 
+		// Never keep an image provided LXC config file at the root of the volume as liblxc would load it.
+		err = filesystem.RemoveLXCConfigFile(destPath)
+		if err != nil {
+			return -1, err
+		}
+
 		// Done with this.
 		return 0, nil
 	}
