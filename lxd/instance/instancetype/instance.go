@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/canonical/lxd/lxd/device/filters"
 	"github.com/canonical/lxd/shared"
@@ -37,6 +38,36 @@ var ConfigKeyPrefixesAny = []string{"environment.", "user.", "image.", "cloud-in
 
 // ConfigKeyPrefixesContainer indicates valid prefixes for container configuration options.
 var ConfigKeyPrefixesContainer = []string{"linux.sysctl.", "limits.kernel."}
+
+// configKeyPrefixesLXC lists the configuration key prefixes whose suffix and value are written
+// directly into the LXC configuration file (as lxc.environment, lxc.sysctl.* and lxc.prlimit.*).
+var configKeyPrefixesLXC = []string{"environment.", "linux.sysctl.", "limits.kernel."}
+
+// validateLXCConfigValue checks that a value can be safely written into the LXC configuration file.
+// Control characters are refused because a line break would inject additional LXC configuration
+// and a NUL byte would truncate the value when passed to liblxc.
+func validateLXCConfigValue(value string) error {
+	if strings.ContainsFunc(value, unicode.IsControl) {
+		return errors.New("Value cannot contain control characters (including line breaks)")
+	}
+
+	return nil
+}
+
+// validateLXCConfigKeySuffix checks that a configuration key suffix can be safely written into the
+// LXC configuration file. In addition to control characters, "=" is refused because LXC splits each
+// configuration line on the first "=".
+func validateLXCConfigKeySuffix(suffix string) error {
+	if strings.ContainsFunc(suffix, unicode.IsControl) {
+		return errors.New("Key cannot contain control characters (including line breaks)")
+	}
+
+	if strings.Contains(suffix, "=") {
+		return errors.New(`Key cannot contain "="`)
+	}
+
+	return nil
+}
 
 // ValidName validates an instance name. There are different validation rules for instance snapshot names
 // so it takes an argument indicating whether the name is to be used for a snapshot or not.
@@ -1406,18 +1437,18 @@ func ConfigKeyChecker(key string, instanceType Type) (func(value string) error, 
 	//  type: string
 	//  liveupdate: yes
 	//  shortdesc: Free-form environment key/value
-	if strings.HasPrefix(key, "environment.") {
-		return func(val string) error {
-			if strings.Contains(val, "\n") {
-				return errors.New("Environment variables cannot contain line breaks")
-			}
+	for _, prefix := range configKeyPrefixesLXC {
+		suffix, found := strings.CutPrefix(key, prefix)
+		if !found {
+			continue
+		}
 
-			return nil
-		}, nil
-	}
+		err := validateLXCConfigKeySuffix(suffix)
+		if err != nil {
+			return nil, fmt.Errorf("Invalid configuration key %q: %w", key, err)
+		}
 
-	if (instanceType == Any || instanceType == Container) && strings.HasPrefix(key, "linux.sysctl.") {
-		return validate.IsAny, nil
+		return validateLXCConfigValue, nil
 	}
 
 	knownPrefixes := append(ConfigKeyPrefixesAny, ConfigKeyPrefixesContainer...)
