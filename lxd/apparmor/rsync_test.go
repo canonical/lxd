@@ -8,7 +8,7 @@ import (
 )
 
 func TestRsyncProfileEscapesPaths(t *testing.T) {
-	profile, err := rsyncProfile(&sys.OS{ExecPath: "/usr/bin/lxd"}, "lxd_test", `/src/v[1]{a,b}*?`, `/dst/v"1",x`)
+	profile, err := rsyncProfile(&sys.OS{ExecPath: "/usr/bin/lxd"}, "lxd_test", `/src/v[1]{a,b}*?`, `/dst/v"1",x`, `/run/s[1]/sock`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,6 +19,7 @@ func TestRsyncProfileEscapesPaths(t *testing.T) {
 		`"/dst/v\"1\",x/**" rwkl,`,
 		`"/dst/v\"1\",x" rwkl,`,
 		`"/dst/v\"1\",x/" rwkl,`,
+		`"/run/s\[1\]/sock" rw,`,
 	} {
 		if !strings.Contains(profile, "\n  "+rule+"\n") {
 			t.Errorf("Profile has no rule %q:\n%s", rule, profile)
@@ -27,7 +28,7 @@ func TestRsyncProfileEscapesPaths(t *testing.T) {
 }
 
 func TestRsyncProfileEscapesExecPath(t *testing.T) {
-	profile, err := rsyncProfile(&sys.OS{ExecPath: `/opt/my lxd[1]/lxd`}, "lxd_test", "/src", "/dst")
+	profile, err := rsyncProfile(&sys.OS{ExecPath: `/opt/my lxd[1]/lxd`}, "lxd_test", "/src", "/dst", "")
 	if err != nil {
 		t.Fatal(err)
 	}
