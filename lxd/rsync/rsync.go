@@ -14,9 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-
-	"github.com/canonical/lxd/lxd/linux"
+	"github.com/canonical/lxd/lxd/ucred"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/ioprogress"
 	"github.com/canonical/lxd/shared/logger"
@@ -26,8 +24,9 @@ import (
 var Debug bool
 
 // RunWrapper is an optional function that's used to wrap rsync, useful for confinement like AppArmor.
+// The socket is the one rsync connects to when sending, if any.
 // It returns a cleanup function that will close the wrapper's environment, and should be called after the command has completed.
-var RunWrapper func(cmd *exec.Cmd, source string, destination string) (func(), error)
+var RunWrapper func(cmd *exec.Cmd, source string, destination string, socket string) (func(), error)
 
 // rsync is a wrapper for the rsync command which will respect RunWrapper.
 func rsync(args ...string) (string, error) {
@@ -47,7 +46,7 @@ func rsync(args ...string) (string, error) {
 		source := args[len(args)-2]
 		destination := args[len(args)-1]
 
-		cleanup, err := RunWrapper(cmd, source, destination)
+		cleanup, err := RunWrapper(cmd, source, destination, "")
 		if err != nil {
 			return "", err
 		}
@@ -199,6 +198,53 @@ func CopyFile(source string, dest string, bwlimit string, xattrs bool, rsyncArgs
 	return runRsync(strings.TrimSuffix(source, "/"), dest, bwlimit, xattrs, rsyncArgs...)
 }
 
+// listenPrivate listens on a unix socket in a new directory of dir that only its owner can enter.
+// The returned function closes the listener and removes the directory.
+func listenPrivate(dir string) (*net.UnixListener, func(), error) {
+	// MkdirTemp creates the directory with mode 0700.
+	socketDir, err := os.MkdirTemp(dir, "lxd_rsync_")
+	if err != nil {
+		return nil, nil, fmt.Errorf("Failed creating rsync socket directory: %w", err)
+	}
+
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(socketDir, "sock"), Net: "unix"})
+	if err != nil {
+		_ = os.RemoveAll(socketDir)
+		return nil, nil, fmt.Errorf("Failed listening on rsync socket: %w", err)
+	}
+
+	closeListener := func() {
+		// Closing the listener removes the socket.
+		_ = l.Close()
+		_ = os.RemoveAll(socketDir)
+	}
+
+	return l, closeListener, nil
+}
+
+// acceptRoot returns the first connection to l made by a root process.
+func acceptRoot(l *net.UnixListener) (net.Conn, error) {
+	for {
+		conn, err := l.AcceptUnix()
+		if err != nil {
+			return nil, err
+		}
+
+		cred, err := ucred.GetCred(conn)
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("Failed getting rsync socket peer credentials: %w", err)
+		}
+
+		if cred.Uid == 0 {
+			return conn, nil
+		}
+
+		logger.Warn("Refused rsync socket connection", logger.Ctx{"uid": cred.Uid, "pid": cred.Pid})
+		_ = conn.Close()
+	}
+}
+
 // Send sets up the sending half of an rsync, to recursively send the
 // directory pointed to by path over the websocket.
 func Send(name string, path string, conn io.ReadWriteCloser, wrapper ioprogress.ReaderWrapper, features []string, bwlimit string, execPath string, rsyncArgs ...string) error {
@@ -226,19 +272,16 @@ func Send(name string, path string, conn io.ReadWriteCloser, wrapper ioprogress.
 	 * stdin/stdout, but that also seemed messy. In any case, this seems to
 	 * work just fine.
 	 */
-	auds := "@lxd/" + uuid.New().String()
-	// We simply copy a part of the uuid if it's longer than the allowed
-	// maximum. That should be safe enough for our purposes.
-	if len(auds) > linux.ABSTRACT_UNIX_SOCK_LEN-1 {
-		auds = auds[:linux.ABSTRACT_UNIX_SOCK_LEN-1]
-	}
-
-	l, err := net.Listen("unix", auds)
+	// Any local user can connect to an abstract socket, so use one that only root can reach.
+	// It lives in /run as socket paths are limited to 108 bytes.
+	l, closeListener, err := listenPrivate("/run")
 	if err != nil {
 		return err
 	}
 
-	defer func() { _ = l.Close() }()
+	defer closeListener()
+
+	socketPath := l.Addr().String()
 
 	/*
 	 * Here, the path /tmp/foo is ignored. Since we specify localhost,
@@ -250,7 +293,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, wrapper ioprogress.
 	// so that neither the name nor the arguments rsync appends (the remote host
 	// and rsync's own --server options) are parsed as flags by "lxd netcat",
 	// even when the name begins with a "-".
-	rsyncCmd := fmt.Sprintf("%s netcat -- %s %s", execPath, auds, name)
+	rsyncCmd := fmt.Sprintf("%s netcat -- %s %s", execPath, socketPath, name)
 
 	args := []string{
 		"-ar",
@@ -284,7 +327,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, wrapper ioprogress.
 
 	// Call the wrapper if defined.
 	if RunWrapper != nil {
-		cleanup, err := RunWrapper(cmd, path, "")
+		cleanup, err := RunWrapper(cmd, path, "", socketPath)
 		if err != nil {
 			return err
 		}
@@ -306,7 +349,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, wrapper ioprogress.
 	chConn := make(chan *net.Conn, 1)
 
 	go func() {
-		ncConn, err := l.Accept()
+		ncConn, err := acceptRoot(l)
 		if err != nil {
 			chConn <- nil
 			return
@@ -422,7 +465,7 @@ func Recv(path string, conn io.ReadWriteCloser, readWrapper ioprogress.ReaderWra
 
 	// Call the wrapper if defined.
 	if RunWrapper != nil {
-		cleanup, err := RunWrapper(cmd, "", path)
+		cleanup, err := RunWrapper(cmd, "", path, "")
 		if err != nil {
 			return err
 		}
