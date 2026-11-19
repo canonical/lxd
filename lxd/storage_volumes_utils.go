@@ -9,7 +9,6 @@ import (
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
-	"github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
@@ -83,31 +82,21 @@ func storagePoolVolumeUpdateUsers(ctx context.Context, s *state.State, projectNa
 	revert := revert.New()
 	defer revert.Fail()
 
-	var instances []instance.Instance
-	var instancesOldArgs []db.InstanceArgs
-	var instancesNewDevices []config.Devices
+	type instanceUser struct {
+		projectName   string
+		instanceName  string
+		usedByDevices []string
+	}
+
+	var instanceUsers []instanceUser
 
 	// Get all instances that are using the volume with a local (non-expanded) device.
-	err := storagePools.VolumeUsedByInstanceDevices(s, oldPoolName, projectName, oldVol, false, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
-		inst, err := instance.Load(s, dbInst, project)
-		if err != nil {
-			return err
-		}
-
-		localDevices := inst.LocalDevices()
-		newDevices := localDevices.Clone()
-
-		for _, devName := range usedByDevices {
-			_, exists := newDevices[devName]
-			if exists {
-				newDevices[devName]["pool"] = newPoolName
-				newDevices[devName]["source"] = newVol.Name
-			}
-		}
-
-		instances = append(instances, inst)
-		instancesOldArgs = append(instancesOldArgs, dbInst)
-		instancesNewDevices = append(instancesNewDevices, newDevices)
+	err := storagePools.VolumeUsedByInstanceDevices(s, oldPoolName, projectName, oldVol, false, func(dbInst db.InstanceArgs, _ api.Project, usedByDevices []string) error {
+		instanceUsers = append(instanceUsers, instanceUser{
+			projectName:   dbInst.Project,
+			instanceName:  dbInst.Name,
+			usedByDevices: usedByDevices,
+		})
 
 		return nil
 	})
@@ -118,30 +107,11 @@ func storagePoolVolumeUpdateUsers(ctx context.Context, s *state.State, projectNa
 	// Iterate over all instances and update their devices.
 	// Don't perform this within a transaction as the instance's Update will persist the updates to file.
 	// Furthermore this allows requesting further information from the database down the line.
-	for i, inst := range instances {
-		args := db.InstanceArgs{
-			Architecture: inst.Architecture(),
-			Description:  inst.Description(),
-			Config:       inst.LocalConfig(),
-			Devices:      instancesNewDevices[i],
-			Ephemeral:    inst.IsEphemeral(),
-			Profiles:     inst.Profiles(),
-			Project:      inst.Project().Name,
-			Type:         inst.Type(),
-			Snapshot:     inst.IsSnapshot(),
-		}
-
-		err = inst.Update(args, false)
+	for _, user := range instanceUsers {
+		err = storagePoolVolumeUpdateInstanceUser(ctx, s, user.projectName, user.instanceName, user.usedByDevices, newPoolName, newVol.Name, revert)
 		if err != nil {
 			return nil, err
 		}
-
-		revert.Add(func() {
-			err := inst.Update(instancesOldArgs[i], false)
-			if err != nil {
-				logger.Error("Failed to revert instance update", logger.Ctx{"project": instancesOldArgs[i].Project, "instance": instancesOldArgs[i].Name, "error": err})
-			}
-		})
 	}
 
 	// Update all profiles that are using the volume with a device.
@@ -197,6 +167,88 @@ func storagePoolVolumeUpdateUsers(ctx context.Context, s *state.State, projectNa
 	cleanup := revert.Clone().Fail
 	revert.Success()
 	return cleanup, nil
+}
+
+// storagePoolVolumeUpdateInstanceUser updates the devices of a single instance that refer to a renamed or moved
+// custom volume. The instance operation lock is held while the instance is reloaded from the database and
+// updated, so that concurrent instance updates are neither lost nor overwritten by a stale copy.
+func storagePoolVolumeUpdateInstanceUser(ctx context.Context, s *state.State, projectName string, instanceName string, usedByDevices []string, newPoolName string, newVolName string, reverter *revert.Reverter) error {
+	unlock, err := instanceOperationLock(ctx, projectName, instanceName)
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	// Load the current instance state while holding the lock to avoid writing back a stale copy.
+	inst, err := instance.LoadByProjectAndName(s, projectName, instanceName)
+	if err != nil {
+		return err
+	}
+
+	localDevices := inst.LocalDevices()
+	newDevices := localDevices.Clone()
+
+	for _, devName := range usedByDevices {
+		_, exists := newDevices[devName]
+		if exists {
+			newDevices[devName]["pool"] = newPoolName
+			newDevices[devName]["source"] = newVolName
+		}
+	}
+
+	args := db.InstanceArgs{
+		Architecture: inst.Architecture(),
+		Description:  inst.Description(),
+		Config:       inst.LocalConfig(),
+		Devices:      newDevices,
+		Ephemeral:    inst.IsEphemeral(),
+		Profiles:     inst.Profiles(),
+		Project:      inst.Project().Name,
+		Type:         inst.Type(),
+		Snapshot:     inst.IsSnapshot(),
+	}
+
+	err = inst.Update(args, false)
+	if err != nil {
+		return err
+	}
+
+	reverter.Add(func() {
+		unlock, err := instanceOperationLock(ctx, projectName, instanceName)
+		if err != nil {
+			logger.Error("Failed reverting instance update", logger.Ctx{"project": projectName, "instance": instanceName, "error": err})
+			return
+		}
+
+		defer unlock()
+
+		inst, err := instance.LoadByProjectAndName(s, projectName, instanceName)
+		if err != nil {
+			logger.Error("Failed reverting instance update", logger.Ctx{"project": projectName, "instance": instanceName, "error": err})
+			return
+		}
+
+		// Only restore the devices, keeping any other concurrent changes to the instance.
+		oldArgs := db.InstanceArgs{
+			Architecture: inst.Architecture(),
+			Description:  inst.Description(),
+			Config:       inst.LocalConfig(),
+			Devices:      localDevices,
+			Ephemeral:    inst.IsEphemeral(),
+			Profiles:     inst.Profiles(),
+			Project:      inst.Project().Name,
+			Type:         inst.Type(),
+			Snapshot:     inst.IsSnapshot(),
+		}
+
+		err = inst.Update(oldArgs, false)
+		if err != nil {
+			logger.Error("Failed reverting instance update", logger.Ctx{"project": projectName, "instance": instanceName, "error": err})
+		}
+	})
+
+	return nil
 }
 
 // storagePoolVolumeUsedByGet returns a list of URL resources that use the volume.
