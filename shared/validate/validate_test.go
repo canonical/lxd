@@ -1189,6 +1189,9 @@ func Test_IsDeviceMountPath(t *testing.T) {
 		{"path with spaces", "/mnt/my data", false},
 		{"trailing slash accepted", "/mnt/data/", false},
 		{"relative path", "data/share", true},
+		{"parent component", "/mnt/../etc", true},
+		{"trailing parent component", "/mnt/..", true},
+		{"dots in name", "/mnt/..data/a..b", false},
 		{"newline", "/mnt/x\n[mon]", true},
 		{"carriage return", "/mnt/x\rfoo", true},
 		{"tab", "/mnt/x\tfoo", true},
@@ -1202,6 +1205,31 @@ func Test_IsDeviceMountPath(t *testing.T) {
 			err := validate.IsDeviceMountPath(tt.value)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("IsDeviceMountPath(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func Test_IsNoParentPathComponent(t *testing.T) {
+	tests := []struct {
+		value   string
+		wantErr bool
+	}{
+		{"", false},
+		{"/dev/tpm0", false},
+		{"dev/tpm0", false},
+		{"/dev/..tpm", false},
+		{"..", true},
+		{"../etc", true},
+		{"/dev/../../etc/x", true},
+		{"/dev/..", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			err := validate.IsNoParentPathComponent(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("IsNoParentPathComponent(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
 			}
 		})
 	}
