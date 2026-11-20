@@ -18,6 +18,7 @@ type User struct {
 	EmailVerified     bool
 	Phone             string
 	PhoneVerified     bool
+	ExtraClaims       map[string]any
 	PreferredLanguage language.Tag
 	IsAdmin           bool
 }

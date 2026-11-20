@@ -672,6 +672,12 @@ func (s *Storage) setUserinfo(ctx context.Context, userInfo *oidc.UserInfo, user
 			userInfo.AppendClaims(CustomClaim, customClaim(clientID))
 		}
 	}
+
+	// Extra claims take precedence over the standard claims set above.
+	for k, v := range user.ExtraClaims {
+		userInfo.AppendClaims(k, v)
+	}
+
 	return nil
 }
 
@@ -863,7 +869,8 @@ func (s *Storage) GetDeviceAuthorizationByUserCode(ctx context.Context, userCode
 }
 
 // CompleteDeviceAuthorization completes device authorization.
-func (s *Storage) CompleteDeviceAuthorization(ctx context.Context, userCode, subject string) error {
+// The given audience is added to the issued tokens (in addition to the client ID).
+func (s *Storage) CompleteDeviceAuthorization(ctx context.Context, userCode, subject string, audience []string) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
@@ -873,6 +880,7 @@ func (s *Storage) CompleteDeviceAuthorization(ctx context.Context, userCode, sub
 	}
 
 	entry.state.Subject = subject
+	entry.state.Audience = audience
 	entry.state.Done = true
 	return nil
 }
