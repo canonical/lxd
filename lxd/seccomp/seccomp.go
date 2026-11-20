@@ -640,7 +640,7 @@ type Instance interface {
 	CurrentIdmap() (*idmap.IdmapSet, error)
 	DiskIdmap() (*idmap.IdmapSet, error)
 	IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
-	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
+	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
 }
 
 var (
@@ -1485,30 +1485,19 @@ func (s *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
 		return int(-C.EPERM)
 	}
 
-	// Confirm the notification is still pending now that the requestor's capabilities and ids
-	// were read. A notification outlives its task if the task is killed while blocked on it,
-	// after which the kernel may recycle the task's ID and, when another thread of the process
-	// execs, hand the /proc handle to the new image. A notification that is still valid proves
-	// neither happened, so everything read above belongs to the task that issued the mknod.
-	// The requestor is req.pid, which is a thread ID, so a pidfd cannot stand in for this check.
-	err = siov.notifyValid()
-	if errors.Is(err, unix.ENOENT) {
-		l.Warn("Seccomp notification no longer valid for mknod requestor process")
-		return int(-C.EPERM)
-	}
-
-	if err != nil {
-		l.Error("Failed validating seccomp notification for mknod requestor process", logger.Ctx{"err": err})
-		return int(-C.EPERM)
-	}
-
+	// Each path below revalidates the notification between its last by-ID lookup and the work
+	// it guards: the forksyscall helper re-checks it right before mknodat, and the fallback
+	// re-checks it after resolving the requestor's root, cwd and ids. So no separate check is
+	// needed here.
 	errno := CallForkmknod(c, dev, uid, gid, fsuid, fsgid, siov.notifyFd, uint64(siov.req.id))
 	if errno != int(-C.ENOMEDIUM) {
 		return errno
 	}
 
+	// The fallback resolves the requestor's root, cwd and ids through its ID once more, so it is
+	// handed the notification check to run once it has done so.
 	l.Debug("Using fallback codepath for mknod syscall interception...")
-	err = c.InsertSeccompUnixDevice("forkmknod.unix."+strconv.FormatInt(int64(args.cPid), 10), dev, int(args.cPid))
+	err = c.InsertSeccompUnixDevice("forkmknod.unix."+strconv.FormatInt(int64(args.cPid), 10), dev, int(args.cPid), siov.notifyValid)
 	if err != nil {
 		return int(-C.EPERM)
 	}
