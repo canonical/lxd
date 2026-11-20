@@ -5266,14 +5266,69 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 	return meta, nil
 }
 
+// openCRIULogFile opens the log CRIU wrote in imagesDir for the given method.
+// The directory can come from a migration source or a backup, so only a regular file inside it is accepted.
+func openCRIULogFile(imagesDir string, method string) (*os.File, error) {
+	// Open from the parent so that a link in place of the directory is refused too.
+	parent, err := os.OpenRoot(filepath.Dir(imagesDir))
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = parent.Close() }()
+
+	root, err := parent.OpenRoot(filepath.Base(imagesDir))
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	// Do not block if the file is a FIFO.
+	f, err := root.OpenFile(method+".log", os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("CRIU log file %q is not a regular file", method+".log")
+	}
+
+	return f, nil
+}
+
 func collectCRIULogFile(d instance.Instance, imagesDir string, function string, method string) error {
+	src, err := openCRIULogFile(imagesDir, method)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = src.Close() }()
+
 	t := time.Now().Format(time.RFC3339)
-	newPath := filepath.Join(d.LogPath(), function+"_"+method+"_"+t+".log")
-	return shared.FileCopy(filepath.Join(imagesDir, method+".log"), newPath)
+	dst, err := os.OpenFile(filepath.Join(d.LogPath(), function+"_"+method+"_"+t+".log"), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+
+	_, err = io.Copy(dst, src)
+	if err != nil {
+		_ = dst.Close()
+		return err
+	}
+
+	return dst.Close()
 }
 
 func getCRIULogErrors(imagesDir string, method string) (string, error) {
-	f, err := os.Open(path.Join(imagesDir, method+".log"))
+	f, err := openCRIULogFile(imagesDir, method)
 	if err != nil {
 		return "", err
 	}
