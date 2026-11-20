@@ -1,27 +1,183 @@
 package main
 
 /*
+#cgo LDFLAGS: -ldl
+
 #include "config.h"
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <gnu/lib-names.h>
+#include <grp.h>
+#include <iconv.h>
+#include <limits.h>
+#include <locale.h>
+#include <nss.h>
+#include <pwd.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/capability.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
-#include <limits.h>
 
 #include "lxd.h"
+#include "macro.h"
 #include "memory_utils.h"
+
+define_cleanup_function(cap_t, cap_free);
+#define __do_cap_free call_cleaner(cap_free)
+
+static void forkfile_init_libc(void)
+{
+	static const char *const nss_dbs[] = {
+		"aliases",
+		"ethers",
+		"group",
+		"gshadow",
+		"hosts",
+		"initgroups",
+		"netgroup",
+		"networks",
+		"passwd",
+		"protocols",
+		"publickey",
+		"rpc",
+		"services",
+		"shadow",
+	};
+	__do_free char *gocoverdir = NULL, *path = NULL;
+	struct passwd pwd, *pwd_res = NULL;
+	struct group grp, *grp_res = NULL;
+	char buf[4096];
+	iconv_t cd;
+	const char *env_val, *err_str;
+	void *handle;
+	int ret;
+
+	env_val = getenv("PATH");
+	if (env_val != NULL) {
+		path = strdup(env_val);
+		if (path == NULL) {
+			error("error: strdup");
+			_exit(1);
+		}
+	}
+
+	env_val = getenv("GOCOVERDIR");
+	if (env_val != NULL) {
+		gocoverdir = strdup(env_val);
+		if (gocoverdir == NULL) {
+			error("error: strdup");
+			_exit(1);
+		}
+	}
+
+	if (clearenv() != 0) {
+		error("error: clearenv");
+		_exit(1);
+	}
+
+	if (path != NULL && setenv("PATH", path, 1) < 0) {
+		error("error: setenv");
+		_exit(1);
+	}
+
+	if (gocoverdir != NULL && setenv("GOCOVERDIR", gocoverdir, 1) < 0) {
+		error("error: setenv");
+		_exit(1);
+	}
+
+	if (setenv("LC_ALL", "C", 1) < 0 || setenv("LANG", "C", 1) < 0 || setenv("TZ", "UTC", 1) < 0) {
+		error("error: setenv");
+		_exit(1);
+	}
+
+	if (setlocale(LC_ALL, "C") == NULL) {
+		error("error: setlocale");
+		_exit(1);
+	}
+
+	tzset();
+	err_str = strerror(ENOENT);
+	(void)err_str;
+
+	cd = iconv_open("UTF-8", "ASCII");
+	if (cd != (iconv_t)-1)
+		(void)iconv_close(cd);
+
+	handle = dlopen(LIBGCC_S_SO, RTLD_NOW | RTLD_GLOBAL);
+	(void)handle;
+
+	for (size_t i = 0; i < ARRAY_SIZE(nss_dbs); i++) {
+		if (__nss_configure_lookup(nss_dbs[i], "files") < 0) {
+			error("error: __nss_configure_lookup");
+			_exit(1);
+		}
+	}
+
+	ret = getpwuid_r(0, &pwd, buf, sizeof(buf), &pwd_res);
+	(void)ret;
+	ret = getgrgid_r(0, &grp, buf, sizeof(buf), &grp_res);
+	(void)ret;
+}
+
+static bool forkfile_drop_caps(void)
+{
+	static const cap_value_t keep[] = {
+		CAP_CHOWN,
+		CAP_DAC_OVERRIDE,
+		CAP_DAC_READ_SEARCH,
+		CAP_FOWNER,
+		CAP_FSETID,
+		CAP_SYS_RESOURCE,
+	};
+	__do_cap_free cap_t cur_caps = NULL, new_caps = NULL;
+
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+		return false;
+
+	cur_caps = cap_get_proc();
+	if (!cur_caps)
+		return false;
+
+	new_caps = cap_init();
+	if (!new_caps)
+		return false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(keep); i++) {
+		cap_value_t cap = keep[i];
+		cap_flag_value_t val = CAP_CLEAR;
+
+		if (cap_get_flag(cur_caps, cap, CAP_PERMITTED, &val) == 0 && val == CAP_SET) {
+			if (cap_set_flag(new_caps, CAP_PERMITTED, 1, &cap, CAP_SET) < 0)
+				return false;
+		}
+
+		val = CAP_CLEAR;
+		if (cap_get_flag(cur_caps, cap, CAP_EFFECTIVE, &val) == 0 && val == CAP_SET) {
+			if (cap_set_flag(new_caps, CAP_EFFECTIVE, 1, &cap, CAP_SET) < 0)
+				return false;
+		}
+	}
+
+	if (cap_set_proc(new_caps) < 0)
+		return false;
+
+	return true;
+}
 
 void forkfile(void)
 {
-	int ns_fd = -EBADF, pidfd = -EBADF, rootfs_fd = -EBADF;
+	__do_close int ns_fd = -EBADF;
+	int pidfd = -EBADF, rootfs_fd = -EBADF;
 	char *listenfd = NULL;
 	pid_t pid = 0;
 
@@ -41,6 +197,10 @@ void forkfile(void)
 		fprintf(stderr, "Error: forkfile requires root privileges\n");
 		_exit(1);
 	}
+
+	// Initialize C library locale, NSS, and unwind support on the host before
+	// switching into the instance's root filesystem.
+	forkfile_init_libc();
 
 	// Get the container rootfs.
 	rootfs_fd = atoi(advance_arg(true));
@@ -79,6 +239,14 @@ void forkfile(void)
 			error("error: chdir");
 			_exit(1);
 		}
+	}
+
+	if (pidfd > STDERR_FILENO)
+		close_prot_errno_disarm(pidfd);
+
+	if (!forkfile_drop_caps()) {
+		error("error: drop capabilities");
+		_exit(1);
 	}
 }
 */
@@ -127,6 +295,9 @@ func (c *cmdForkfile) run(cmd *cobra.Command, args []string) error {
 	var mu sync.RWMutex
 	var connections uint64
 	var transactions uint64
+
+	// Avoid reading /etc/localtime or /usr/share/zoneinfo inside the instance.
+	time.Local = time.UTC
 
 	// Convert the listener FD number.
 	listenFD, err := strconv.Atoi(args[0])
