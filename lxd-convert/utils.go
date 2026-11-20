@@ -203,6 +203,19 @@ func (c *cmdConvert) connectTarget(url string, certPath string, keyPath string, 
 		args.TLSClientKey = string(clientKey)
 	}
 
+	// A trust token names the server it was issued for, so only send it there.
+	if token != "" {
+		serverFingerprint, err := shared.CertFingerprintStr(serverCert)
+		if err != nil {
+			return nil, "", err
+		}
+
+		err = checkTokenFingerprint(token, serverFingerprint)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+
 	// Trust only the server certificate askServer retrieved, so a different
 	// certificate fails the handshake before any credential is sent.
 	args.TLSServerCert = serverCert
