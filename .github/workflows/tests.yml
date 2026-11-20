@@ -236,6 +236,7 @@ jobs:
             /home/runner/go/bin/mini-acme
             /home/runner/go/bin/mini-oidc
             /home/runner/go/bin/sysinfo
+            /home/runner/go/bin/threadmknod
           retention-days: 1
 
   system-tests:

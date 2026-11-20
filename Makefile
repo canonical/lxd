@@ -119,8 +119,13 @@ sysinfo:
 	go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/sysinfo
 	@echo "$@ built successfully"
 
+.PHONY: threadmknod
+threadmknod:
+	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/threadmknod
+	@echo "$@ built successfully"
+
 .PHONY: test-binaries
-test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-oidc sysinfo
+test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-oidc sysinfo threadmknod
 	@echo "$@ built successfully"
 
 .PHONY: dqlite
