@@ -455,23 +455,6 @@ static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 #define MS_LAZYTIME (1<<25)
 #endif
 
-static bool lxd_pid_cap_is_set(pid_t pid, cap_value_t cap, cap_flag_t flag)
-{
-	int ret;
-	cap_t caps;
-	cap_flag_value_t flagval;
-
-	caps = cap_get_pid(pid);
-	if (!caps)
-		return false;
-
-	ret = cap_get_flag(caps, cap, flag, &flagval);
-	if (ret < 0)
-		return false;
-
-	return flagval == CAP_SET;
-}
-
 */
 import "C"
 
@@ -661,9 +644,10 @@ type Instance interface {
 }
 
 var (
-	headerUID  = []byte("Uid:")
-	headerGID  = []byte("Gid:")
-	headerTGID = []byte("Tgid:")
+	headerUID    = []byte("Uid:")
+	headerGID    = []byte("Gid:")
+	headerTGID   = []byte("Tgid:")
+	headerCapEff = []byte("CapEff:")
 )
 
 var seccompPath = shared.VarPath("security", "seccomp")
@@ -984,6 +968,20 @@ func (siov *Iovec) PutSeccompIovec() {
 	C.free(unsafe.Pointer(siov.iov))
 }
 
+// notifyValid returns nil if the task that raised the seccomp notification is still blocked
+// waiting for a response, and unix.ENOENT if the notification is gone. A nil result proves the
+// task has been alive since it trapped, so its ID cannot have been recycled in the meantime and
+// anything looked up through that ID before this call belongs to the task that issued the
+// system call.
+func (siov *Iovec) notifyValid() error {
+	ret := C.seccomp_notify_id_valid(C.int(siov.notifyFd), C.uint64_t(siov.req.id))
+	if ret != 0 {
+		return unix.Errno(-ret)
+	}
+
+	return nil
+}
+
 // ReceiveSeccompIovec receives a seccomp iovec.
 func (siov *Iovec) ReceiveSeccompIovec(fd int) (uint64, error) {
 	bytes, fds, err := netutils.AbstractUnixReceiveFdData(fd, 3, netutils.UnixFdsAcceptLess, unsafe.Pointer(siov.iov), 4)
@@ -1144,6 +1142,38 @@ func TaskIDs(pid int) (UID int64, GID int64, fsUID int64, fsGID int64, err error
 		return -1, -1, -1, -1, err
 	}
 
+	return taskIDsFromStatus(status)
+}
+
+// readProcFdFile reads a regular file (such as "status") relative to a pinned /proc/<pid>
+// directory fd. Using the fd rather than re-deriving the path from the PID guarantees the
+// read targets the same process the fd was opened for, even if that PID has since been
+// recycled.
+func readProcFdFile(procFd int, name string) ([]byte, error) {
+	fd, err := unix.Openat(procFd, name, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	f := os.NewFile(uintptr(fd), "/proc/<pid>/"+name)
+	defer func() { _ = f.Close() }()
+
+	return io.ReadAll(f)
+}
+
+// taskIDsFromProcFd returns the task IDs read through a pinned /proc/<pid> directory fd.
+func taskIDsFromProcFd(procFd int) (UID int64, GID int64, fsUID int64, fsGID int64, err error) {
+	status, err := readProcFdFile(procFd, "status")
+	if err != nil {
+		return -1, -1, -1, -1, err
+	}
+
+	return taskIDsFromStatus(status)
+}
+
+// taskIDsFromStatus parses the effective and filesystem UID/GID out of the contents of a
+// /proc/<pid>/status file.
+func taskIDsFromStatus(status []byte) (UID int64, GID int64, fsUID int64, fsGID int64, err error) {
 	UID = -1
 	GID = -1
 	fsUID = -1
@@ -1206,6 +1236,11 @@ func TaskIDs(pid int) (UID int64, GID int64, fsUID int64, fsGID int64, err error
 		}
 	}
 
+	// Callers hand these IDs to helpers that treat -1 as "leave unchanged".
+	if !UIDFound || !GIDFound {
+		return -1, -1, -1, -1, errors.New("Task IDs not found in process status")
+	}
+
 	return UID, GID, fsUID, fsGID, nil
 }
 
@@ -1243,51 +1278,103 @@ func FindTGID(procFd int) (uint32, error) {
 	return 0, errors.New("Task group leader ID not found")
 }
 
+// capEffFromProcFd reads the effective capability set from the status file of a pinned
+// /proc/<pid> directory fd, returning it as a bitmask indexed by capability number.
+func capEffFromProcFd(procFd int) (uint64, error) {
+	status, err := readProcFdFile(procFd, "status")
+	if err != nil {
+		return 0, err
+	}
+
+	return capEffFromStatus(status)
+}
+
+// capEffFromStatus parses the effective capability bitmask out of the contents of a
+// /proc/<pid>/status file.
+func capEffFromStatus(status []byte) (uint64, error) {
+	for line := range bytes.SplitSeq(status, []byte("\n")) {
+		if !bytes.HasPrefix(line, headerCapEff) {
+			continue
+		}
+
+		fields := bytes.Fields(line)
+		if len(fields) < 2 {
+			return 0, errors.New("Malformed CapEff line in process status")
+		}
+
+		return strconv.ParseUint(string(fields[1]), 16, 64)
+	}
+
+	return 0, errors.New("CapEff not found in process status")
+}
+
 // isCapableInCtInitUserns checks if intercepted syscall's caller has a (cap) effective
-// capability in the container's initial user namespace.
+// capability in the container's initial user namespace. The requestor is resolved through
+// the seccomp-validated /proc handle (siov.procFd) rather than its PID, so a recycled PID
+// cannot redirect the check onto a different process.
 func isCapableInCtInitUserns(siov *Iovec, capability C.int) (bool, error) {
 	containerInitPID := int(siov.msg.init_pid)
-	targetPID := int(siov.req.pid)
 
 	ctInitUserNS, err := os.Readlink("/proc/" + strconv.Itoa(containerInitPID) + "/ns/user")
 	if err != nil {
 		return false, fmt.Errorf("Cannot get userns for container's init process: %w", err)
 	}
 
-	reqUserNS, err := os.Readlink("/proc/" + strconv.Itoa(targetPID) + "/ns/user")
+	buf := make([]byte, unix.PathMax)
+	n, err := unix.Readlinkat(siov.procFd, "ns/user", buf)
 	if err != nil {
 		return false, fmt.Errorf("Cannot get userns for requestor process: %w", err)
 	}
+
+	reqUserNS := string(buf[:n])
 
 	// Ensure that requestor process is in the initial container's userns
 	if ctInitUserNS != reqUserNS {
 		return false, nil
 	}
 
-	return bool(C.lxd_pid_cap_is_set(C.int(targetPID), capability, C.CAP_EFFECTIVE)), nil
+	capSet, err := capEffFromProcFd(siov.procFd)
+	if err != nil {
+		return false, fmt.Errorf("Cannot read effective capabilities for requestor process: %w", err)
+	}
+
+	return capSet&(uint64(1)<<uint(capability)) != 0, nil
 }
 
-// CallForkmknod executes fork mknod.
-func CallForkmknod(c Instance, dev deviceConfig.Device, requestPID int, s *state.State) int {
-	uid, gid, fsuid, fsgid, err := TaskIDs(requestPID)
+// dupNotifyFd duplicates a seccomp notify fd into a file that a forksyscall helper can inherit.
+// The caller must close it.
+func dupNotifyFd(notifyFd int) (*os.File, error) {
+	fd, err := unix.FcntlInt(uintptr(notifyFd), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	return os.NewFile(uintptr(fd), "seccomp-notify"), nil
+}
+
+// CallForkmknod executes the forksyscall mknod helper on behalf of the task that raised the
+// seccomp notification notifyID on notifyFd. The helper inherits the notify fd and confirms the
+// notification is still valid right before creating the node, so that nothing it resolved
+// through the requestor's ID can belong to a different task that reused that ID.
+func CallForkmknod(c Instance, dev deviceConfig.Device, uid int64, gid int64, fsuid int64, fsgid int64, notifyFd int, notifyID uint64) int {
+	notifyFile, err := dupNotifyFd(notifyFd)
 	if err != nil {
 		return int(-C.EPERM)
 	}
 
-	pidFdNr, pidFd := MakePidFd(requestPID, s)
-	if pidFdNr >= 0 {
-		defer func() { _ = pidFd.Close() }()
-	}
+	defer func() { _ = notifyFile.Close() }()
 
+	// The first inherited file is file descriptor 3 in the helper.
 	_, stderr, err := shared.RunCommandSplit(
 		context.TODO(),
 		nil,
-		[]*os.File{pidFd},
+		[]*os.File{notifyFile},
 		util.GetExecPath(),
 		"forksyscall",
 		"mknod",
 		dev["pid"],
-		strconv.FormatInt(int64(pidFdNr), 10),
+		"3",
+		strconv.FormatUint(notifyID, 10),
 		dev["path"],
 		dev["mode_t"],
 		dev["dev_t"],
@@ -1390,7 +1477,31 @@ func (s *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
 		return int(-C.EPERM)
 	}
 
-	errno := CallForkmknod(c, dev, int(args.cPid), s.s)
+	// Read the requestor's ids through the seccomp-validated /proc handle rather than its PID.
+	uid, gid, fsuid, fsgid, err := taskIDsFromProcFd(siov.procFd)
+	if err != nil {
+		l.Error("Failed reading task IDs for mknod requestor process", logger.Ctx{"err": err})
+		return int(-C.EPERM)
+	}
+
+	// Confirm the notification is still pending now that the requestor's capabilities and ids
+	// were read. A notification outlives its task if the task is killed while blocked on it,
+	// after which the kernel may recycle the task's ID and, when another thread of the process
+	// execs, hand the /proc handle to the new image. A notification that is still valid proves
+	// neither happened, so everything read above belongs to the task that issued the mknod.
+	// The requestor is req.pid, which is a thread ID, so a pidfd cannot stand in for this check.
+	err = siov.notifyValid()
+	if errors.Is(err, unix.ENOENT) {
+		l.Warn("Seccomp notification no longer valid for mknod requestor process")
+		return int(-C.EPERM)
+	}
+
+	if err != nil {
+		l.Error("Failed validating seccomp notification for mknod requestor process", logger.Ctx{"err": err})
+		return int(-C.EPERM)
+	}
+
+	errno := CallForkmknod(c, dev, uid, gid, fsuid, fsgid, siov.notifyFd, uint64(siov.req.id))
 	if errno != int(-C.ENOMEDIUM) {
 		return errno
 	}
