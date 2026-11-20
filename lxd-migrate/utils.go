@@ -314,6 +314,21 @@ func (c *cmdMigrate) connectTarget(url string, certPath string, keyPath string, 
 	return instanceServer, clientFingerprint, nil
 }
 
+// checkTokenFingerprint makes sure the trust token was issued for the server
+// that presented the certificate with the given fingerprint.
+func checkTokenFingerprint(token string, fingerprint string) error {
+	rawToken, err := shared.CertificateTokenDecode(token)
+	if err != nil {
+		return fmt.Errorf("Failed decoding certificate token: %w", err)
+	}
+
+	if rawToken.Fingerprint != fingerprint {
+		return errors.New("Server certificate fingerprint does not match the trust token")
+	}
+
+	return nil
+}
+
 func setupSource(path string, mounts []string) error {
 	prefix := "/"
 	if len(mounts) > 0 {
