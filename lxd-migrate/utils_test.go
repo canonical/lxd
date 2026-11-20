@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -186,6 +187,38 @@ func TestConnectTargetPinsApprovedCertificate(t *testing.T) {
 
 		if !state.tokenReachedServer() {
 			t.Fatal("Token did not reach the approved certificate")
+		}
+	})
+}
+
+// TestCheckTokenFingerprint makes sure a trust token is accepted only for the
+// server that issued it.
+func TestCheckTokenFingerprint(t *testing.T) {
+	issuer := "3b5e2e0e9d8a7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b"
+	other := "0000000000000000000000000000000000000000000000000000000000000001"
+
+	t.Run("issuing server is accepted", func(t *testing.T) {
+		err := checkTokenFingerprint(encodeTestToken(t, issuer), issuer)
+		if err != nil {
+			t.Fatalf("Expected the issuing server to be accepted, got: %v", err)
+		}
+	})
+
+	t.Run("other server is rejected", func(t *testing.T) {
+		err := checkTokenFingerprint(encodeTestToken(t, issuer), other)
+		if err == nil {
+			t.Fatal("Expected a token for another server to be rejected")
+		}
+
+		if !strings.Contains(err.Error(), "does not match") {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+	})
+
+	t.Run("malformed token is rejected", func(t *testing.T) {
+		err := checkTokenFingerprint("not-a-token", issuer)
+		if err == nil {
+			t.Fatal("Expected a malformed token to be rejected")
 		}
 	})
 }
