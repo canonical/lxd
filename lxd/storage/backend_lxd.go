@@ -1774,6 +1774,11 @@ func (b *lxdBackend) RefreshCustomVolume(ctx context.Context, projectName, srcPr
 		return err
 	}
 
+	// A refresh writes into the existing volume, which only works when both sides agree on its content type.
+	if dbVol.ContentType != customVol.ContentType {
+		return api.StatusErrorf(http.StatusBadRequest, "Custom volume %q has content type %q on the target but %q on the source", volName, dbVol.ContentType, customVol.ContentType)
+	}
+
 	// The refresh writes the volume, and the bitmaps persisted at the last stop do not record its writes.
 	err = b.deleteRefreshedVolumeBitmaps(projectName, dbVol)
 	if err != nil {
@@ -5945,6 +5950,11 @@ func (b *lxdBackend) CreateCustomVolumeFromMigration(ctx context.Context, projec
 
 	// Prefer using existing volume config (to allow mounting existing volume correctly).
 	if dbVol != nil {
+		// A refresh writes into the existing volume, which only works when both sides agree on its content type.
+		if dbVol.ContentType != args.ContentType {
+			return api.StatusErrorf(http.StatusBadRequest, "Custom volume %q has content type %q on the target but %q on the source", args.Name, dbVol.ContentType, args.ContentType)
+		}
+
 		volumeConfig = dbVol.Config
 	} else {
 		volumeConfig = args.Config

@@ -1131,6 +1131,11 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		if err != nil {
 			return response.SmartError(err)
 		}
+
+		// Reject mismatched migration refreshes before starting the migration or syncing snapshots.
+		if req.Source.Type == api.SourceTypeMigration && dbVolume.ContentType != req.ContentType {
+			return response.BadRequest(fmt.Errorf("Custom volume %q has content type %q on the target but %q on the source", dbVolume.Name, dbVolume.ContentType, req.ContentType))
+		}
 	} else {
 		// Nothing to refresh, so the request can only create a volume.
 		req.Source.Refresh = false
