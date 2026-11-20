@@ -1569,3 +1569,58 @@ func (d *common) deleteSnapshots(deleteFunc func(snapInst instance.Instance) err
 
 	return nil
 }
+
+// snapshotImportChecker validates snapshots received during a migration or copy against a target
+// project's restrictions, so a forbidden snapshot is refused rather than recorded unchecked.
+type snapshotImportChecker struct {
+	restrictions *project.ProjectInfo
+}
+
+// newSnapshotImportChecker fetches the target project restrictions once. It returns a nil checker
+// when the project has no limits or restrictions.
+func newSnapshotImportChecker(ctx context.Context, s *state.State, projectName string) (*snapshotImportChecker, error) {
+	var restrictions *project.ProjectInfo
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		restrictions, err = project.FetchProject(tx, projectName, true)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if restrictions == nil {
+		return nil, nil
+	}
+
+	return &snapshotImportChecker{
+		restrictions: restrictions,
+	}, nil
+}
+
+// check returns an error if the received snapshot carries configuration or devices the target
+// project forbids.
+func (c *snapshotImportChecker) check(snapArgs db.InstanceArgs) error {
+	profiles := make([]string, 0, len(snapArgs.Profiles))
+	for _, profile := range snapArgs.Profiles {
+		profiles = append(profiles, profile.Name)
+	}
+
+	snapshot := api.Instance{
+		Name:    snapArgs.Name,
+		Project: c.restrictions.Project.Name,
+		Type:    snapArgs.Type.String(),
+		InstancePut: api.InstancePut{
+			Config:   snapArgs.Config,
+			Devices:  snapArgs.Devices.CloneNative(),
+			Profiles: profiles,
+		},
+	}
+
+	err := project.AllowSnapshotImport(*c.restrictions, snapshot)
+	if err != nil {
+		return fmt.Errorf("Snapshot %q cannot be placed in project %q: %w", snapArgs.Name, c.restrictions.Project.Name, err)
+	}
+
+	return nil
+}
