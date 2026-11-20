@@ -4,9 +4,12 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE 1
 #endif
+#include <errno.h>
 #include <linux/seccomp.h>
 #include <linux/filter.h>
 #include <linux/types.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
 
 #ifndef SECCOMP_GET_ACTION_AVAIL
 #define SECCOMP_GET_ACTION_AVAIL 2
@@ -88,4 +91,28 @@ struct seccomp_notif_addfd {
 	__u32 newfd_flags;
 };
 #endif
+
+// seccomp_notify_id_valid asks the kernel whether the task that raised the
+// notification with the given id is still blocked waiting for a response. It
+// returns 0 when the notification is still valid and a negative errno
+// otherwise (-ENOENT when the notification is gone).
+//
+// A valid result proves that the trapped task has been alive since it raised
+// the notification, so its ID cannot have been recycled in the meantime:
+// anything looked up through that ID *before* this check belongs to the task
+// that issued the system call.
+static inline int seccomp_notify_id_valid(int notify_fd, uint64_t id)
+{
+	int ret;
+
+	// The kernel takes the notification lock interruptibly.
+	do {
+		ret = ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id);
+	} while (ret < 0 && errno == EINTR);
+
+	if (ret < 0)
+		return -errno;
+
+	return 0;
+}
 #endif /* LXD_SECCOMP_H */
