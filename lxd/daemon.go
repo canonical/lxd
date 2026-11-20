@@ -588,7 +588,13 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request, oidcVerifi
 		// mTLS.
 		if d.endpoints.NetworkCert().CA() != nil && trustCACertificates {
 			trusted, _, _ := util.CheckCASignature(*peerCertificate, d.endpoints.NetworkCert())
-			if trusted {
+
+			// A CA-signed certificate is only treated as an unrestricted PKI client when its public key is not
+			// already enrolled in the trust store. Otherwise a restricted or metrics-only client could escape its
+			// trust store entry by presenting a re-encoded certificate (same key, new fingerprint) or by reaching
+			// a non-metrics route. Such a certificate is not trusted here and must authenticate through its trust
+			// store entry.
+			if trusted && !d.identityCache.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo) {
 				return &request.RequestorArgs{
 					Trusted:  true,
 					Username: peerCertificateFingerprint,
