@@ -2916,6 +2916,9 @@ func updateIdentityCache(d *Daemon) {
 	}
 
 	d.identityCache.ReplaceAll(serverCerts, clientCerts, metricsCerts, secrets, initialUITokenSecret)
+
+	// Close any active event or SFTP streams whose certificate is no longer trusted.
+	d.authConns.closeUntrusted()
 }
 
 // updateIdentityCacheFromLocal loads trusted server certificates from local database into the identity cache.

@@ -61,8 +61,10 @@ func instanceSFTPHandler(d *Daemon, r *http.Request) response.Response {
 	}
 
 	resp := &sftpServeResponse{
-		projectName: projectName,
-		instName:    instName,
+		projectName:     projectName,
+		instName:        instName,
+		authConns:       d.authConns,
+		authConnTrusted: d.authConnCheck(r),
 	}
 
 	// Forward the request if the instance is remote.
@@ -92,9 +94,11 @@ func instanceSFTPHandler(d *Daemon, r *http.Request) response.Response {
 }
 
 type sftpServeResponse struct {
-	projectName string
-	instName    string
-	instConn    net.Conn
+	projectName     string
+	instName        string
+	instConn        net.Conn
+	authConns       *authConnTracker
+	authConnTrusted func() bool
 }
 
 func (r *sftpServeResponse) String() string {
@@ -132,6 +136,19 @@ func (r *sftpServeResponse) Render(w http.ResponseWriter, req *http.Request) err
 	}
 
 	ctx, cancel := context.WithCancel(req.Context())
+
+	// If the caller authenticated with a TLS certificate, close this SFTP stream when that certificate no longer
+	// authenticates the caller. Closing the remote connection unblocks the io.Copy loops below, which then tear down
+	// the instance connection.
+	if r.authConnTrusted != nil {
+		unregister := r.authConns.add(func() {
+			cancel()
+			_ = remoteConn.Close()
+		}, r.authConnTrusted)
+
+		defer unregister()
+	}
+
 	l := logger.AddContext(logger.Ctx{
 		"project":  r.projectName,
 		"instance": r.instName,

@@ -1,8 +1,16 @@
 package main
 
 import (
+	"crypto/x509"
 	"maps"
+	"net/http"
+	"slices"
 	"sync"
+
+	"github.com/canonical/lxd/lxd/identity"
+	"github.com/canonical/lxd/lxd/request"
+	"github.com/canonical/lxd/shared"
+	"github.com/canonical/lxd/shared/api"
 )
 
 // authConnTracker tracks active streaming connections (event streams and SFTP sessions) that were authenticated with a
@@ -86,4 +94,60 @@ func (t *authConnTracker) closeUntrusted() {
 
 		conn.close()
 	}
+}
+
+// authConnCheck returns the isTrusted function for authConnTracker.add for a connection made with request r. It returns
+// nil if r was not authenticated with a TLS certificate.
+func (d *Daemon) authConnCheck(r *http.Request) func() bool {
+	requestor, err := request.GetRequestor(r.Context())
+	if err != nil {
+		return nil
+	}
+
+	_, err = requestor.ClusterMemberTLSCertificateFingerprint()
+	if err != nil && !slices.Contains([]string{api.AuthenticationMethodTLS, request.ProtocolPKI}, requestor.Protocol) {
+		return nil
+	}
+
+	peerCertificate, err := request.GetPeerCertificate(r)
+	if err != nil {
+		return nil
+	}
+
+	path := r.URL.Path
+
+	return func() bool {
+		d.globalConfigMu.Lock()
+		trustCACertificates := d.globalConfig.TrustCACertificates()
+		d.globalConfigMu.Unlock()
+
+		return authConnTrusted(requestor, peerCertificate, path, d.endpoints.NetworkCert(), trustCACertificates, d.identityCache)
+	}
+}
+
+// authConnTrusted reports whether peerCertificate, which authenticated the request of requestor, still authenticates
+// the same caller. A request sent by another cluster member was authenticated with the certificate of that member. If
+// that member forwarded the request for a trust store client, the client must also still be in the trust store.
+func authConnTrusted(requestor *request.Requestor, peerCertificate *x509.Certificate, path string, networkCert *shared.CertInfo, trustCACertificates bool, identityCache *identity.Cache) bool {
+	protocol := requestor.Protocol
+	username := requestor.Username
+
+	memberFingerprint, err := requestor.ClusterMemberTLSCertificateFingerprint()
+	if err == nil {
+		// The certificate of a forwarded PKI client is not sent to this member. The member that the client connected to
+		// checks it, and closes the forwarded connection together with the client's.
+		if requestor.Protocol == api.AuthenticationMethodTLS && len(identityCache.GetClientCertificates(requestor.Username)) == 0 {
+			return false
+		}
+
+		protocol = request.ProtocolCluster
+		username = memberFingerprint
+	}
+
+	args, err := authenticateTLS(peerCertificate, path, networkCert, trustCACertificates, identityCache)
+	if err != nil || args == nil {
+		return false
+	}
+
+	return args.Protocol == protocol && args.Username == username
 }
