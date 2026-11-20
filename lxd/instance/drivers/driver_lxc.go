@@ -6573,6 +6573,12 @@ func (d *lxc) migrate(args *instance.CriuMigrationArgs) error {
 		"features":     args.Features,
 		"stop":         args.Stop}
 
+	// CRIU runs as root on the host, on state that the project's clients can supply.
+	// Low-level options already give those clients root on the host.
+	if shared.IsTrue(d.project.Config["restricted"]) && d.project.Config["restricted.containers.lowlevel"] != "allow" {
+		return errors.New("Checkpointing and restoring container state is forbidden in restricted projects")
+	}
+
 	_, err := exec.LookPath("criu")
 	if err != nil {
 		return migration.ErrNoLiveMigration
