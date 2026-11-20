@@ -8155,8 +8155,11 @@ func (d *lxc) RemoveMount(mount string) error {
 	return nil
 }
 
-// InsertSeccompUnixDevice inserts a seccomp device.
-func (d *lxc) InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error {
+// InsertSeccompUnixDevice inserts a seccomp device on behalf of the task with the given PID.
+// That task's root, working directory and IDs are looked up by PID, so validate is called once
+// they have been read and must return an error if the PID may have been recycled since the
+// request was made.
+func (d *lxc) InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error {
 	if pid < 0 {
 		return errors.New("Invalid request PID specified")
 	}
@@ -8192,6 +8195,13 @@ func (d *lxc) InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid 
 		m["path"] = filepath.Join(rootPath, prefixPath, m["path"])
 	} else {
 		m["path"] = filepath.Join(rootPath, m["path"])
+	}
+
+	// Everything above was resolved through the PID. Make sure it still belonged to the
+	// requestor before acting on any of it.
+	err = validate()
+	if err != nil {
+		return fmt.Errorf("Failed validating requestor process: %w", err)
 	}
 
 	idmapSet, err := d.CurrentIdmap()
