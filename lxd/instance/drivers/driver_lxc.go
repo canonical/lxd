@@ -6343,6 +6343,16 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		snapOps := []*operationlock.InstanceOperation{}
 		if args.Snapshots {
 			volTargetArgs.Snapshots = make([]string, 0, len(snapshots))
+
+			// Validate received snapshots against the target project restrictions, fetched once.
+			var snapChecker *snapshotImportChecker
+			if args.ClusterMoveSourceName != d.name && len(snapshots) > 0 {
+				snapChecker, err = newSnapshotImportChecker(ctx, d.state, d.project.Name)
+				if err != nil {
+					return err
+				}
+			}
+
 			for _, snap := range snapshots {
 				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, *snap.Name)
 
@@ -6362,6 +6372,15 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 						snapLocalRootDiskDeviceKey, _, _ := instancetype.GetRootDiskDevice(snapArgs.Devices.CloneNative())
 						if snapLocalRootDiskDeviceKey != "" {
 							snapArgs.Devices[snapLocalRootDiskDeviceKey]["pool"] = parentStoragePool
+						}
+					}
+
+					// Refuse a received snapshot that carries configuration or devices the
+					// target project forbids, rather than recording it unchecked.
+					if snapChecker != nil {
+						err = snapChecker.check(*snapArgs)
+						if err != nil {
+							return err
 						}
 					}
 
