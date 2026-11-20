@@ -509,3 +509,117 @@ func TestAllowProfileUpdate_InheritedByRestrictedProject(t *testing.T) {
 	err = limits.AllowProfileUpdate(ctx, nil, tx, "restricted", "default", req)
 	require.ErrorContains(t, err, "Privileged containers are forbidden")
 }
+
+// A restricted project refuses a received snapshot that carries a disk device the project forbids.
+func TestAllowSnapshotImport_ForbiddenDisk(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{
+		"restricted":              "true",
+		"restricted.devices.disk": "block",
+	})
+	require.NoError(t, err)
+
+	info, err := limits.FetchProject(ctx, tx, "p1", true)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+
+	snapshot := api.Instance{
+		Name: "c1/snap0",
+		Type: instancetype.Container.String(),
+		Devices: map[string]map[string]string{
+			"data": {
+				"type":   "disk",
+				"pool":   "default",
+				"source": "vol1",
+				"path":   "/mnt",
+			},
+		},
+	}
+
+	err = limits.AllowSnapshotImport(nil, *info, snapshot)
+	assert.EqualError(t, err, `Invalid device "data" on container "c1/snap0" of project "p1": Disk devices are forbidden`)
+}
+
+// A restricted project refuses a received snapshot that carries a forbidden configuration key.
+func TestAllowSnapshotImport_ForbiddenConfig(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{
+		"restricted": "true",
+	})
+	require.NoError(t, err)
+
+	info, err := limits.FetchProject(ctx, tx, "p1", true)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+
+	snapshot := api.Instance{
+		Name: "c1/snap0",
+		Type: instancetype.Container.String(),
+		Config: map[string]string{
+			"security.privileged": "true",
+		},
+	}
+
+	err = limits.AllowSnapshotImport(nil, *info, snapshot)
+	assert.EqualError(t, err, `Invalid value "true" for config "security.privileged" on container "c1/snap0" of project "p1": Privileged containers are forbidden`)
+}
+
+// A permitted snapshot does not count against the instance limits of a restricted project that
+// holds the parent instance.
+func TestAllowSnapshotImport_IgnoresInstanceLimits(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{
+		"restricted":        "true",
+		"limits.containers": "1",
+		"limits.instances":  "1",
+		"limits.memory":     "1GiB",
+	})
+	require.NoError(t, err)
+
+	instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instanceID, map[string]string{
+		"limits.memory": "1GiB",
+	})
+	require.NoError(t, err)
+
+	info, err := limits.FetchProject(ctx, tx, "p1", true)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+
+	snapshot := api.Instance{
+		Name: "c1/snap0",
+		Type: instancetype.Container.String(),
+		Config: map[string]string{
+			"limits.memory": "1GiB",
+		},
+	}
+
+	err = limits.AllowSnapshotImport(nil, *info, snapshot)
+	assert.NoError(t, err)
+}
