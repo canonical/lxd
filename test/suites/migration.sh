@@ -644,6 +644,38 @@ migration() {
   lxc_remote project switch l1:default
   lxc_remote project delete l1:proj
 
+  # The snapshot check does not depend on the storage driver, so run it once.
+  if [ "${lxd_backend}" = "dir" ]; then
+    sub_test "Restricted project refuses a received snapshot with forbidden config"
+    # Create a restricted project
+    lxc_remote project create l1:restricted -c restricted=true -c restricted.devices.nic=allow
+    lxc_remote profile show l1:default --project default | lxc_remote profile edit l1:default --project restricted
+
+    # Snapshot a privileged instance, then clear the live config so only the snapshot carries it.
+    lxc_remote init --empty l2:snap-source
+    lxc_remote config set l2:snap-source security.privileged=true
+    lxc_remote snapshot l2:snap-source snap0
+    lxc_remote config unset l2:snap-source security.privileged
+
+    # The live instance is now unprivileged, but snap0 still carries "security.privileged".
+    # Pushing into the restricted project must refuse the snapshot, not record it unchecked.
+    ! lxc_remote copy l2:snap-source l1:snap-target --target-project restricted --mode=push || false
+    ! lxc_remote info l1:snap-target --project restricted || false
+
+    # The client shows the error of the source, so read the refusal from the log of the target.
+    grep -F 'Snapshot \"snap-target/snap0\" cannot be placed in project \"restricted\": Invalid value \"true\" for config \"security.privileged\" on container \"snap-target/snap0\" of project \"restricted\": Privileged containers are forbidden' "${LXD_DIR}/lxd.log"
+
+    # A snapshot with permitted config does not count against the instance limit of the project.
+    lxc_remote delete l2:snap-source/snap0
+    lxc_remote snapshot l2:snap-source snap0
+    lxc_remote project set l1:restricted limits.containers=1
+    lxc_remote copy l2:snap-source l1:snap-target --target-project restricted --mode=push
+    lxc_remote info l1:snap-target --project restricted | grep -wF snap0
+    lxc_remote delete l1:snap-target --project restricted
+    lxc_remote delete l2:snap-source
+    lxc_remote project delete l1:restricted
+  fi
+
   # Check snapshot creation dates after migration.
   lxc_remote init testimage l1:c1
   lxc_remote snapshot l1:c1
