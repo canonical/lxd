@@ -26,7 +26,22 @@ kill_oidc() {
   rm -f "${TEST_DIR}/oidc.user"
 }
 
+# set_oidc writes the mini-oidc user file with the given name and optional email address.
+# The email address is marked as verified. Use update_oidc_user to change it.
 set_oidc() {
-  echo "${1}
-${2:-}" > "${TEST_DIR}/oidc.user"
+  local name="${1}"
+  local email="${2:-}"
+
+  jq --null-input --arg name "${name}" --arg email "${email}" \
+    '{name: $name, email_verified: true} + (if $email == "" then {} else {email: $email} end)' > "${TEST_DIR}/oidc.user.tmp"
+  mv "${TEST_DIR}/oidc.user.tmp" "${TEST_DIR}/oidc.user"
+}
+
+# update_oidc_user applies the given jq arguments to the mini-oidc user file.
+# Supported fields are "name", "email", "email_verified" (any JSON value, omitted if unset), and "audience" (a list
+# of strings added to the access token audience).
+# Example: update_oidc_user '.email_verified = false'
+update_oidc_user() {
+  jq "$@" "${TEST_DIR}/oidc.user" > "${TEST_DIR}/oidc.user.tmp"
+  mv "${TEST_DIR}/oidc.user.tmp" "${TEST_DIR}/oidc.user"
 }
