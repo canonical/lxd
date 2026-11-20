@@ -28,6 +28,7 @@ package main
 #include "include/mount_utils.h"
 #include "include/syscall_numbers.h"
 #include "include/syscall_wrappers.h"
+#include "include/process_utils.h"
 
 extern char* advance_arg(bool required);
 extern void attach_userns_fd(int ns_fd);
@@ -553,7 +554,19 @@ static void sched_setscheduler_emulate(void)
 	if (switch_pidns && !change_namespaces(pidfd, ns_fd, CLONE_NEWPID))
 		_exit(EXIT_FAILURE);
 
-	if (sched_setscheduler(pid_target, policy, &param))
+	pid_t pid_child = fork();
+
+	if (pid_child < 0)
+		_exit(EXIT_FAILURE);
+
+	if (pid_child == 0) {
+		if (sched_setscheduler(pid_target, policy, &param))
+			_exit(EXIT_FAILURE);
+
+		_exit(EXIT_SUCCESS);
+	}
+
+	if (wait_for_pid(pid_child))
 		_exit(EXIT_FAILURE);
 }
 
