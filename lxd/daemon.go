@@ -86,6 +86,7 @@ import (
 // A Daemon can respond to requests from a shared client.
 type Daemon struct {
 	identityCache *identity.Cache
+	authConns     *authConnTracker
 	os            *sys.OS
 	db            *db.DB
 	firewall      firewall.Firewall
@@ -188,6 +189,7 @@ func newDaemon(config *DaemonConfig, os *sys.OS) *Daemon {
 
 	d := &Daemon{
 		identityCache:    &identity.Cache{},
+		authConns:        newAuthConnTracker(),
 		config:           config,
 		tasks:            task.NewGroup(),
 		clusterTasks:     task.NewGroup(),
@@ -512,95 +514,11 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request, oidcVerifi
 
 	// If client sent a peer certificate, check mTLS and CA.
 	if peerCertificate != nil {
-		peerCertificateFingerprint := shared.CertFingerprint(peerCertificate)
-
-		// Anonymous function to call for each certificate type and it's associated protocol.
-		authTLS := func(protocol string, certGetter func(...string) map[string]x509.Certificate) (*request.RequestorArgs, error) {
-			// Did the client send any certificates we recognise?
-			matchedCerts := certGetter(peerCertificateFingerprint)
-			if len(matchedCerts) == 0 {
-				// If not, they are not authenticated, but there is no error.
-				return nil, nil
-			} else if len(matchedCerts) > 1 {
-				// If they matched more than one, we don't know who to authenticate the caller as, so return an error.
-				return nil, api.StatusErrorf(http.StatusBadRequest, "Client sent too many credentials")
-			}
-
-			// Get the recognised fingerprint (there is only one).
-			var matchedFingerprint string
-			for k := range matchedCerts {
-				matchedFingerprint = k
-			}
-
-			// We've recognised the fingerprint of the caller certificate, but now we need to perform a full mTLS check.
-			trusted, _ := util.CheckMutualTLS(*peerCertificate, matchedCerts)
-			if trusted {
-				// If there is a server.ca file, then all client certificates must be signed by it.
-				// This does not apply to server certificates.
-				if protocol != request.ProtocolCluster && d.endpoints.NetworkCert().CA() != nil {
-					trusted, _, _ = util.CheckCASignature(*peerCertificate, d.endpoints.NetworkCert())
-					if !trusted {
-						return nil, nil
-					}
-				}
-
-				// Get expiration date of the matched certificate.
-				certExpiresAt := peerCertificate.NotAfter.UTC()
-
-				return &request.RequestorArgs{
-					Trusted:   trusted,
-					Protocol:  protocol,
-					Username:  matchedFingerprint,
-					ExpiresAt: &certExpiresAt,
-				}, nil
-			}
-
-			return nil, nil
-		}
-
-		// Check server certificates.
-		requestor, err := authTLS(request.ProtocolCluster, d.identityCache.GetServerCertificates)
+		requestor, err := authenticateTLS(peerCertificate, r.URL.Path, d.endpoints.NetworkCert(), trustCACertificates, d.identityCache)
 		if err != nil {
 			return nil, err
 		} else if requestor != nil {
 			return requestor, nil
-		}
-
-		// Check client certificates.
-		requestor, err = authTLS(api.AuthenticationMethodTLS, d.identityCache.GetClientCertificates)
-		if err != nil {
-			return nil, err
-		} else if requestor != nil {
-			return requestor, nil
-		}
-
-		// Only check metrics certificates if it is a metrics API route.
-		if strings.HasPrefix(r.URL.Path, "/1.0/metrics") {
-			requestor, err = authTLS(api.AuthenticationMethodTLS, d.identityCache.GetMetricsCertificates)
-			if err != nil {
-				return nil, err
-			} else if requestor != nil {
-				return requestor, nil
-			}
-		}
-
-		// Lastly, check if core.trust_ca_certificates is true. If so, allow all CA signed certificates without checking
-		// mTLS.
-		if d.endpoints.NetworkCert().CA() != nil && trustCACertificates {
-			trusted, _, _ := util.CheckCASignature(*peerCertificate, d.endpoints.NetworkCert())
-
-			// A CA-signed certificate is only treated as an unrestricted PKI client when its public key is not
-			// already enrolled in the trust store. Otherwise a restricted or metrics-only client could escape its
-			// trust store entry by presenting a re-encoded certificate (same key, new fingerprint) or by reaching
-			// a non-metrics route. Such a certificate is not trusted here and must authenticate through its trust
-			// store entry.
-			if trusted && !d.identityCache.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo) {
-				return &request.RequestorArgs{
-					Trusted:  true,
-					Username: peerCertificateFingerprint,
-					Protocol: request.ProtocolPKI,
-				}, nil
-			}
 		}
 	}
 
@@ -652,6 +570,104 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request, oidcVerifi
 	}
 
 	return &request.RequestorArgs{Trusted: false}, nil
+}
+
+// authenticateTLS checks a client certificate against the trust store in identityCache and, if trustCACertificates is
+// true, against the CA of networkCert. It returns nil if the certificate does not authenticate the caller.
+// The path is the request URL path, because metrics certificates are only accepted on metrics API routes.
+func authenticateTLS(peerCertificate *x509.Certificate, path string, networkCert *shared.CertInfo, trustCACertificates bool, identityCache *identity.Cache) (*request.RequestorArgs, error) {
+	peerCertificateFingerprint := shared.CertFingerprint(peerCertificate)
+
+	// Anonymous function to call for each certificate type and it's associated protocol.
+	authTLS := func(protocol string, certGetter func(...string) map[string]x509.Certificate) (*request.RequestorArgs, error) {
+		// Did the client send any certificates we recognise?
+		matchedCerts := certGetter(peerCertificateFingerprint)
+		if len(matchedCerts) == 0 {
+			// If not, they are not authenticated, but there is no error.
+			return nil, nil
+		} else if len(matchedCerts) > 1 {
+			// If they matched more than one, we don't know who to authenticate the caller as, so return an error.
+			return nil, api.StatusErrorf(http.StatusBadRequest, "Client sent too many credentials")
+		}
+
+		// Get the recognised fingerprint (there is only one).
+		var matchedFingerprint string
+		for k := range matchedCerts {
+			matchedFingerprint = k
+		}
+
+		// We've recognised the fingerprint of the caller certificate, but now we need to perform a full mTLS check.
+		trusted, _ := util.CheckMutualTLS(*peerCertificate, matchedCerts)
+		if trusted {
+			// If there is a server.ca file, then all client certificates must be signed by it.
+			// This does not apply to server certificates.
+			if protocol != request.ProtocolCluster && networkCert.CA() != nil {
+				trusted, _, _ = util.CheckCASignature(*peerCertificate, networkCert)
+				if !trusted {
+					return nil, nil
+				}
+			}
+
+			// Get expiration date of the matched certificate.
+			certExpiresAt := peerCertificate.NotAfter.UTC()
+
+			return &request.RequestorArgs{
+				Trusted:   trusted,
+				Protocol:  protocol,
+				Username:  matchedFingerprint,
+				ExpiresAt: &certExpiresAt,
+			}, nil
+		}
+
+		return nil, nil
+	}
+
+	// Check server certificates.
+	requestor, err := authTLS(request.ProtocolCluster, identityCache.GetServerCertificates)
+	if err != nil {
+		return nil, err
+	} else if requestor != nil {
+		return requestor, nil
+	}
+
+	// Check client certificates.
+	requestor, err = authTLS(api.AuthenticationMethodTLS, identityCache.GetClientCertificates)
+	if err != nil {
+		return nil, err
+	} else if requestor != nil {
+		return requestor, nil
+	}
+
+	// Only check metrics certificates if it is a metrics API route.
+	if strings.HasPrefix(path, "/1.0/metrics") {
+		requestor, err = authTLS(api.AuthenticationMethodTLS, identityCache.GetMetricsCertificates)
+		if err != nil {
+			return nil, err
+		} else if requestor != nil {
+			return requestor, nil
+		}
+	}
+
+	// Lastly, check if core.trust_ca_certificates is true. If so, allow all CA signed certificates without checking
+	// mTLS.
+	if networkCert.CA() != nil && trustCACertificates {
+		trusted, _, _ := util.CheckCASignature(*peerCertificate, networkCert)
+
+		// A CA-signed certificate is only treated as an unrestricted PKI client when its public key is not
+		// already enrolled in the trust store. Otherwise a restricted or metrics-only client could escape its
+		// trust store entry by presenting a re-encoded certificate (same key, new fingerprint) or by reaching
+		// a non-metrics route. Such a certificate is not trusted here and must authenticate through its trust
+		// store entry.
+		if trusted && !identityCache.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo) {
+			return &request.RequestorArgs{
+				Trusted:  true,
+				Username: peerCertificateFingerprint,
+				Protocol: request.ProtocolPKI,
+			}, nil
+		}
+	}
+
+	return nil, nil
 }
 
 // getCoreAuthSecrets gets a copy of the current, cluster-wide secrets. The approach can be summarized as follows:
