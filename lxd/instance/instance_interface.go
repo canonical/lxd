@@ -162,7 +162,7 @@ type Container interface {
 	DiskIdmap() (*idmap.IdmapSet, error)
 	NextIdmap() (*idmap.IdmapSet, error)
 	ConsoleLog(opts liblxc.ConsoleLogOptions) (string, error)
-	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
+	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
 	DevptsFd() (*os.File, error)
 	IdmappedStorage(path string) idmap.IdmapStorageType
 }
