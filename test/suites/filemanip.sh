@@ -233,6 +233,41 @@ test_filemanip() {
   [ "$(curl ${CURL_OPTIONS} --hostpubsha256 "${fingerprint}" --user "${userCreds}" sftp://127.0.0.1:2022/foo)" = "foo" ]
   _file_mount_stop
 
+  sub_test "Verify forkfile does not read instance NSS or locale files"
+  # SFTP directory listings resolve file owner UIDs/GIDs and format mtimes, which in an
+  # uninitialized glibc/Go runtime would parse /etc/nsswitch.conf (and dlopen NSS shared
+  # objects) and read /etc/localtime from the current root filesystem. Because forkfile
+  # locks NSS to "files" on the host before entering the instance and pins time.Local to
+  # UTC, it must never open those files inside the instance. Replace both paths with
+  # writerless FIFOs and use an unmapped UID/GID so any regression blocks on open() and
+  # causes my_curl to fail once --max-time 5s elapses.
+  lxc exec filemanip --project=test -- sh -c '
+    mkdir -p /etc /tmp/nss-check
+    touch /tmp/nss-check/unmapped
+    chown 12345:12345 /tmp/nss-check/unmapped
+    rm -f /etc/nsswitch.conf /etc/localtime
+    mkfifo /etc/nsswitch.conf /etc/localtime
+  '
+
+  # Kill any existing forkfile process so the running-instance test spawns a fresh one.
+  if [ -f "${LXD_DIR}/logs/test_filemanip/forkfile.pid" ]; then
+    kill -TERM "$(cat "${LXD_DIR}/logs/test_filemanip/forkfile.pid")" 2>/dev/null || true
+    for _ in $(seq 50); do
+      [ ! -f "${LXD_DIR}/logs/test_filemanip/forkfile.pid" ] && break
+      sleep 0.1
+    done
+  fi
+
+  my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip/files?path=/tmp/nss-check&project=test" | jq --exit-status '.metadata == ["unmapped"]'
+
+  # Test stopped instance and a never-started copy containing the same FIFOs.
+  lxc stop -f filemanip
+  my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip/files?path=/tmp/nss-check&project=test" | jq --exit-status '.metadata == ["unmapped"]'
+
+  lxc copy filemanip filemanip-never-started
+  my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip-never-started/files?path=/tmp/nss-check&project=test" | jq --exit-status '.metadata == ["unmapped"]'
+  lxc delete -f filemanip-never-started
+
   lxc delete -f filemanip
 
   rm "${TEST_DIR}"/filemanip
