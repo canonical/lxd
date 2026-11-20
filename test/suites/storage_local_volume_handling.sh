@@ -1,5 +1,5 @@
 test_storage_local_volume_handling() {
-  local LXD_STORAGE_DIR lxd_backend
+  local LXD_STORAGE_DIR lxd_backend out
   lxd_backend=$(storage_backend "$LXD_DIR")
   LXD_STORAGE_DIR=$(mktemp -d -p "${TEST_DIR}" XXXXXXXXX)
   spawn_lxd "${LXD_STORAGE_DIR}" false
@@ -303,6 +303,16 @@ test_storage_local_volume_handling() {
           lxc storage volume copy --refresh "${source_pool}/vol6" "${target_pool}/vol5"
           [ "$(lxc storage volume get "${target_pool}" vol5 volatile.uuid)" = "${old_uuid}" ]
           [ "$(lxc storage volume get "${target_pool}" vol5/snap0 volatile.uuid)" = "${old_snap0_uuid}" ]
+
+          # check refreshing a filesystem volume from a block volume is rejected
+          lxc storage volume create "${source_pool}" volfs
+          if out="$(lxc storage volume copy --refresh "${source_pool}/vol6" "${source_pool}/volfs" 2>&1)"; then
+            echo "ERROR: refresh of a filesystem volume from a block volume was accepted"
+            exit 1
+          fi
+
+          echo "${out}" | grep -F 'Custom volume "volfs" has content type "filesystem" on the target but "block" on the source'
+          lxc storage volume delete "${source_pool}" volfs
 
           # copy ISO custom volumes
           lxc storage volume import "${source_pool}" ./foo.iso iso1
