@@ -1410,6 +1410,17 @@ func (b *lxdBackend) RefreshCustomVolume(projectName string, srcProjectName stri
 	revert := revert.New()
 	defer revert.Fail()
 
+	// Load the target volume from database.
+	dbVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeType(srcConfig.Volume.Type))
+	if err != nil {
+		return err
+	}
+
+	// A refresh writes into the existing volume, which only works when both sides agree on its content type.
+	if dbVol.ContentType != srcConfig.Volume.ContentType {
+		return api.StatusErrorf(http.StatusBadRequest, "Custom volume %q has content type %q on the target but %q on the source", volName, dbVol.ContentType, srcConfig.Volume.ContentType)
+	}
+
 	// Only send the snapshots that the target needs when refreshing.
 	// There is currently no recorded creation timestamp, so we can only detect changes based on name.
 	var snapshotNames []string
@@ -1454,12 +1465,6 @@ func (b *lxdBackend) RefreshCustomVolume(projectName string, srcProjectName stri
 			snapshotNames = append(snapshotNames, allSnapshots[syncSourceSnapIndex].Name)
 			srcConfig.VolumeSnapshots = append(srcConfig.VolumeSnapshots, allSnapshots[syncSourceSnapIndex])
 		}
-	}
-
-	// Load the target volume from database.
-	dbVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeType(srcConfig.Volume.Type))
-	if err != nil {
-		return err
 	}
 
 	volStorageName := project.StorageVolume(projectName, volName)
@@ -4369,6 +4374,11 @@ func (b *lxdBackend) CreateCustomVolumeFromMigration(projectName string, conn io
 
 	// Prefer using existing volume config (to allow mounting existing volume correctly).
 	if dbVol != nil {
+		// A refresh writes into the existing volume, which only works when both sides agree on its content type.
+		if dbVol.ContentType != args.ContentType {
+			return api.StatusErrorf(http.StatusBadRequest, "Custom volume %q has content type %q on the target but %q on the source", args.Name, dbVol.ContentType, args.ContentType)
+		}
+
 		volumeConfig = dbVol.Config
 	} else {
 		volumeConfig = args.Config
