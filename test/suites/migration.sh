@@ -453,6 +453,18 @@ migration() {
   [ "$(lxc_remote storage volume get l2:"$remote_pool2" vol2/snap1 user.foo)" = "snap1vol3" ]
   [ "$(lxc_remote storage volume get l2:"$remote_pool2" vol2/snap2 user.foo)" = "snap2vol3" ]
   ! lxc_remote storage volume show l2:"$remote_pool2" vol2/snapremove || false
+
+  # check refreshing a filesystem volume from a block volume is rejected
+  lxc_remote storage volume create l1:"$remote_pool1" vol3 --type=block size=4MiB
+  local out
+  if out="$(lxc_remote storage volume copy l1:"$remote_pool1/vol3" l2:"$remote_pool2/vol2" --refresh 2>&1)"; then
+    echo "ERROR: refresh of a filesystem volume from a block volume was accepted"
+    exit 1
+  fi
+
+  echo "${out}" | grep -F 'Custom volume "vol2" has content type "filesystem" on the target but "block" on the source'
+  lxc_remote storage volume show l2:"$remote_pool2" vol2/snap0
+  lxc_remote storage volume delete l1:"$remote_pool1" vol3
   lxc_remote storage volume delete l2:"$remote_pool2" vol2
 
   # check that a refresh doesn't change the volume's and snapshot's UUID.
@@ -493,7 +505,6 @@ migration() {
   lxd sql global "UPDATE storage_volumes_snapshots SET name = '..' WHERE storage_volume_id = (SELECT id FROM storage_volumes WHERE name = 'badsnap')" | grep -xF "Rows affected: 1"
 
   # In pull mode the client waits on the target operation and reports its reason.
-  local out
   if out="$(lxc_remote storage volume copy l1:"$remote_pool1/badsnap" l2:"$remote_pool2/badsnap" --mode=pull 2>&1)"; then
     echo "ERROR: pull migration accepted snapshot name '..'"
     exit 1

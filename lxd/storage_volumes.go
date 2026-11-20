@@ -1131,6 +1131,11 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		return response.Conflict(errors.New("Volume by that name already exists"))
 	}
 
+	// Reject mismatched migration refreshes before starting the migration or syncing snapshots.
+	if dbVolume != nil && req.Source.Type == api.SourceTypeMigration && dbVolume.ContentType != req.ContentType {
+		return response.BadRequest(fmt.Errorf("Custom volume %q has content type %q on the target but %q on the source", dbVolume.Name, dbVolume.ContentType, req.ContentType))
+	}
+
 	// Check if we need to switch to migration
 	serverName := s.ServerName
 	var nodeAddress string
