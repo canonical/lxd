@@ -56,6 +56,63 @@ ovn_basic_tests() {
     lxc network info ovn-virtual-network | grep -P 'MTU: \d+'
     lxc network info ovn-virtual-network | grep -P "Chassis: $(hostname)"
 
+    echo "==> Check that a chosen OVN router uplink address must be free and in the uplink's allocation space"
+    # Keep the server-allocated addresses so the later checks stay stable.
+    ovnIPv4="$(lxc network get ovn-virtual-network volatile.network.ipv4.address)"
+    ovnIPv6="$(lxc network get ovn-virtual-network volatile.network.ipv6.address)"
+
+    # A second OVN network gets its own uplink addresses allocated by the server.
+    lxc network create ovn-virtual-network-b --type=ovn network=lxdbr0
+    usedIPv4="$(lxc network get ovn-virtual-network-b volatile.network.ipv4.address)"
+    usedIPv6="$(lxc network get ovn-virtual-network-b volatile.network.ipv6.address)"
+
+    # An in-range uplink IP already used by another OVN network's router cannot be reused.
+    ! lxc network set ovn-virtual-network volatile.network.ipv4.address="${usedIPv4}" || false
+    ! lxc network set ovn-virtual-network volatile.network.ipv6.address="${usedIPv6}" || false
+
+    # An uplink address outside of the uplink's OVN ranges cannot be used.
+    ! lxc network set ovn-virtual-network volatile.network.ipv4.address=10.10.10.199 || false
+    ! lxc network set ovn-virtual-network volatile.network.ipv6.address=fd42:4242:4242:1010::199 || false
+    ! lxc network set ovn-virtual-network volatile.network.ipv4.address=10.10.10.1 || false
+    ! lxc network set ovn-virtual-network volatile.network.ipv6.address=fd42:4242:4242:1010::1 || false
+
+    # A free in-range uplink IP can be selected.
+    lxc network set ovn-virtual-network volatile.network.ipv4.address=10.10.10.253
+    lxc network set ovn-virtual-network volatile.network.ipv6.address=fd42:4242:4242:1010::253
+    [ "$(lxc network get ovn-virtual-network volatile.network.ipv4.address)" = "10.10.10.253" ]
+    [ "$(lxc network get ovn-virtual-network volatile.network.ipv6.address)" = "fd42:4242:4242:1010::253" ]
+
+    # Restore the server-allocated addresses.
+    lxc network set ovn-virtual-network volatile.network.ipv4.address="${ovnIPv4}"
+    lxc network set ovn-virtual-network volatile.network.ipv6.address="${ovnIPv6}"
+
+    lxc network delete ovn-virtual-network-b
+
+    echo "==> Check that a chosen OVN router uplink address must be free and in the subnet of an uplink without OVN ranges"
+    lxc network create lxdbr-noranges \
+        ipv4.address=10.10.20.1/24 ipv4.nat=true \
+        ipv6.address=fd42:4242:4242:1020::1/64 ipv6.nat=true
+
+    # The uplink gateway address cannot be used.
+    ! lxc network create ovn-noranges --type=ovn network=lxdbr-noranges volatile.network.ipv4.address=10.10.20.1 || false
+    ! lxc network create ovn-noranges --type=ovn network=lxdbr-noranges volatile.network.ipv4.address=10.10.20.5 volatile.network.ipv6.address=fd42:4242:4242:1020::1 || false
+
+    # An address outside of the uplink subnet cannot be used.
+    ! lxc network create ovn-noranges --type=ovn network=lxdbr-noranges volatile.network.ipv4.address=10.10.21.5 || false
+    ! lxc network create ovn-noranges --type=ovn network=lxdbr-noranges volatile.network.ipv4.address=10.10.20.5 volatile.network.ipv6.address=fd42:4242:4242:1021::5 || false
+
+    # A free address in the uplink subnet can be selected.
+    lxc network create ovn-noranges --type=ovn network=lxdbr-noranges volatile.network.ipv4.address=10.10.20.5 volatile.network.ipv6.address=fd42:4242:4242:1020::5
+    [ "$(lxc network get ovn-noranges volatile.network.ipv4.address)" = "10.10.20.5" ]
+    [ "$(lxc network get ovn-noranges volatile.network.ipv6.address)" = "fd42:4242:4242:1020::5" ]
+
+    # The address of a different OVN network's router cannot be reused.
+    ! lxc network create ovn-noranges2 --type=ovn network=lxdbr-noranges volatile.network.ipv4.address=10.10.20.5 || false
+    ! lxc network create ovn-noranges2 --type=ovn network=lxdbr-noranges volatile.network.ipv4.address=10.10.20.6 volatile.network.ipv6.address=fd42:4242:4242:1020::5 || false
+
+    lxc network delete ovn-noranges
+    lxc network delete lxdbr-noranges
+
     echo "==> Check host connectivity to lxdbr0 gateway"
     ping -nc1 -i0.1 -w2 -4 10.10.10.1
     ping -nc1 -i0.1 -w2 -6 fd42:4242:4242:1010::1
@@ -859,6 +916,10 @@ EOF
     # Forward creation should succeed using a network's own volatile IP
     lxc network forward create ovn-virtual-network "${ip4VolatileIP}"
     lxc network forward create ovn-virtual-network "${ip6VolatileIP}"
+
+    echo "==> Check that the network accepts an update when its forwards use its uplink addresses"
+    lxc network set ovn-virtual-network user.foo=bar
+    lxc network unset ovn-virtual-network user.foo
 
     echo "==> Check network forwards are removed when network is removed"
     [ "$(ovn-nbctl list load_balancer | grep -cF name)" = 6 ]
