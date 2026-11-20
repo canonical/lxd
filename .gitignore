@@ -15,6 +15,7 @@ lxd-benchmark/lxd-benchmark
 lxd-p2c/lxd-p2c
 test/deps/devlxd-client
 test/macaroon-identity/macaroon-identity
+test/syscall/threadmknod/threadmknod
 
 # Sphinx
 doc/html/
