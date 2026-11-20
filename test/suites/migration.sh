@@ -708,6 +708,34 @@ migration() {
   # Clean up instance
   lxc_remote delete l2:pull-source
 
+  # The snapshot check does not depend on the storage driver, so run it once.
+  if [ "${lxd_backend}" = "dir" ]; then
+    sub_test "Restricted project refuses a received snapshot with forbidden config"
+    # Snapshot a privileged instance, then clear the live config so only the snapshot carries it.
+    lxc_remote init --empty l2:snap-source
+    lxc_remote config set l2:snap-source security.privileged=true
+    lxc_remote snapshot l2:snap-source snap0
+    lxc_remote config unset l2:snap-source security.privileged
+
+    # The live instance is now unprivileged, but snap0 still carries "security.privileged".
+    # Pushing into the restricted project must refuse the snapshot, not record it unchecked.
+    ! lxc_remote copy l2:snap-source l1:snap-target --target-project restricted --mode=push || false
+    ! lxc_remote info l1:snap-target --project restricted || false
+
+    # The client shows the error of the source, so read the refusal from the log of the target.
+    grep -F 'Snapshot \"snap-target/snap0\" cannot be placed in project \"restricted\": Invalid value \"true\" for config \"security.privileged\" on container \"snap-target/snap0\" of project \"restricted\": Privileged containers are forbidden' "${LXD_DIR}/lxd.log"
+
+    # A snapshot with permitted config does not count against the instance limit of the project.
+    lxc_remote delete l2:snap-source/snap0
+    lxc_remote snapshot l2:snap-source snap0
+    lxc_remote project set l1:restricted limits.containers=1
+    lxc_remote copy l2:snap-source l1:snap-target --target-project restricted --mode=push
+    lxc_remote info l1:snap-target --project restricted | grep -wF snap0
+    lxc_remote delete l1:snap-target --project restricted
+    lxc_remote project unset l1:restricted limits.containers
+    lxc_remote delete l2:snap-source
+  fi
+
   sub_test "Restricted project prevents pull mode volume migration"
 
   # Create a test volume on l2 to migrate from
