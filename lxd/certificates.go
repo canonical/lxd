@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -1056,11 +1057,34 @@ func doCertificateUpdateUnprivileged(ctx context.Context, s *state.State, cert d
 	}
 
 	oldFingerprint := cert.Fingerprint
-	cert.Certificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: x509Cert.Raw}))
-	cert.Fingerprint = shared.CertFingerprint(x509Cert)
+	newCertificate := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: x509Cert.Raw}))
+	newFingerprint := shared.CertFingerprint(x509Cert)
 
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return dbCluster.UpdateCertificateLegacy(ctx, tx.Tx(), cert)
+		// Re-read the record inside the transaction and apply the change to that fresh copy. The record passed in
+		// was read in an earlier transaction, so an administrator could have changed the restricted flag, name or
+		// projects in the meantime. Writing back the stale copy would silently revert that change and let a
+		// restricted client escape its restriction, so the update must only touch the certificate material.
+		current, err := dbCluster.GetCertificateLegacyByFingerprintPrefix(ctx, tx.Tx(), oldFingerprint)
+		if err != nil {
+			return err
+		}
+
+		// Reject the request if an administrator changed the restricted flag, name or projects since the record
+		// was read, rather than reverting their change.
+		currentProjects, err := dbCluster.GetCertificateLegacyProjects(ctx, tx.Tx(), &current.ID)
+		if err != nil {
+			return err
+		}
+
+		if current.Restricted != cert.Restricted || current.Name != cert.Name || !slices.Equal(currentProjects[current.ID], certProjects) {
+			return api.StatusErrorf(http.StatusConflict, "Certificate was modified concurrently, please retry")
+		}
+
+		current.Certificate = newCertificate
+		current.Fingerprint = newFingerprint
+
+		return dbCluster.UpdateCertificateLegacy(ctx, tx.Tx(), *current)
 	})
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed updating certificate: %w", err))
@@ -1083,14 +1107,14 @@ func doCertificateUpdateUnprivileged(ctx context.Context, s *state.State, cert d
 	// Reload the identity cache.
 	s.UpdateIdentityCache()
 
-	s.Events.SendLifecycle("", lifecycle.CertificateUpdated.Event(cert.Fingerprint, request.CreateRequestor(ctx), nil))
+	s.Events.SendLifecycle("", lifecycle.CertificateUpdated.Event(newFingerprint, request.CreateRequestor(ctx), nil))
 
 	// Emit the same event as the privileged path so certificate replacements
 	// are auditable regardless of who triggered them. The fingerprint changes
 	// whenever the certificate material does, and the helpers above already
 	// require Certificate to be supplied in the request, so the gate exists
 	// purely as a safety net against accidental no-op updates.
-	if cert.Fingerprint != oldFingerprint {
+	if newFingerprint != oldFingerprint {
 		ev := security.AuthnCertificateChange.WithSuffix(oldFingerprint).
 			UserEvent(ctx, security.LevelInfo, "TLS client certificate changed (self-update)")
 		s.Events.SendSecurity(ev)
