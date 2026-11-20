@@ -3,8 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -158,7 +156,7 @@ func (c *cmdMigrate) connectLocal(path string) (lxd.InstanceServer, error) {
 	return lxd.ConnectLXDUnix(path, &args)
 }
 
-func (c *cmdMigrate) connectTarget(url string, certPath string, keyPath string, authType string, token string) (lxd.InstanceServer, string, error) {
+func (c *cmdMigrate) connectTarget(url string, certPath string, keyPath string, authType string, token string, serverCert string) (lxd.InstanceServer, string, error) {
 	args := lxd.ConnectionArgs{
 		AuthType: authType,
 	}
@@ -205,29 +203,14 @@ func (c *cmdMigrate) connectTarget(url string, certPath string, keyPath string, 
 		args.TLSClientKey = string(clientKey)
 	}
 
-	// Attempt to connect using the system CA
+	// Trust only the server certificate askServer retrieved, so a different
+	// certificate fails the handshake before any credential is sent.
+	args.TLSServerCert = serverCert
+
 	args.UserAgent = "LXD-MIGRATE " + version.Version
 	instanceServer, err := lxd.ConnectLXD(url, &args)
-
-	var certificate *x509.Certificate
 	if err != nil {
-		// Failed to connect using the system CA, so retrieve the remote certificate
-		certificate, err = shared.GetRemoteCertificate(context.Background(), url, args.UserAgent)
-		if err != nil {
-			return nil, "", err
-		}
-	}
-
-	// Handle certificate prompt
-	if certificate != nil {
-		serverCrt := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw})
-		args.TLSServerCert = string(serverCrt)
-
-		// Setup a new connection, this time with the remote certificate
-		instanceServer, err = lxd.ConnectLXD(url, &args)
-		if err != nil {
-			return nil, "", err
-		}
+		return nil, "", fmt.Errorf("Failed connecting to server with the approved certificate: %w", err)
 	}
 
 	// Get server information
