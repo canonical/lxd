@@ -948,7 +948,8 @@ func (n *common) bgpGetPeers(config map[string]string) []string {
 }
 
 // projectUplinkIPQuotaAvailable checks if a project has quota available to assign new uplink IPs in a certain network.
-func (n *common) projectUplinkIPQuotaAvailable(ctx context.Context, tx *db.ClusterTx, p *api.Project, uplinkName string) (ipv4QuotaAvailable bool, ipv6QuotaAvailable bool, err error) {
+// The projectNetworks argument accepts the project's networks to count, and is loaded from the database when nil.
+func (n *common) projectUplinkIPQuotaAvailable(ctx context.Context, tx *db.ClusterTx, p *api.Project, uplinkName string, projectNetworks map[int64]api.Network) (ipv4QuotaAvailable bool, ipv6QuotaAvailable bool, err error) {
 	rawIPV4Quota, hasIPV4Quota := p.Config["limits.networks.uplink_ips.ipv4."+uplinkName]
 	rawIPV6Quota, hasIPV6Quota := p.Config["limits.networks.uplink_ips.ipv6."+uplinkName]
 
@@ -960,7 +961,7 @@ func (n *common) projectUplinkIPQuotaAvailable(ctx context.Context, tx *db.Clust
 	var ipv6QuotaMet bool
 
 	// If limit-1 is exceeded, than that means we have no quota available.
-	ipv4QuotaMet, ipv6QuotaMet, err = limits.UplinkAddressQuotasExceeded(ctx, tx, p.Name, uplinkName, ipv4AddressLimit-1, ipv6AddressLimit-1, nil)
+	ipv4QuotaMet, ipv6QuotaMet, err = limits.UplinkAddressQuotasExceeded(ctx, tx, p.Name, uplinkName, ipv4AddressLimit-1, ipv6AddressLimit-1, projectNetworks)
 	if err != nil {
 		return false, false, err
 	}
