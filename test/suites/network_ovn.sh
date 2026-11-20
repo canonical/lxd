@@ -360,6 +360,63 @@ test_network_ovn() {
   ! lxc network set "${ovn_network}" volatile.network.ipv4.address=10.10.10.199 || false
   ! lxc network set "${ovn_network}" volatile.network.ipv6.address=fd42:4242:4242:1010::199 || false
 
+  sub_test "A chosen OVN router uplink address must be free and in the uplink's allocation space"
+
+  # Keep the server-allocated addresses so the later checks stay stable.
+  ovn_uplink_ipv4="$(lxc network get "${ovn_network}" volatile.network.ipv4.address)"
+  ovn_uplink_ipv6="$(lxc network get "${ovn_network}" volatile.network.ipv6.address)"
+
+  # A second OVN network gets its own uplink addresses allocated by the server.
+  lxc network create "${ovn_network}_b" --type ovn network="${uplink_network}"
+  used_uplink_ipv4="$(lxc network get "${ovn_network}_b" volatile.network.ipv4.address)"
+  used_uplink_ipv6="$(lxc network get "${ovn_network}_b" volatile.network.ipv6.address)"
+
+  # An in-range uplink IP already used by another OVN network's router cannot be reused.
+  ! lxc network set "${ovn_network}" volatile.network.ipv4.address="${used_uplink_ipv4}" || false
+  ! lxc network set "${ovn_network}" volatile.network.ipv6.address="${used_uplink_ipv6}" || false
+
+  # An uplink address outside of the uplink's OVN ranges cannot be used.
+  ! lxc network set "${ovn_network}" volatile.network.ipv4.address=10.10.10.1 || false
+  ! lxc network set "${ovn_network}" volatile.network.ipv6.address=fd42:4242:4242:1010::1 || false
+
+  # A free in-range uplink IP can be selected.
+  lxc network set "${ovn_network}" volatile.network.ipv4.address=10.10.10.253
+  lxc network set "${ovn_network}" volatile.network.ipv6.address=fd42:4242:4242:1010::253
+  [ "$(lxc network get "${ovn_network}" volatile.network.ipv4.address)" = "10.10.10.253" ]
+  [ "$(lxc network get "${ovn_network}" volatile.network.ipv6.address)" = "fd42:4242:4242:1010::253" ]
+
+  # Restore the server-allocated addresses.
+  lxc network set "${ovn_network}" volatile.network.ipv4.address="${ovn_uplink_ipv4}"
+  lxc network set "${ovn_network}" volatile.network.ipv6.address="${ovn_uplink_ipv6}"
+
+  lxc network delete "${ovn_network}_b"
+
+  sub_test "A chosen OVN router uplink address must be free and in the subnet of an uplink without OVN ranges"
+
+  lxc network create "upnr$$" \
+      ipv4.address=10.10.20.1/24 ipv4.nat=true \
+      ipv6.address=fd42:4242:4242:1020::1/64 ipv6.nat=true
+
+  # The uplink gateway address cannot be used.
+  ! lxc network create "ovnr$$" --type ovn network="upnr$$" volatile.network.ipv4.address=10.10.20.1 || false
+  ! lxc network create "ovnr$$" --type ovn network="upnr$$" volatile.network.ipv4.address=10.10.20.5 volatile.network.ipv6.address=fd42:4242:4242:1020::1 || false
+
+  # An address outside of the uplink subnet cannot be used.
+  ! lxc network create "ovnr$$" --type ovn network="upnr$$" volatile.network.ipv4.address=10.10.21.5 || false
+  ! lxc network create "ovnr$$" --type ovn network="upnr$$" volatile.network.ipv4.address=10.10.20.5 volatile.network.ipv6.address=fd42:4242:4242:1021::5 || false
+
+  # A free address in the uplink subnet can be selected.
+  lxc network create "ovnr$$" --type ovn network="upnr$$" volatile.network.ipv4.address=10.10.20.5 volatile.network.ipv6.address=fd42:4242:4242:1020::5
+  [ "$(lxc network get "ovnr$$" volatile.network.ipv4.address)" = "10.10.20.5" ]
+  [ "$(lxc network get "ovnr$$" volatile.network.ipv6.address)" = "fd42:4242:4242:1020::5" ]
+
+  # The address of a different OVN network's router cannot be reused.
+  ! lxc network create "ovnq$$" --type ovn network="upnr$$" volatile.network.ipv4.address=10.10.20.5 || false
+  ! lxc network create "ovnq$$" --type ovn network="upnr$$" volatile.network.ipv4.address=10.10.20.6 volatile.network.ipv6.address=fd42:4242:4242:1020::5 || false
+
+  lxc network delete "ovnr$$"
+  lxc network delete "upnr$$"
+
   echo "Launch an instance on the OVN network and assert configuration changes."
   lxc launch testimage c1 --network "${ovn_network}"
 
@@ -434,6 +491,10 @@ test_network_ovn() {
 
   echo "Create a forward with a listener on volatile.network.ipv6.address."
   lxc network forward create "${ovn_network}" "${volatile_ip6}"
+
+  echo "Check that the network accepts an update when its forwards use its uplink addresses."
+  lxc network set "${ovn_network}" user.foo=bar
+  lxc network unset "${ovn_network}" user.foo
 
   echo "Check that removing IP routes on uplink for existing OVN forwards fails."
   ! lxc network unset "${uplink_network}" ipv4.routes || false
@@ -766,6 +827,7 @@ test_network_ovn() {
   # Check project uplink IP limits are enforced on OVN network creation.
   lxc network create first-ovn-network network="${uplink_network}"
   ! lxc network create second-ovn-network network="${uplink_network}" --type=ovn || false
+  ! lxc network create second-ovn-network network="${uplink_network}" --type=ovn volatile.network.ipv4.address=10.10.10.250 volatile.network.ipv6.address=fd42:4242:4242:1010::250 || false
   lxc network delete first-ovn-network
   lxc network create second-ovn-network network="${uplink_network}" --type=ovn
 
