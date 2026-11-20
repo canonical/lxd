@@ -17,6 +17,7 @@ import (
 #include <libgen.h>
 #include <sched.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +31,7 @@ import (
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include "include/lxd_seccomp.h"
 #include "include/memory_utils.h"
 #include "include/mount_utils.h"
 #include "include/syscall_numbers.h"
@@ -167,11 +169,42 @@ static bool acquire_final_creds(pid_t pid, uid_t uid, gid_t gid, uid_t fsuid, gi
 	return true;
 }
 
+// Parses the <notify fd> <notify id> arguments naming the seccomp notification
+// that the system call being emulated was trapped with. The notification is
+// what identifies the requestor: its ID is a thread ID, so a pidfd cannot be
+// used for this. The fd is marked close-on-exec so that nothing the helper
+// executes can inherit it.
+static int advance_notify_args(uint64_t *notify_id)
+{
+	int notify_fd;
+
+	notify_fd = atoi(advance_arg(true));
+	*notify_id = strtoull(advance_arg(true), NULL, 10);
+	if (notify_fd < 0 || fcntl(notify_fd, F_SETFD, FD_CLOEXEC) < 0) {
+		fprintf(stderr, "%d", EPERM);
+		_exit(EXIT_FAILURE);
+	}
+
+	return notify_fd;
+}
+
+// Exits unless the requestor is still blocked in the system call being
+// emulated. Anything resolved through the requestor's numeric ID before this
+// check then belongs to the requestor: it has been alive all along, so its ID
+// can't have been recycled in the meantime.
+static void require_notify_valid(int notify_fd, uint64_t notify_id)
+{
+	if (seccomp_notify_id_valid(notify_fd, notify_id)) {
+		fprintf(stderr, "%d", EPERM);
+		_exit(EXIT_FAILURE);
+	}
+}
+
 // Expects command line to be in the form:
-// <PID> <root-uid> <root-gid> <path> <mode> <dev>
+// <PID> <notify fd> <notify id> <path> <mode> <dev> <uid> <gid> <fsuid> <fsgid>
 static void mknod_emulate(void)
 {
-	__do_close int target_dir_fd = -EBADF, pidfd = -EBADF, ns_fd = -EBADF;
+	__do_close int target_dir_fd = -EBADF, notify_fd = -EBADF, ns_fd = -EBADF;
 	char *target = NULL, *target_dir = NULL;
 	int ret;
 	char path[PATH_MAX];
@@ -181,10 +214,12 @@ static void mknod_emulate(void)
 	uid_t fsuid, uid;
 	gid_t fsgid, gid;
 	struct statfs sfs;
+	uint64_t notify_id;
 
 	pid = atoi(advance_arg(true));
-	pidfd = atoi(advance_arg(true));
-	ns_fd = pidfd_nsfd(pidfd, pid);
+	notify_fd = advance_notify_args(&notify_id);
+
+	ns_fd = pidfd_nsfd(-EBADF, pid);
 	if (ns_fd < 0)
 		_exit(EXIT_FAILURE);
 	target = advance_arg(true);
@@ -195,7 +230,7 @@ static void mknod_emulate(void)
 	fsuid = atoi(advance_arg(true));
 	fsgid = atoi(advance_arg(true));
 
-	if (!acquire_basic_creds(pid, pidfd, ns_fd, NULL, NULL)) {
+	if (!acquire_basic_creds(pid, -EBADF, ns_fd, NULL, NULL)) {
 		fprintf(stderr, "%d", ENOANO);
 		_exit(EXIT_FAILURE);
 	}
@@ -223,6 +258,9 @@ static void mknod_emulate(void)
 		fprintf(stderr, "%d", EPERM);
 		_exit(EXIT_FAILURE);
 	}
+
+	// Root, cwd, namespaces and capabilities were resolved by numeric ID.
+	require_notify_valid(notify_fd, notify_id);
 
 	// basename() can modify its argument so accessing target_host is
 	// invalid from now on.
@@ -603,7 +641,7 @@ type cmdForksyscall struct {
 func (c *cmdForksyscall) Command() *cobra.Command {
 	// Main subcommand
 	cmd := &cobra.Command{}
-	cmd.Use = "forksyscall <syscall> <PID> <PidFd> [...]"
+	cmd.Use = "forksyscall <syscall> <PID> <PidFd|NotifyFd> [...]"
 	cmd.Short = "Perform syscall operations"
 	cmd.Long = `Description:
   Perform syscall operations
