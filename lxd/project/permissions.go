@@ -1593,6 +1593,22 @@ func AllowSnapshotCreation(p *api.Project) error {
 	return nil
 }
 
+// AllowSnapshotImport returns an error if a snapshot received from a migration or copy carries
+// configuration or devices that the project restrictions forbid. A snapshot does not count against
+// the project limits.
+func AllowSnapshotImport(info ProjectInfo, snapshot api.Instance) error {
+	if shared.IsFalseOrEmpty(info.Project.Config["restricted"]) {
+		return nil
+	}
+
+	snapshots, err := expandInstancesConfigAndDevices([]api.Instance{snapshot}, info.Profiles)
+	if err != nil {
+		return err
+	}
+
+	return checkRestrictions(info.Project, snapshots, nil)
+}
+
 // GetRestrictedClusterGroups returns a slice of restricted cluster groups for the given project.
 func GetRestrictedClusterGroups(p *api.Project) []string {
 	return shared.SplitNTrimSpace(p.Config["restricted.cluster.groups"], ",", -1, true)
