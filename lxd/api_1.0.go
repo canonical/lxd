@@ -903,6 +903,9 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		switch key {
 		case "core.https_trusted_proxy":
 			s.Endpoints.NetworkUpdateTrustedProxy(clusterChanged[key])
+		case "core.trust_ca_certificates":
+			// Close any event or SFTP streams of CA-signed clients that are no longer trusted.
+			d.authConns.closeUntrusted()
 		case "core.proxy_http":
 			fallthrough
 		case "core.proxy_https":

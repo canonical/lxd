@@ -33,12 +33,14 @@ var eventsCmd = APIEndpoint{
 }
 
 type eventsServe struct {
-	s *state.State
+	s               *state.State
+	authConns       *authConnTracker
+	authConnTrusted func() bool
 }
 
 // Render starts event socket.
 func (r *eventsServe) Render(w http.ResponseWriter, req *http.Request) error {
-	err := eventsSocket(r.s, req, w)
+	err := eventsSocket(r.s, r.authConns, r.authConnTrusted, req, w)
 
 	if err == nil {
 		// If there was an error on Render, the callback function will be called during the error handling.
@@ -61,7 +63,7 @@ type requestorMetadata struct {
 	} `json:"requestor"`
 }
 
-func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error {
+func eventsSocket(s *state.State, authConns *authConnTracker, authConnTrusted func() bool, r *http.Request, w http.ResponseWriter) error {
 	projectName, allProjects, err := request.ProjectParams(r)
 	if err != nil {
 		return err
@@ -258,6 +260,13 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 		return nil
 	}
 
+	// If the caller authenticated with a TLS certificate, close this stream when that certificate no longer
+	// authenticates the caller.
+	if authConnTrusted != nil {
+		unregister := authConns.add(listener.Close, authConnTrusted)
+		defer unregister()
+	}
+
 	listener.Wait(r.Context())
 
 	return nil
@@ -297,5 +306,5 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func eventsGet(d *Daemon, r *http.Request) response.Response {
-	return &eventsServe{s: d.State()}
+	return &eventsServe{s: d.State(), authConns: d.authConns, authConnTrusted: d.authConnCheck(r)}
 }

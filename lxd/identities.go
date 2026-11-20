@@ -1979,6 +1979,9 @@ func updateIdentityCache(d *Daemon) {
 	if err != nil {
 		logger.Warn("Failed to update identity cache", logger.Ctx{"err": err})
 	}
+
+	// Close any active event or SFTP streams whose certificate is no longer trusted.
+	d.authConns.closeUntrusted()
 }
 
 // updateIdentityCacheFromLocal loads trusted server certificates from local database into the identity cache.

@@ -112,6 +112,7 @@ func checkCrossOriginRequest(r *http.Request) error {
 // A Daemon can respond to requests from a shared client.
 type Daemon struct {
 	identityCache *identity.Cache
+	authConns     *authConnTracker
 	os            *sys.OS
 	db            *db.DB
 	firewall      firewall.Firewall
@@ -211,6 +212,7 @@ func newDaemon(config *DaemonConfig, os *sys.OS) *Daemon {
 
 	d := &Daemon{
 		identityCache:    &identity.Cache{},
+		authConns:        newAuthConnTracker(),
 		config:           config,
 		tasks:            task.NewGroup(),
 		clusterTasks:     task.NewGroup(),
@@ -619,35 +621,52 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (*request.
 	}
 
 	// Only remaining authentication method is mTLS, if there is no peer certificate, the caller is not authenticated.
-	if peerCertificate == nil {
-		return &request.RequestorArgs{Trusted: false}, nil
+	if peerCertificate != nil {
+		requestor, err := authenticateTLS(peerCertificate, r.URL.Path, d.endpoints.NetworkCert(), d.globalConfig.TrustCACertificates(), d.identityCache)
+		if err != nil {
+			return nil, err
+		} else if requestor != nil {
+			return requestor, nil
+		}
 	}
 
-	isMetricsRequest := func(u url.URL) bool {
-		return strings.HasPrefix(u.Path, "/1.0/metrics")
+	// Reject unauthorized.
+	return &request.RequestorArgs{Trusted: false}, nil
+}
+
+// authenticateTLS checks a client certificate against the trust store in identityCache and, if trustCACertificates is
+// true, against the CA of networkCert. It returns nil if the certificate does not authenticate the caller.
+// The path is the request URL path, because metrics certificates are only accepted on metrics API routes.
+func authenticateTLS(peerCertificate *x509.Certificate, path string, networkCert *shared.CertInfo, trustCACertificates bool, identityCache *identity.Cache) (*request.RequestorArgs, error) {
+	// Perform mTLS check against server certificates first.
+	trusted, fingerprint := util.CheckMutualTLS(*peerCertificate, identityCache.X509Certificates(api.IdentityTypeCertificateServer))
+	if trusted {
+		return &request.RequestorArgs{
+			Trusted:  true,
+			Username: fingerprint,
+			Protocol: request.ProtocolCluster,
+		}, nil
 	}
 
-	// List of candidate identity types for this request. We have already checked server certificates at the beginning of this method
-	// so we only need to consider client and metrics certificates. (OIDC auth was completed above).
+	// List of candidate identity types for this request.
 	candidateIdentityTypes := []string{api.IdentityTypeCertificateClientUnrestricted, api.IdentityTypeCertificateClientRestricted, api.IdentityTypeCertificateClient}
-	if isMetricsRequest(*r.URL) {
+	if strings.HasPrefix(path, "/1.0/metrics") {
 		// Metrics certificates can only authenticate when calling metrics related endpoints.
 		candidateIdentityTypes = append(candidateIdentityTypes, api.IdentityTypeCertificateMetricsUnrestricted, api.IdentityTypeCertificateMetricsRestricted)
 	}
 
-	// Map of candidate certificates of mTLS check.
+	// Map of candidate certificates for mTLS check.
 	candidateCertificates := make(map[string]x509.Certificate)
 
 	// If the network cert has a CA, validate the peer certificates against it.
-	if d.endpoints.NetworkCert().CA() != nil {
-		trustCACertificates := d.globalConfig.TrustCACertificates()
-		trusted, _, fingerprint := util.CheckCASignature(*peerCertificate, d.endpoints.NetworkCert())
+	if networkCert.CA() != nil {
+		trusted, _, fingerprint := util.CheckCASignature(*peerCertificate, networkCert)
 		if !trusted {
-			return &request.RequestorArgs{Trusted: false}, nil
+			return nil, nil
 		}
 
 		// Check if a matching certificate is present in the identity cache.
-		id, err := d.identityCache.Get(api.AuthenticationMethodTLS, fingerprint)
+		id, err := identityCache.Get(api.AuthenticationMethodTLS, fingerprint)
 		if err != nil {
 			if !api.StatusErrorCheck(err, http.StatusNotFound) {
 				return nil, err
@@ -658,7 +677,7 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (*request.
 			// already enrolled in the trust store. Otherwise a restricted or metrics-only client could escape its
 			// trust store entry by presenting a re-encoded certificate (same key, new fingerprint). Such a
 			// certificate is not trusted.
-			if trustCACertificates && !d.identityCache.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo) {
+			if trustCACertificates && !identityCache.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo) {
 				return &request.RequestorArgs{
 					Trusted:  true,
 					Username: fingerprint,
@@ -668,24 +687,24 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (*request.
 
 			// If we don't implicitly trust CA signed certificates, then the identity is not trusted because they
 			// are not present in the identity cache.
-			return &request.RequestorArgs{Trusted: false}, nil
+			return nil, nil
 		}
 
 		// The identity type must be in our list of candidate types (e.g. if this certificate is a metrics certificate
 		// and we're on a non-metrics related route).
 		if !slices.Contains(candidateIdentityTypes, id.IdentityType) {
-			return &request.RequestorArgs{Trusted: false}, nil
+			return nil, nil
 		}
 
 		// In CA mode we only consider if this exact certificate is valid via mTLS checks below.
 		candidateCertificates[id.Identifier] = *id.Certificate
 	} else {
 		// In non-CA mode we consider all certificates that would be valid for this API route.
-		candidateCertificates = d.identityCache.X509Certificates(candidateIdentityTypes...)
+		candidateCertificates = identityCache.X509Certificates(candidateIdentityTypes...)
 	}
 
 	// Perform mTLS check on candidates.
-	trusted, fingerprint := util.CheckMutualTLS(*peerCertificate, candidateCertificates)
+	trusted, fingerprint = util.CheckMutualTLS(*peerCertificate, candidateCertificates)
 	if trusted {
 		return &request.RequestorArgs{
 			Trusted:  true,
@@ -694,8 +713,7 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (*request.
 		}, nil
 	}
 
-	// Reject unauthorized.
-	return &request.RequestorArgs{Trusted: false}, nil
+	return nil, nil
 }
 
 // handleOIDCAuthenticationResult checks the identity cache for the OIDC identity by their email address. If no identity
