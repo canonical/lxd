@@ -97,6 +97,7 @@ func checkCrossOriginRequest(r *http.Request) error {
 // A Daemon can respond to requests from a shared client.
 type Daemon struct {
 	clientCerts *certificate.Cache
+	authConns   *authConnTracker
 	os          *sys.OS
 	db          *db.DB
 	firewall    firewall.Firewall
@@ -189,6 +190,7 @@ func newDaemon(config *DaemonConfig, os *sys.OS) *Daemon {
 
 	d := &Daemon{
 		clientCerts:    &certificate.Cache{},
+		authConns:      newAuthConnTracker(),
 		config:         config,
 		devlxdEvents:   devlxdEvents,
 		events:         lxdEvents,
@@ -371,37 +373,56 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted b
 	}
 
 	// The only remaining authentication method is client mTLS. So there must be a peer certificate for the request to be authenticated.
-	if peerCertificate == nil {
-		return false, "", "", nil
+	if peerCertificate != nil {
+		trusted, username, method := authenticateTLS(peerCertificate, r.URL.Path, d.endpoints.NetworkCert(), d.globalConfig.TrustCACertificates(), trustedCerts)
+		if trusted {
+			return true, username, method, nil
+		}
 	}
 
-	// Validate normal TLS access.
-	isMetricsRequest := func(u url.URL) bool {
-		return strings.HasPrefix(u.Path, "/1.0/metrics")
-	}
+	// Reject unauthorized.
+	return false, "", "", nil
+}
 
-	// List of candidate certificates types for this request. We have already checked server certificates
-	// so we only need to consider client and metrics certificates. (Candid auth was completed above).
-	candidateCertificateTypes := []certificate.Type{certificate.TypeClient}
-	if isMetricsRequest(*r.URL) {
+// tlsClientCertificateTypes returns the types of trust store certificates that authenticate a client on the given
+// request URL path.
+func tlsClientCertificateTypes(path string) []certificate.Type {
+	certTypes := []certificate.Type{certificate.TypeClient}
+	if strings.HasPrefix(path, "/1.0/metrics") {
 		// Metrics certificates can only authenticate when calling metrics related endpoints.
-		candidateCertificateTypes = append(candidateCertificateTypes, certificate.TypeMetrics)
+		certTypes = append(certTypes, certificate.TypeMetrics)
 	}
 
-	// Map of candidate certificates of mTLS check.
+	return certTypes
+}
+
+// authenticateTLS checks a client certificate against trustedCerts and, if trustCACertificates is true, against the CA
+// of networkCert. It returns whether the certificate authenticates the caller, its fingerprint, and the type of client
+// that has been authenticated (cluster, tls, or pki).
+// The path is the request URL path, because metrics certificates are only accepted on metrics API routes.
+func authenticateTLS(peerCertificate *x509.Certificate, path string, networkCert *shared.CertInfo, trustCACertificates bool, trustedCerts map[certificate.Type]map[string]x509.Certificate) (trusted bool, username string, method string) {
+	// Perform mTLS check against server certificates first.
+	trusted, fingerprint := util.CheckMutualTLS(*peerCertificate, trustedCerts[certificate.TypeServer])
+	if trusted {
+		return true, fingerprint, "cluster"
+	}
+
+	// List of candidate certificate types for this request.
+	candidateCertificateTypes := tlsClientCertificateTypes(path)
+
+	// Map of candidate certificates for mTLS check.
 	candidateCertificates := make(map[string]x509.Certificate)
 
 	// If the network cert has a CA, validate the peer certificate against it.
-	if d.endpoints.NetworkCert().CA() != nil {
-		trustCACertificates := d.globalConfig.TrustCACertificates()
-		trusted, _, fingerprint := util.CheckCASignature(*peerCertificate, d.endpoints.NetworkCert())
+	if networkCert.CA() != nil {
+		trusted, _, fingerprint := util.CheckCASignature(*peerCertificate, networkCert)
 		if !trusted {
-			return false, "", "", nil
+			return false, "", ""
 		}
 
 		// Use the same trust store snapshot for implicit CA trust and the enrolled certificate lookup.
 		if trustCACertificates && !certificate.HasClientOrMetricsCertWithKey(trustedCerts, peerCertificate.RawSubjectPublicKeyInfo) {
-			return true, fingerprint, authProtocolPKI, nil
+			return true, fingerprint, authProtocolPKI
 		}
 
 		// Enrolled certificates must authenticate through their trust store entry for this route.
@@ -417,7 +438,7 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted b
 		}
 
 		if !found {
-			return false, "", "", nil
+			return false, "", ""
 		}
 
 		// In CA mode we only consider if this exact certificate is valid via mTLS checks below.
@@ -433,13 +454,12 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted b
 	}
 
 	// Perform mTLS check on candidates.
-	trusted, fingerprint := util.CheckMutualTLS(*peerCertificate, candidateCertificates)
+	trusted, fingerprint = util.CheckMutualTLS(*peerCertificate, candidateCertificates)
 	if trusted {
-		return true, fingerprint, "tls", nil
+		return true, fingerprint, "tls"
 	}
 
-	// Reject unauthorized.
-	return false, "", "", nil
+	return false, "", ""
 }
 
 // tlsUserAccess authorizes a TLS client using the current trust store and the trust source from authentication.
@@ -628,12 +648,14 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 			}
 
 			// Keep the existing TLS protocol in the request context and forwarding metadata.
-			if protocol == authProtocolPKI {
+			implicitCATrust := protocol == authProtocolPKI
+			if implicitCATrust {
 				protocol = "tls"
 			}
 
 			// Add authentication/authorization context data.
 			ctx := context.WithValue(r.Context(), request.CtxUsername, username)
+			ctx = context.WithValue(ctx, request.CtxImplicitCATrust, implicitCATrust)
 			ctx = context.WithValue(ctx, request.CtxProtocol, protocol)
 			ctx = context.WithValue(ctx, request.CtxAccess, userAccess)
 

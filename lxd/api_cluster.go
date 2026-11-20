@@ -2333,6 +2333,10 @@ func updateClusterCertificate(ctx context.Context, s *state.State, gateway *clus
 	s.Endpoints.NetworkUpdateCert(cert)
 	gateway.NetworkUpdateCert(cert)
 
+	// LoadClusterCert also reloads the CA and revocation list from disk. Refreshing the certificate cache closes any
+	// event or SFTP streams whose certificate they no longer accept.
+	s.UpdateCertificateCache()
+
 	revert.Success()
 	return nil
 }

@@ -1,14 +1,20 @@
 package main
 
 import (
+	"crypto/x509"
 	"maps"
+	"net/http"
 	"sync"
+
+	"github.com/canonical/lxd/lxd/certificate"
+	"github.com/canonical/lxd/lxd/request"
+	"github.com/canonical/lxd/shared"
 )
 
 // authConnTracker tracks active streaming connections (event streams and SFTP sessions) that were authenticated with a
 // TLS certificate. It lets the daemon close a connection when its certificate no longer authenticates the caller, so a
 // removed or revoked certificate cannot keep an already established stream alive. Connections that were not
-// authenticated with a TLS certificate (for example Unix socket, OIDC or bearer token connections) are not tracked.
+// authenticated with a TLS certificate (for example Unix socket or Candid connections) are not tracked.
 type authConnTracker struct {
 	mu    sync.Mutex
 	conns map[uint64]authConn
@@ -67,7 +73,7 @@ func (t *authConnTracker) add(closeFn func(), isTrusted func() bool) func() {
 }
 
 // closeUntrusted closes and unregisters every tracked connection whose certificate no longer authenticates the caller.
-// It must be called after any change to what authenticateTLS accepts: the identity cache, the
+// It must be called after any change to what authenticateTLS accepts: the certificate cache, the
 // core.trust_ca_certificates setting, or the CA and revocation list of the network certificate.
 func (t *authConnTracker) closeUntrusted() {
 	// Run the checks on a copy, so that registering and unregistering connections does not wait for them.
@@ -86,4 +92,97 @@ func (t *authConnTracker) closeUntrusted() {
 
 		conn.close()
 	}
+}
+
+// authConnCaller describes how the caller of a request was authenticated with a TLS certificate.
+type authConnCaller struct {
+	protocol string // Type of client returned by authenticateTLS (cluster, tls, or pki).
+	username string // Fingerprint of the peer certificate.
+
+	// forwardedFingerprint is the fingerprint of the trust store client that a cluster member forwarded the request for.
+	// It is empty if the request was not forwarded for a trust store client.
+	forwardedFingerprint string
+}
+
+// newAuthConnCaller returns the caller of request r. It returns nil if r was not authenticated with a TLS certificate.
+func newAuthConnCaller(r *http.Request, trustedCerts map[certificate.Type]map[string]x509.Certificate) *authConnCaller {
+	ctx := r.Context()
+
+	caller := &authConnCaller{}
+	caller.protocol, _ = ctx.Value(request.CtxProtocol).(string)
+	caller.username, _ = ctx.Value(request.CtxUsername).(string)
+
+	switch caller.protocol {
+	case "tls":
+		implicitCATrust, _ := ctx.Value(request.CtxImplicitCATrust).(bool)
+		if implicitCATrust {
+			caller.protocol = authProtocolPKI
+		}
+
+	case "cluster":
+		forwardedProtocol, _ := ctx.Value(request.CtxForwardedProtocol).(string)
+		forwardedUsername, _ := ctx.Value(request.CtxForwardedUsername).(string)
+
+		// PKI clients are also forwarded with protocol "tls", but their certificate is not in the trust store and is not
+		// sent to this member. The member that the client connected to checks it, and closes the forwarded connection
+		// together with the client's.
+		_, isClient := trustedCerts[certificate.TypeClient][forwardedUsername]
+		_, isMetrics := trustedCerts[certificate.TypeMetrics][forwardedUsername]
+		if forwardedProtocol == "tls" && (isClient || isMetrics) {
+			caller.forwardedFingerprint = forwardedUsername
+		}
+
+	default:
+		return nil
+	}
+
+	return caller
+}
+
+// authConnCheck returns the isTrusted function for authConnTracker.add for a connection made with request r. It returns
+// nil if r was not authenticated with a TLS certificate.
+func (d *Daemon) authConnCheck(r *http.Request) func() bool {
+	peerCertificate, err := request.GetPeerCertificate(r)
+	if err != nil {
+		return nil
+	}
+
+	caller := newAuthConnCaller(r, d.getTrustedCertificates())
+	if caller == nil {
+		return nil
+	}
+
+	path := r.URL.Path
+
+	return func() bool {
+		d.globalConfigMu.Lock()
+		trustCACertificates := d.globalConfig.TrustCACertificates()
+		d.globalConfigMu.Unlock()
+
+		return authConnTrusted(caller, peerCertificate, path, d.endpoints.NetworkCert(), trustCACertificates, d.getTrustedCertificates())
+	}
+}
+
+// authConnTrusted reports whether peerCertificate, which authenticated the request of caller, still authenticates the
+// same caller. A request sent by another cluster member was authenticated with the certificate of that member. If that
+// member forwarded the request for a trust store client, the client must also still be in the trust store.
+func authConnTrusted(caller *authConnCaller, peerCertificate *x509.Certificate, path string, networkCert *shared.CertInfo, trustCACertificates bool, trustedCerts map[certificate.Type]map[string]x509.Certificate) bool {
+	if caller.forwardedFingerprint != "" {
+		found := false
+		for _, certType := range tlsClientCertificateTypes(path) {
+			_, ok := trustedCerts[certType][caller.forwardedFingerprint]
+			if ok {
+				found = true
+				break
+			}
+		}
+
+		if !found {
+			return false
+		}
+	}
+
+	trusted, username, protocol := authenticateTLS(peerCertificate, path, networkCert, trustCACertificates, trustedCerts)
+
+	return trusted && protocol == caller.protocol && username == caller.username
 }

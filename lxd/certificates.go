@@ -255,6 +255,9 @@ func updateCertificateCache(d *Daemon) {
 	}
 
 	d.clientCerts.SetCertificatesAndProjects(newCerts, newProjects)
+
+	// Close any active event or SFTP streams whose certificate is no longer trusted.
+	d.authConns.closeUntrusted()
 }
 
 // updateCertificateCacheFromLocal loads trusted server certificates from local database into memory.
