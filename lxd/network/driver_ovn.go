@@ -823,6 +823,59 @@ func (n *ovn) getLogicalRouterPeerPortName(peerNetworkID int64) openvswitch.OVNR
 	return openvswitch.OVNRouterPort(fmt.Sprintf("%s-lrp-peer-net%d", n.getRouterName(), peerNetworkID))
 }
 
+// ovnUplinkGatewayUsage returns the external subnet usage of the gateways of the given uplink network.
+// An uplink network is always in the default project.
+func ovnUplinkGatewayUsage(uplinkNetwork *api.Network) ([]externalSubnetUsage, error) {
+	uplinkPhysicalIP4GatewayKey := "ipv4.gateway"        // Uses CIDR notation.
+	uplinkPhysicalIP6GatewayKey := "ipv6.gateway"        // Uses CIDR notation.
+	uplinkBridgeIP4AddrKey := "ipv4.address"             // Uses CIDR notation.
+	uplinkBridgeIP6AddrKey := "ipv6.address"             // Uses CIDR notation.
+	uplinkBridgeIP4DHCPGatewayKey := "ipv4.dhcp.gateway" // Uses bare IP.
+
+	subnetsInUse := make([]externalSubnetUsage, 0, 5)
+
+	// Parse IPs in CIDR notation and record usage.
+	for _, key := range []string{uplinkPhysicalIP4GatewayKey, uplinkPhysicalIP6GatewayKey, uplinkBridgeIP4AddrKey, uplinkBridgeIP6AddrKey} {
+		if uplinkNetwork.Config[key] != "" {
+			bareIP, _, _ := strings.Cut(uplinkNetwork.Config[key], "/")
+
+			ipToParse := bareIP + "/32"
+			if strings.Contains(bareIP, ":") {
+				ipToParse = bareIP + "/128"
+			}
+
+			ipNet, err := ParseIPCIDRToNet(ipToParse)
+			if err != nil {
+				return nil, fmt.Errorf("Failed to parse IP address: %w", err)
+			}
+
+			subnetsInUse = append(subnetsInUse, externalSubnetUsage{
+				subnet:         *ipNet,
+				networkProject: api.ProjectDefaultName,
+				networkName:    uplinkNetwork.Name,
+				usageType:      subnetUsageGateway,
+			})
+		}
+	}
+
+	// Parse ipv4.dhcp.gateway as bare IP and record usage.
+	if uplinkNetwork.Config[uplinkBridgeIP4DHCPGatewayKey] != "" {
+		ipNet, err := ParseIPToNet(uplinkNetwork.Config[uplinkBridgeIP4DHCPGatewayKey])
+		if err != nil {
+			return nil, fmt.Errorf("Failed to parse IP address: %w", err)
+		}
+
+		subnetsInUse = append(subnetsInUse, externalSubnetUsage{
+			subnet:         *ipNet,
+			networkProject: api.ProjectDefaultName,
+			networkName:    uplinkNetwork.Name,
+			usageType:      subnetUsageGateway,
+		})
+	}
+
+	return subnetsInUse, nil
+}
+
 // setupUplinkPort initialises the uplink connection. Returns the derived ovnUplinkVars settings used
 // during the initial creation of the logical network.
 func (n *ovn) setupUplinkPort(routerMAC net.HardwareAddr) (*ovnUplinkVars, error) {
