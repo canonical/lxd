@@ -1278,6 +1278,11 @@ func (n *ovn) getUplinkGatewayUsage() ([]externalSubnetUsage, error) {
 		return nil, errors.New("Failed loading uplink network")
 	}
 
+	return ovnUplinkGatewayUsage(uplinkNetwork)
+}
+
+// ovnUplinkGatewayUsage returns the external subnet usage of the gateways of the given uplink network.
+func ovnUplinkGatewayUsage(uplinkNetwork *api.Network) ([]externalSubnetUsage, error) {
 	uplinkPhysicalIP4GatewayKey := "ipv4.gateway"        // Uses CIDR notation.
 	uplinkPhysicalIP6GatewayKey := "ipv6.gateway"        // Uses CIDR notation.
 	uplinkBridgeIP4AddrKey := "ipv4.address"             // Uses CIDR notation.
