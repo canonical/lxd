@@ -1399,6 +1399,15 @@ run_projects_restrictions() {
   # Reset the restriction.
   lxc project set local:p1 restricted.containers.privilege=unprivileged
 
+  sub_test "Container state is not restored in a restricted project"
+  # A client can mark a container as stateful when copying it into the project.
+  lxc --project p2 init --empty c1 -d "${SMALL_ROOT_DISK}"
+  lxc query --wait -X POST -d '{"name":"c1","stateful":true,"source":{"type":"copy","source":"c1","project":"p2"}}' "/1.0/instances?project=p1"
+  out="$(! lxc start c1 2>&1 || false)"
+  echo "${out}" | grep -F "forbidden in restricted projects"
+  lxc delete c1
+  lxc --project p2 delete c1
+
   # It is not possible to use forbidden VM low-level options (raw.apparmor, raw.qemu.conf)
   # when restricted.virtual-machines.lowlevel is blocked.
   ! lxc init --vm --empty v1 -c raw.apparmor="/some/path rw," -d "${SMALL_ROOT_DISK}" || false
