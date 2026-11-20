@@ -33,7 +33,7 @@ func (m *mockInstance) IdmappedStorage(path string, fstype string) idmap.IdmapSt
 	return idmap.IdmapStorageNone
 }
 
-func (m *mockInstance) InsertSeccompUnixDevice(prefix string, mDev deviceConfig.Device, pid int) error {
+func (m *mockInstance) InsertSeccompUnixDevice(prefix string, mDev deviceConfig.Device, pid int, validate func() error) error {
 	return nil
 }
 
