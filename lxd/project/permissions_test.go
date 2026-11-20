@@ -391,3 +391,52 @@ func TestAllowVolumeMove_CrossProjectDoesNotCancelTargetVolume(t *testing.T) {
 	})
 	assert.EqualError(t, err, `Failed checking if volume move allowed: Reached maximum aggregate value "100MiB" for "limits.disk" in project "dst-proj"`)
 }
+
+// A profile update that would add forbidden configuration to an instance must be
+// rejected for a restricted project that inherits the profile, even though the
+// profile's own project is unrestricted (regression test for a cross-project
+// restriction bypass through profile propagation).
+func TestAllowProfileUpdate_InheritedByRestrictedProject(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	// A restricted project that inherits the default project's profiles
+	// (features.profiles=false).
+	restrictedID, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "restricted"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), restrictedID, map[string]string{
+		"restricted":                      "true",
+		"restricted.containers.privilege": "unprivileged",
+		"features.profiles":               "false",
+	})
+	require.NoError(t, err)
+
+	// A container in the restricted project that uses the inherited default profile.
+	instID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "restricted",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = cluster.UpdateInstanceProfiles(ctx, tx.Tx(), int(instID), "restricted", []string{"default"})
+	require.NoError(t, err)
+
+	req := api.ProfilePut{
+		Config: map[string]string{"security.privileged": "true"},
+	}
+
+	// The profile's own project ("default") is unrestricted, so checking only it
+	// passes and misses the bypass.
+	err = project.AllowProfileUpdate(tx, "default", "default", req)
+	require.NoError(t, err)
+
+	// Checking the restricted project that inherits the profile rejects the update.
+	err = project.AllowProfileUpdate(tx, "restricted", "default", req)
+	require.ErrorContains(t, err, "Privileged containers are forbidden")
+}
