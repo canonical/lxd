@@ -4,7 +4,10 @@ package seccomp
 
 import (
 	"fmt"
+	"os"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestMountFlagsToOpts(t *testing.T) {
@@ -16,5 +19,104 @@ func TestMountFlagsToOpts(t *testing.T) {
 	opts = mountFlagsToOpts(knownFlagsRecursive)
 	if opts != "ro,nosuid,nodev,noexec,sync,remount,mand,noatime,nodiratime,rbind,strictatime,lazytime" {
 		t.Fatal(fmt.Errorf("Mount options parsing failed with invalid option string: %s", opts))
+	}
+}
+
+func TestTaskIDsFromStatus(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    string
+		wantUID   int64
+		wantGID   int64
+		wantFsUID int64
+		wantFsGID int64
+		wantError bool
+	}{
+		{
+			name: "typical status with distinct real/effective/saved/fs ids",
+			status: "Name:\tbash\n" +
+				"Uid:\t1000\t1001\t1002\t1003\n" +
+				"Gid:\t2000\t2001\t2002\t2003\n" +
+				"CapEff:\t0000000000000000\n",
+			wantUID:   1001,
+			wantGID:   2001,
+			wantFsUID: 1003,
+			wantFsGID: 2003,
+		},
+		{
+			name:      "root ids",
+			status:    "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+			wantUID:   0,
+			wantGID:   0,
+			wantFsUID: 0,
+			wantFsGID: 0,
+		},
+		{
+			name:      "non-numeric uid",
+			status:    "Uid:\tx\tx\tx\tx\nGid:\t0\t0\t0\t0\n",
+			wantError: true,
+		},
+		{
+			name:      "truncated uid line",
+			status:    "Uid:\t0\t0\nGid:\t0\t0\t0\t0\n",
+			wantError: true,
+		},
+		{
+			name:      "missing uid line",
+			status:    "Name:\tsh\nGid:\t0\t0\t0\t0\n",
+			wantError: true,
+		},
+		{
+			name:      "missing gid line",
+			status:    "Name:\tsh\nUid:\t0\t0\t0\t0\n",
+			wantError: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			uid, gid, fsuid, fsgid, err := taskIDsFromStatus([]byte(tc.status))
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("expected error but got nil")
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if uid != tc.wantUID || gid != tc.wantGID || fsuid != tc.wantFsUID || fsgid != tc.wantFsGID {
+				t.Errorf("got uid=%d gid=%d fsuid=%d fsgid=%d, want uid=%d gid=%d fsuid=%d fsgid=%d",
+					uid, gid, fsuid, fsgid, tc.wantUID, tc.wantGID, tc.wantFsUID, tc.wantFsGID)
+			}
+		})
+	}
+}
+
+// TestProcFdReaders checks the readers that go through a /proc/<pid> directory fd against
+// this process.
+func TestProcFdReaders(t *testing.T) {
+	procFd, err := unix.Open("/proc/self", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Failed opening /proc/self: %v", err)
+	}
+
+	defer func() { _ = unix.Close(procFd) }()
+
+	uid, gid, _, _, err := taskIDsFromProcFd(procFd)
+	if err != nil {
+		t.Fatalf("taskIDsFromProcFd failed: %v", err)
+	}
+
+	if uid != int64(os.Geteuid()) || gid != int64(os.Getegid()) {
+		t.Errorf("got uid=%d gid=%d, want uid=%d gid=%d", uid, gid, os.Geteuid(), os.Getegid())
+	}
+
+	_, err = readProcFdFile(procFd, "does-not-exist")
+	if err == nil {
+		t.Error("expected error reading a missing file but got nil")
 	}
 }
