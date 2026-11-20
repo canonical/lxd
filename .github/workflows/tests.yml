@@ -259,6 +259,7 @@ jobs:
             /home/runner/go/bin/mini-loki
             /home/runner/go/bin/mini-oidc
             /home/runner/go/bin/sysinfo
+            /home/runner/go/bin/threadmknod
           retention-days: 3
 
       - name: Pick fast backend for system tests
