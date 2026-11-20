@@ -189,6 +189,22 @@ func TestConnectTargetPinsApprovedCertificate(t *testing.T) {
 			t.Fatal("Token did not reach the approved certificate")
 		}
 	})
+
+	t.Run("token issued for another server is withheld", func(t *testing.T) {
+		// The endpoint serves certificate A, but the token names a different server.
+		state, url := startTrustProbeServer(t, certA)
+		otherToken := encodeTestToken(t, "0000000000000000000000000000000000000000000000000000000000000001")
+
+		cmd := &cmdMigrate{}
+		_, _, err := cmd.connectTarget(url, "", "", api.AuthenticationMethodTLS, otherToken, certAPEM)
+		if err == nil {
+			t.Fatal("Expected a token issued for another server to be rejected")
+		}
+
+		if state.tokenReachedServer() {
+			t.Fatal("Token was sent to a server it was not issued for")
+		}
+	})
 }
 
 // TestCheckTokenFingerprint makes sure a trust token is accepted only for the
