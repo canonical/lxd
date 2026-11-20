@@ -7203,10 +7203,20 @@ func (d *lxc) FileSFTPConn() (net.Conn, error) {
 		// Finalize the args.
 		args = append(args, strconv.Itoa(d.InitPID()))
 
+		// Pass only a minimal allowlist of environment variables to forkfile.
+		env := []string{"LC_ALL=C", "LANG=C", "TZ=UTC"}
+		for _, k := range []string{"PATH", "LD_LIBRARY_PATH", "GOCOVERDIR"} {
+			v, ok := os.LookupEnv(k)
+			if ok {
+				env = append(env, k+"="+v)
+			}
+		}
+
 		// Prepare sftp server.
 		forkfile := exec.Cmd{
 			Path:       d.state.OS.ExecPath,
 			Args:       args,
+			Env:        env,
 			ExtraFiles: extraFiles,
 		}
 
