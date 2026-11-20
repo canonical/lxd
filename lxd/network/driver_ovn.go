@@ -390,6 +390,12 @@ func (n *ovn) Validate(config map[string]string) error {
 		return err
 	}
 
+	// Check the uplink router addresses that the config sets or changes.
+	err = n.validateUplinkRouterAddresses(config, uplink)
+	if err != nil {
+		return err
+	}
+
 	// Get project restricted routes.
 	projectRestrictedSubnets, err := n.projectRestrictedSubnets(p, uplinkNetworkName)
 	if err != nil {
@@ -821,6 +827,122 @@ func (n *ovn) getLoadBalancerName(listenAddress string) openvswitch.OVNLoadBalan
 // getLogicalRouterPeerPortName returns OVN logical router port name to use for a peer connection.
 func (n *ovn) getLogicalRouterPeerPortName(peerNetworkID int64) openvswitch.OVNRouterPort {
 	return openvswitch.OVNRouterPort(fmt.Sprintf("%s-lrp-peer-net%d", n.getRouterName(), peerNetworkID))
+}
+
+// validateUplinkRouterAddresses checks that each uplink router address that config sets or changes is in the
+// uplink's allocation space and is free.
+func (n *ovn) validateUplinkRouterAddresses(config map[string]string, uplink *api.Network) error {
+	// A single member inserts the network record as created before it creates the network, so use the
+	// state of the local member.
+	node, found := n.nodes[n.state.DB.Cluster.GetNodeID()]
+	created := found && db.NetworkStateToAPIStatus(node.State) == api.NetworkStatusCreated
+
+	changedKeys := make([]string, 0, 2)
+	for _, key := range []string{ovnVolatileUplinkIPv4, ovnVolatileUplinkIPv6} {
+		if config[key] == "" {
+			continue
+		}
+
+		// The stored address of a created network passed these checks when it was set.
+		if created && config[key] == n.config[key] {
+			continue
+		}
+
+		changedKeys = append(changedKeys, key)
+	}
+
+	if len(changedKeys) == 0 {
+		return nil
+	}
+
+	subnetsInUse, err := n.getExternalSubnetInUse(uplink.Name)
+	if err != nil {
+		return err
+	}
+
+	gatewaysInUse, err := ovnUplinkGatewayUsage(uplink)
+	if err != nil {
+		return err
+	}
+
+	subnetsInUse = append(subnetsInUse, gatewaysInUse...)
+
+	for _, key := range changedKeys {
+		uplinkIP := net.ParseIP(config[key])
+		if uplinkIP == nil {
+			return fmt.Errorf("Invalid uplink IP %q in %q", config[key], key)
+		}
+
+		keyPrefix := "ipv6"
+		if uplinkIP.To4() != nil {
+			keyPrefix = "ipv4"
+		}
+
+		err = ovnUplinkContainsRouterIP(uplink, keyPrefix, uplinkIP)
+		if err != nil {
+			return err
+		}
+
+		uplinkIPNet, err := ParseIPToNet(uplinkIP.String())
+		if err != nil {
+			return fmt.Errorf("Failed parsing %q: %w", key, err)
+		}
+
+		for _, usage := range subnetsInUse {
+			// The network can share its router address with its own forwards.
+			if usage.networkProject == n.project && usage.networkName == n.name {
+				continue
+			}
+
+			if SubnetContains(&usage.subnet, uplinkIPNet) || SubnetContains(uplinkIPNet, &usage.subnet) {
+				// The error does not name the user of the address, which can be in a different project.
+				return fmt.Errorf("Uplink IP %q overlaps with the uplink gateway or another network or NIC", uplinkIP.String())
+			}
+		}
+	}
+
+	return nil
+}
+
+// ovnUplinkContainsRouterIP checks that routerIP is in the uplink's OVN ranges when set, otherwise in the uplink
+// subnet, for the address family of keyPrefix.
+func ovnUplinkContainsRouterIP(uplink *api.Network, keyPrefix string, routerIP net.IP) error {
+	rangeKey := keyPrefix + ".ovn.ranges"
+
+	if uplink.Config[rangeKey] != "" {
+		uplinkRanges, err := shared.ParseIPRanges(uplink.Config[rangeKey])
+		if err != nil {
+			return fmt.Errorf("Failed parsing %s: %w", rangeKey, err)
+		}
+
+		for _, uplinkRange := range uplinkRanges {
+			if uplinkRange.ContainsIP(routerIP) {
+				return nil
+			}
+		}
+
+		return fmt.Errorf("Uplink IP %q not within allowed ranges specified by uplink network", routerIP.String())
+	}
+
+	// A bridge uplink has its subnet in the address key and a physical uplink has it in the gateway key.
+	for _, subnetKey := range []string{keyPrefix + ".address", keyPrefix + ".gateway"} {
+		if uplink.Config[subnetKey] == "" {
+			continue
+		}
+
+		_, uplinkSubnet, err := net.ParseCIDR(uplink.Config[subnetKey])
+		if err != nil {
+			return fmt.Errorf("Failed parsing uplink %q: %w", subnetKey, err)
+		}
+
+		if !SubnetContainsIP(uplinkSubnet, routerIP) {
+			return fmt.Errorf("Uplink IP %q not within the uplink network subnet", routerIP.String())
+		}
+
+		return nil
+	}
+
+	return fmt.Errorf("Uplink IP %q cannot be used because the uplink network has no %s subnet", routerIP.String(), keyPrefix)
 }
 
 // ovnUplinkGatewayUsage returns the external subnet usage of the gateways of the given uplink network.
