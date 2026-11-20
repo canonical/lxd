@@ -729,7 +729,7 @@ func (n *ovn) Validate(config map[string]string) error {
 	}
 
 	// Check the uplink router addresses that the config sets or changes.
-	err = n.validateUplinkRouterAddresses(config, uplink)
+	err = n.validateUplinkRouterAddresses(config, p, uplink)
 	if err != nil {
 		return err
 	}
@@ -1190,14 +1190,15 @@ func (n *ovn) getLogicalRouterPeerPortName(peerNetworkID int64) openvswitch.OVNR
 }
 
 // validateUplinkRouterAddresses checks that each uplink router address that config sets or changes is in the
-// uplink's allocation space and is free.
-func (n *ovn) validateUplinkRouterAddresses(config map[string]string, uplink *api.Network) error {
+// uplink's allocation space, is free, and is in the project's uplink IP quota.
+func (n *ovn) validateUplinkRouterAddresses(config map[string]string, p *api.Project, uplink *api.Network) error {
 	// A single member inserts the network record as created before it creates the network, so use the
 	// state of the local member.
 	node, found := n.nodes[n.state.DB.Cluster.GetNodeID()]
 	created := found && db.NetworkStateToAPIStatus(node.State) == api.NetworkStatusCreated
 
 	changedKeys := make([]string, 0, 2)
+	addedKeys := make(map[string]bool, 2)
 	for _, key := range []string{ovnVolatileUplinkIPv4, ovnVolatileUplinkIPv6} {
 		if config[key] == "" {
 			continue
@@ -1209,10 +1210,25 @@ func (n *ovn) validateUplinkRouterAddresses(config map[string]string, uplink *ap
 		}
 
 		changedKeys = append(changedKeys, key)
+
+		// An address adds to the project's count when it does not replace an address of a created network.
+		addedKeys[key] = !created || n.config[key] == ""
 	}
 
 	if len(changedKeys) == 0 {
 		return nil
+	}
+
+	ipv4QuotaAvailable := true
+	ipv6QuotaAvailable := true
+
+	if addedKeys[ovnVolatileUplinkIPv4] || addedKeys[ovnVolatileUplinkIPv6] {
+		var err error
+
+		ipv4QuotaAvailable, ipv6QuotaAvailable, err = n.uplinkRouterIPQuotaAvailable(p, uplink.Name)
+		if err != nil {
+			return err
+		}
 	}
 
 	subnetsInUse, err := n.getExternalSubnetInUse(uplink.Name)
@@ -1234,8 +1250,14 @@ func (n *ovn) validateUplinkRouterAddresses(config map[string]string, uplink *ap
 		}
 
 		keyPrefix := "ipv6"
+		quotaAvailable := ipv6QuotaAvailable
 		if uplinkIP.To4() != nil {
 			keyPrefix = "ipv4"
+			quotaAvailable = ipv4QuotaAvailable
+		}
+
+		if addedKeys[key] && !quotaAvailable {
+			return fmt.Errorf("Project quota for uplink IPs on network %q is exhausted", uplink.Name)
 		}
 
 		err = ovnUplinkContainsRouterIP(uplink, keyPrefix, uplinkIP)
@@ -1262,6 +1284,29 @@ func (n *ovn) validateUplinkRouterAddresses(config map[string]string, uplink *ap
 	}
 
 	return nil
+}
+
+// uplinkRouterIPQuotaAvailable checks if the project has quota available to add an uplink router address to this
+// network, and does not count the addresses of this network.
+func (n *ovn) uplinkRouterIPQuotaAvailable(p *api.Project, uplinkName string) (ipv4QuotaAvailable bool, ipv6QuotaAvailable bool, err error) {
+	err = n.state.DB.Cluster.Transaction(n.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		projectNetworks, err := tx.GetCreatedNetworksByProject(ctx, n.project)
+		if err != nil {
+			return fmt.Errorf("Failed loading networks of project %q: %w", n.project, err)
+		}
+
+		// The network record can have the added addresses before the network is created.
+		delete(projectNetworks, n.id)
+
+		ipv4QuotaAvailable, ipv6QuotaAvailable, err = n.projectUplinkIPQuotaAvailable(ctx, tx, p, uplinkName, projectNetworks)
+
+		return err
+	})
+	if err != nil {
+		return false, false, err
+	}
+
+	return ipv4QuotaAvailable, ipv6QuotaAvailable, nil
 }
 
 // ovnUplinkContainsRouterIP checks that routerIP is in the uplink's OVN ranges when set, otherwise in the uplink
