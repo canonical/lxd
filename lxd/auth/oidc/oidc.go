@@ -290,80 +290,17 @@ func (o *Verifier) handleExpiredSession(r *http.Request, w http.ResponseWriter, 
 		}
 	}()
 
-	_, tokens, _, err := o.sessionHandler.GetIdentityBySessionID(r.Context(), sessionID)
-	if err != nil {
-		if !api.StatusErrorCheck(err, http.StatusNotFound) {
-			return nil, fmt.Errorf("Failed getting session information: %w", err)
-		}
-
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if ok && token != "" {
-			return o.authenticateBearerToken(r, w, token, true)
-		}
-
-		return nil, AuthError{Err: errors.New("Session expired or revoked, please log in again")}
+	// If the client sent a bearer token, try to authenticate with it, it might have a longer lifetime than the LXD session.
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		// Otherwise don't try to refresh tokens for a browser session.
+		// For this we need an ID token, an ID token is proof of an authentication event.
+		// Worst case the user has to log in again after their session expires.
+		// Likely case is that they are still logged in with the IdP in the browser, so there will just be a couple of redirects.
+		return nil, AuthError{errors.New("Session expired")}
 	}
 
-	// If no access token in session, then the session was started by sending a bearer token.
-	// Check if the bearer token is still present and valid (its lifetime may be longer than the session lifetime).
-	// Otherwise, return an auth error so that the oidc headers are sent for them to obtain a new token from the IdP.
-	if tokens.AccessToken == "" {
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if ok && token != "" {
-			return o.authenticateBearerToken(r, w, token, true)
-		}
-
-		return nil, AuthError{Err: errors.New("Session expired, please log in again")}
-	}
-
-	err = o.ensureConfig(r.Context(), r.Host)
-	if err != nil {
-		return nil, fmt.Errorf("Failed verifying OIDC configuration: %w", err)
-	}
-
-	// Reverify access token.
-	userInfo, err := o.userInfo(r.Context(), tokens.AccessToken)
-	if err == nil {
-		res, err := o.getResultFromClaims(userInfo, userInfo.Claims)
-		if err != nil {
-			return nil, err
-		}
-
-		_, err = o.startSession(r, w, *res, tokens, nil)
-		if err != nil {
-			return nil, err
-		}
-
-		return res, nil
-	}
-
-	// If access token verification failed try refreshing the token.
-	if tokens.RefreshToken == "" {
-		return nil, errors.New("Cannot refresh session")
-	}
-
-	refreshedTokens, err := rp.RefreshTokens[*oidc.IDTokenClaims](r.Context(), o.relyingParty, tokens.RefreshToken, "", "")
-	if err != nil {
-		return nil, fmt.Errorf("Failed refreshing ID tokens: %w", err)
-	}
-
-	// Verify the refreshed access token.
-	userInfo, err = o.userInfo(r.Context(), refreshedTokens.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("Failed verifying refreshed access token: %w", err)
-	}
-
-	res, err := o.getResultFromClaims(userInfo, userInfo.Claims)
-	if err != nil {
-		return nil, fmt.Errorf("Failed parsing user info response: %w", err)
-	}
-
-	_, err = o.startSession(r, w, *res, refreshedTokens, nil)
-	if err != nil {
-		return nil, fmt.Errorf("Failed starting a new session: %w", err)
-	}
-
-	return res, err
+	return o.authenticateBearerToken(r, w, token, true)
 }
 
 // verifySessionTokenSignature returns an error if the token signature is invalid or has invalid claims (except for expiry).
