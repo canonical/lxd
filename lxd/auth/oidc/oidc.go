@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -58,6 +59,12 @@ const (
 	SessionCookieExpiryBuffer = time.Hour * 24 * 7
 )
 
+const (
+	// entraIDIssuerHost is the domain of Entra ID.
+	// We need to have Entra ID specific logic to be able to determine if email addresses have been verified.
+	entraIDIssuerHost = "login.microsoftonline.com"
+)
+
 type relyingPartyInfo struct {
 	relyingParty           rp.RelyingParty
 	accessTokenVerifier    *op.AccessTokenVerifier
@@ -72,6 +79,7 @@ type Verifier struct {
 	clientID       string
 	clientSecret   string
 	issuer         string
+	isEntraID      bool
 	scopes         []string
 	audience       string
 	groupsClaim    string
@@ -457,9 +465,9 @@ func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]an
 		return nil, err
 	}
 
-	subject := sg.GetSubject()
-	if subject == "" {
-		return nil, insufficientClaimErr{err: errors.New("Token does not contain a subject")}
+	subject, err := o.getSubjectFromClaims(sg, claims)
+	if err != nil {
+		return nil, err
 	}
 
 	var name string
@@ -478,6 +486,40 @@ func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]an
 		Name:                   name,
 		IdentityProviderGroups: o.getGroupsFromClaims(claims),
 	}, nil
+}
+
+// getSubjectFromClaims returns the "sub" claim for most IdPs. For Entra ID it returns the unique tenant and object ID pair.
+func (o *Verifier) getSubjectFromClaims(sg rp.SubjectGetter, claims map[string]any) (string, error) {
+	if o.isEntraID {
+		tenantAny, ok := claims["tid"]
+		if !ok {
+			return "", insufficientClaimErr{err: errors.New("Token does not contain a tenant ID")}
+		}
+
+		tenantID, ok := tenantAny.(string)
+		if !ok {
+			return "", fmt.Errorf("Token claim %q has incorrect type (expected %T, got %T)", "tid", "", tenantAny)
+		}
+
+		objectAny, ok := claims["oid"]
+		if !ok {
+			return "", insufficientClaimErr{err: errors.New("Token does not contain an object ID")}
+		}
+
+		objectID, ok := objectAny.(string)
+		if !ok {
+			return "", fmt.Errorf("Token claim %q has incorrect type (expected %T, got %T)", "oid", "", tenantAny)
+		}
+
+		return tenantID + "/" + objectID, nil
+	}
+
+	subject := sg.GetSubject()
+	if subject == "" {
+		return "", insufficientClaimErr{err: errors.New("Token does not contain a subject")}
+	}
+
+	return subject, nil
 }
 
 // getEmailFromClaims gets a valid email address from the claims or returns an error.
@@ -507,6 +549,33 @@ func (o *Verifier) getEmailFromClaims(claims map[string]any) (string, error) {
 
 // checkEmailIsVerified inspects the claims and returns an error if the email is not verified.
 func (o *Verifier) checkEmailIsVerified(claims map[string]any) error {
+	if o.isEntraID {
+		// Entra ID requires special handling. It doesn't verify emails itself and instead
+		// works on a delegated trust model. The xms_edov claim essentially verifies that
+		// the tenant owns domain of the email. Entra ID trusts that the domain administrator
+		// manages these emails appropriately. This check ensures a malicious admin in one
+		// tenant cannot spoof the email of a different tenant.
+		const xmsEdovClaim = "xms_edov"
+
+		xmsEdovAny, ok := claims[xmsEdovClaim]
+		if !ok {
+			// If not present, return an insufficient claim error to indicate that the caller can try to read this claim
+			// from another source. For all other cases return a hard error.
+			return insufficientClaimErr{err: fmt.Errorf("The %q claim is required", xmsEdovClaim)}
+		}
+
+		xmsEdov, ok := xmsEdovAny.(bool)
+		if !ok {
+			return fmt.Errorf("The %q claim is not an expected type (expected %T, got %T)", xmsEdovClaim, true, xmsEdovAny)
+		}
+
+		if !xmsEdov {
+			return fmt.Errorf("The %q claim is required", xmsEdovClaim)
+		}
+
+		return nil
+	}
+
 	const emailVerifiedClaim = "email_verified"
 	emailVerifiedAny, ok := claims[emailVerifiedClaim]
 	if !ok {
@@ -954,10 +1023,47 @@ func (o *Verifier) secureCookieFromV7UUID(ctx context.Context, sessionID uuid.UU
 	return securecookie.New(cookieHashKey, cookieBlockKey), nil
 }
 
+// IssuerIsEntraID returns true if the given issuer URL is a Microsoft Entra ID (v2.0) issuer.
+func IssuerIsEntraID(issuer string) (bool, error) {
+	issuerURL, err := url.Parse(issuer)
+	if err != nil {
+		return false, fmt.Errorf("Failed parsing issuer URL %q: %w", issuer, err)
+	}
+
+	// We currently don't require HTTPS because it would prevent us from testing it.
+	// We need to update mini-oidc so that it serves HTTPS and configure the test suite to trust it.
+	if issuerURL.Scheme != "https" {
+		return false, nil
+	}
+
+	if issuerURL.Host != entraIDIssuerHost {
+		return false, nil
+	}
+
+	tenantID, version, ok := strings.Cut(strings.Trim(issuerURL.Path, "/"), "/")
+	if !ok {
+		return false, nil
+	}
+
+	if version != "v2.0" {
+		return false, nil
+	}
+
+	// Tenant IDs are always UUIDs
+	_, err = uuid.Parse(tenantID)
+	return err == nil, nil
+}
+
 // NewVerifier returns a Verifier.
 func NewVerifier(ctx context.Context, issuer string, clientID string, clientSecret string, scopes []string, audience string, groupsClaim string, deviceClientID string, clusterUUID string, networkAddress string, secretsFunc func(ctx context.Context) (cluster.AuthSecrets, error), httpClientFunc func() (*http.Client, error), sessionHandler SessionHandler) (*Verifier, error) {
+	isEntraID, err := IssuerIsEntraID(issuer)
+	if err != nil {
+		return nil, err
+	}
+
 	verifier := &Verifier{
 		issuer:         issuer,
+		isEntraID:      isEntraID,
 		clientID:       clientID,
 		clientSecret:   clientSecret,
 		scopes:         scopes,
@@ -972,7 +1078,7 @@ func NewVerifier(ctx context.Context, issuer string, clientID string, clientSecr
 	}
 
 	// Ensure configuration is valid with daemon's network address.
-	_, err := verifier.getRelyingPartyInfo(ctx, networkAddress)
+	_, err = verifier.getRelyingPartyInfo(ctx, networkAddress)
 	if err != nil {
 		return nil, fmt.Errorf("Failed ensuring new verifier's configuration: %w", err)
 	}
