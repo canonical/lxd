@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/securecookie"
 	"github.com/zitadel/oidc/v3/pkg/client"
 	"github.com/zitadel/oidc/v3/pkg/client/rp"
+	"github.com/zitadel/oidc/v3/pkg/client/rs"
 	httphelper "github.com/zitadel/oidc/v3/pkg/http"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 	"github.com/zitadel/oidc/v3/pkg/op"
@@ -29,6 +30,7 @@ import (
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
 )
@@ -208,31 +210,122 @@ func (o *Verifier) authenticateBearerToken(r *http.Request, w http.ResponseWrite
 		return nil, api.StatusErrorf(http.StatusBadRequest, "OIDC authentication requires persistent cookie support. Please update your client")
 	}
 
+	// Function to check claims and start session.
+	checkClaimsAndStartSession := func(claims rp.SubjectGetter, claimMap map[string]any) (*AuthenticationResult, error) {
+		res, err := o.getResultFromClaims(claims, claimMap)
+		if err != nil {
+			return nil, fmt.Errorf("Failed parsing claims: %w", err)
+		}
+
+		exp, err := o.startSession(r, w, *res, nil)
+		if err != nil {
+			return nil, fmt.Errorf("Failed starting a new session: %w", err)
+		}
+
+		if !sessionCookiePresent {
+			o.observeAccessTokenUse(accessToken, res.Email, *exp)
+		}
+
+		return res, nil
+	}
+
 	rpInfo, err := o.getRelyingPartyInfo(r.Context(), r.Host)
 	if err != nil {
 		return nil, fmt.Errorf("Could not verify OIDC configuration: %w", err)
 	}
 
+	// Attempt to parse the unverified token
+	_, _, err = jwt.NewParser().ParseUnverified(accessToken, jwt.MapClaims{})
+	if err == nil {
+		// If it is a valid JWT, then it must be verifiable.
+		claims, err := op.VerifyAccessToken[*oidc.AccessTokenClaims](r.Context(), accessToken, rpInfo.accessTokenVerifier)
+		if err != nil {
+			return nil, AuthError{Err: fmt.Errorf("Failed verifying access token: %w", err)}
+		}
+
+		// Check audience if required (admin configured, recommended)
+		if o.audience != "" && !slices.Contains(claims.GetAudience(), o.audience) {
+			return nil, AuthError{Err: errors.New("Failed validating access token audience")}
+		}
+
+		res, err := checkClaimsAndStartSession(claims, claims.Claims)
+		if res != nil {
+			return res, nil
+		}
+
+		_, isClaimErr := errors.AsType[insufficientClaimErr](err)
+		if !isClaimErr {
+			return nil, err
+		}
+
+		userInfo, err := o.userInfo(r.Context(), rpInfo.relyingParty, accessToken)
+		if err != nil {
+			return nil, AuthError{Err: fmt.Errorf("Failed calling user info endpoint: %w", err)}
+		}
+
+		return checkClaimsAndStartSession(userInfo, userInfo.Claims)
+	}
+
+	if rpInfo.discoveryConfiguration.IntrospectionEndpoint == "" {
+		// If no introspection endpoint is advertised, and an audience is configured, we have no way to verify it.
+		if o.audience != "" {
+			return nil, errors.New("Failed verifying OIDC audience: The access token is not locally verifiable and the issuer does not offer token introspection")
+		}
+	} else {
+		opts := []rs.Option{
+			rs.WithClient(rpInfo.relyingParty.HttpClient()),
+			rs.WithStaticEndpoints(rpInfo.discoveryConfiguration.TokenEndpoint, rpInfo.discoveryConfiguration.IntrospectionEndpoint),
+		}
+
+		resourceServer, err := rs.NewResourceServerClientCredentials(r.Context(), o.issuer, o.clientID, o.clientSecret, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("Failed initializing resource server: %w", err)
+		}
+
+		resp, err := rs.Introspect[introspectionResponse](r.Context(), resourceServer, accessToken)
+		if err != nil {
+			return nil, fmt.Errorf("Failed performing token introspection: %w", err)
+		}
+
+		if !resp.Active {
+			return nil, AuthError{errors.New("Token is not active")}
+		}
+
+		// Validate audience if set.
+		if o.audience != "" && !slices.Contains(resp.Audience, o.audience) {
+			return nil, AuthError{Err: errors.New("Failed validating access token audience")}
+		}
+
+		res, err := checkClaimsAndStartSession(resp, resp.Claims)
+		if res != nil {
+			return res, nil
+		}
+
+		_, isClaimErr := errors.AsType[insufficientClaimErr](err)
+		if !isClaimErr {
+			return nil, err
+		}
+	}
+
+	// Opaque token and no introspection endpoint, but no audience has been configured.
+	// Fallback to calling /userinfo
 	userInfo, err := o.userInfo(r.Context(), rpInfo.relyingParty, accessToken)
 	if err != nil {
-		return nil, AuthError{Err: fmt.Errorf("Failed calling user info endpoint with given access token: %w", err)}
+		return nil, AuthError{Err: fmt.Errorf("Failed calling user info endpoint: %w", err)}
 	}
 
-	res, err := o.getResultFromClaims(userInfo, userInfo.Claims)
-	if err != nil {
-		return nil, fmt.Errorf("Failed parsing user info response: %w", err)
-	}
+	return checkClaimsAndStartSession(userInfo, userInfo.Claims)
+}
 
-	exp, err := o.startSession(r, w, *res, nil)
-	if err != nil {
-		return nil, fmt.Errorf("Failed starting a new session: %w", err)
-	}
+// introspectionResponse wraps [oidc.IntrospectionResponse], implementing [rp.SubjectGetter] so that it can be used in [Verifier.getResultFromClaims].
+// The introspection response is a plain embedding, so the JSON unmarshalling should work without issue.
+type introspectionResponse struct {
+	oidc.IntrospectionResponse
+}
 
-	if !sessionCookiePresent {
-		o.observeAccessTokenUse(accessToken, res.Email, *exp)
-	}
-
-	return res, nil
+// GetSubject implements [rp.SubjectGetter] for [introspectionResponse], so that it can be used in [Verifier.getResultFromClaims].
+func (i introspectionResponse) GetSubject() string {
+	return i.Subject
 }
 
 // verifySession verifies the given session token in-memory, then gets the session details via the [SessionHandler] to
@@ -344,6 +437,18 @@ func (o *Verifier) verifySessionTokenSignature(ctx context.Context, sessionToken
 	return sessionID, staleSigningKey, false, nil
 }
 
+type insufficientClaimErr struct {
+	err error
+}
+
+func (c insufficientClaimErr) Error() string {
+	return c.err.Error()
+}
+
+func (c insufficientClaimErr) Unwrap() error {
+	return c.err
+}
+
 // getResultFromClaims gets an AuthenticationResult from the given rp.SubjectGetter and claim map.
 // It returns an error if any required values are not present or are invalid.
 func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]any) (*AuthenticationResult, error) {
@@ -354,7 +459,7 @@ func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]an
 
 	subject := sg.GetSubject()
 	if subject == "" {
-		return nil, errors.New("Token does not contain a subject")
+		return nil, insufficientClaimErr{err: errors.New("Token does not contain a subject")}
 	}
 
 	var name string
@@ -377,22 +482,56 @@ func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]an
 
 // getEmailFromClaims gets a valid email address from the claims or returns an error.
 func (o *Verifier) getEmailFromClaims(claims map[string]any) (string, error) {
+	err := o.checkEmailIsVerified(claims)
+	if err != nil {
+		return "", err
+	}
+
 	emailAny, ok := claims[oidc.ScopeEmail]
 	if !ok {
-		return "", errors.New("Token does not contain an email address")
+		return "", insufficientClaimErr{err: errors.New("Token does not contain an email address")}
 	}
 
 	email, ok := emailAny.(string)
 	if !ok {
-		return "", fmt.Errorf("Token claim %q has incorrect type (expected %T, got %T)", "email", "", emailAny)
+		return "", insufficientClaimErr{err: fmt.Errorf("Token claim %q has incorrect type (expected %T, got %T)", "email", "", emailAny)}
 	}
 
-	_, err := mail.ParseAddress(email)
+	_, err = mail.ParseAddress(email)
 	if err != nil {
-		return "", fmt.Errorf("Token claim %q contains a value %q that is not a valid email address: %w", "email", email, err)
+		return "", insufficientClaimErr{err: fmt.Errorf("Token claim %q contains a value %q that is not a valid email address: %w", "email", email, err)}
 	}
 
 	return email, nil
+}
+
+// checkEmailIsVerified inspects the claims and returns an error if the email is not verified.
+func (o *Verifier) checkEmailIsVerified(claims map[string]any) error {
+	const emailVerifiedClaim = "email_verified"
+	emailVerifiedAny, ok := claims[emailVerifiedClaim]
+	if !ok {
+		// Return an insufficient claim error only if the email claim is not present. This allows access token verification
+		// to attempt to retrieve the claim by other means (such as /userinfo). Hard errors are returned if the claim is
+		// present and its value is false or invalid.
+		return insufficientClaimErr{err: fmt.Errorf("The %q claim is required", emailVerifiedClaim)}
+	}
+
+	switch emailVerified := emailVerifiedAny.(type) {
+	case bool:
+		if emailVerified {
+			return nil
+		}
+
+	case string:
+		if shared.IsTrue(emailVerified) {
+			return nil
+		}
+
+	default:
+		return fmt.Errorf("The %q claim is not an expected type (expected %T or %T, got %T)", emailVerifiedClaim, true, "", emailVerified)
+	}
+
+	return errors.New("Email must be verified")
 }
 
 // getGroupsFromClaims attempts to get the configured groups claim from the token claims and warns if it is not present
@@ -537,9 +676,13 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 		// In the callback, we already have all user details in the ID token claims, so we can use that to get the authentication result.
 		res, err := o.getResultFromClaims(tokens.IDTokenClaims, tokens.IDTokenClaims.Claims)
 		if err != nil {
-			if tokens.AccessToken == "" {
-				err = fmt.Errorf("Failed getting user details from ID token: %w", err)
+			_, isClaimErr := errors.AsType[insufficientClaimErr](err)
+			if !isClaimErr {
 				return err
+			}
+
+			if tokens.AccessToken == "" || !isClaimErr {
+				return fmt.Errorf("Failed getting user details from ID token: %w", err)
 			}
 
 			// Some providers will not add all required claims to the ID token because they are stored plaintext (base64) in the token body.
