@@ -35,8 +35,8 @@ import (
 // It is important that these methods are only called after the caller has successfully authenticated via session token
 // or via the IdP. This is to enforce that unauthenticated callers cannot DoS the database by sending bogus tokens.
 type SessionHandler interface {
-	StartSession(r *http.Request, res AuthenticationResult, tokens *oidc.Tokens[*oidc.IDTokenClaims], expiryOverride *time.Time) (sessionID *uuid.UUID, expiry *time.Time, err error)
-	GetIdentityBySessionID(ctx context.Context, sessionID uuid.UUID) (res *AuthenticationResult, tokens *oidc.Tokens[*oidc.IDTokenClaims], sessionExpiry *time.Time, err error)
+	StartSession(r *http.Request, res AuthenticationResult, expiryOverride *time.Time) (sessionID *uuid.UUID, expiry *time.Time, err error)
+	GetIdentityBySessionID(ctx context.Context, sessionID uuid.UUID) (res *AuthenticationResult, sessionExpiry *time.Time, err error)
 	DeleteSession(ctx context.Context, sessionID uuid.UUID) error
 }
 
@@ -213,7 +213,7 @@ func (o *Verifier) authenticateBearerToken(r *http.Request, w http.ResponseWrite
 		return nil, fmt.Errorf("Failed parsing user info response: %w", err)
 	}
 
-	exp, err := o.startSession(r, w, *res, nil, nil)
+	exp, err := o.startSession(r, w, *res, nil)
 	if err != nil {
 		return nil, fmt.Errorf("Failed starting a new session: %w", err)
 	}
@@ -243,7 +243,7 @@ func (o *Verifier) verifySession(r *http.Request, w http.ResponseWriter, session
 	}
 
 	// Get the session details.
-	res, tokens, expiry, err := o.sessionHandler.GetIdentityBySessionID(r.Context(), *sessionID)
+	res, expiry, err := o.sessionHandler.GetIdentityBySessionID(r.Context(), *sessionID)
 	if err != nil {
 		// Unexpected error.
 		if !api.StatusErrorCheck(err, http.StatusNotFound) {
@@ -262,7 +262,7 @@ func (o *Verifier) verifySession(r *http.Request, w http.ResponseWriter, session
 
 	// If we signed the session with a key derived from an old cluster secret, start a new session and override the expiry.
 	if startNewSession {
-		_, err = o.startSession(r, w, *res, tokens, expiry)
+		_, err = o.startSession(r, w, *res, expiry)
 		if err != nil {
 			return nil, fmt.Errorf("Failed starting a new session: %w", err)
 		}
@@ -542,7 +542,7 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		_, err = o.startSession(r, w, *res, tokens, nil)
+		_, err = o.startSession(r, w, *res, nil)
 		if err != nil {
 			return fmt.Errorf("Failed starting a new session: %w", err)
 		}
@@ -672,13 +672,13 @@ func (o *Verifier) setRelyingParty(ctx context.Context, host string) error {
 
 // startSession starts a new session via the [SessionHandler]. It then issues a token and sets it as a cookie for future
 // authentication.
-func (o *Verifier) startSession(r *http.Request, w http.ResponseWriter, res AuthenticationResult, tokens *oidc.Tokens[*oidc.IDTokenClaims], expiryOverride *time.Time) (*time.Time, error) {
+func (o *Verifier) startSession(r *http.Request, w http.ResponseWriter, res AuthenticationResult, expiryOverride *time.Time) (*time.Time, error) {
 	secrets, err := o.secretsFunc(r.Context())
 	if err != nil {
 		return nil, err
 	}
 
-	sessionID, expiry, err := o.sessionHandler.StartSession(r, res, tokens, expiryOverride)
+	sessionID, expiry, err := o.sessionHandler.StartSession(r, res, expiryOverride)
 	if err != nil {
 		return nil, err
 	}
