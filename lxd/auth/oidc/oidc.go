@@ -12,14 +12,17 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/gorilla/securecookie"
+	"github.com/zitadel/oidc/v3/pkg/client"
 	"github.com/zitadel/oidc/v3/pkg/client/rp"
 	httphelper "github.com/zitadel/oidc/v3/pkg/http"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
+	"github.com/zitadel/oidc/v3/pkg/op"
 
 	"github.com/canonical/lxd/lxd/auth/bearer"
 	"github.com/canonical/lxd/lxd/auth/encryption"
@@ -53,9 +56,16 @@ const (
 	SessionCookieExpiryBuffer = time.Hour * 24 * 7
 )
 
+type relyingPartyInfo struct {
+	relyingParty           rp.RelyingParty
+	accessTokenVerifier    *op.AccessTokenVerifier
+	discoveryConfiguration *oidc.DiscoveryConfiguration
+}
+
 // Verifier holds all information needed to verify and manage OIDC logins and sessions.
 type Verifier struct {
-	relyingParty rp.RelyingParty
+	relyingPartyInfoMu sync.Mutex
+	relyingPartyInfo   atomic.Pointer[relyingPartyInfo]
 
 	clientID       string
 	clientSecret   string
@@ -169,8 +179,8 @@ func (o *Verifier) Auth(w http.ResponseWriter, r *http.Request) (*Authentication
 // userInfo calls the /userinfo endpoint of the configured issuer with the given access token.
 // Note that this implementation is required because the zitadel library implementation asserts that the endpoint returns
 // a value with a specific subject, which we can't do for opaque tokens.
-func (o *Verifier) userInfo(ctx context.Context, token string) (*oidc.UserInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.relyingParty.UserinfoEndpoint(), nil)
+func (o *Verifier) userInfo(ctx context.Context, relyingParty rp.RelyingParty, token string) (*oidc.UserInfo, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, relyingParty.UserinfoEndpoint(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +188,7 @@ func (o *Verifier) userInfo(ctx context.Context, token string) (*oidc.UserInfo, 
 	// We only expect bearer tokens.
 	req.Header.Set("Authorization", "Bearer "+token)
 	var userinfo oidc.UserInfo
-	err = httphelper.HttpRequest(o.relyingParty.HttpClient(), req, &userinfo)
+	err = httphelper.HttpRequest(relyingParty.HttpClient(), req, &userinfo)
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting user info: %w", err)
 	}
@@ -198,12 +208,12 @@ func (o *Verifier) authenticateBearerToken(r *http.Request, w http.ResponseWrite
 		return nil, api.StatusErrorf(http.StatusBadRequest, "OIDC authentication requires persistent cookie support. Please update your client")
 	}
 
-	err = o.ensureConfig(r.Context(), r.Host)
+	rpInfo, err := o.getRelyingPartyInfo(r.Context(), r.Host)
 	if err != nil {
 		return nil, fmt.Errorf("Could not verify OIDC configuration: %w", err)
 	}
 
-	userInfo, err := o.userInfo(r.Context(), accessToken)
+	userInfo, err := o.userInfo(r.Context(), rpInfo.relyingParty, accessToken)
 	if err != nil {
 		return nil, AuthError{Err: fmt.Errorf("Failed calling user info endpoint with given access token: %w", err)}
 	}
@@ -420,7 +430,7 @@ func (o *Verifier) getGroupsFromClaims(customClaims map[string]any) []string {
 
 // Login is a http.Handler than initiates the login flow for the UI.
 func (o *Verifier) Login(w http.ResponseWriter, r *http.Request) {
-	err := o.ensureConfig(r.Context(), r.Host)
+	rpInfo, err := o.getRelyingPartyInfo(r.Context(), r.Host)
 	if err != nil {
 		_ = response.ErrorResponse(http.StatusInternalServerError, fmt.Errorf("Login failed: %w", err).Error()).Render(w, r)
 		return
@@ -457,7 +467,7 @@ func (o *Verifier) Login(w http.ResponseWriter, r *http.Request) {
 	// must set this on the response now, because the AuthURLHandler below will send a HTTP redirect.
 	http.SetCookie(w, loginIDCookie)
 
-	handler := rp.AuthURLHandler(func() string { return uuid.New().String() }, o.relyingParty, rp.WithURLParam("audience", o.audience))
+	handler := rp.AuthURLHandler(func() string { return uuid.New().String() }, rpInfo.relyingParty, rp.WithURLParam("audience", o.audience))
 	handler(w, r)
 }
 
@@ -503,14 +513,14 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Unix(0, 0),
 	})
 
-	err := o.ensureConfig(r.Context(), r.Host)
+	rpInfo, err := o.getRelyingPartyInfo(r.Context(), r.Host)
 	if err != nil {
 		_ = response.ErrorResponse(http.StatusInternalServerError, fmt.Errorf("OIDC callback failed: %w", err).Error()).Render(w, r)
 		return
 	}
 
 	userInfoFallback := func(accessToken string) (*AuthenticationResult, error) {
-		userInfo, err := o.userInfo(r.Context(), accessToken)
+		userInfo, err := o.userInfo(r.Context(), rpInfo.relyingParty, accessToken)
 		if err != nil {
 			return nil, fmt.Errorf("Failed getting caller identity: %w", err)
 		}
@@ -560,7 +570,7 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 		// Send to the UI.
 		// NOTE: Once the UI does the redirection on its own, we may be able to use the referer here instead.
 		http.Redirect(w, r, "/ui/", http.StatusMovedPermanently)
-	}, o.relyingParty)
+	}, rpInfo.relyingParty)
 
 	handler(w, r)
 }
@@ -601,25 +611,24 @@ func (o *Verifier) ExpireConfig() {
 	o.expireConfig = true
 }
 
-// ensureConfig ensures that the relyingParty and accessTokenVerifier fields of the Verifier are non-nil. Additionally,
+// getRelyingPartyInfo ensures that the relyingParty and accessTokenVerifier fields of the Verifier are non-nil. Additionally,
 // if the given host is different from the Verifier host we reset the relyingParty to ensure the callback URL is set
 // correctly.
-func (o *Verifier) ensureConfig(ctx context.Context, host string) error {
-	if o.relyingParty == nil || host != o.host || o.expireConfig {
-		err := o.setRelyingParty(ctx, host)
-		if err != nil {
-			return err
-		}
-
-		o.host = host
-		o.expireConfig = false
+func (o *Verifier) getRelyingPartyInfo(ctx context.Context, host string) (*relyingPartyInfo, error) {
+	rpInfo := o.relyingPartyInfo.Load()
+	if rpInfo != nil && host == o.host && !o.expireConfig {
+		return rpInfo, nil
 	}
 
-	return nil
-}
+	o.relyingPartyInfoMu.Lock()
+	defer o.relyingPartyInfoMu.Unlock()
 
-// setRelyingParty sets the relyingParty on the Verifier. The host argument is used to set a valid callback URL.
-func (o *Verifier) setRelyingParty(ctx context.Context, host string) error {
+	// Try again in case another caller entered this block while we were waiting for the lock.
+	rpInfo = o.relyingPartyInfo.Load()
+	if rpInfo != nil && host == o.host && !o.expireConfig {
+		return rpInfo, nil
+	}
+
 	// The relying party sets cookies for the following values:
 	// - "state": Used to prevent CSRF attacks (https://datatracker.ietf.org/doc/html/rfc6749#section-10.12).
 	// - "pkce": Used to prevent authorization code interception attacks (https://datatracker.ietf.org/doc/html/rfc7636).
@@ -651,7 +660,7 @@ func (o *Verifier) setRelyingParty(ctx context.Context, host string) error {
 
 	httpClient, err := o.httpClientFunc()
 	if err != nil {
-		return fmt.Errorf("Failed getting a HTTP client: %w", err)
+		return nil, fmt.Errorf("Failed getting a HTTP client: %w", err)
 	}
 
 	options := []rp.Option{
@@ -663,11 +672,29 @@ func (o *Verifier) setRelyingParty(ctx context.Context, host string) error {
 
 	relyingParty, err := rp.NewRelyingPartyOIDC(ctx, o.issuer, o.clientID, o.clientSecret, "https://"+host+"/oidc/callback", o.scopes, options...)
 	if err != nil {
-		return fmt.Errorf("Failed getting OIDC relying party: %w", err)
+		return nil, fmt.Errorf("Failed getting OIDC relying party: %w", err)
 	}
 
-	o.relyingParty = relyingParty
-	return nil
+	// A separate discovery must be performed to get the token introspection endpoint, which is not exposed by the
+	// relying party or access token verifier.
+	discoveryConfiguration, err := client.Discover(ctx, o.issuer, relyingParty.HttpClient())
+	if err != nil {
+		return nil, fmt.Errorf("Failed performing OIDC discovery: %w", err)
+	}
+
+	accessTokenVerifier := op.NewAccessTokenVerifier(o.issuer, relyingParty.IDTokenVerifier().KeySet)
+	rpInfo = &relyingPartyInfo{
+		relyingParty:           relyingParty,
+		accessTokenVerifier:    accessTokenVerifier,
+		discoveryConfiguration: discoveryConfiguration,
+	}
+
+	o.relyingPartyInfo.Store(rpInfo)
+
+	o.host = host
+	o.expireConfig = false
+
+	return rpInfo, nil
 }
 
 // startSession starts a new session via the [SessionHandler]. It then issues a token and sets it as a cookie for future
@@ -802,7 +829,7 @@ func NewVerifier(ctx context.Context, issuer string, clientID string, clientSecr
 	}
 
 	// Ensure configuration is valid with daemon's network address.
-	err := verifier.ensureConfig(ctx, networkAddress)
+	_, err := verifier.getRelyingPartyInfo(ctx, networkAddress)
 	if err != nil {
 		return nil, fmt.Errorf("Failed ensuring new verifier's configuration: %w", err)
 	}
