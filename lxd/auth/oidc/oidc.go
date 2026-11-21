@@ -757,6 +757,8 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 			// Some providers will not add all required claims to the ID token because they are stored plaintext (base64) in the token body.
 			// If we fail to get the subject and email address (which are the only required fields), fall back to hitting the userinfo endpoint.
 			// We can only do this if the authorization code flow returned an access token.
+			// Note: We do not need to verify the "oidc.audience" for this access token because it is not being used to authenticate to our API.
+			// We are sending it to the IdP so that we can call /userinfo, they will verify it there.
 			var fallBackErr error
 			res, fallBackErr = userInfoFallback(tokens.AccessToken)
 			if fallBackErr != nil {
