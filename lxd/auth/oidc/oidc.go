@@ -675,7 +675,7 @@ func (o *Verifier) Login(w http.ResponseWriter, r *http.Request) {
 	// must set this on the response now, because the AuthURLHandler below will send a HTTP redirect.
 	http.SetCookie(w, loginIDCookie)
 
-	handler := rp.AuthURLHandler(func() string { return uuid.New().String() }, rpInfo.relyingParty, rp.WithURLParam("audience", o.audience))
+	handler := rp.AuthURLHandler(func() string { return uuid.New().String() }, rpInfo.relyingParty)
 	handler(w, r)
 }
 
