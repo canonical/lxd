@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	zitadelOIDC "github.com/zitadel/oidc/v3/pkg/oidc"
-	"golang.org/x/oauth2"
 
 	"github.com/canonical/lxd/lxd/auth/oidc"
 	"github.com/canonical/lxd/lxd/db"
@@ -46,7 +44,7 @@ type sessionHandler struct {
 //
 // A [time.Time] can be provided to override the expiry of the session. This is used when a session is being refreshed to use
 // a newer cluster secret.
-func (s *sessionHandler) StartSession(r *http.Request, res oidc.AuthenticationResult, tokens *zitadelOIDC.Tokens[*zitadelOIDC.IDTokenClaims], expiryOverride *time.Time) (*uuid.UUID, *time.Time, error) {
+func (s *sessionHandler) StartSession(r *http.Request, res oidc.AuthenticationResult, expiryOverride *time.Time) (*uuid.UUID, *time.Time, error) {
 	// Get a new session UUID. This is a v7 UUID from which we can extract the session creation date.
 	sessionID, err := uuid.NewV7()
 	if err != nil {
@@ -159,24 +157,12 @@ func (s *sessionHandler) StartSession(r *http.Request, res oidc.AuthenticationRe
 		}
 
 		// Create the session.
-
-		// Tokens can be nil if creating a session for a CLI user (who stores their access token locally).
-		var idToken, accessToken, refreshToken string
-		if tokens != nil {
-			idToken = tokens.IDToken
-			accessToken = tokens.AccessToken
-			refreshToken = tokens.RefreshToken
-		}
-
 		return cluster.CreateOIDCSession(ctx, tx.Tx(), cluster.OIDCSession{
-			UUID:         sessionID,
-			IdentityID:   identityID,
-			IDToken:      idToken,
-			AccessToken:  accessToken,
-			RefreshToken: refreshToken,
-			IP:           remoteAddr.Addr().String(),
-			UserAgent:    r.UserAgent(),
-			ExpiryDate:   expiry,
+			UUID:       sessionID,
+			IdentityID: identityID,
+			IP:         remoteAddr.Addr().String(),
+			UserAgent:  r.UserAgent(),
+			ExpiryDate: expiry,
 		})
 	})
 	if err != nil {
@@ -214,7 +200,7 @@ func (s *sessionHandler) StartSession(r *http.Request, res oidc.AuthenticationRe
 // GetIdentityBySessionID gets an [oidc.AuthenticationResult], a set of [zitadelOIDC.Tokens], and an expiry [time.Time]
 // for session based from the given [uuid.UUID] by joining the identities table and extracting the current [cluster.OIDCMetadata] for
 // the [cluster.IdentitiesRow] that holds the session.
-func (s *sessionHandler) GetIdentityBySessionID(ctx context.Context, sessionID uuid.UUID) (res *oidc.AuthenticationResult, tokens *zitadelOIDC.Tokens[*zitadelOIDC.IDTokenClaims], sessionExpiry *time.Time, err error) {
+func (s *sessionHandler) GetIdentityBySessionID(ctx context.Context, sessionID uuid.UUID) (res *oidc.AuthenticationResult, sessionExpiry *time.Time, err error) {
 	var identity *cluster.IdentitiesRow
 	var session *cluster.OIDCSession
 	err = s.db.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
@@ -222,12 +208,12 @@ func (s *sessionHandler) GetIdentityBySessionID(ctx context.Context, sessionID u
 		return err
 	})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("Failed getting session details: %w", err)
+		return nil, nil, fmt.Errorf("Failed getting session details: %w", err)
 	}
 
 	metadata, err := identity.OIDCMetadata()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	return &oidc.AuthenticationResult{
@@ -236,12 +222,6 @@ func (s *sessionHandler) GetIdentityBySessionID(ctx context.Context, sessionID u
 		Email:                  identity.Identifier,
 		Name:                   identity.Name,
 		IdentityProviderGroups: metadata.IdentityProviderGroups,
-	}, &zitadelOIDC.Tokens[*zitadelOIDC.IDTokenClaims]{
-		Token: &oauth2.Token{
-			RefreshToken: session.RefreshToken,
-			AccessToken:  session.AccessToken,
-		},
-		IDToken: session.IDToken,
 	}, &session.ExpiryDate, nil
 }
 
