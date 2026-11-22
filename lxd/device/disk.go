@@ -565,6 +565,21 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 					return fmt.Errorf(`Failed loading "%s/%s" from project %q: %w`, volumeType, volumeName, storageProjectName, err)
 				}
 
+				// Volumes used for daemon storage cannot be attached to instances.
+				// Note that all daemon storage volumes are in the default project, regardless of project specific
+				// daemon storage settings.
+				if volumeType == storageDrivers.VolumeTypeCustom && storageProjectName == api.ProjectDefaultName {
+					parentName, _, _ := api.GetParentAndSnapshotName(volumeName)
+					usedByDaemon, err := storagePools.VolumeUsedByDaemon(d.state, d.pool.Name(), parentName)
+					if err != nil {
+						return fmt.Errorf("Failed checking if custom volume is used by LXD itself: %w", err)
+					}
+
+					if usedByDaemon {
+						return api.NewStatusError(http.StatusForbidden, "Volume is in use")
+					}
+				}
+
 				err = d.checkBlockVolSharing(instConf.Type(), storageProjectName, &dbCustomVolume.StorageVolume)
 				if err != nil {
 					return err
