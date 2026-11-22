@@ -751,6 +751,68 @@ test_clustering_storage() {
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume rename pool1 vol2 vol3 --target=node2
     LXD_DIR="${LXD_TWO_DIR}" lxc storage volume show pool1 vol3 | grep -wF node2
 
+    sub_test "Verify cross-member volume move cannot move a same-named volume in another project"
+    LXD_DIR="${LXD_ONE_DIR}" lxc project create proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc project create proj-b
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 samevol user.owner=proj-a --target=node1 --project proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 samevol user.owner=proj-b --target=node1 --project proj-b
+    echo proj-a > "${LXD_ONE_SOURCE}/custom/proj-a_samevol/owner"
+    echo proj-b > "${LXD_ONE_SOURCE}/custom/proj-b_samevol/owner"
+
+    # Request a move of proj-a's volume to node2, but set the project in the request body to proj-b.
+    LXD_DIR="${LXD_ONE_DIR}" lxc query --wait --request POST "/1.0/storage-pools/pool1/volumes/custom/samevol?project=proj-a&target=node2" \
+      --data '{"name": "samevol", "pool": "pool1", "migration": true, "project": "proj-b", "source": {"location": "node1"}}'
+
+    # The migration operation does not wait for the volume creation on the destination member, so wait for it to complete.
+    for _ in $(seq 20); do
+      [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-a --format csv --columns nL)" = "samevol,node2" ] && break
+      sleep 0.5
+    done
+
+    # proj-b's volume must be untouched and still on node1.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-b --format csv --columns nL)" = "samevol,node1" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 samevol user.owner --target=node1 --project proj-b)" = "proj-b" ]
+    [ "$(< "${LXD_ONE_SOURCE}/custom/proj-b_samevol/owner")" = "proj-b" ]
+    ! stat "${LXD_TWO_SOURCE}/custom/proj-b_samevol" || false
+
+    # Only proj-a's volume is moved, and it remains in proj-a.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-a --format csv --columns nL)" = "samevol,node2" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 samevol user.owner --target=node2 --project proj-a)" = "proj-a" ]
+    [ "$(< "${LXD_TWO_SOURCE}/custom/proj-a_samevol/owner")" = "proj-a" ]
+    ! stat "${LXD_ONE_SOURCE}/custom/proj-a_samevol" || false
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 samevol --target=node2 --project proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 samevol --target=node1 --project proj-b
+
+    sub_test "Verify volume move between cluster members and projects at the same time"
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 movevol user.owner=proj-a --target=node1 --project proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 movevol user.owner=proj-b --target=node1 --project proj-b
+    echo proj-a > "${LXD_ONE_SOURCE}/custom/proj-a_movevol/owner"
+    echo proj-b > "${LXD_ONE_SOURCE}/custom/proj-b_movevol/owner"
+
+    # Move proj-a's volume from node1 to node2 and into proj-b, which already has a same-named volume on node1.
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume move pool1/movevol pool1/movevol --project proj-a --target=node1 --destination-target=node2 --target-project proj-b
+
+    # The volume is gone from proj-a on both members.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-a --format csv --columns nL || echo fail)" = "" ]
+    ! stat "${LXD_ONE_SOURCE}/custom/proj-a_movevol" || false
+    ! stat "${LXD_TWO_SOURCE}/custom/proj-a_movevol" || false
+
+    # The moved volume is in proj-b on node2, with its config and data preserved.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-b --format csv --columns nL | sort)" = "movevol,node1
+movevol,node2" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 movevol user.owner --target=node2 --project proj-b)" = "proj-a" ]
+    [ "$(< "${LXD_TWO_SOURCE}/custom/proj-b_movevol/owner")" = "proj-a" ]
+
+    # proj-b's existing volume on node1 is untouched.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 movevol user.owner --target=node1 --project proj-b)" = "proj-b" ]
+    [ "$(< "${LXD_ONE_SOURCE}/custom/proj-b_movevol/owner")" = "proj-b" ]
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 movevol --target=node1 --project proj-b
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 movevol --target=node2 --project proj-b
+    LXD_DIR="${LXD_ONE_DIR}" lxc project delete proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc project delete proj-b
+
     # Delete pool and check cleaned up.
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1 --target=node1
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1 --target=node2
