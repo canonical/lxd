@@ -1627,7 +1627,7 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		run := func(op *operations.Operation) error {
-			return migrateStorageVolume(s, r, details.volumeName, details.pool.Name(), targetMemberInfo.Name, targetProjectName, req, op)
+			return migrateStorageVolume(s, r, details.volumeName, details.pool.Name(), targetMemberInfo.Name, effectiveProjectName, req, op)
 		}
 
 		resources := map[string][]api.URL{}
