@@ -1828,6 +1828,12 @@ func storageVolumePostClusteringMigrate(s *state.State, srcPool storagePools.Poo
 		return nil, errors.New("The cluster member hosting the storage volume is offline")
 	}
 
+	// Load the source volume so its config, description, and content type are preserved on the destination.
+	srcVol, err := storagePools.VolumeDBGet(srcPool, srcProjectName, srcVolumeName, storageDrivers.VolumeTypeCustom)
+	if err != nil {
+		return nil, fmt.Errorf("Failed loading source storage volume: %w", err)
+	}
+
 	run := func(ctx context.Context, op *operations.Operation) error {
 		if newVolumeName == "" {
 			newVolumeName = srcVolumeName
@@ -1908,8 +1914,13 @@ func storageVolumePostClusteringMigrate(s *state.State, srcPool storagePools.Poo
 
 		// Request pull mode migration on destination.
 		createOp, err := dest.CreateStoragePoolVolume(newPoolName, api.StorageVolumesPost{
-			Name: newVolumeName,
-			Type: "custom",
+			Name:        newVolumeName,
+			Type:        "custom",
+			ContentType: srcVol.ContentType,
+			StorageVolumePut: api.StorageVolumePut{
+				Config:      srcVol.Config,
+				Description: srcVol.Description,
+			},
 			Source: api.StorageVolumeSource{
 				Type:        api.SourceTypeMigration,
 				Mode:        "pull",
