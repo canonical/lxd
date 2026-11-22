@@ -712,6 +712,136 @@ test_clustering_storage() {
     LXD_DIR="${LXD_ONE_DIR}" lxc config unset storage.project.foo.backups_volume
     LXD_DIR="${LXD_TWO_DIR}" lxc config unset storage.project.foo.backups_volume
 
+    # Check volumes attached to an instance cannot be used for daemon storage on the instance's member only.
+    LXD_DIR="${LXD_ONE_DIR}" lxc init --empty c1 --target node1 -s pool1
+    LXD_DIR="${LXD_ONE_DIR}" lxc config device add c1 vol1 disk pool=pool1 source=vol1 path=/mnt
+    ! output=$(LXD_DIR="${LXD_ONE_DIR}" lxc config set storage.project.foo.images_volume=pool1/vol1 2>&1) || false
+    [[ "${output}" == *'Storage volume "pool1/vol1" is attached to instance "c1" in project "default"' ]]
+    ! output=$(LXD_DIR="${LXD_ONE_DIR}" lxc config set storage.backups_volume=pool1/vol1 2>&1) || false
+    [[ "${output}" == *'Storage volume "pool1/vol1" is attached to instance "c1" in project "default"' ]]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc config get storage.project.foo.images_volume || echo fail)" = "" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc config get storage.backups_volume || echo fail)" = "" ]
+    LXD_DIR="${LXD_TWO_DIR}" lxc config set storage.project.foo.images_volume=pool1/vol1
+    LXD_DIR="${LXD_TWO_DIR}" lxc config unset storage.project.foo.images_volume
+    LXD_DIR="${LXD_ONE_DIR}" lxc delete c1
+
+    # Check volumes attached to a profile cannot be used for daemon storage on any member.
+    LXD_DIR="${LXD_ONE_DIR}" lxc profile create daemon-storage
+    LXD_DIR="${LXD_ONE_DIR}" lxc profile device add daemon-storage vol1 disk pool=pool1 source=vol1 path=/mnt
+    for lxd_dir in "${LXD_ONE_DIR}" "${LXD_TWO_DIR}"; do
+      ! output=$(LXD_DIR="${lxd_dir}" lxc config set storage.project.foo.backups_volume=pool1/vol1 2>&1) || false
+      [[ "${output}" == *'Storage volume "pool1/vol1" is attached to profile "daemon-storage" in project "default"' ]]
+      [ "$(LXD_DIR="${lxd_dir}" lxc config get storage.project.foo.backups_volume || echo fail)" = "" ]
+    done
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc profile delete daemon-storage
+
+    # Check project-specific daemon storage volumes are only in use on the member they are configured on.
+    LXD_DIR="${LXD_ONE_DIR}" lxc config set storage.project.foo.images_volume=pool1/vol1
+    [ "$(LXD_DIR="${LXD_TWO_DIR}" lxc config get "storage.project.foo.images_volume" || echo fail)" = "" ]
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 vol1-src --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 vol1-src --target=node2
+    for lxd_dir in "${LXD_ONE_DIR}" "${LXD_TWO_DIR}"; do
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume delete pool1 vol1 --target=node1 2>&1) || false
+      [[ "${output}" == *"Error: The storage volume is still in use" ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume rename pool1 vol1 vol1-renamed --target=node1 2>&1) || false
+      [[ "${output}" == *"Error: Volume is used by LXD itself and cannot be renamed" ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume snapshot pool1 vol1 --target=node1 2>&1) || false
+      [[ "${output}" == *"Error: Volume is in use by daemon and does not have backups or snapshots" ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume export pool1 vol1 "${TEST_DIR}/vol1.tar.gz" --target=node1 2>&1) || false
+      [[ "${output}" == *"Volume is in use by daemon and does not have backups or snapshots"* ]]
+      [ ! -e "${TEST_DIR}/vol1.tar.gz" ]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume copy pool1/vol1 pool1/vol1-copy --target=node1 --destination-target=node1 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume copy pool1/vol1 pool1/vol1-copy --target=node1 --destination-target=node2 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume move pool1/vol1 pool1/vol1-copy --target=node1 --destination-target=node1 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume move pool1/vol1 pool1/vol1-copy --target=node1 --destination-target=node2 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! LXD_DIR="${LXD_ONE_DIR}" lxc storage volume show pool1 vol1-copy --target=node1 || false
+      ! LXD_DIR="${LXD_ONE_DIR}" lxc storage volume show pool1 vol1-copy --target=node2 || false
+
+      # The volume cannot be the target of a refresh from either member.
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume copy pool1/vol1-src pool1/vol1 --target=node1 --destination-target=node1 --refresh 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume copy pool1/vol1-src pool1/vol1 --target=node2 --destination-target=node1 --refresh 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+
+      # Only the size, description, and user.* keys can be changed, via either PUT or PATCH.
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume set pool1 vol1 security.shared=true --target=node1 2>&1) || false
+      [[ "${output}" == *"Error: Volume is used by LXD itself and only its size, description, and user keys can be changed" ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc query -X PATCH "/1.0/storage-pools/pool1/volumes/custom/vol1?target=node1" -d '{"config":{"security.shared":"true"}}' 2>&1) || false
+      [[ "${output}" == *"Error: Volume is used by LXD itself and only its size, description, and user keys can be changed" ]]
+      [ "$(LXD_DIR="${lxd_dir}" lxc storage volume get pool1 vol1 security.shared --target=node1 || echo fail)" = "" ]
+      LXD_DIR="${lxd_dir}" lxc query -X PATCH "/1.0/storage-pools/pool1/volumes/custom/vol1?target=node1" -d '{"description":"Daemon storage"}'
+      [ "$(LXD_DIR="${lxd_dir}" lxc storage volume get pool1 vol1 --property description --target=node1)" = "Daemon storage" ]
+      LXD_DIR="${lxd_dir}" lxc storage volume set pool1 vol1 --property description="" --target=node1
+      LXD_DIR="${lxd_dir}" lxc storage volume set pool1 vol1 size=1GiB --target=node1
+      LXD_DIR="${lxd_dir}" lxc storage volume set pool1 vol1 user.foo=bar --target=node1
+      [ "$(LXD_DIR="${lxd_dir}" lxc storage volume get pool1 vol1 user.foo --target=node1)" = "bar" ]
+      LXD_DIR="${lxd_dir}" lxc storage volume unset pool1 vol1 user.foo --target=node1
+      [ "$(LXD_DIR="${lxd_dir}" lxc storage volume get pool1 vol1 size --target=node1)" = "1GiB" ]
+      LXD_DIR="${lxd_dir}" lxc storage volume unset pool1 vol1 size --target=node1
+    done
+
+    # The volume with the same name on node2 is not used by node2 so is unaffected.
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume snapshot pool1 vol1 snapUnused --target=node2
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1/snapUnused --target=node2
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume export pool1 vol1 "${TEST_DIR}/vol1.tar.gz" --target=node2
+    rm "${TEST_DIR}/vol1.tar.gz"
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume copy pool1/vol1 pool1/vol1-copy --target=node2 --destination-target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1-copy --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume copy pool1/vol1-src pool1/vol1 --target=node1 --destination-target=node2 --refresh
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume set pool1 vol1 user.foo=bar --target=node2
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 vol1 user.foo --target=node2)" = "bar" ]
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume unset pool1 vol1 user.foo --target=node2
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1-src --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1-src --target=node2
+
+    sub_test "Verify daemon storage volumes require can_edit on server"
+    local dv_conf dv_token
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group create daemon-volumes
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add daemon-volumes project default can_view
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add daemon-volumes project default storage_volume_manager
+    dv_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc auth identity create tls/daemon-volumes-user --quiet --group daemon-volumes)"
+    dv_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+    LXD_CONF="${dv_conf}" gen_cert_and_key "client"
+
+    # Connect to node2 so that requests for the daemon volume on node1 are forwarded.
+    LXD_TWO_ADDR="$(LXD_DIR="${LXD_TWO_DIR}" lxc config get core.https_address)"
+    LXD_CONF="${dv_conf}" lxc remote add dv "https://${LXD_TWO_ADDR}" --token "${dv_token}"
+
+    # The volume with the same name on node2 is not used by node2, so volume level permissions are sufficient.
+    LXD_CONF="${dv_conf}" lxc_remote storage volume set dv:pool1 vol1 user.fine=grained --target=node2
+    LXD_CONF="${dv_conf}" lxc_remote storage volume unset dv:pool1 vol1 user.fine --target=node2
+
+    # Volume level permissions are sufficient to view the daemon volume on node1, but not to modify it.
+    LXD_CONF="${dv_conf}" lxc_remote storage volume show dv:pool1 vol1 --target=node1
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume set dv:pool1 vol1 user.fine=grained --target=node1 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume snapshot dv:pool1 vol1 --target=node1 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume export dv:pool1 vol1 "${TEST_DIR}/vol1.tar.gz" --target=node1 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    [ ! -e "${TEST_DIR}/vol1.tar.gz" ]
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume delete dv:pool1 vol1 --target=node1 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 vol1 user.fine --target=node1 || echo fail)" = "" ]
+
+    # With can_edit on server, the same restrictions apply as for an admin.
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add daemon-volumes server can_edit
+    LXD_CONF="${dv_conf}" lxc_remote storage volume set dv:pool1 vol1 user.fine=grained --target=node1
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 vol1 user.fine --target=node1)" = "grained" ]
+    LXD_CONF="${dv_conf}" lxc_remote storage volume unset dv:pool1 vol1 user.fine --target=node1
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume set dv:pool1 vol1 security.shared=true --target=node1 2>&1)" || false
+    [[ "${output}" == *"Error: Volume is used by LXD itself and only its size, description, and user keys can be changed" ]]
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth identity delete tls/daemon-volumes-user
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group delete daemon-volumes
+    rm -rf "${dv_conf}"
+    LXD_DIR="${LXD_ONE_DIR}" lxc config unset storage.project.foo.images_volume
+
     # Check copying storage volumes works on projects.
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume copy pool1/vol1 pool1/vol1 --target=node1 --destination-target=node2 --target-project foo
     ! LXD_DIR="${LXD_ONE_DIR}" lxc project delete foo || false
