@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/db"
@@ -247,6 +248,11 @@ func networkZonesGet(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
+	userCanEdit, err := s.Authorizer.GetPermissionChecker(r.Context(), auth.EntitlementCanEdit, entity.TypeNetworkZone)
+	if err != nil {
+		return response.InternalError(err)
+	}
+
 	resultString := []string{}
 	resultMap := []*api.NetworkZone{}
 	urlToNetworkZone := make(map[*api.URL]auth.EntitlementReporter)
@@ -272,6 +278,11 @@ func networkZonesGet(d *Daemon, r *http.Request) response.Response {
 			netzoneInfo := netzone.Info()
 			netzoneInfo.UsedBy, _ = netzone.UsedBy(r.Context()) // Ignore errors in UsedBy, will return nil.
 			netzoneInfo.UsedBy = project.FilterUsedBy(r.Context(), s.Authorizer, netzoneInfo.UsedBy)
+
+			if !userCanEdit(entity.NetworkZoneURL(projectName, zoneName)) {
+				networkZoneStripSecrets(netzoneInfo)
+			}
+
 			netzoneInfo.Project = projectName
 			if !allProjects {
 				netzoneInfo.Project = requestProjectName
@@ -541,6 +552,16 @@ func networkZoneGet(d *Daemon, r *http.Request) response.Response {
 
 	info.UsedBy = project.FilterUsedBy(r.Context(), s.Authorizer, info.UsedBy)
 
+	// Only editors get to see the peer keys.
+	err = s.Authorizer.CheckPermission(r.Context(), entity.NetworkZoneURL(effectiveProjectName, details.zoneName), auth.EntitlementCanEdit)
+	if err != nil {
+		if !auth.IsDeniedError(err) {
+			return response.SmartError(err)
+		}
+
+		networkZoneStripSecrets(info)
+	}
+
 	if len(withEntitlements) > 0 {
 		err = reportEntitlements(r.Context(), s.Authorizer, entity.TypeNetworkZone, withEntitlements, map[*api.URL]auth.EntitlementReporter{entity.NetworkZoneURL(effectiveProjectName, details.zoneName): info})
 		if err != nil {
@@ -549,6 +570,15 @@ func networkZoneGet(d *Daemon, r *http.Request) response.Response {
 	}
 
 	return response.SyncResponseETag(true, info, netzone.Etag())
+}
+
+// networkZoneStripSecrets removes the peer keys from the zone config.
+func networkZoneStripSecrets(info *api.NetworkZone) {
+	for key := range info.Config {
+		if strings.HasPrefix(key, "peers.") && strings.HasSuffix(key, ".key") {
+			delete(info.Config, key)
+		}
+	}
 }
 
 // swagger:operation PATCH /1.0/network-zones/{zone} network-zones network_zone_patch
