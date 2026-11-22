@@ -1643,9 +1643,16 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 			return migrateStorageVolume(ctx, s, details.volumeName, details.pool.Name(), targetMemberInfo.Name, effectiveProjectName, req, op)
 		}
 
+		// The target query parameter is the destination member, so the volume is located on the source member.
+		// The location is only set for local pools.
+		sourceLocation := ""
+		if details.location != "" {
+			sourceLocation = req.Source.Location
+		}
+
 		args := operations.OperationArgs{
 			ProjectName: requestProjectName, // Request project may differ from effective project.
-			EntityURL:   api.NewURL().Path(version.APIVersion, "storage-pools", details.pool.Name(), "volumes", "custom", details.volumeName).Project(effectiveProjectName).Target(details.location),
+			EntityURL:   api.NewURL().Path(version.APIVersion, "storage-pools", details.pool.Name(), "volumes", "custom", details.volumeName).Project(effectiveProjectName).Target(sourceLocation),
 			Type:        operationtype.VolumeMigrate,
 			Class:       operationtype.OperationClassTask,
 			RunHook:     run,
