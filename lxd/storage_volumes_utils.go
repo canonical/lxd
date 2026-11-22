@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -19,6 +20,43 @@ import (
 )
 
 var supportedVolumeTypes = []cluster.StoragePoolVolumeType{cluster.StoragePoolVolumeTypeContainer, cluster.StoragePoolVolumeTypeVM, cluster.StoragePoolVolumeTypeCustom, cluster.StoragePoolVolumeTypeImage}
+
+// storagePoolVolumeCheckDaemonVolumeUpdate returns a Forbidden error if the custom volume is used by LXD itself
+// for daemon storage on the local member and the update restores a snapshot or changes any config key other
+// than "size" or "user.*". Description changes are always allowed.
+func storagePoolVolumeCheckDaemonVolumeUpdate(s *state.State, projectName string, poolName string, volumeName string, oldConfig map[string]string, newConfig map[string]string, restore string) error {
+	changed := restore != ""
+	if !changed {
+		for _, cfg := range []map[string]string{oldConfig, newConfig} {
+			for key := range cfg {
+				if key != "size" && !strings.HasPrefix(key, "user.") && oldConfig[key] != newConfig[key] {
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	if !changed {
+		return nil
+	}
+
+	// Daemon storage volumes always reside in the default project.
+	if projectName != api.ProjectDefaultName {
+		return nil
+	}
+
+	used, err := storagePools.VolumeUsedByDaemon(s, poolName, volumeName)
+	if err != nil {
+		return err
+	}
+
+	if used {
+		return api.NewStatusError(http.StatusForbidden, "Volume is used by LXD itself and only its size and description can be changed")
+	}
+
+	return nil
+}
 
 func storagePoolVolumeUpdateUsers(ctx context.Context, s *state.State, projectName string, oldPoolName string, oldVol *api.StorageVolume, newPoolName string, newVol *api.StorageVolume) (revert.Hook, error) {
 	revert := revert.New()
