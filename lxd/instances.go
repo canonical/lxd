@@ -176,7 +176,7 @@ var instanceBackupExportCmd = APIEndpoint{
 	MetricsType:     entity.TypeInstance,
 	ProjectSpecific: true,
 
-	Get: APIEndpointAction{Handler: instanceBackupExportGet, AccessHandler: allowPermission(entity.TypeInstanceBackup, auth.EntitlementCanView, "name", "backupName")},
+	Get: APIEndpointAction{Handler: instanceBackupExportGet, AccessHandler: allowPermission(entity.TypeInstance, auth.EntitlementCanManageBackups, "name")},
 }
 
 type instanceAutostartList []instance.Instance
