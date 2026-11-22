@@ -35,6 +35,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -1384,6 +1385,12 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 		return nil, fmt.Errorf("The cluster member hosting the storage volume is offline")
 	}
 
+	// Load the source volume so its config, description, and content type are preserved on the destination.
+	srcVol, err := storagePools.VolumeDBGet(srcPool, srcProjectName, srcVolumeName, storageDrivers.VolumeTypeCustom)
+	if err != nil {
+		return nil, fmt.Errorf("Failed loading source storage volume: %w", err)
+	}
+
 	run := func(op *operations.Operation) error {
 		if newVolumeName == "" {
 			newVolumeName = srcVolumeName
@@ -1445,8 +1452,13 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 
 		// Request pull mode migration on destination.
 		err = dest.CreateStoragePoolVolume(newPoolName, api.StorageVolumesPost{
-			Name: newVolumeName,
-			Type: "custom",
+			Name:        newVolumeName,
+			Type:        "custom",
+			ContentType: srcVol.ContentType,
+			StorageVolumePut: api.StorageVolumePut{
+				Config:      srcVol.Config,
+				Description: srcVol.Description,
+			},
 			Source: api.StorageVolumeSource{
 				Type:        "migration",
 				Mode:        "pull",
