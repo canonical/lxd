@@ -1963,6 +1963,18 @@ entities_enrichment_with_entitlements() {
   lxc auth group permission add test-group instance test-foo can_edit project=default
   lxc auth group permission add test-group instance test-foo can_delete project=default
   lxc auth group permission add test-group instance test-bar operator project=default
+  lxc query -X POST --wait -d '{"name":"test-backup"}' /1.0/instances/test-foo/backups
+
+  # A caller with view permission cannot export an instance backup.
+  if lxc_remote query "oidc:/1.0/instances/test-foo/backups/test-backup/export?project=default" >/dev/null 2>&1; then
+    echo "ERROR: A caller with view permission exported an instance backup" >&2
+    exit 1
+  fi
+
+  # A caller with can_manage_backups can export an instance backup.
+  lxc auth group permission add test-group instance test-foo can_manage_backups project=default
+  lxc_remote query "oidc:/1.0/instances/test-foo/backups/test-backup/export?project=default" >/dev/null
+  lxc auth group permission remove test-group instance test-foo can_manage_backups project=default
 
   # Test instances with multiple levels of recursion to ensure entitlements are reported on instance and expanded instance responses.
   lxc_remote query "oidc:/1.0/instances/test-foo?project=default&recursion=1&with-access-entitlements=can_view,can_edit,can_delete,can_exec" | jq --exit-status '.access_entitlements | sort | @csv == "can_delete","can_edit","can_view"'
@@ -1989,6 +2001,7 @@ entities_enrichment_with_entitlements() {
       end
     )
   '
+  lxc query -X DELETE --wait /1.0/instances/test-foo/backups/test-backup
   lxc delete test-foo
   lxc delete test-bar
 
@@ -2029,8 +2042,21 @@ entities_enrichment_with_entitlements() {
   lxc auth group permission add test-group storage_volume test-volume1 can_edit project=default pool="${pool_name}" type=custom
   lxc auth group permission add test-group storage_volume test-volume1 can_delete project=default pool="${pool_name}" type=custom
   lxc auth group permission add test-group storage_volume test-volume2 can_view project=default pool="${pool_name}" type=custom
+  lxc query -X POST --wait -d '{"name":"test-backup"}' "/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2/backups?project=default"
   lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom/test-volume1?project=default&with-access-entitlements=can_view,can_edit,can_delete,can_manage_backups,can_manage_snapshots" | jq --exit-status '.access_entitlements | sort | @csv == "can_delete","can_edit","can_view"'
   lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2?project=default&with-access-entitlements=can_view,can_edit,can_delete,can_manage_backups,can_manage_snapshots" | jq --exit-status '.access_entitlements | sort | @csv == "\"can_view\""'
+
+  # A caller with view permission cannot export a custom volume backup.
+  if lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2/backups/test-backup/export?project=default" >/dev/null 2>&1; then
+    echo "ERROR: A caller with view permission exported a custom volume backup" >&2
+    exit 1
+  fi
+
+  # A caller with can_manage_backups can export a custom volume backup.
+  lxc auth group permission add test-group storage_volume test-volume2 can_manage_backups project=default pool="${pool_name}" type=custom
+  lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2/backups/test-backup/export?project=default" >/dev/null
+  lxc auth group permission remove test-group storage_volume test-volume2 can_manage_backups project=default pool="${pool_name}" type=custom
+
   lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom?recursion=1&with-access-entitlements=can_view,can_edit,can_delete,can_manage_backups,can_manage_snapshots" | jq --exit-status '
     all(
       if .name == "test-volume1" then
@@ -2043,6 +2069,7 @@ entities_enrichment_with_entitlements() {
     )
   '
 
+  lxc query -X DELETE --wait "/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2/backups/test-backup?project=default"
   lxc storage volume delete "${pool_name}" test-volume1
   lxc storage volume delete "${pool_name}" test-volume2
 
