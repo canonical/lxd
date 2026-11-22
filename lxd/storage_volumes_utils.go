@@ -21,6 +21,27 @@ import (
 
 var supportedVolumeTypes = []cluster.StoragePoolVolumeType{cluster.StoragePoolVolumeTypeContainer, cluster.StoragePoolVolumeTypeVM, cluster.StoragePoolVolumeTypeCustom, cluster.StoragePoolVolumeTypeImage}
 
+// storagePoolVolumeCheckNotUsedByDaemon returns a Forbidden error if the custom volume (or the parent of a
+// custom volume snapshot) is used by LXD itself for daemon storage on the local member.
+func storagePoolVolumeCheckNotUsedByDaemon(s *state.State, projectName string, poolName string, volumeName string) error {
+	if projectName != api.ProjectDefaultName {
+		return nil
+	}
+
+	parentName, _, _ := api.GetParentAndSnapshotName(volumeName)
+
+	used, err := storagePools.VolumeUsedByDaemon(s, poolName, parentName)
+	if err != nil {
+		return err
+	}
+
+	if used {
+		return api.NewStatusError(http.StatusForbidden, "Volume is in use")
+	}
+
+	return nil
+}
+
 // storagePoolVolumeCheckDaemonVolumeUpdate returns a Forbidden error if the custom volume is used by LXD itself
 // for daemon storage on the local member and the update restores a snapshot or changes any config key other
 // than "size" or "user.*". Description changes are always allowed.
