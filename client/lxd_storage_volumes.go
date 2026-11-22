@@ -12,6 +12,7 @@ import (
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
 	"github.com/canonical/lxd/shared/ioprogress"
+	"github.com/canonical/lxd/shared/version"
 )
 
 // Storage volumes handling function
@@ -1018,11 +1019,8 @@ func (r *ProtocolLXD) GetStoragePoolVolumeBackupFile(pool string, volName string
 	}
 
 	// Build the URL
-	uri := r.httpBaseURL.String() + "/1.0/storage-pools/" + url.PathEscape(pool) + "/volumes/custom/" + url.PathEscape(volName) + "/backups/" + url.PathEscape(name) + "/export"
-
-	if r.project != "" {
-		uri += "?project=" + url.QueryEscape(r.project)
-	}
+	baseURL := &api.URL{URL: r.httpBaseURL}
+	uri := baseURL.Path(version.APIVersion, "storage-pools", pool, "volumes", "custom", volName, "backups", name, "export").Project(r.project).Target(r.clusterTarget).String()
 
 	// Prepare the download request
 	request, err := http.NewRequest(http.MethodGet, uri, nil)
