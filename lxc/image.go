@@ -21,6 +21,7 @@ import (
 	cli "github.com/canonical/lxd/shared/cmd"
 	"github.com/canonical/lxd/shared/i18n"
 	"github.com/canonical/lxd/shared/termios"
+	"github.com/canonical/lxd/shared/validate"
 )
 
 type imageColumn struct {
@@ -569,6 +570,12 @@ func (c *cmdImageExport) run(cmd *cobra.Command, args []string) error {
 	image, _, err := c.image.dereferenceAlias(remoteServer, imageType, name)
 	if err != nil {
 		return err
+	}
+
+	// The fingerprint is used as a local file name, so it must be a plain SHA-256 digest.
+	err = validate.ValidateSHA256Hex(image.Fingerprint)
+	if err != nil {
+		return fmt.Errorf("Invalid image fingerprint %q: %w", image.Fingerprint, err)
 	}
 
 	// Default target is current directory
