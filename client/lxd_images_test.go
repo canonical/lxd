@@ -152,3 +152,84 @@ func TestLXDDownloadImageSanitizesNames(t *testing.T) {
 		})
 	}
 }
+
+func TestLXDDownloadImageRejectsInvalidNames(t *testing.T) {
+	metaContent := []byte("metadata")
+	rootfsContent := []byte("rootfs")
+	uFp := fingerprint(t, metaContent)
+	sFp := fingerprint(t, metaContent, rootfsContent)
+	fpToAddr := func(fp string) string { return "http://localhost/1.0/images/" + fp + "/export" }
+	tmpDir := t.TempDir()
+
+	dest, err := os.Create(filepath.Join(tmpDir, "target.meta"))
+	require.NoError(t, err)
+
+	defer func() { _ = dest.Close() }()
+
+	destRootfs, err := os.Create(filepath.Join(tmpDir, "target.rootfs"))
+	require.NoError(t, err)
+
+	defer func() { _ = destRootfs.Close() }()
+
+	req := ImageFileRequest{MetaFile: io.WriteSeeker(dest), RootfsFile: io.WriteSeeker(destRootfs)}
+
+	tests := []struct {
+		name     string
+		response func(t *testing.T) *http.Response
+		fp       string
+	}{
+		{
+			name: "unified dotfile .bashrc",
+			response: func(t *testing.T) *http.Response {
+				return newUnifiedImageResponse(t, ".bashrc", metaContent)
+			},
+			fp: uFp,
+		},
+		{
+			name: "unified nested dotfile",
+			response: func(t *testing.T) *http.Response {
+				return newUnifiedImageResponse(t, "/etc/skel/.bashrc", metaContent)
+			},
+			fp: uFp,
+		},
+		{
+			name: "unified parent directory ..",
+			response: func(t *testing.T) *http.Response {
+				return newUnifiedImageResponse(t, "..", metaContent)
+			},
+			fp: uFp,
+		},
+		{
+			name: "unified root slash",
+			response: func(t *testing.T) *http.Response {
+				return newUnifiedImageResponse(t, "/", metaContent)
+			},
+			fp: uFp,
+		},
+		{
+			name: "split dotfile metadata",
+			response: func(t *testing.T) *http.Response {
+				return newSplitImageResponse(t, ".bashrc", metaContent, "rootfs.squashfs", rootfsContent)
+			},
+			fp: sFp,
+		},
+		{
+			name: "split dotfile rootfs",
+			response: func(t *testing.T) *http.Response {
+				return newSplitImageResponse(t, "meta.tar.xz", metaContent, ".profile", rootfsContent)
+			},
+			fp: sFp,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			do := func(*http.Request) (*http.Response, error) {
+				return tt.response(t), nil
+			}
+
+			_, err := lxdDownloadImage(tt.fp, fpToAddr(tt.fp), "", do, req)
+			require.Error(t, err)
+		})
+	}
+}
