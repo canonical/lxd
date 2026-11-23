@@ -2,6 +2,7 @@ package drivers
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -129,22 +130,11 @@ func (d Xtables) ebtablesInUse() bool {
 	ebtablesMu.Lock()
 	defer ebtablesMu.Unlock()
 
-	cmd := exec.Command("ebtables", "-L", "--Lmac2", "--Lx")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return false
-	}
-
-	err = cmd.Start()
-	if err != nil {
-		return false
-	}
-
-	defer func() { _ = cmd.Wait() }()
-
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		return true
+	for _, table := range []string{"filter", "nat"} {
+		out, err := exec.Command("ebtables", "-t", table, "-L", "--Lmac2", "--Lx").Output()
+		if err == nil && len(bytes.TrimSpace(out)) > 0 {
+			return true
+		}
 	}
 
 	return false
@@ -862,36 +852,38 @@ func (d Xtables) InstanceClearBridgeFilter(projectName string, instanceName stri
 
 	ebtablesMu.Lock()
 
-	// Get a current list of rules active on the host.
-	out, err := shared.RunCommand(context.TODO(), "ebtables", "-L", "--Lmac2", "--Lx")
-	if err != nil {
-		ebtablesMu.Unlock()
-		return fmt.Errorf("Failed getting a list of network filters to for %q: %w", deviceName, err)
-	}
-
 	errs := []error{}
-	// Iterate through each active rule on the host and try and match it to one the LXD rules.
-	for line := range strings.SplitSeq(out, "\n") {
-		line = strings.TrimSpace(line)
-		fields := strings.Fields(line)
-		fieldsLen := len(fields)
+	for _, table := range []string{"filter", "nat"} {
+		// Get a current list of rules active on the host.
+		out, err := shared.RunCommand(context.TODO(), "ebtables", "-t", table, "-L", "--Lmac2", "--Lx")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed getting a list of network filters for %q (%s): %w", deviceName, table, err))
+			continue
+		}
 
-		for _, rule := range rules {
-			// Rule doesn't match if the field lengths aren't the same, move on.
-			if len(rule) != fieldsLen {
-				continue
-			}
+		// Iterate through each active rule on the host and try and match it to one of the LXD rules.
+		for line := range strings.SplitSeq(out, "\n") {
+			line = strings.TrimSpace(line)
+			fields := strings.Fields(line)
+			fieldsLen := len(fields)
 
-			// Check whether active rule matches one of our rules to delete.
-			if !d.matchEbtablesRule(fields, rule, true) {
-				continue
-			}
+			for _, rule := range rules {
+				// Rule doesn't match if the field lengths aren't the same, move on.
+				if len(rule) != fieldsLen {
+					continue
+				}
 
-			// If we get this far, then the current host rule matches one of our LXD
-			// rules, so we should run the modified command to delete it.
-			_, err = shared.RunCommand(context.TODO(), fields[0], fields[1:]...)
-			if err != nil {
-				errs = append(errs, err)
+				// Check whether active rule matches one of our rules to delete.
+				if !d.matchEbtablesRule(fields, rule, true) {
+					continue
+				}
+
+				// If we get this far, then the current host rule matches one of our LXD
+				// rules, so we should run the modified command to delete it.
+				_, err = shared.RunCommand(context.TODO(), fields[0], fields[1:]...)
+				if err != nil {
+					errs = append(errs, err)
+				}
 			}
 		}
 	}
@@ -899,7 +891,7 @@ func (d Xtables) InstanceClearBridgeFilter(projectName string, instanceName stri
 	ebtablesMu.Unlock()
 
 	// Remove any ip6tables rules added as part of bridge filtering.
-	err = d.iptablesClear(6, []string{comment}, "filter")
+	err := d.iptablesClear(6, []string{comment}, "filter")
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -1062,8 +1054,10 @@ func (d Xtables) InstanceClearProxyNAT(projectName string, instanceName string, 
 // generateFilterEbtablesRules returns a customised set of ebtables filter rules based on the device.
 func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv4Nets []*net.IPNet, IPv6Nets []*net.IPNet) [][]string {
 	// MAC source filtering rules. Block any packet coming from instance with an incorrect Ethernet source MAC.
+	// Drop in nat PREROUTING before the bridge FDB can learn the spoofed source MAC.
 	// This is required for IP filtering too.
 	rules := [][]string{
+		{"ebtables", "-t", "nat", "-A", "PREROUTING", "-s", "!", hwAddr, "-i", hostName, "-j", "DROP"},
 		{"ebtables", "-t", "filter", "-A", "INPUT", "-s", "!", hwAddr, "-i", hostName, "-j", "DROP"},
 		{"ebtables", "-t", "filter", "-A", "FORWARD", "-s", "!", hwAddr, "-i", hostName, "-j", "DROP"},
 	}
