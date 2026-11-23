@@ -483,18 +483,13 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 
 			if hdr.Name == srcFile {
 				// Extract the backup.
-				if v.ContentType() == ContentTypeBlock || d.isBlockBacked(v) {
-					err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-F", target)
-				} else {
-					err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-x", "mountpoint", "-F", target)
-				}
-
+				err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", zfsReceiveArgs(target)...)
 				if err != nil {
 					return err
 				}
 
 				cancelFunc()
-				return nil
+				return d.checkReceivedDataset(v)
 			}
 		}
 
