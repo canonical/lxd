@@ -966,6 +966,24 @@ func (c *cmdFilePush) run(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// removeExistingSymlink removes relTarget within root if it exists as a symlink.
+func removeExistingSymlink(root *os.Root, relTarget string) error {
+	fi, err := root.Lstat(relTarget)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+
+		return err
+	}
+
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return root.Remove(relTarget)
+	}
+
+	return nil
+}
+
 func (c *cmdFile) recursivePullFile(d lxd.InstanceServer, inst string, p string, root *os.Root, relDir string) error {
 	buf, resp, err := d.GetInstanceFile(inst, p)
 	if err != nil {
@@ -983,17 +1001,9 @@ func (c *cmdFile) recursivePullFile(d lxd.InstanceServer, inst string, p string,
 		// If target is a symlink, remove it so we always create a real directory.
 		// root.MkdirAll and root.Chmod follow symlinks; leaving one in place could
 		// cause writes or permission changes outside the destination tree.
-		fi, err := root.Lstat(relTarget)
-		if err != nil && !os.IsNotExist(err) {
+		err = removeExistingSymlink(root, relTarget)
+		if err != nil {
 			return err
-		}
-
-		// Remove existing symlink to prevent writes outside the destination tree.
-		if err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			err = root.Remove(relTarget)
-			if err != nil {
-				return err
-			}
 		}
 
 		// Create directory within the sandboxed root.
@@ -1009,15 +1019,39 @@ func (c *cmdFile) recursivePullFile(d lxd.InstanceServer, inst string, p string,
 			return err
 		}
 
+		childRoot := root
+		childRelDir := relTarget
+		if relDir == "" && relTarget != "." {
+			// Narrow the sandboxed root to the top-level pulled directory so
+			// symlinks inside the pulled tree cannot resolve into sibling files
+			// in the parent target directory.
+			subRoot, err := root.OpenRoot(relTarget)
+			if err != nil {
+				return err
+			}
+
+			defer func() { _ = subRoot.Close() }()
+			childRoot = subRoot
+			childRelDir = "."
+		}
+
 		for _, ent := range resp.Entries {
 			nextP := path.Join(p, ent)
 
-			err := c.recursivePullFile(d, inst, nextP, root, relTarget)
+			err := c.recursivePullFile(d, inst, nextP, childRoot, childRelDir)
 			if err != nil {
 				return err
 			}
 		}
 	case "file":
+		// If target is a symlink, remove it before opening the file so we never
+		// write or chmod through a symlink (including one created earlier in the
+		// same pull under a case-colliding or Unicode-equivalent name).
+		err = removeExistingSymlink(root, relTarget)
+		if err != nil {
+			return err
+		}
+
 		// Open file within sandboxed root. O_TRUNC ensures clean overwrites.
 		f, err := root.OpenFile(relTarget, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(resp.Mode))
 		if err != nil {
