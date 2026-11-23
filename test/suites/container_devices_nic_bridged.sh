@@ -37,6 +37,8 @@ test_container_devices_nic_bridged() {
   lxc profile device set "${ctName}" eth0 limits.ingress 1Mbit
   lxc profile device set "${ctName}" eth0 limits.egress 2Mbit
   lxc profile device set "${ctName}" eth0 host_name "${vethHostName}"
+  ! lxc profile device set "${ctName}" eth0 host_name 'veth\"; drop' || false
+  ! lxc profile device set "${ctName}" eth0 host_name "this-name-is-too-long" || false
   lxc profile device set "${ctName}" eth0 mtu "1400"
   lxc profile device set "${ctName}" eth0 hwaddr "${ctMAC}"
   lxc launch testimage "${ctName}" -p "${ctName}"

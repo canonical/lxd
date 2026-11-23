@@ -198,4 +198,56 @@ test_container_devices_nic_physical() {
 
   # Remove dummy interface (should still exist).
   ip link delete "${ctName}"
+
+  if ! modprobe netdevsim; then
+    case "$(uname -r)" in
+      *-azure)
+        echo "==> SKIP: netdevsim.ko is missing, skipping returned device check"
+        return
+        ;;
+    esac
+
+    apt-get install --no-install-recommends --yes "linux-modules-extra-$(uname -r)"
+    modprobe netdevsim
+  fi
+
+  echo "==> Check an interface returned in place of the physical device is not restored"
+  nsimID="$$"
+  echo "${nsimID} 1" > /sys/bus/netdevsim/new_device
+  udevadm settle
+  nsimDev="$(basename "/sys/bus/netdevsim/devices/netdevsim${nsimID}/net/"*)"
+
+  lxc launch testimage "${ctName}"
+  lxc config device add "${ctName}" eth1 nic nictype=physical parent="${nsimDev}" name=eth1
+
+  # Rename the device inside the container and create a veth under its name.
+  lxc exec "${ctName}" -- ip link set eth1 name nsim0
+  lxc exec "${ctName}" -- ip link add eth1 type veth peer name peer0
+
+  ! lxc config device remove "${ctName}" eth1 || false
+  [ ! -e "/sys/class/net/${nsimDev}" ]
+
+  # A hot-plugged device returns to the host when the instance stops, under the name the instance gave it.
+  lxc stop -f "${ctName}"
+  [ -e "/sys/bus/netdevsim/devices/netdevsim${nsimID}/net/nsim0" ]
+
+  lxc delete "${ctName}"
+
+  echo "==> Check an interface returned in place of an existing VLAN interface is not restored"
+  ip link set nsim0 up
+  ip link add link nsim0 name nsim0.20 type vlan id 20
+  lxc launch testimage "${ctName}"
+  lxc config device add "${ctName}" eth1 nic nictype=physical parent=nsim0 vlan=20 name=eth1
+  lxc config device remove "${ctName}" eth1
+  [ -e /sys/class/net/nsim0.20 ]
+
+  # Rename the VLAN interface inside the container and create a veth under its name.
+  lxc config device add "${ctName}" eth1 nic nictype=physical parent=nsim0 vlan=20 name=eth1
+  lxc exec "${ctName}" -- ip link set eth1 name vlan0
+  lxc exec "${ctName}" -- ip link add eth1 type veth peer name peer0
+  ! lxc config device remove "${ctName}" eth1 || false
+  [ ! -e /sys/class/net/nsim0.20 ]
+
+  lxc delete -f "${ctName}"
+  echo "${nsimID}" > /sys/bus/netdevsim/del_device
 }
