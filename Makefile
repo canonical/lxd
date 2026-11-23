@@ -134,8 +134,13 @@ setxattr:
 	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/setxattr
 	@echo "$@ built successfully"
 
+.PHONY: sched_setscheduler
+sched_setscheduler:
+	go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/sched_setscheduler
+	@echo "$@ built successfully"
+
 .PHONY: test-binaries
-test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr
+test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr sched_setscheduler
 	@echo "$@ built successfully"
 
 .PHONY: dqlite
