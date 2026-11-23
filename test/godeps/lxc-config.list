@@ -11,6 +11,7 @@ github.com/canonical/lxd/shared/simplestreams
 github.com/canonical/lxd/shared/tcp
 github.com/canonical/lxd/shared/termios
 github.com/canonical/lxd/shared/units
+github.com/canonical/lxd/shared/validate
 github.com/canonical/lxd/shared/version
 github.com/canonical/lxd/shared/ws
 github.com/cespare/xxhash/v2
@@ -25,12 +26,14 @@ github.com/go-logr/stdr
 github.com/google/uuid
 github.com/gorilla/securecookie
 github.com/gorilla/websocket
+github.com/kballard/go-shellquote
 github.com/kr/fs
 github.com/muhlemmer/gu
 github.com/pkg/sftp
 github.com/pkg/sftp/internal/encoding/ssh/filexfer
 github.com/pkg/sftp/internal/encoding/ssh/filexfer/openssh
 github.com/pkg/xattr
+github.com/robfig/cron/v3
 github.com/sirupsen/logrus
 github.com/sirupsen/logrus/hooks/syslog
 github.com/sirupsen/logrus/hooks/writer
