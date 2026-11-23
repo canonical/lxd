@@ -47,5 +47,17 @@ test_container_syscall_interception() {
 
   [ "$(setxattr "${fifo_host}" get)" = "y" ]
 
+  sub_test "Check sched_setscheduler interception resolves pids in the container pid namespace"
+  lxc stop -f c1
+  lxc config set c1 security.syscalls.intercept.sched_setscheduler=true
+  lxc start c1
+  lxc file push --quiet "$(command -v sched_setscheduler)" c1/root/sched_setscheduler
+
+  lxc exec c1 -- sh -c 'sleep 60 > /dev/null 2>&1 &'
+  container_pid="$(lxc exec c1 -- pidof sleep)"
+
+  [ "$(lxc exec c1 -- /root/sched_setscheduler "${container_pid}" 3)" = "3" ]
+  [ "$(lxc exec c1 -- /root/sched_setscheduler 0 3)" = "3" ]
+
   lxc delete -f c1
 }
