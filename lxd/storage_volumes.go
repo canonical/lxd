@@ -143,12 +143,15 @@ func checkStoragePoolVolumeTypeAccess(s *state.State, r *http.Request, entitleme
 		return err
 	}
 
+	var isBackupOrSnapshot bool
 	var u *api.URL
 	switch {
 	case details.snapshotName != "":
 		u = entity.StorageVolumeSnapshotURL(effectiveProjectName, details.location, details.pool.Name(), details.volumeTypeName, details.volumeName, details.snapshotName)
+		isBackupOrSnapshot = true
 	case details.backupName != "":
 		u = entity.StorageVolumeBackupURL(effectiveProjectName, details.location, details.pool.Name(), details.volumeTypeName, details.volumeName, details.backupName)
+		isBackupOrSnapshot = true
 	default:
 		u = entity.StorageVolumeURL(effectiveProjectName, details.location, details.pool.Name(), details.volumeTypeName, details.volumeName)
 	}
@@ -156,6 +159,30 @@ func checkStoragePoolVolumeTypeAccess(s *state.State, r *http.Request, entitleme
 	err = s.Authorizer.CheckPermission(r.Context(), u, entitlement)
 	if err != nil {
 		return err
+	}
+
+	// If the volume is located here, check whether it is a daemon storage volume.
+	// Daemon storage volumes are always custom volumes in the default project.
+	// The location is empty when not clustered.
+	isLocal := details.location == "" || details.location == s.ServerName
+	if isLocal && details.volumeType == cluster.StoragePoolVolumeTypeCustom && effectiveProjectName == api.ProjectDefaultName {
+		usedByDaemon, err := storagePools.VolumeUsedByDaemon(s, details.pool.Name(), details.volumeName)
+		if err != nil {
+			return fmt.Errorf("Failed checking if volume is in use by daemon: %w", err)
+		}
+
+		// Anyone who can view a daemon volume may see that it exists, but its backups and snapshots
+		// and any other action require server administrator permissions.
+		if usedByDaemon && (entitlement != auth.EntitlementCanView || isBackupOrSnapshot) {
+			err = s.Authorizer.CheckPermission(r.Context(), entity.ServerURL(), auth.EntitlementCanEdit)
+			if err != nil {
+				return err
+			}
+
+			if isBackupOrSnapshot || slices.Contains([]auth.Entitlement{auth.EntitlementCanManageBackups, auth.EntitlementCanManageSnapshots}, entitlement) {
+				return api.NewStatusError(http.StatusBadRequest, "Volume is in use by daemon and does not have backups or snapshots")
+			}
+		}
 	}
 
 	return nil
@@ -1137,6 +1164,12 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		if req.Source.Type == api.SourceTypeMigration && dbVolume.ContentType != req.ContentType {
 			return response.BadRequest(fmt.Errorf("Custom volume %q has content type %q on the target but %q on the source", dbVolume.Name, dbVolume.ContentType, req.ContentType))
 		}
+
+		// A refresh must not overwrite a volume used for daemon storage on this member.
+		err = storagePoolVolumeCheckNotUsedByDaemon(s, projectName, poolName, req.Name)
+		if err != nil {
+			return response.SmartError(err)
+		}
 	} else {
 		// Nothing to refresh, so the request can only create a volume.
 		req.Source.Refresh = false
@@ -1177,6 +1210,16 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 
 		return doVolumeCreateOrCopy(s, r, requestProjectName, projectName, poolName, &req)
 	case api.SourceTypeCopy:
+		sourceProjectName, err := project.StorageVolumeProject(s.DB.Cluster, req.Source.Project, cluster.StoragePoolVolumeTypeCustom)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		err = storagePoolVolumeCheckNotUsedByDaemon(s, sourceProjectName, req.Source.Pool, req.Source.Name)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		if dbVolume != nil {
 			return doCustomVolumeRefresh(s, r, requestProjectName, projectName, poolName, &req)
 		}
@@ -1607,6 +1650,11 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 			return resp
 		}
 
+		err = storagePoolVolumeCheckNotUsedByDaemon(s, effectiveProjectName, details.pool.Name(), details.volumeName)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		var targetProject *api.Project
 		var targetMemberInfo *db.NodeInfo
 
@@ -1687,6 +1735,12 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 
 	// This is a migration request so send back requested secrets.
 	if req.Migration {
+		// Migration sources are used for both cross-member copies and moves.
+		err = storagePoolVolumeCheckNotUsedByDaemon(s, effectiveProjectName, details.pool.Name(), details.volumeName)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		return storagePoolVolumeTypePostMigration(s, r, requestProjectName, effectiveProjectName, details, req)
 	}
 
@@ -2344,6 +2398,19 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	if details.volumeType == cluster.StoragePoolVolumeTypeCustom {
+		// A restore without a config change leaves the existing config in place.
+		newConfig := req.Config
+		if newConfig == nil && req.Restore != "" {
+			newConfig = dbVolume.Config
+		}
+
+		err = storagePoolVolumeCheckDaemonVolumeUpdate(s, effectiveProjectName, details.pool.Name(), details.volumeName, dbVolume.Config, newConfig, req.Restore)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	run := func(ctx context.Context, op *operations.Operation) error {
 		// Checks that applying putReq to the volume doesn't exceed project limits.
 		checkVolumeUpdateLimits := func(putReq api.StorageVolumePut) error {
@@ -2543,6 +2610,11 @@ func storagePoolVolumePatch(d *Daemon, r *http.Request) response.Response {
 		if !ok {
 			req.Config[k] = v
 		}
+	}
+
+	err = storagePoolVolumeCheckDaemonVolumeUpdate(s, effectiveProjectName, details.pool.Name(), details.volumeName, dbVolume.Config, req.Config, "")
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	run := func(ctx context.Context, op *operations.Operation) error {

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -147,16 +146,6 @@ func storagePoolVolumeSnapshotsTypePost(d *Daemon, r *http.Request) response.Res
 	err = json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		return response.BadRequest(err)
-	}
-
-	// Check that this isn't a restricted volume
-	used, err := storagePools.VolumeUsedByDaemon(s, details.pool.Name(), details.volumeName)
-	if err != nil {
-		return response.InternalError(err)
-	}
-
-	if used {
-		return response.BadRequest(errors.New("Volumes used by LXD itself cannot have snapshots"))
 	}
 
 	var parentDBVolume *db.StorageVolume
