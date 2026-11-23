@@ -528,6 +528,13 @@ func genericVFSBackupVolume(d Driver, vol Volume, tarWriter *instancewriter.Inst
 				if v.IsVMBlock() {
 					logMsg := "Copying virtual machine config volume"
 
+					volRoot, err := osroot.OpenRoot(mountPath)
+					if err != nil {
+						return err
+					}
+
+					defer func() { _ = volRoot.Close() }()
+
 					d.Logger().Debug(logMsg, log.Ctx{"sourcePath": mountPath, "prefix": prefix})
 					err = filepath.Walk(mountPath, func(srcPath string, fi os.FileInfo, err error) error {
 						if err != nil {
@@ -539,8 +546,13 @@ func genericVFSBackupVolume(d Driver, vol Volume, tarWriter *instancewriter.Inst
 							return nil
 						}
 
+						relPath, err := filepath.Rel(mountPath, srcPath)
+						if err != nil {
+							return err
+						}
+
 						name := filepath.Join(prefix, strings.TrimPrefix(srcPath, mountPath))
-						err = tarWriter.WriteFile(name, srcPath, fi, false)
+						err = tarWriter.WriteFileInRoot(name, volRoot, relPath, false)
 						if err != nil {
 							return errors.Wrapf(err, "Error adding %q as %q to tarball", srcPath, name)
 						}
@@ -591,6 +603,13 @@ func genericVFSBackupVolume(d Driver, vol Volume, tarWriter *instancewriter.Inst
 					}
 				}
 
+				volRoot, err := osroot.OpenRoot(mountPath)
+				if err != nil {
+					return err
+				}
+
+				defer func() { _ = volRoot.Close() }()
+
 				return filepath.Walk(mountPath, func(srcPath string, fi os.FileInfo, err error) error {
 					if err != nil {
 						if os.IsNotExist(err) {
@@ -601,12 +620,17 @@ func genericVFSBackupVolume(d Driver, vol Volume, tarWriter *instancewriter.Inst
 						return errors.Wrapf(err, "Error walking file during export: %q", srcPath)
 					}
 
+					relPath, err := filepath.Rel(mountPath, srcPath)
+					if err != nil {
+						return err
+					}
+
 					name := filepath.Join(prefix, strings.TrimPrefix(srcPath, mountPath))
 
 					// Write the file to the tarball with ignoreGrowth enabled so that if the
 					// source file grows during copy we only copy up to the original size.
 					// This means that the file in the tarball may be inconsistent.
-					err = tarWriter.WriteFile(name, srcPath, fi, true)
+					err = tarWriter.WriteFileInRoot(name, volRoot, relPath, true)
 					if err != nil {
 						return errors.Wrapf(err, "Error adding %q as %q to tarball", srcPath, name)
 					}
