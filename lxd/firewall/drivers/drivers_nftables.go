@@ -402,7 +402,7 @@ func (d Nftables) InstanceClearBridgeFilter(projectName string, instanceName str
 	deviceLabel := d.instanceDeviceLabel(projectName, instanceName, deviceName)
 
 	// Remove chains created by bridge filter rules.
-	err := d.removeChains([]string{"bridge"}, deviceLabel, "in", "fwd")
+	err := d.removeChains([]string{"bridge"}, deviceLabel, "prert", "in", "fwd")
 	if err != nil {
 		return errors.Wrapf(err, "Failed clearing bridge filter rules for instance device %q", deviceLabel)
 	}
