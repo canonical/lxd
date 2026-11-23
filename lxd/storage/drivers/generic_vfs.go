@@ -526,6 +526,13 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 					}
 				}
 
+				volRoot, err := os.OpenRoot(mountPath)
+				if err != nil {
+					return err
+				}
+
+				defer func() { _ = volRoot.Close() }()
+
 				return filepath.Walk(mountPath, func(srcPath string, fi os.FileInfo, err error) error {
 					if err != nil {
 						if os.IsNotExist(err) {
@@ -541,12 +548,17 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 						return nil
 					}
 
+					relPath, err := filepath.Rel(mountPath, srcPath)
+					if err != nil {
+						return err
+					}
+
 					name := filepath.Join(prefix, strings.TrimPrefix(srcPath, mountPath))
 
 					// Write the file to the tarball with ignoreGrowth enabled so that if the
 					// source file grows during copy we only copy up to the original size.
 					// This means that the file in the tarball may be inconsistent.
-					err = tarWriter.WriteFile(name, srcPath, fi, true)
+					err = tarWriter.WriteFileInRoot(name, volRoot, relPath, true)
 					if err != nil {
 						return fmt.Errorf("Error adding %q as %q to tarball: %w", srcPath, name, err)
 					}
@@ -615,6 +627,13 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 
 				combinedExcludedPaths := append(exclude, alwaysExcludedPaths...)
 
+				volRoot, err := os.OpenRoot(mountPath)
+				if err != nil {
+					return err
+				}
+
+				defer func() { _ = volRoot.Close() }()
+
 				d.Logger().Debug(logMsg, logger.Ctx{"sourcePath": mountPath, "prefix": prefix})
 				err = filepath.Walk(mountPath, func(srcPath string, fi os.FileInfo, err error) error {
 					if err != nil {
@@ -626,8 +645,13 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 						return nil
 					}
 
+					relPath, err := filepath.Rel(mountPath, srcPath)
+					if err != nil {
+						return err
+					}
+
 					name := filepath.Join(prefix, strings.TrimPrefix(srcPath, mountPath))
-					err = tarWriter.WriteFile(name, srcPath, fi, false)
+					err = tarWriter.WriteFileInRoot(name, volRoot, relPath, false)
 					if err != nil {
 						return fmt.Errorf("Error adding %q as %q to tarball: %w", srcPath, name, err)
 					}
