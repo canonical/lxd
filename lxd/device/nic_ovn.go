@@ -1016,6 +1016,7 @@ func (d *nicOVN) postStop() error {
 		_ = d.volatileSet(map[string]string{
 			"host_name":                "",
 			"last_state.hwaddr":        "",
+			"last_state.device":        "",
 			"last_state.mtu":           "",
 			"last_state.created":       "",
 			"last_state.vdpa.name":     "",

@@ -1454,6 +1454,15 @@ func ConfigKeyChecker(key string, instanceType Type) (func(value string) error, 
 			return validate.IsAny, nil
 		}
 
+		// lxdmeta:generate(entities=instance; group=volatile; key=volatile.<name>.last_state.device)
+		// The sysfs path of the bus device behind a physical device that was moved into an instance.
+		// ---
+		//  type: string
+		//  shortdesc: Network device original bus device
+		if strings.HasSuffix(key, ".last_state.device") {
+			return validate.IsAny, nil
+		}
+
 		if strings.HasSuffix(key, ".uuid") {
 			return validate.IsAny, nil
 		}
