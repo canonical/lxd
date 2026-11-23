@@ -6841,18 +6841,26 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 	cDir := d.Path()
 	offset := len(cDir) + 1
 
-	writeToTar := func(path string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
+	writeToTar := func(root *os.Root) filepath.WalkFunc {
+		rootName := root.Name()
+		return func(path string, _ os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
 
-		err = tarWriter.WriteFile(path[offset:], path, fi, false)
-		if err != nil {
-			d.logger.Debug("Error tarring up", logger.Ctx{"path": path, "err": err})
-			return err
-		}
+			relPath, err := filepath.Rel(rootName, path)
+			if err != nil {
+				return err
+			}
 
-		return nil
+			err = tarWriter.WriteFileInRoot(path[offset:], root, relPath, false)
+			if err != nil {
+				d.logger.Debug("Error tarring up", logger.Ctx{"path": path, "err": err})
+				return err
+			}
+
+			return nil
+		}
 	}
 
 	instanceRoot, err := d.OpenRoot()
@@ -7094,10 +7102,11 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 		return meta, err
 	}
 
-	_ = templatesExportRoot.Close()
+	defer func() { _ = templatesExportRoot.Close() }()
+
 	fnam = templatesExportRoot.Name()
 
-	err = filepath.Walk(fnam, writeToTar)
+	err = filepath.Walk(fnam, writeToTar(templatesExportRoot))
 	if err != nil {
 		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err

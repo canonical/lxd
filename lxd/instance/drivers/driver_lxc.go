@@ -5044,18 +5044,26 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 	// Path inside the tar image is the pathname starting after cDir.
 	offset := len(cDir) + 1
 
-	writeToTar := func(path string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
+	writeToTar := func(root *os.Root) filepath.WalkFunc {
+		rootName := root.Name()
+		return func(path string, _ os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
 
-		err = tarWriter.WriteFile(path[offset:], path, fi, false)
-		if err != nil {
-			d.logger.Debug("Error tarring up", logger.Ctx{"path": path, "err": err})
-			return err
-		}
+			relPath, err := filepath.Rel(rootName, path)
+			if err != nil {
+				return err
+			}
 
-		return nil
+			err = tarWriter.WriteFileInRoot(path[offset:], root, relPath, false)
+			if err != nil {
+				d.logger.Debug("Error tarring up", logger.Ctx{"path": path, "err": err})
+				return err
+			}
+
+			return nil
+		}
 	}
 
 	instanceRoot, err := d.OpenRoot()
@@ -5234,9 +5242,9 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 		return meta, err
 	}
 
-	_ = rootfsRoot.Close()
+	defer func() { _ = rootfsRoot.Close() }()
 
-	err = filepath.Walk(rootfsRoot.Name(), writeToTar)
+	err = filepath.Walk(rootfsRoot.Name(), writeToTar(rootfsRoot))
 	if err != nil {
 		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err
@@ -5248,9 +5256,9 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 		return meta, err
 	}
 
-	_ = templatesRoot.Close()
+	defer func() { _ = templatesRoot.Close() }()
 
-	err = filepath.Walk(templatesRoot.Name(), writeToTar)
+	err = filepath.Walk(templatesRoot.Name(), writeToTar(templatesRoot))
 	if err != nil {
 		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err
