@@ -407,13 +407,44 @@ func (d *zfs) sendDataset(dataset string, parent string, volSrcArgs *migration.V
 	return nil
 }
 
+// zfsReceiveArgs returns the zfs arguments for receiving a stream from a backup or from another server.
+func zfsReceiveArgs(dataset string) []string {
+	// The stream is untrusted, do not mount the dataset and ignore the stream's mountpoint and holds.
+	return []string{"receive", "-u", "-h", "-x", "mountpoint", "-F", dataset}
+}
+
+// checkReceivedDataset checks that the dataset received for the volume has the type the volume needs.
+// A dataset of another type is deleted.
+func (d *zfs) checkReceivedDataset(vol Volume) error {
+	dataset, _, _ := strings.Cut(d.dataset(vol, false), "@")
+
+	// Same rule as in CreateVolume.
+	wantType := "volume"
+	if vol.contentType == ContentTypeFS && !d.isBlockBacked(vol) {
+		wantType = "filesystem"
+	}
+
+	gotType, err := d.getDatasetProperty(dataset, "type")
+	if err != nil {
+		return fmt.Errorf("Failed getting type of received dataset %q: %w", dataset, err)
+	}
+
+	if gotType == wantType {
+		return nil
+	}
+
+	// The sender chose the properties of this dataset, do not keep it.
+	_, err = shared.TryRunCommand("zfs", "destroy", "-r", dataset)
+	if err != nil {
+		return fmt.Errorf("Failed deleting received dataset %q of unexpected type %q: %w", dataset, gotType, err)
+	}
+
+	return fmt.Errorf("Received dataset %q has type %q, expected %q", dataset, gotType, wantType)
+}
+
 func (d *zfs) receiveDataset(vol Volume, conn io.ReadWriteCloser, writeWrapper func(io.WriteCloser) io.WriteCloser) error {
 	// Assemble zfs receive command.
-	dataset := d.dataset(vol, false)
-	cmd := exec.Command("zfs", "receive", "-x", "mountpoint", "-F", "-u", dataset)
-	if vol.ContentType() == ContentTypeBlock || d.isBlockBacked(vol) {
-		cmd = exec.Command("zfs", "receive", "-F", "-u", dataset)
-	}
+	cmd := exec.Command("zfs", zfsReceiveArgs(d.dataset(vol, false))...)
 
 	// Prepare stdin/stderr.
 	stdin, err := cmd.StdinPipe()
@@ -460,7 +491,7 @@ func (d *zfs) receiveDataset(vol Volume, conn io.ReadWriteCloser, writeWrapper f
 		return fmt.Errorf("Problem with zfs receive: (%v) %s", errs, string(output))
 	}
 
-	return nil
+	return d.checkReceivedDataset(vol)
 }
 
 // ValidateZfsBlocksize validates blocksize property value on the pool.
