@@ -1134,8 +1134,9 @@ func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv
 		)
 	}
 
-	if len(IPv4Nets)+len(IPv6Nets) > 0 {
-		// Filter unwanted ethernet frames when using IP filtering.
+	if IPv4Nets != nil || IPv6Nets != nil {
+		// Filter unwanted ethernet frames when using IP filtering, including when a family is blocked entirely.
+		// Otherwise VLAN tagged frames carry IP traffic past the per-family rules.
 		rules = append(rules, []string{"ebtables", "-t", "filter", "-A", "INPUT", "-i", hostName, "-j", "DROP"})
 		rules = append(rules, []string{"ebtables", "-t", "filter", "-A", "FORWARD", "-i", hostName, "-j", "DROP"})
 	}
