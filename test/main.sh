@@ -270,6 +270,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_container_devices_nic_p2p "container devices - nic - p2p"
     run_test test_container_devices_nic_bridged "container devices - nic - bridged"
     run_test test_container_devices_nic_bridged_filtering "container devices - nic - bridged - filtering"
+    run_test test_container_devices_nic_bridged_mac_guard "container devices - nic - bridged - mac guard"
     run_test test_container_devices_nic_physical "container devices - nic - physical"
     run_test test_container_devices_nic_macvlan "container devices - nic - macvlan"
     run_test test_container_devices_nic_ipvlan "container devices - nic - ipvlan"
