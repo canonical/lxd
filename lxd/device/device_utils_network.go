@@ -23,8 +23,10 @@ import (
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/ip"
 	"github.com/canonical/lxd/lxd/network"
+	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/shared"
+	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/units"
@@ -87,6 +89,36 @@ func NetworkSetDevMAC(devName string, mac string) error {
 	return nil
 }
 
+// networkNICParentVLAN returns a function that gives the parent and VLAN of an instance's NIC device.
+// A NIC using a managed network does not have them in its device config, so they are taken from the network.
+func networkNICParentVLAN(s *state.State) func(inst instance.Instance, dev deviceConfig.Device) (parent string, vlanID string) {
+	netConfigs := make(map[string]map[string]string)
+
+	return func(inst instance.Instance, dev deviceConfig.Device) (string, string) {
+		if dev["network"] == "" {
+			return dev["parent"], dev["vlan"]
+		}
+
+		// Networks with a parent (macvlan, physical and sriov) only exist in the default project.
+		instProject := inst.Project()
+		if project.NetworkProjectFromRecord(&instProject) != api.ProjectDefaultName {
+			return "", ""
+		}
+
+		netConfig, ok := netConfigs[dev["network"]]
+		if !ok {
+			n, err := network.LoadByName(s, api.ProjectDefaultName, dev["network"])
+			if err == nil {
+				netConfig = n.Config()
+			}
+
+			netConfigs[dev["network"]] = netConfig
+		}
+
+		return netConfig["parent"], netConfig["vlan"]
+	}
+}
+
 // networkRemoveInterfaceIfNeeded removes a network interface by name but only if no other instance is using it.
 func networkRemoveInterfaceIfNeeded(state *state.State, nic string, current instance.Instance, parent string, vlanID string) error {
 	// Check if it's used by another instance.
@@ -95,13 +127,19 @@ func networkRemoveInterfaceIfNeeded(state *state.State, nic string, current inst
 		return err
 	}
 
+	nicParentVLAN := networkNICParentVLAN(state)
 	for _, inst := range instances {
 		if inst.Name() == current.Name() && inst.Project().Name == current.Project().Name {
 			continue
 		}
 
 		for devName, dev := range inst.ExpandedDevices() {
-			if dev["type"] != "nic" || dev["vlan"] != vlanID || dev["parent"] != parent {
+			if dev["type"] != "nic" {
+				continue
+			}
+
+			devParent, devVLANID := nicParentVLAN(inst, dev)
+			if devVLANID != vlanID || devParent != parent {
 				continue
 			}
 
@@ -133,9 +171,15 @@ func networkCreateVlanDeviceIfNeeded(state *state.State, parent string, vlanDevi
 			return "", err
 		}
 
+		nicParentVLAN := networkNICParentVLAN(state)
 		for _, inst := range instances {
 			for devName, dev := range inst.ExpandedDevices() {
-				if dev["type"] != "nic" || dev["vlan"] != vlanID || dev["parent"] != parent {
+				if dev["type"] != "nic" {
+					continue
+				}
+
+				devParent, devVLANID := nicParentVLAN(inst, dev)
+				if devVLANID != vlanID || devParent != parent {
 					continue
 				}
 
