@@ -50,6 +50,15 @@ test_network_zone() {
   ! lxc network set "${netName}" dns.zone.reverse.ipv4 missing || false
   ! lxc network set "${netName}" dns.zone.reverse.ipv6 missing || false
 
+  # Check a restricted project can only use the zones allowed by restricted.networks.zones.
+  lxc project set default restricted=true restricted.devices.nic=allow restricted.networks.zones=lxd.example.net
+  ! lxc network set "${netName}" dns.zone.forward=lxdfoo.example.net || false
+  lxc network set "${netName}" dns.zone.forward=lxd.example.net
+  lxc network unset "${netName}" dns.zone.forward
+  lxc project unset default restricted
+  lxc project unset default restricted.devices.nic
+  lxc project unset default restricted.networks.zones
+
   # Link the zones to the network
   lxc network set "${netName}" \
     dns.zone.forward="lxd.example.net, lxdfoo.example.net" \
@@ -111,6 +120,14 @@ test_network_zone() {
   dig "@${DNS_ADDR}" -p "${DNS_PORT}" axfr 0.1.0.1.2.4.2.4.2.4.2.4.2.4.d.f.ip6.arpa | grep "300\s\+IN\s\+PTR\s\+c1.lxd.example.net."
   dig "@${DNS_ADDR}" -p "${DNS_PORT}" axfr 0.1.0.1.2.4.2.4.2.4.2.4.2.4.d.f.ip6.arpa | grep "300\s\+IN\s\+PTR\s\+c2.lxdfoo.example.net."
 
+  # Check a forward zone name too long for a PTR record does not break the reverse zone.
+  longZone="$(printf '%63s' '' | tr ' ' a).$(printf '%63s' '' | tr ' ' b).$(printf '%63s' '' | tr ' ' c).$(printf '%49s' '' | tr ' ' d).example.net"
+  lxc network zone create "${longZone}" --project foo
+  lxc network set "${netName}" dns.zone.forward="lxd.example.net, ${longZone}"
+  dig "@${DNS_ADDR}" -p "${DNS_PORT}" axfr 2.0.192.in-addr.arpa | grep "300\s\+IN\s\+PTR\s\+c1.lxd.example.net."
+  lxc network set "${netName}" dns.zone.forward="lxd.example.net, lxdfoo.example.net"
+  lxc network zone delete "${longZone}" --project foo
+
   # Test extra records
   lxc network zone record create lxd.example.net demo user.foo=bar
   ! lxc network zone record create lxd.example.net demo user.foo=bar || false
@@ -123,6 +140,22 @@ test_network_zone() {
   lxc network zone record list lxd.example.net
   [ "$(dig "@${DNS_ADDR}" -p "${DNS_PORT}" axfr lxd.example.net | grep -Fc demo.lxd.example.net)" = "6" ]
   lxc network zone record entry remove lxd.example.net demo A 1.1.1.1
+
+  # Check values that would change the lines of the zone file are rejected.
+  ! lxc network zone record entry add lxd.example.net demo A "$(printf '3.3.3.3\ninjected 300 IN A 6.6.6.6')" || false
+  # shellcheck disable=SC2016
+  ! lxc network zone record entry add lxd.example.net demo A "$(printf '3.3.3.3\n$ORIGIN injected.example.net.')" || false
+  ! lxc network zone record create lxd.example.net "bad;name" || false
+  ! lxc network zone set lxd.example.net dns.nameservers="ns1.example.net (" || false
+  ! lxc network zone create "bad name.example.net" || false
+  dig "@${DNS_ADDR}" -p "${DNS_PORT}" axfr lxd.example.net | grep -F demo.lxd.example.net
+
+  # Check records stored before they were validated are left out of the zone file.
+  zoneID="$(lxd sql global --format csv "SELECT id FROM networks_zones WHERE name = 'lxd.example.net'")"
+  lxd sql global "INSERT INTO networks_zones_records (network_zone_id, name, description, entries) VALUES (${zoneID}, 'old bad', '', '[{\"type\":\"A\",\"value\":\"6.6.6.6\"}]'), (${zoneID}, 'old', '', '[{\"type\":\"A\",\"value\":\"7.7.7.7\\n\$ORIGIN injected.example.net.\"}]')"
+  dig "@${DNS_ADDR}" -p "${DNS_PORT}" axfr lxd.example.net | grep -F demo.lxd.example.net
+  ! dig "@${DNS_ADDR}" -p "${DNS_PORT}" axfr lxd.example.net | grep -F -e 6.6.6.6 -e 7.7.7.7 || false
+  lxd sql global "DELETE FROM networks_zones_records WHERE network_zone_id = ${zoneID} AND name IN ('old bad', 'old')"
 
   lxd sql global 'SELECT * FROM networks_zones_records'
   lxc network zone record create lxdfoo.example.net demo user.foo=bar --project foo

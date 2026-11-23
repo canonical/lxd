@@ -1873,6 +1873,11 @@ EOF
   LXD_DIR="${LXD_TWO_DIR}" lxc exec c1 -- test -e /mnt/hello
   LXD_DIR="${LXD_TWO_DIR}" lxc exec c2 -- test -e /mnt/hello
 
+  # Check a profile PATCH is applied on every member.
+  LXD_DIR="${LXD_TWO_DIR}" lxc query --wait -X PATCH /1.0/profiles/web -d "{\"devices\": {\"web2\": {\"type\": \"disk\", \"source\": \"${source}\", \"path\": \"/mnt2\"}}}"
+  LXD_DIR="${LXD_TWO_DIR}" lxc exec c1 -- test -e /mnt2/hello
+  LXD_DIR="${LXD_TWO_DIR}" lxc exec c2 -- test -e /mnt2/hello
+
   LXD_DIR="${LXD_TWO_DIR}" lxc stop c1 --force
   LXD_DIR="${LXD_ONE_DIR}" lxc stop c2 --force
 

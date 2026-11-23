@@ -68,6 +68,10 @@ test_container_devices_nic_bridged_filtering() {
       echo "MAC filter not applied as part of mac_filtering in ebtables"
       false
     fi
+    if ! iptables -w -t raw -S PREROUTING | grep -iF -- "--mac-source ${ctAMAC} -m udp --dport 67 -m u32 ! --u32"; then
+      echo "MAC DHCP chaddr filter not applied as part of mac_filtering in iptables"
+      false
+    fi
   else
     # shellcheck disable=SC2001
     macHex=$(echo "${ctAMAC}" |sed "s/://g")
@@ -92,6 +96,12 @@ test_container_devices_nic_bridged_filtering() {
       fi
       if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,528,48 != (${macHex}|${macDec}) drop"; then
         echo "MAC NDP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
+        false
+      fi
+      # DHCP chaddr anti-spoof: an instance must not release or alter another instance's lease or
+      # DNS name by forging the BOOTP chaddr (GHSA-ch2g-rpx5-6fhp).
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" ether type 0x0800 udp dport 67 @th,288,48 != (${macHex}|${macDec}) drop"; then
+        echo "MAC DHCP chaddr filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
     done
@@ -124,6 +134,10 @@ test_container_devices_nic_bridged_filtering() {
   if [ "$firewallDriver" = "xtables" ]; then
     if ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-s ! ${ctAMAC} -i ${ctAHost} -j DROP" ; then
         echo "MAC filter still applied as part of mac_filtering in ebtables"
+        false
+    fi
+    if iptables -w -t raw -S PREROUTING | grep -iF -- "--mac-source ${ctAMAC} "; then
+        echo "MAC DHCP chaddr filter still applied as part of mac_filtering in iptables"
         false
     fi
   else
@@ -606,12 +620,15 @@ test_container_devices_nic_bridged_filtering() {
     ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A FORWARD -p IPv4 -i ${ctAHost} -j DROP"
     ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A INPUT -p IPv6 -i ${ctAHost} -j DROP"
     ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A FORWARD -p IPv6 -i ${ctAHost} -j DROP"
+    ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A INPUT -i ${ctAHost} -j DROP"
+    ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A FORWARD -i ${ctAHost} -j DROP"
   else
     for table in "in" "fwd"
     do
       nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether type 0x0806 drop" # ARP
       nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether type 0x0800 drop" # IPv4
       nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether type 0x86dd drop" # IPv6
+      nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether type != { 0x0800, 0x0806, 0x86dd } drop"
     done
   fi
 
@@ -786,6 +803,12 @@ test_container_devices_nic_bridged_filtering() {
 
       if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,528,48 != (${macHex}|${macDec}) drop"; then
         echo "MAC NDP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
+        false
+      fi
+      # DHCP chaddr anti-spoof: an instance must not release or alter another instance's lease or
+      # DNS name by forging the BOOTP chaddr (GHSA-ch2g-rpx5-6fhp).
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" ether type 0x0800 udp dport 67 @th,288,48 != (${macHex}|${macDec}) drop"; then
+        echo "MAC DHCP chaddr filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
     done
