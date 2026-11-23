@@ -470,6 +470,11 @@ func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]an
 		return nil, err
 	}
 
+	groups, err := o.getGroupsFromClaims(claims)
+	if err != nil {
+		return nil, err
+	}
+
 	var name string
 	nameAny, ok := claims["name"]
 	if ok {
@@ -484,7 +489,7 @@ func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]an
 		Subject:                subject,
 		Email:                  email,
 		Name:                   name,
-		IdentityProviderGroups: o.getGroupsFromClaims(claims),
+		IdentityProviderGroups: groups,
 	}, nil
 }
 
@@ -605,35 +610,32 @@ func (o *Verifier) checkEmailIsVerified(claims map[string]any) error {
 
 // getGroupsFromClaims attempts to get the configured groups claim from the token claims and warns if it is not present
 // or is not a valid type. The custom claims are an unmarshalled JSON object.
-func (o *Verifier) getGroupsFromClaims(customClaims map[string]any) []string {
+func (o *Verifier) getGroupsFromClaims(customClaims map[string]any) ([]string, error) {
 	if o.groupsClaim == "" {
-		return nil
+		return []string{}, nil
 	}
 
 	groupsClaimAny, ok := customClaims[o.groupsClaim]
 	if !ok {
-		logger.Warn("OIDC groups custom claim not found", logger.Ctx{"claim_name": o.groupsClaim})
-		return nil
+		return nil, insufficientClaimErr{err: fmt.Errorf("The %q claim is required", o.groupsClaim)}
 	}
 
 	groupsArr, ok := groupsClaimAny.([]any)
 	if !ok {
-		logger.Warn("Unexpected type for OIDC groups custom claim", logger.Ctx{"claim_name": o.groupsClaim, "claim_value": groupsClaimAny})
-		return nil
+		return nil, fmt.Errorf("Unexpected type for OIDC groups custom claim (expected %T, got %T)", []string{}, groupsClaimAny)
 	}
 
 	groups := make([]string, 0, len(groupsArr))
 	for _, groupNameAny := range groupsArr {
 		groupName, ok := groupNameAny.(string)
 		if !ok {
-			logger.Warn("Unexpected type for OIDC groups custom claim", logger.Ctx{"claim_name": o.groupsClaim, "claim_value": groupsClaimAny})
-			return nil
+			return nil, fmt.Errorf("Unexpected type for OIDC groups custom claim (expected %T, got %T)", []string{}, groupsClaimAny)
 		}
 
 		groups = append(groups, groupName)
 	}
 
-	return groups
+	return groups, nil
 }
 
 // Login is a http.Handler than initiates the login flow for the UI.
