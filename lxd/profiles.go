@@ -665,9 +665,9 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 	}
 
 	run := func(ctx context.Context, op *operations.Operation) error {
-		err = doProfileUpdate(ctx, s, details.effectiveProject, details.profileName, profile, req)
+		profileUpdateErr := doProfileUpdate(ctx, s, details.effectiveProject, details.profileName, profile, req)
 
-		if err == nil && !clusterNotification {
+		if profileUpdateErr == nil && !clusterNotification {
 			err := profileUpdateNotify(ctx, s, details.effectiveProject.Name, details.profileName, profile.Writable())
 			if err != nil {
 				return err
@@ -676,8 +676,8 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 
 		s.Events.SendLifecycle(details.effectiveProject.Name, lifecycle.ProfileUpdated.Event(details.profileName, details.effectiveProject.Name, requestor.EventLifecycleRequestor(), nil))
 
-		if err != nil {
-			return err
+		if profileUpdateErr != nil {
+			return profileUpdateErr
 		}
 
 		return nil
@@ -755,6 +755,11 @@ func profileUpdateNotify(ctx context.Context, s *state.State, projectName string
 //	    $ref: "#/responses/InternalServerError"
 func profilePatch(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
+
+	requestor, err := request.GetRequestor(r.Context())
+	if err != nil {
+		return response.SmartError(err)
+	}
 
 	details, err := request.GetContextValue[profileDetails](r.Context(), ctxProfileDetails)
 	if err != nil {
@@ -837,16 +842,24 @@ func profilePatch(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
+	clusterNotification := requestor.IsClusterNotification()
 	run := func(ctx context.Context, op *operations.Operation) error {
-		requestor := request.CreateRequestor(ctx)
-		s.Events.SendLifecycle(details.effectiveProject.Name, lifecycle.ProfileUpdated.Event(details.profileName, details.effectiveProject.Name, requestor, nil))
+		profileUpdateErr := doProfileUpdate(ctx, s, details.effectiveProject, details.profileName, profile, req)
 
-		err := doProfileUpdate(ctx, s, details.effectiveProject, details.profileName, profile, req)
-		if err != nil {
-			return err
+		if profileUpdateErr == nil && !clusterNotification {
+			err := profileUpdateNotify(ctx, s, details.effectiveProject.Name, details.profileName, profile.Writable())
+			if err != nil {
+				return err
+			}
 		}
 
-		return profileUpdateNotify(ctx, s, details.effectiveProject.Name, details.profileName, profile.Writable())
+		s.Events.SendLifecycle(details.effectiveProject.Name, lifecycle.ProfileUpdated.Event(details.profileName, details.effectiveProject.Name, requestor.EventLifecycleRequestor(), nil))
+
+		if profileUpdateErr != nil {
+			return profileUpdateErr
+		}
+
+		return nil
 	}
 
 	requestProjectName := request.ProjectParam(r)
