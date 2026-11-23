@@ -14,6 +14,7 @@ test_storage_driver_zfs() {
   do_zfs_cross_pool_copy
   do_zfs_delegate
   do_zfs_rebase
+  do_zfs_block_backup_filesystem_stream
 }
 
 do_zfs_delegate() {
@@ -388,4 +389,43 @@ do_storage_driver_zfs() {
 
   # shellcheck disable=SC2031
   kill_lxd "${LXD_STORAGE_DIR}"
+}
+
+do_zfs_block_backup_filesystem_stream() {
+  local pool mount_dir tamper_dir import_err
+
+  pool="lxdtest-$(basename "${LXD_DIR}")"
+  mount_dir="${LXD_DIR}/zfs-evil-mount"
+  tamper_dir="${LXD_DIR}/zfs-evil-backup"
+
+  sub_test "Reject a filesystem stream imported as a block volume"
+
+  # Take the index of a genuine optimized block volume backup.
+  mkdir "${mount_dir}" "${tamper_dir}"
+  lxc storage volume create "${pool}" blockvol --type=block size=8MiB
+  lxc storage volume export "${pool}" blockvol "${LXD_DIR}/blockvol-optimized.tar.gz" --optimized-storage --volume-only
+  lxc storage volume delete "${pool}" blockvol
+  tar --warning=no-timestamp -xzf "${LXD_DIR}/blockvol-optimized.tar.gz" -C "${tamper_dir}"
+  grep -wF 'content_type: block' "${tamper_dir}/backup/index.yaml"
+
+  # Replace its stream with a filesystem stream carrying a mountpoint and a snapshot hold.
+  # LXD's own export sends neither, so build the stream by hand.
+  zfs create -o mountpoint="${mount_dir}" "${pool}/evil"
+  zfs snapshot "${pool}/evil@snap"
+  zfs hold keep "${pool}/evil@snap"
+  zfs send --props --holds "${pool}/evil@snap" > "${tamper_dir}/backup/volume.bin"
+  zfs release keep "${pool}/evil@snap"
+  zfs destroy -r "${pool}/evil"
+  ! mountpoint -q "${mount_dir}" || false
+  tar -czf "${LXD_DIR}/blockvol-evil.tar.gz" -C "${tamper_dir}" backup
+
+  # The import must be refused, with nothing mounted and no dataset left behind.
+  import_err="$(! lxc storage volume import "${pool}" "${LXD_DIR}/blockvol-evil.tar.gz" evilvol 2>&1 || false)"
+  grep -F 'has type "filesystem", expected "volume"' <<< "${import_err}"
+  ! lxc storage volume show "${pool}" evilvol || false
+  ! mountpoint -q "${mount_dir}" || false
+  ! zfs list "${pool}/custom/default_evilvol" || false
+
+  # Clean up.
+  rm -rf "${mount_dir}" "${tamper_dir}" "${LXD_DIR}/blockvol-optimized.tar.gz" "${LXD_DIR}/blockvol-evil.tar.gz"
 }
