@@ -1037,6 +1037,23 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 	return postHook, cleanup, nil
 }
 
+// volumeDiskIsImageFile returns true if the volume's block disk is an image file located directly in the
+// volume's mount path (e.g. root.img on dir/btrfs), rather than a driver-provided block device (e.g. /dev/vg/lv).
+// Returns false if the driver does not support disk paths for the volume (e.g. filesystem volumes).
+// Returns an error if the volume is not a block volume, or if there is a failure getting the volume disk path.
+func volumeDiskIsImageFile(d Driver, vol Volume) (bool, error) {
+	if !IsContentBlock(vol.contentType) {
+		return false, fmt.Errorf("Cannot check disk format of non-block volume %q", vol.name)
+	}
+
+	diskPath, err := d.GetVolumeDiskPath(vol)
+	if err != nil {
+		return false, fmt.Errorf("Failed getting volume disk path: %w", err)
+	}
+
+	return filepath.Dir(diskPath) == vol.MountPath(), nil
+}
+
 // genericVFSCopyVolume copies a volume and its snapshots using a non-optimized method.
 // initVolume is run against the main volume (not the snapshots) and is often used for quota initialization.
 func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, error), vol VolumeCopy, srcVol VolumeCopy, refreshSnapshots []string, refresh bool, allowInconsistent bool, progressReporter ioprogress.ProgressReporter) (revert.Hook, error) {
