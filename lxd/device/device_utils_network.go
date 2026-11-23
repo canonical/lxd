@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -167,7 +168,33 @@ func networkSnapshotPhysicalNIC(hostName string, volatile map[string]string) err
 	}
 
 	volatile["last_state.hwaddr"] = mac
+
+	// Store the bus device so restore can check the instance returned the same NIC.
+	volatile["last_state.device"] = networkDevBusPath(hostName)
+
 	return nil
+}
+
+// networkDevBusPath returns the sysfs path of the bus device behind a network interface, or for a VLAN interface
+// the bus device behind its parent. It returns an empty string if there is no bus device, such as for veth or tap
+// interfaces, or for a VLAN interface whose parent is in another network namespace.
+func networkDevBusPath(devName string) string {
+	devPath := "/sys/class/net/" + devName + "/device"
+	if shared.PathExists("/proc/net/vlan/" + devName) {
+		lowerPaths, _ := filepath.Glob("/sys/class/net/" + devName + "/lower_*/device")
+		if len(lowerPaths) != 1 {
+			return ""
+		}
+
+		devPath = lowerPaths[0]
+	}
+
+	busPath, err := filepath.EvalSymlinks(devPath)
+	if err != nil {
+		return ""
+	}
+
+	return busPath
 }
 
 // networkRestorePhysicalNIC restores NIC properties from volatile to what they were before it was attached.
@@ -175,6 +202,17 @@ func networkRestorePhysicalNIC(hostName string, volatile map[string]string) erro
 	// If we created the "physical" device and then it should be removed.
 	if shared.IsTrue(volatile["last_state.created"]) {
 		return network.InterfaceRemove(hostName)
+	}
+
+	// The instance can return an interface of its own under the original name. Remove it so that it is not
+	// attached to the next instance using this NIC.
+	if volatile["last_state.device"] != "" && networkDevBusPath(hostName) != volatile["last_state.device"] {
+		err := network.InterfaceRemove(hostName)
+		if err != nil {
+			return fmt.Errorf("Failed removing interface %q returned in place of device %q: %w", hostName, volatile["last_state.device"], err)
+		}
+
+		return fmt.Errorf("Interface %q returned by the instance is not device %q", hostName, volatile["last_state.device"])
 	}
 
 	// Bring the interface down, as this is sometimes needed to change settings on the nic.
