@@ -24,6 +24,7 @@ import (
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
+	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -509,15 +510,7 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 	err = doProfileUpdate(s, *p, name, id, profile, req)
 
 	if err == nil && !isClusterNotification(r) {
-		// Notify all other nodes. If a node is down, it will be ignored.
-		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		err = notifier(func(client lxd.InstanceServer) error {
-			return client.UseProject(p.Name).UpdateProfile(name, profile.ProfilePut, "")
-		})
+		err := profileUpdateNotify(s, p.Name, name, profile.ProfilePut)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -527,6 +520,20 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 	s.Events.SendLifecycle(p.Name, lifecycle.ProfileUpdated.Event(name, p.Name, requestor, nil))
 
 	return response.SmartError(err)
+}
+
+// profileUpdateNotify notifies the other cluster members that a profile was updated, so that they apply it to
+// their instances. The old profile config is sent, as the new one is already in the database.
+// Members that are down are ignored.
+func profileUpdateNotify(s *state.State, projectName string, profileName string, old api.ProfilePut) error {
+	notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
+	if err != nil {
+		return err
+	}
+
+	return notifier(func(client lxd.InstanceServer) error {
+		return client.UseProject(projectName).UpdateProfile(profileName, old, "")
+	})
 }
 
 // swagger:operation PATCH /1.0/profiles/{name} profiles profile_patch
@@ -658,7 +665,12 @@ func profilePatch(d *Daemon, r *http.Request) response.Response {
 	requestor := request.CreateRequestor(r)
 	s.Events.SendLifecycle(p.Name, lifecycle.ProfileUpdated.Event(name, p.Name, requestor, nil))
 
-	return response.SmartError(doProfileUpdate(s, *p, name, id, profile, req))
+	err = doProfileUpdate(s, *p, name, id, profile, req)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	return response.SmartError(profileUpdateNotify(s, p.Name, name, profile.ProfilePut))
 }
 
 // swagger:operation POST /1.0/profiles/{name} profiles profile_post
