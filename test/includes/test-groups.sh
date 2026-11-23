@@ -149,6 +149,7 @@ readonly test_group_network=(
     "container_devices_nic_bridged"
     "container_devices_nic_bridged_acl"
     "container_devices_nic_bridged_filtering"
+    "container_devices_nic_bridged_mac_guard"
     "container_devices_nic_bridged_vlan"
     "container_devices_nic_ipvlan"
     "container_devices_nic_macvlan"
