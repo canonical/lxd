@@ -103,6 +103,109 @@ test_filemanip() {
   lxc file pull local:filemanip/tmp/this/is/a/nonexistent/directory/foo "${TEST_DIR}"
   [ "$(cat "${TEST_DIR}"/foo)" = "foo" ]
 
+  echo "==> Verify recursive pull on case-insensitive filesystem does not write through symlinks"
+  # A case-sensitive Linux instance can hold two entries in one directory whose names
+  # differ only in case (e.g. "Link" and "link"). When pulled recursively onto a
+  # case-insensitive client filesystem (reproduced here with ext4 casefold/+F), both
+  # names resolve to the same local path.
+  #
+  # Test three symlink targets, each in its own subdirectory so we can ensure the
+  # symlink is listed before the colliding regular file across all storage backends
+  # (including ZFS, which uses a random per-directory ZAP hash salt):
+  #   1. sibling: "${casefold_mnt}/home/.zshrc" (sibling in parent <target> dir)
+  #   2. outside: "${TEST_DIR}/casefold-outside" (path outside <target> dir)
+  #   3. intra:   "/tmp/casefold-src/cfg" (another file in the pulled tree)
+  # shellcheck disable=SC2039,3043
+  local casefold_file="" casefold_dev=""
+  configure_loop_device casefold_file casefold_dev
+  casefold_mnt="$(mktemp -d -p "${TEST_DIR}" casefold.XXX)"
+  if mkfs.ext4 -q -O casefold -m0 "${casefold_dev}" 2>/dev/null \
+    && mount "${casefold_dev}" "${casefold_mnt}" 2>/dev/null; then
+    mkdir "${casefold_mnt}/home"
+    if chattr +F "${casefold_mnt}/home" 2>/dev/null; then
+      echo "safe-zshrc" > "${casefold_mnt}/home/.zshrc"
+      echo "safe-outside" > "${TEST_DIR}/casefold-outside"
+
+      # The lxc test wrapper evals its arguments, so avoid double quotes inside the scripts.
+      lxc exec filemanip -- sh -c '
+        mkdir -p /tmp/casefold-src/sibling /tmp/casefold-src/outside /tmp/casefold-src/intra
+        echo safe-cfg > /tmp/casefold-src/cfg
+
+        ln -s '"${casefold_mnt}"'/home/.zshrc /tmp/casefold-src/sibling/Link
+        printf sibling-payload > /tmp/casefold-src/sibling/link
+
+        ln -s '"${TEST_DIR}"'/casefold-outside /tmp/casefold-src/outside/Link
+        printf outside-payload > /tmp/casefold-src/outside/link
+
+        ln -s /tmp/casefold-src/cfg /tmp/casefold-src/intra/Link
+        printf intra-payload > /tmp/casefold-src/intra/link
+      '
+
+      # Ensure the symlink entry comes first in LXD's directory listing for each
+      # subdirectory. On creation-ordered filesystems (btrfs, linear ext4, shortform
+      # xfs), "Link" is already first. On hash-ordered filesystems (ZFS microZAP,
+      # ext4 htree), if "link" hashed ahead of "Link", swap which name is the symlink
+      # within the same directory (preserving its hash salt).
+      # shellcheck disable=SC2039,3043
+      local sub link_target payload
+      for sub in sibling outside intra; do
+        case "${sub}" in
+          sibling)
+            link_target="${casefold_mnt}/home/.zshrc"
+            payload="sibling-payload"
+            ;;
+          outside)
+            link_target="${TEST_DIR}/casefold-outside"
+            payload="outside-payload"
+            ;;
+          intra)
+            link_target="/tmp/casefold-src/cfg"
+            payload="intra-payload"
+            ;;
+          *)
+            return 1
+            ;;
+        esac
+
+        if ! my_curl "https://${LXD_ADDR}/1.0/instances/filemanip/files?path=/tmp/casefold-src/${sub}" | jq --exit-status '.metadata[0] == "Link"' >/dev/null; then
+          lxc exec filemanip -- sh -c '
+            rm -f /tmp/casefold-src/'"${sub}"'/Link /tmp/casefold-src/'"${sub}"'/link
+            printf %s '"${payload}"' > /tmp/casefold-src/'"${sub}"'/Link
+            ln -s '"${link_target}"' /tmp/casefold-src/'"${sub}"'/link
+          '
+        fi
+      done
+
+      lxc file pull --recursive filemanip/tmp/casefold-src "${casefold_mnt}/home"
+
+      # Sibling in target, external file, and intra-tree file must all remain untouched.
+      [ "$(cat "${casefold_mnt}/home/.zshrc")" = "safe-zshrc" ]
+      [ "$(cat "${TEST_DIR}/casefold-outside")" = "safe-outside" ]
+      [ "$(cat "${casefold_mnt}/home/casefold-src/cfg")" = "safe-cfg" ]
+
+      # Each subdirectory pulled the symlink first and the colliding regular file
+      # second, so every final entry must be the regular file with its payload.
+      [ ! -L "${casefold_mnt}/home/casefold-src/sibling/link" ]
+      [ "$(cat "${casefold_mnt}/home/casefold-src/sibling/link")" = "sibling-payload" ]
+      [ ! -L "${casefold_mnt}/home/casefold-src/outside/link" ]
+      [ "$(cat "${casefold_mnt}/home/casefold-src/outside/link")" = "outside-payload" ]
+      [ ! -L "${casefold_mnt}/home/casefold-src/intra/link" ]
+      [ "$(cat "${casefold_mnt}/home/casefold-src/intra/link")" = "intra-payload" ]
+
+      rm -f "${TEST_DIR}/casefold-outside"
+      lxc exec filemanip -- rm -rf /tmp/casefold-src
+    else
+      echo "==> SKIP: kernel does not support ext4 casefold (+F)"
+    fi
+
+    umount "${casefold_mnt}"
+  else
+    echo "==> SKIP: mkfs.ext4 or kernel does not support ext4 casefold"
+  fi
+
+  rmdir "${casefold_mnt}"
+  deconfigure_loop_device "${casefold_file}" "${casefold_dev}"
+
   lxc file push -p "${TEST_DIR}"/source/foo filemanip/.
   [ "$(lxc exec filemanip cat /foo)" = "foo" ]
 
