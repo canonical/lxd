@@ -172,6 +172,13 @@ func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, po
 
 	// Only send the snapshots that the target requests when refreshing.
 	if respHeader.GetRefresh() {
+		err = migration.ValidateRequestedSnapshots(offerHeader.SnapshotNames, respHeader.GetSnapshotNames())
+		if err != nil {
+			logger.Errorf("Failed validating snapshots requested by target: %v", err)
+			s.sendControl(err)
+			return err
+		}
+
 		volSourceArgs.Refresh = true
 		volSourceArgs.Snapshots = respHeader.GetSnapshotNames()
 		allSnapshots := customVol.Snapshots
