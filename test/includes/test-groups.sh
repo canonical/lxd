@@ -177,6 +177,7 @@ readonly test_group_standalone=(
     "config_edit"
     "config_edit_container_snapshot_pool_config"
     "config_profiles"
+    "convert_token_pinning"
     "database_no_disk_space"
     "database_restore"
     "duplicate_detection"
