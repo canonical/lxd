@@ -554,6 +554,7 @@ if [ "${1:-"all"}" != "snap" ] && [ "${1:-"all"}" != "cluster" ]; then
     run_test test_container_devices_nic_bridged "container devices - nic - bridged"
     run_test test_container_devices_nic_bridged_acl "container devices - nic - bridged - acl"
     run_test test_container_devices_nic_bridged_filtering "container devices - nic - bridged - filtering"
+    run_test test_container_devices_nic_bridged_mac_guard "container devices - nic - bridged - mac guard"
     run_test test_container_devices_nic_bridged_vlan "container devices - nic - bridged - vlan"
     run_test test_container_devices_nic_physical "container devices - nic - physical"
     run_test test_container_devices_nic_macvlan "container devices - nic - macvlan"
