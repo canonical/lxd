@@ -668,20 +668,7 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 		err = doProfileUpdate(ctx, s, details.effectiveProject, details.profileName, profile, req)
 
 		if err == nil && !clusterNotification {
-			// Notify all other nodes. If a node is down, it will be ignored.
-			notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
-			if err != nil {
-				return err
-			}
-
-			err = notifier(func(_ db.NodeInfo, client lxd.InstanceServer) error {
-				notifyOp, err := client.UseProject(details.effectiveProject.Name).UpdateProfile(details.profileName, profile.Writable(), "")
-				if err != nil {
-					return err
-				}
-
-				return notifyOp.WaitContext(ctx)
-			})
+			err := profileUpdateNotify(ctx, s, details.effectiveProject.Name, details.profileName, profile.Writable())
 			if err != nil {
 				return err
 			}
@@ -711,6 +698,25 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 	}
 
 	return response.OperationResponse(op)
+}
+
+// profileUpdateNotify notifies the other cluster members that a profile was updated, so that they apply it to
+// their instances. The old profile config is sent, as the new one is already in the database.
+// Members that are down are ignored.
+func profileUpdateNotify(ctx context.Context, s *state.State, projectName string, profileName string, old api.ProfilePut) error {
+	notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
+	if err != nil {
+		return err
+	}
+
+	return notifier(func(_ db.NodeInfo, client lxd.InstanceServer) error {
+		notifyOp, err := client.UseProject(projectName).UpdateProfile(profileName, old, "")
+		if err != nil {
+			return err
+		}
+
+		return notifyOp.WaitContext(ctx)
+	})
 }
 
 // swagger:operation PATCH /1.0/profiles/{name} profiles profile_patch
@@ -834,7 +840,13 @@ func profilePatch(d *Daemon, r *http.Request) response.Response {
 	run := func(ctx context.Context, op *operations.Operation) error {
 		requestor := request.CreateRequestor(ctx)
 		s.Events.SendLifecycle(details.effectiveProject.Name, lifecycle.ProfileUpdated.Event(details.profileName, details.effectiveProject.Name, requestor, nil))
-		return doProfileUpdate(ctx, s, details.effectiveProject, details.profileName, profile, req)
+
+		err := doProfileUpdate(ctx, s, details.effectiveProject, details.profileName, profile, req)
+		if err != nil {
+			return err
+		}
+
+		return profileUpdateNotify(ctx, s, details.effectiveProject.Name, details.profileName, profile.Writable())
 	}
 
 	requestProjectName := request.ProjectParam(r)
