@@ -1259,3 +1259,27 @@ func Test_IsCompressionAlgorithm(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateSHA256Hex(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		wantErr bool
+	}{
+		{"valid", strings.Repeat("a", 64), false},
+		{"empty", "", true},
+		{"short", strings.Repeat("a", 63), true},
+		{"long", strings.Repeat("a", 65), true},
+		{"uppercase", strings.Repeat("A", 64), true},
+		{"non-hex", strings.Repeat("g", 64), true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validate.ValidateSHA256Hex(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateSHA256Hex(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}
