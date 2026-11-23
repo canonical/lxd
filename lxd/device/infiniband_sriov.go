@@ -278,6 +278,7 @@ func (d *infinibandSRIOV) postStop() error {
 		_ = d.volatileSet(map[string]string{
 			"host_name":                "",
 			"last_state.hwaddr":        "",
+			"last_state.device":        "",
 			"last_state.mtu":           "",
 			"last_state.pci.slot.name": "",
 			"last_state.pci.driver":    "",
