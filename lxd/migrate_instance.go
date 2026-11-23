@@ -503,6 +503,11 @@ func (s *migrationSourceWs) Do(state *state.State, migrateOp *operations.Operati
 
 	// If we are in refresh mode, only send the snapshots the target has asked for.
 	if respHeader.GetRefresh() {
+		err = migration.ValidateRequestedSnapshots(snapshotNames, respHeader.GetSnapshotNames())
+		if err != nil {
+			return abort(fmt.Errorf("Failed validating snapshots requested by target: %w", err))
+		}
+
 		sendSnapshotNames = respHeader.GetSnapshotNames()
 	}
 
