@@ -197,16 +197,35 @@ func (n *common) validateZoneNames(config map[string]string) error {
 
 	var err error
 	var zoneProjects map[string]string
+	var p *api.Project
 	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		zoneProjects, err = tx.GetNetworkZones(ctx)
 		if err != nil {
 			return fmt.Errorf("Failed loading all network zones: %w", err)
 		}
 
-		return nil
+		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), n.project)
+		if err != nil {
+			return fmt.Errorf("Failed loading project %q: %w", n.project, err)
+		}
+
+		p, err = dbProject.ToAPI(ctx, tx.Tx())
+
+		return err
 	})
 	if err != nil {
 		return err
+	}
+
+	// A restricted project can only use the zones allowed by restricted.networks.zones, as when creating a zone.
+	zoneAllowed := func(zoneName string) bool {
+		if shared.IsFalseOrEmpty(p.Config["restricted"]) {
+			return true
+		}
+
+		return slices.ContainsFunc(shared.SplitNTrimSpace(p.Config["restricted.networks.zones"], ",", -1, true), func(entry string) bool {
+			return zoneName == entry || strings.HasSuffix(zoneName, "."+entry)
+		})
 	}
 
 	for _, keyName := range []string{"dns.zone.forward", "dns.zone.reverse.ipv4", "dns.zone.reverse.ipv6"} {
@@ -224,6 +243,10 @@ func (n *common) validateZoneNames(config map[string]string) error {
 			zoneProjectName, found := zoneProjects[keyZoneName]
 			if !found {
 				return fmt.Errorf("Invalid %q, network zone %q not found", keyName, keyZoneName)
+			}
+
+			if !zoneAllowed(keyZoneName) {
+				return fmt.Errorf("Invalid %q, project %q is not allowed to use network zone %q", keyName, n.project, keyZoneName)
 			}
 
 			_, zoneProjectUsed := zoneProjectsUsed[zoneProjectName]
