@@ -6284,6 +6284,11 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 
 	// Only send the snapshots that the target requests when refreshing.
 	if respHeader.GetRefresh() {
+		err = migration.ValidateRequestedSnapshots(offerHeader.SnapshotNames, respHeader.GetSnapshotNames())
+		if err != nil {
+			return fmt.Errorf("Failed validating snapshots requested by target: %w", err)
+		}
+
 		volSourceArgs.Snapshots = respHeader.GetSnapshotNames()
 		allSnapshots := volSourceArgs.Info.Config.VolumeSnapshots
 
