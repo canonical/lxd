@@ -2587,6 +2587,12 @@ The network device MAC address is used when no `hwaddr` property is set on the d
 Possible values are `true` or `false`.
 ```
 
+```{config:option} volatile.<name>.last_state.device instance-volatile
+:shortdesc: "Network device original bus device"
+:type: "string"
+The sysfs path of the bus device behind a physical device that was moved into an instance.
+```
+
 ```{config:option} volatile.<name>.last_state.hwaddr instance-volatile
 :shortdesc: "Network device original MAC"
 :type: "string"
