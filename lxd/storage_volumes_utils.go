@@ -75,7 +75,7 @@ func storagePoolVolumeCheckDaemonVolumeUpdate(s *state.State, projectName string
 	}
 
 	if used {
-		return api.NewStatusError(http.StatusForbidden, "Volume is used by LXD itself and only its size and description can be changed")
+		return api.NewStatusError(http.StatusForbidden, "Volume is used by LXD itself and only its size, description, and user keys can be changed")
 	}
 
 	return nil
