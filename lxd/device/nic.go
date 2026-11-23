@@ -218,7 +218,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		//  type: string
 		//  defaultdesc: randomly assigned
 		//  shortdesc: Name of the interface inside the host
-		"host_name": validate.IsAny,
+		"host_name": validate.Optional(validate.IsInterfaceName),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=limits.ingress)
 		// Specify the limit in bit/s. Various suffixes are supported (see {ref}`instances-limit-units`).
 		// ---
