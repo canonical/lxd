@@ -218,7 +218,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		//  type: string
 		//  defaultdesc: randomly assigned
 		//  shortdesc: Name of the interface inside the host
-		"host_name": validate.IsAny,
+		"host_name": validate.Optional(validate.IsInterfaceName),
 
 		// lxdmeta:generate(entities=device-nic-p2p; group=device-conf; key=peer)
 		// Pair this NIC with a `p2p` NIC on another instance. The value is `<instance_name>:<device_name>`.
