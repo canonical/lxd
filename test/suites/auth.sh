@@ -2152,6 +2152,8 @@ entities_enrichment_with_entitlements() {
 
   lxc network zone create zone1
   lxc network zone create zone2
+  lxc network zone set zone1 peers.viewer.key=viewer-secret
+  lxc network zone set zone2 peers.editor.key=editor-secret
 
   lxc auth group permission add test-group network_zone zone1 can_view project=default
   lxc auth group permission add test-group network_zone zone2 can_view project=default
@@ -2159,6 +2161,8 @@ entities_enrichment_with_entitlements() {
   lxc auth group permission add test-group network_zone zone2 can_delete project=default
   lxc_remote query "oidc:/1.0/network-zones/zone1?project=default&with-access-entitlements=can_view,can_edit,can_delete" | jq --exit-status '.access_entitlements | sort | @csv == "\"can_view\""'
   lxc_remote query "oidc:/1.0/network-zones/zone2?project=default&with-access-entitlements=can_view,can_edit,can_delete" | jq --exit-status '.access_entitlements | sort | @csv == "can_delete","can_edit","can_view"'
+  lxc_remote query "oidc:/1.0/network-zones/zone1?project=default" | jq --exit-status '.config | has("peers.viewer.key") | not'
+  lxc_remote query "oidc:/1.0/network-zones/zone2?project=default" | jq --exit-status '.config."peers.editor.key" == "editor-secret"'
   lxc_remote query "oidc:/1.0/network-zones?project=default&recursion=1&with-access-entitlements=can_view,can_edit,can_delete" | jq --exit-status '
     all(
       if .name == "zone1" then
@@ -2169,6 +2173,10 @@ entities_enrichment_with_entitlements() {
         false
       end
     )
+  '
+  lxc_remote query "oidc:/1.0/network-zones?project=default&recursion=1" | jq --exit-status '
+    (map(select(.name == "zone1"))[0].config | has("peers.viewer.key") | not) and
+    (map(select(.name == "zone2"))[0].config."peers.editor.key" == "editor-secret")
   '
 
   lxc network zone delete zone1
