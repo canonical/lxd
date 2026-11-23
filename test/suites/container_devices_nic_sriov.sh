@@ -156,6 +156,26 @@ test_container_devices_nic_sriov() {
   lxc config device remove "${ctName}" eth0
   lxc network delete "${ctName}net"
 
+  sub_test "Check an interface returned in place of the SR-IOV VF is not restored"
+  lxc config device add "${ctName}" eth1 nic nictype=sriov parent="${parent}" name=eth1
+  vfID=$(lxc config get "${ctName}" volatile.eth1.last_state.vf.id)
+
+  # Rename the VF inside the container and create a veth under its name.
+  lxc exec "${ctName}" -- ip link set eth1 name vf0
+  lxc exec "${ctName}" -- ip link add eth1 type veth peer name peer0
+
+  ! lxc config device remove "${ctName}" eth1 || false
+
+  # Removing the veth from the host also removes its peer from the container.
+  ! lxc exec "${ctName}" -- ip link show peer0 || false
+
+  # Unbinding the VF removes it from the container, and binding it again creates it on the host.
+  # The host can give it another name, because the veth used the VF's name when it was bound again.
+  ! lxc exec "${ctName}" -- ip link show vf0 || false
+  udevadm settle
+  vfDev="$(basename "/sys/class/net/${parent}/device/virtfn${vfID}/net/"*)"
+  [ -e "/sys/class/net/${vfDev}" ]
+
   lxc delete -f "${ctName}"
 
   # Check we haven't left any NICS lying around.
