@@ -85,6 +85,40 @@ func TestValidateEntries(t *testing.T) {
 			expectError: true,
 		},
 		{
+			name: "Quoted semicolon in TXT value is accepted",
+			entries: []api.NetworkZoneRecordEntry{
+				{Type: "TXT", TTL: 300, Value: `"v=DKIM1; k=rsa"`},
+			},
+		},
+		{
+			name: "Line break starting another record is rejected",
+			entries: []api.NetworkZoneRecordEntry{
+				{Type: "A", TTL: 300, Value: "192.0.2.1\ninjected.example.net. 300 IN A 192.0.2.2"},
+			},
+			expectError: true,
+		},
+		{
+			name: "Line break starting an $ORIGIN directive is rejected",
+			entries: []api.NetworkZoneRecordEntry{
+				{Type: "A", TTL: 300, Value: "192.0.2.1\n$ORIGIN attacker.example."},
+			},
+			expectError: true,
+		},
+		{
+			name: "Line break in type is rejected",
+			entries: []api.NetworkZoneRecordEntry{
+				{Type: "A\nTXT", TTL: 300, Value: `"192.0.2.1"`},
+			},
+			expectError: true,
+		},
+		{
+			name: "Unbalanced parenthesis is rejected",
+			entries: []api.NetworkZoneRecordEntry{
+				{Type: "TXT", TTL: 300, Value: `"a" (`},
+			},
+			expectError: true,
+		},
+		{
 			name: "Duplicate entries are rejected",
 			entries: []api.NetworkZoneRecordEntry{
 				{Type: "A", TTL: 300, Value: "192.0.2.1"},
