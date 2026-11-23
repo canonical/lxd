@@ -7696,6 +7696,13 @@ func (d *qemu) MigrateSend(ctx context.Context, args instance.MigrateSendArgs, p
 			return fmt.Errorf("Failed getting the root volume: %w", err)
 		}
 
+		err = migration.ValidateRequestedSnapshots(offerHeader.SnapshotNames, respHeader.GetSnapshotNames())
+		if err != nil {
+			err := fmt.Errorf("Failed validating snapshots requested by target: %w", err)
+			op.Done(err)
+			return err
+		}
+
 		volSourceArgs.Snapshots = respHeader.GetSnapshotNames()
 		allSnapshots := rootVol.Snapshots
 

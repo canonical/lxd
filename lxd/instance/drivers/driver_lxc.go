@@ -4939,6 +4939,13 @@ func (d *lxc) MigrateSend(ctx context.Context, args instance.MigrateSendArgs, pr
 
 	// Only send the snapshots that the target requests when refreshing.
 	if respHeader.GetRefresh() {
+		err = migration.ValidateRequestedSnapshots(offerHeader.SnapshotNames, respHeader.GetSnapshotNames())
+		if err != nil {
+			err := fmt.Errorf("Failed validating snapshots requested by target: %w", err)
+			op.Done(err)
+			return err
+		}
+
 		volSourceArgs.Snapshots = respHeader.GetSnapshotNames()
 		allSnapshots := rootVol.Snapshots
 
