@@ -1420,8 +1420,8 @@ run_projects_restrictions() {
   ! lxc network info "${netManaged}" || false
   ! lxc network delete "${netManaged}" || false
 
-  ! lxc profile device add default eth0 nic nictype=bridge parent="${netManaged}" || false
-  ! lxc profile device add default eth0 nic nictype=bridge parent="${netUnmanaged}" || false
+  ! lxc profile device add default eth0 nic nictype=bridged parent="${netManaged}" || false
+  ! lxc profile device add default eth0 nic nictype=bridged parent="${netUnmanaged}" || false
 
   # Check that the foo network cannot be created via project p1, even though it is specified in the access list
   ! lxc network create foo || false
