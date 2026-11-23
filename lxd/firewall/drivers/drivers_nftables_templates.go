@@ -194,7 +194,13 @@ table {{.family}} {{.namespace}} {
 // NDP advertisements that come from the genuine Ethernet MAC address but have a spoofed NDP source MAC/IP address
 // we need to use manual header offset extraction. This also drops IPv6 router advertisements from instance.
 // If IP filtering is enabled, this also drops unwanted ethernet frames.
+// Drop spoofed Ethernet source MACs in prerouting before the bridge FDB can learn them.
 var nftablesInstanceBridgeFilter = template.Must(template.New("nftablesInstanceBridgeFilter").Parse(`
+chain prert{{.chainSeparator}}{{.deviceLabel}} {
+	type filter hook prerouting priority -300; policy accept;
+	iifname "{{.hostName}}" ether saddr != {{.hwAddr}} drop
+}
+
 chain in{{.chainSeparator}}{{.deviceLabel}} {
 	type filter hook input priority -200; policy accept;
 	iifname "{{.hostName}}" ether saddr != {{.hwAddr}} drop
@@ -233,7 +239,6 @@ chain in{{.chainSeparator}}{{.deviceLabel}} {
 
 chain fwd{{.chainSeparator}}{{.deviceLabel}} {
 	type filter hook forward priority -200; policy accept;
-	iifname "{{.hostName}}" ether saddr != {{.hwAddr}} drop
 	iifname "{{.hostName}}" ether type arp arp saddr ether != {{.hwAddr}} drop
 	iifname "{{.hostName}}" ether type ip6 icmpv6 type 136 @nh,528,48 != {{.hwAddrHex}} drop
 	{{if .ipv4Nets -}}
