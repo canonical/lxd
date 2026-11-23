@@ -3101,6 +3101,13 @@
 						}
 					},
 					{
+						"volatile.\u003cname\u003e.last_state.device": {
+							"longdesc": "The sysfs path of the bus device behind a physical device that was moved into an instance.",
+							"shortdesc": "Network device original bus device",
+							"type": "string"
+						}
+					},
+					{
 						"volatile.\u003cname\u003e.last_state.hwaddr": {
 							"longdesc": "The original MAC that was used when moving a physical device into an instance.",
 							"shortdesc": "Network device original MAC",
