@@ -1126,3 +1126,12 @@ func IsLowercaseHex(hash string) error {
 
 	return nil
 }
+
+// ValidateSHA256Hex validates that value is a 64-character lowercase hexadecimal SHA-256 digest.
+func ValidateSHA256Hex(value string) error {
+	if len(value) != 64 {
+		return errors.New("SHA-256 digest must contain 64 characters")
+	}
+
+	return IsLowercaseHex(value)
+}
