@@ -268,6 +268,8 @@ test_config_profiles() {
 
   lxc stop foo --force
   lxc delete foo
+  lxc profile delete onenic
+  lxc profile delete unconfined
 }
 
 

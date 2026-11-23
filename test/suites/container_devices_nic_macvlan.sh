@@ -157,6 +157,16 @@ test_container_devices_nic_macvlan() {
   lxc exec "${ctName}" -- ping -nc2 -i0.1 -W1 "192.0.2.2${ipRand}"
   lxc exec "${ctName}" -- ping -6 -nc2 -i0.1 -W1 "2001:db8::2${ipRand}"
   lxc config device remove "${ctName}" eth0
+
+  echo "==> Check the VLAN interface of a macvlan network is kept while another instance uses it."
+  lxc network set "${ctName}net" vlan=11
+  lxc config device add "${ctName}" eth0 nic network="${ctName}net" name=eth0
+  lxc config device add "${ctName}2" eth1 nic network="${ctName}net" name=eth1
+  lxc config device remove "${ctName}" eth0
+  [ -e "/sys/class/net/${ctName}.11" ]
+  lxc config device remove "${ctName}2" eth1
+  [ ! -e "/sys/class/net/${ctName}.11" ]
+
   lxc network delete "${ctName}net"
 
   echo "==> Check we haven't left any NICS lying around."
