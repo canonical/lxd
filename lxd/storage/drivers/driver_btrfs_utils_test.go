@@ -179,6 +179,15 @@ func Test_btrfs_validateReturnedSubvolumes(t *testing.T) {
 			},
 			wantError: `Returned subvolume path "/foo/../../etc" (snapshot "") was not offered by the source`,
 		},
+		{
+			name: "Offered entry returned more than once is rejected",
+			returned: []BTRFSSubVolume{
+				{Snapshot: "snap0", Path: "/", UUID: "uuid-snap0"},
+				{Snapshot: "", Path: "/", UUID: "uuid-root"},
+				{Snapshot: "snap0", Path: "/", UUID: "uuid-snap0"},
+			},
+			wantError: `Returned subvolume path "/" (snapshot "snap0") more than once`,
+		},
 	}
 
 	for _, test := range tests {
