@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/canonical/lxd/lxd/idmap"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/logger"
 )
@@ -37,26 +39,43 @@ func (ctw *InstanceTarWriter) ResetHardLinkMap() {
 }
 
 // WriteFile adds a file to the tarball with the specified name using the srcPath file as the contents of the file.
-// The ignoreGrowth argument indicates whether to error if the srcPath file increases in size beyond the size in fi
-// during the write. If false the write will return an error. If true, no error is returned, instead only the size
-// specified in fi is written to the tarball. This can be used when you don't need a consistent copy of the file.
-func (ctw *InstanceTarWriter) WriteFile(name string, srcPath string, fi os.FileInfo, ignoreGrowth bool) error {
-	var err error
-	var major, minor uint32
-	var nlink int
-	var ino uint64
+// The os.FileInfo parameter is ignored (kept for caller compatibility); WriteFileInRoot performs its own Lstat.
+// The ignoreGrowth argument indicates whether to error if the file increases in size beyond the size observed in
+// Lstat during the write. If false the write will return an error. If true, no error is returned, instead only the
+// size observed in Lstat is written to the tarball. This can be used when you don't need a consistent copy of the file.
+func (ctw *InstanceTarWriter) WriteFile(name string, srcPath string, _ os.FileInfo, ignoreGrowth bool) error {
+	root, err := os.OpenRoot(filepath.Dir(srcPath))
+	if err != nil {
+		return fmt.Errorf("Failed opening root for %q: %w", srcPath, err)
+	}
 
-	link := ""
-	if fi.Mode()&os.ModeSymlink == os.ModeSymlink {
-		link, err = os.Readlink(srcPath)
-		if err != nil {
-			return fmt.Errorf("Failed resolving symlink for %q: %w", srcPath, err)
-		}
+	defer func() { _ = root.Close() }()
+
+	return ctw.WriteFileInRoot(name, root, filepath.Base(srcPath), ignoreGrowth)
+}
+
+// WriteFileInRoot adds a file to the tarball with the specified name using srcPath relative to root.
+// All filesystem operations stay confined to root.
+// The ignoreGrowth argument indicates whether to error if the file increases in size beyond the size observed in
+// Lstat during the write. If false the write will return an error. If true, no error is returned, instead only the
+// size observed in Lstat is written to the tarball. This can be used when you don't need a consistent copy of the file.
+func (ctw *InstanceTarWriter) WriteFileInRoot(name string, root *os.Root, srcPath string, ignoreGrowth bool) error {
+	fi, err := root.Lstat(srcPath)
+	if err != nil {
+		return fmt.Errorf("Failed getting file stat %q: %w", srcPath, err)
 	}
 
 	// Sockets cannot be stored in tarballs, just skip them (consistent with tar).
 	if fi.Mode()&os.ModeSocket == os.ModeSocket {
 		return nil
+	}
+
+	link := ""
+	if fi.Mode()&os.ModeSymlink == os.ModeSymlink {
+		link, err = root.Readlink(srcPath)
+		if err != nil {
+			return fmt.Errorf("Failed resolving symlink for %q: %w", srcPath, err)
+		}
 	}
 
 	hdr, err := tar.FileInfoHeader(fi, link)
@@ -71,7 +90,27 @@ func (ctw *InstanceTarWriter) WriteFile(name string, srcPath string, fi os.FileI
 		hdr.Size = fi.Size()
 	}
 
-	hdr.Uid, hdr.Gid, major, minor, ino, nlink, err = shared.GetFileStat(srcPath)
+	parentRoot, err := filesystem.OpenDirInRoot(root, filepath.Dir(srcPath))
+	if err != nil {
+		return fmt.Errorf("Failed opening parent directory for %q: %w", srcPath, err)
+	}
+
+	defer func() { _ = parentRoot.Close() }()
+
+	parentDir, err := parentRoot.Open(".")
+	if err != nil {
+		return fmt.Errorf("Failed opening parent directory fd for %q: %w", srcPath, err)
+	}
+
+	defer func() { _ = parentDir.Close() }()
+
+	fdPath := fmt.Sprintf("/proc/self/fd/%d/%s", parentDir.Fd(), filepath.Base(srcPath))
+
+	var major, minor uint32
+	var nlink int
+	var ino uint64
+
+	hdr.Uid, hdr.Gid, major, minor, ino, nlink, err = shared.GetFileStat(fdPath)
 	if err != nil {
 		return fmt.Errorf("Failed getting file stat %q: %w", srcPath, err)
 	}
@@ -103,7 +142,7 @@ func (ctw *InstanceTarWriter) WriteFile(name string, srcPath string, fi os.FileI
 
 	// Handle xattrs (for real files only).
 	if link == "" {
-		xattrs, err := shared.GetAllXattr(srcPath)
+		xattrs, err := shared.GetAllXattr(fdPath)
 		if err != nil {
 			return fmt.Errorf("Failed reading xattr for %q: %w", srcPath, err)
 		}
@@ -146,7 +185,7 @@ func (ctw *InstanceTarWriter) WriteFile(name string, srcPath string, fi os.FileI
 	}
 
 	if hdr.Typeflag == tar.TypeReg {
-		f, err := os.Open(srcPath)
+		f, err := filesystem.OpenRegularFileNoFollowInRoot(root, srcPath)
 		if err != nil {
 			return fmt.Errorf("Failed opening file %q: %w", srcPath, err)
 		}
