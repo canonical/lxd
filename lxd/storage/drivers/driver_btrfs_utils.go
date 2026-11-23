@@ -653,7 +653,7 @@ func (d *btrfs) validateSubVolumeHeader(header BTRFSMetaDataHeader, expectedSnap
 }
 
 // validateReturnedSubvolumes rejects a migration refresh reply whose subvolume entries were not
-// among those the source offered.
+// among those the source offered, or occur more than once.
 func (d *btrfs) validateReturnedSubvolumes(sent []BTRFSSubVolume, returned []BTRFSSubVolume) error {
 	type subVolKey struct {
 		Snapshot string
@@ -666,11 +666,21 @@ func (d *btrfs) validateReturnedSubvolumes(sent []BTRFSSubVolume, returned []BTR
 		offered[subVolKey{Snapshot: subVol.Snapshot, Path: subVol.Path, UUID: subVol.UUID}] = struct{}{}
 	}
 
+	seen := make(map[subVolKey]struct{}, len(returned))
 	for _, subVol := range returned {
-		_, ok := offered[subVolKey{Snapshot: subVol.Snapshot, Path: subVol.Path, UUID: subVol.UUID}]
+		key := subVolKey{Snapshot: subVol.Snapshot, Path: subVol.Path, UUID: subVol.UUID}
+
+		_, ok := offered[key]
 		if !ok {
 			return fmt.Errorf("Returned subvolume path %q (snapshot %q) was not offered by the source", subVol.Path, subVol.Snapshot)
 		}
+
+		_, found := seen[key]
+		if found {
+			return fmt.Errorf("Returned subvolume path %q (snapshot %q) more than once", subVol.Path, subVol.Snapshot)
+		}
+
+		seen[key] = struct{}{}
 	}
 
 	return nil
