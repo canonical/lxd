@@ -2995,6 +2995,11 @@ func (d *common) migrateSendCustomVolumes(conn io.ReadWriteCloser, indexHeaderVe
 		snapshotNames := offer.SnapshotNames
 		volSnapshots := vol.Snapshots
 		if resp.GetRefresh() {
+			err = migration.ValidateRequestedSnapshots(offer.SnapshotNames, resp.GetSnapshotNames())
+			if err != nil {
+				return fmt.Errorf("Failed validating snapshots requested by target for custom volume %q: %w", vol.Name, err)
+			}
+
 			snapshotNames = resp.GetSnapshotNames()
 			volSnapshots = make([]*api.StorageVolumeSnapshot, 0, len(snapshotNames))
 			for _, snap := range vol.Snapshots {
