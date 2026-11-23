@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -274,13 +273,18 @@ func lxdDownloadImage(fingerprint string, uri string, userAgent string, do func(
 			return nil, errors.New("Invalid multipart image")
 		}
 
+		metaName, err := cleanImageFileName(part.FileName())
+		if err != nil {
+			return nil, err
+		}
+
 		size, err := io.Copy(io.MultiWriter(req.MetaFile, sha256), part)
 		if err != nil {
 			return nil, err
 		}
 
 		resp.MetaSize = size
-		resp.MetaName = part.FileName()
+		resp.MetaName = metaName
 
 		// Get the rootfs tarball
 		part, err = mr.NextPart()
@@ -292,13 +296,18 @@ func lxdDownloadImage(fingerprint string, uri string, userAgent string, do func(
 			return nil, errors.New("Invalid multipart image")
 		}
 
+		rootfsName, err := cleanImageFileName(part.FileName())
+		if err != nil {
+			return nil, err
+		}
+
 		size, err = io.Copy(io.MultiWriter(req.RootfsFile, sha256), part)
 		if err != nil {
 			return nil, err
 		}
 
 		resp.RootfsSize = size
-		resp.RootfsName = part.FileName()
+		resp.RootfsName = rootfsName
 
 		// Check the hash
 		hash := hex.EncodeToString(sha256.Sum(nil))
@@ -320,14 +329,18 @@ func lxdDownloadImage(fingerprint string, uri string, userAgent string, do func(
 		return nil, errors.New("No filename in Content-Disposition header")
 	}
 
+	metaName, err := cleanImageFileName(filename)
+	if err != nil {
+		return nil, err
+	}
+
 	size, err := io.Copy(io.MultiWriter(req.MetaFile, sha256), body)
 	if err != nil {
 		return nil, err
 	}
 
 	resp.MetaSize = size
-	// Basename the server-provided name to prevent path traversal.
-	resp.MetaName = filepath.Base(filename)
+	resp.MetaName = metaName
 
 	// Check the hash
 	hash := hex.EncodeToString(sha256.Sum(nil))

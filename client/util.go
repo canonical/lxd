@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"runtime"
 	"strings"
 	"time"
@@ -354,4 +355,15 @@ func openBrowser(url string) error {
 	}
 
 	return nil
+}
+
+// cleanImageFileName takes the basename of raw and rejects hidden, root, or NUL names.
+func cleanImageFileName(raw string) (string, error) {
+	normalized := strings.ReplaceAll(raw, "\\", "/")
+	name := path.Base(normalized)
+	if name == "/" || strings.HasPrefix(name, ".") || strings.ContainsRune(name, '\x00') {
+		return "", fmt.Errorf("Invalid image filename %q", raw)
+	}
+
+	return name, nil
 }
