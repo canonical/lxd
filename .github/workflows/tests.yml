@@ -258,6 +258,7 @@ jobs:
             /home/runner/go/bin/mini-acme
             /home/runner/go/bin/mini-loki
             /home/runner/go/bin/mini-oidc
+            /home/runner/go/bin/sched_setscheduler
             /home/runner/go/bin/sysinfo
             /home/runner/go/bin/threadmknod
             /home/runner/go/bin/setxattr
