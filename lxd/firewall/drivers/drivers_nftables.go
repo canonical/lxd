@@ -407,8 +407,9 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 		"hwAddrHex":      "0x" + hex.EncodeToString(mac),
 	}
 
-	// Filter unwanted ethernet frames when using IP filtering.
-	if len(IPv4Nets)+len(IPv6Nets) > 0 {
+	// Filter unwanted ethernet frames when using IP filtering, including when a family is blocked entirely.
+	// Otherwise VLAN tagged frames carry IP traffic past the per-family rules.
+	if IPv4Nets != nil || IPv6Nets != nil {
 		tplFields["filterUnwantedFrames"] = true
 	}
 
