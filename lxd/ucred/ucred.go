@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 
 	"golang.org/x/sys/unix"
 
@@ -35,6 +36,30 @@ func GetCred(conn *net.UnixConn) (*unix.Ucred, error) {
 	}
 
 	return ucred, nil
+}
+
+// GetPeerPidFd returns a pidfd for the process that connected the remote end of a unix socket.
+// Unlike the PID from GetCred, it keeps referring to that process once the PID is reused.
+func GetPeerPidFd(conn *net.UnixConn) (*os.File, error) {
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+
+	var pidFd int
+	var pidFdErr error
+	err = rawConn.Control(func(fd uintptr) {
+		pidFd, pidFdErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if pidFdErr != nil {
+		return nil, pidFdErr
+	}
+
+	return os.NewFile(uintptr(pidFd), "pidfd"), nil
 }
 
 // GetConnFromContext extracts the connection from the request context on a HTTP listener.
