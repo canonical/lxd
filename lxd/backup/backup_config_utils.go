@@ -71,8 +71,8 @@ func ConfigToInstanceDBArgs(state *state.State, c *config.Config, projectName st
 
 // ParseConfigYamlFile reads and decodes the backup.yaml file within root into a Config.
 func ParseConfigYamlFile(root *os.Root) (*config.Config, error) {
-	// The file may come from an untrusted source. It must resolve to a regular file (no FIFO or device).
-	data, err := filesystem.ReadRegularFileInRoot(root, "backup.yaml")
+	// The file may come from an untrusted source. It must be a regular file (no symlink, FIFO or device).
+	data, err := filesystem.ReadRegularFileNoFollowInRoot(root, "backup.yaml")
 	if err != nil {
 		return nil, err
 	}
