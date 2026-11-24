@@ -9,7 +9,7 @@ import (
 
 	"go.yaml.in/yaml/v2"
 
-	"github.com/canonical/lxd/lxd/util"
+	"github.com/canonical/lxd/shared"
 )
 
 // NewProcess is a constructor for a process object. Represents a process with argument config.
@@ -62,7 +62,7 @@ func ImportProcess(path string) (*Process, error) {
 	defer func() { _ = file.Close() }()
 
 	proc := Process{}
-	err = yaml.NewDecoder(util.MaxBytesReader(file, util.MaxYAMLFileBytes)).Decode(&proc)
+	err = yaml.NewDecoder(shared.MaxBytesReader(file, shared.MaxYAMLFileBytes)).Decode(&proc)
 	if err != nil {
 		return nil, fmt.Errorf("Unable to parse YAML in PID file %q: %w", path, err)
 	}

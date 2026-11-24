@@ -57,7 +57,7 @@ func instanceLoadCache() error {
 
 	defer func() { _ = cacheFile.Close() }()
 
-	err = yaml.NewDecoder(util.MaxBytesReader(cacheFile, util.MaxYAMLFileBytes)).Decode(&instanceTypes)
+	err = yaml.NewDecoder(shared.MaxBytesReader(cacheFile, shared.MaxYAMLFileBytes)).Decode(&instanceTypes)
 	if err != nil && err != io.EOF {
 		return err
 	}

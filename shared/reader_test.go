@@ -1,4 +1,4 @@
-package util
+package shared
 
 import (
 	"bytes"
@@ -114,7 +114,7 @@ func TestMaxBytesReaderZeroLengthReadDoesNotConsume(t *testing.T) {
 
 func TestMaxBytesReaderUnderlyingErrorSticky(t *testing.T) {
 	sentinelErr := errors.New("sentinel")
-	reader := MaxBytesReader(&errorReader{err: sentinelErr}, 10)
+	reader := MaxBytesReader(&maxBytesErrorReader{err: sentinelErr}, 10)
 
 	buf := make([]byte, 8)
 	n, err := reader.Read(buf)
@@ -136,10 +136,10 @@ func TestMaxBytesReaderUnderlyingErrorSticky(t *testing.T) {
 	}
 }
 
-type errorReader struct {
+type maxBytesErrorReader struct {
 	err error
 }
 
-func (r *errorReader) Read(_ []byte) (int, error) {
+func (r *maxBytesErrorReader) Read(_ []byte) (int, error) {
 	return 0, r.err
 }

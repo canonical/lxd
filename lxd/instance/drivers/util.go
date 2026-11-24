@@ -10,7 +10,6 @@ import (
 
 	"go.yaml.in/yaml/v2"
 
-	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/units"
@@ -43,7 +42,7 @@ func parseMemoryStr(memory string) (valueInt int64, err error) {
 // If the file exists, but is empty, then a zero value api.ImageMetadata is returned.
 func ParseImageMetadataFile(metadataFile *os.File) (*api.ImageMetadata, error) {
 	metadata := new(api.ImageMetadata)
-	err := yaml.NewDecoder(util.MaxBytesReader(metadataFile, util.MaxYAMLFileBytes)).Decode(metadata)
+	err := yaml.NewDecoder(shared.MaxBytesReader(metadataFile, shared.MaxYAMLFileBytes)).Decode(metadata)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("Failed parsing metadata file %q: %w", metadataFile.Name(), err)
 	}

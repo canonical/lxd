@@ -1602,7 +1602,7 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 				return nil, "unknown", fmt.Errorf("Cannot read non-regular file %q", hdr.Name)
 			}
 
-			err = yaml.NewDecoder(util.MaxBytesReader(tr, util.MaxYAMLFileBytes)).Decode(&result)
+			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&result)
 			if err != nil {
 				return nil, "unknown", err
 			}
