@@ -15,7 +15,6 @@ import (
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/storage/filesystem"
-	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/osarch"
@@ -218,7 +217,7 @@ func ParseConfigYamlFile(root *os.Root) (*config.Config, error) {
 	}
 
 	backupConf := config.NewConfig(backupConfInfo.ModTime())
-	err = yaml.NewDecoder(util.MaxBytesReader(f, util.MaxYAMLFileBytes)).Decode(backupConf)
+	err = yaml.NewDecoder(shared.MaxBytesReader(f, shared.MaxYAMLFileBytes)).Decode(backupConf)
 	if err != nil {
 		return nil, err
 	}
