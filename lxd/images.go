@@ -1223,9 +1223,21 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 	projectName := request.ProjectParam(r)
 
+	var effectiveProjectName string
+	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		effectiveProjectName, err = projectutils.ImageProject(ctx, tx.Tx(), projectName)
+		return err
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	request.SetContextValue(r, request.CtxEffectiveProjectName, effectiveProjectName)
+
 	// If the client is not authenticated, CheckPermission will return a http.StatusForbidden api.StatusError.
 	var userCanCreateImages bool
-	err := s.Authorizer.CheckPermission(r.Context(), entity.ProjectURL(projectName), auth.EntitlementCanCreateImages)
+	err = s.Authorizer.CheckPermission(r.Context(), entity.ProjectURL(projectName), auth.EntitlementCanCreateImages)
 	if err != nil && !auth.IsDeniedError(err) {
 		return response.SmartError(err)
 	} else if err == nil {

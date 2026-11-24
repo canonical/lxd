@@ -283,7 +283,43 @@ func allowPermission(entityType entity.Type, entitlement auth.Entitlement, muxVa
 			// we get the project name from the query parameter.
 			// If we're checking project permissions on a project endpoint, we expect to get the project name from its path variable
 			// in the next else block.
-			entityURL = entity.ProjectURL(request.ProjectParam(r))
+			requestProject := request.ProjectParam(r)
+			entityURL = entity.ProjectURL(requestProject)
+
+			// For resource creation entitlements whose resources may be inherited from the default project,
+			// resolve and record the effective project so fine-grained authorization checks the project
+			// where the resource will actually be created.
+			var effectiveProject string
+			switch entitlement {
+			case auth.EntitlementCanCreateNetworks, auth.EntitlementCanCreateNetworkACLs:
+				effectiveProject, _, err = project.NetworkProject(s.DB.Cluster, requestProject)
+			case auth.EntitlementCanCreateNetworkZones:
+				effectiveProject, _, err = project.NetworkZoneProject(s.DB.Cluster, requestProject)
+			case auth.EntitlementCanCreateProfiles:
+				var p *api.Project
+				p, err = project.ProfileProject(s.DB.Cluster, requestProject)
+				if err == nil {
+					effectiveProject = p.Name
+				}
+
+			case auth.EntitlementCanCreateStorageVolumes:
+				effectiveProject, err = project.StorageVolumeProject(s.DB.Cluster, requestProject, dbCluster.StoragePoolVolumeTypeCustom)
+			case auth.EntitlementCanCreateStorageBuckets:
+				effectiveProject, err = project.StorageBucketProject(r.Context(), s.DB.Cluster, requestProject)
+			case auth.EntitlementCanCreateImageAliases:
+				err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+					effectiveProject, err = project.ImageProject(ctx, tx.Tx(), requestProject)
+					return err
+				})
+			}
+
+			if err != nil {
+				return response.SmartError(err)
+			}
+
+			if effectiveProject != "" {
+				request.SetContextValue(r, request.CtxEffectiveProjectName, effectiveProject)
+			}
 		} else {
 			muxValues := make([]string, 0, len(muxVars))
 			vars := mux.Vars(r)

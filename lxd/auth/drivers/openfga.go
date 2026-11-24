@@ -303,6 +303,9 @@ func (e *embeddedOpenFGA) checkPermission(ctx context.Context, entityURL *api.UR
 		effectiveProject, _ := request.GetContextValue[string](ctx, request.CtxEffectiveProjectName)
 		if effectiveProject != "" {
 			projectName = effectiveProject
+			if entityType == entity.TypeProject {
+				pathArguments = []string{effectiveProject}
+			}
 		}
 	}
 
@@ -592,6 +595,9 @@ func (e *embeddedOpenFGA) getPermissionChecker(ctx context.Context, entitlement 
 			effectiveProject, _ := request.GetContextValue[string](ctx, request.CtxEffectiveProjectName)
 			if effectiveProject != "" {
 				projectName = effectiveProject
+				if entityType == entity.TypeProject {
+					pathArguments = []string{effectiveProject}
+				}
 			}
 		}
 
