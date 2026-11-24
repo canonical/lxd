@@ -4690,14 +4690,7 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 			return meta, err
 		}
 
-		fi, err := os.Lstat(fnam)
-		if err != nil {
-			_ = tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		err = tarWriter.WriteFile("metadata.yaml", fnam, fi, false)
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
 			_ = tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", logger.Ctx{"err": err})
@@ -4743,23 +4736,8 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 			}
 		}
 
-		// Include metadata.yaml in the tarball.
-		var fi fs.FileInfo
-		if properties != nil || !expiration.IsZero() {
-			fi, err = os.Lstat(fnam)
-		} else {
-			fi, err = metadataFile.Stat()
-		}
-
-		if err != nil {
-			_ = tarWriter.Close()
-			d.logger.Debug("Error statting during export", logger.Ctx{"fileName": fnam})
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
 		// In both sub-cases the desired tar entry name is always "metadata.yaml".
-		err = tarWriter.WriteFile("metadata.yaml", fnam, fi, false)
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
 			_ = tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", logger.Ctx{"err": err})
