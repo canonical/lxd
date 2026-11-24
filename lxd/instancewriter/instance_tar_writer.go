@@ -39,11 +39,10 @@ func (ctw *InstanceTarWriter) ResetHardLinkMap() {
 }
 
 // WriteFile adds a file to the tarball with the specified name using the srcPath file as the contents of the file.
-// The os.FileInfo parameter is ignored (kept for caller compatibility); WriteFileInRoot performs its own Lstat.
 // The ignoreGrowth argument indicates whether to error if the file increases in size beyond the size observed in
 // Lstat during the write. If false the write will return an error. If true, no error is returned, instead only the
 // size observed in Lstat is written to the tarball. This can be used when you don't need a consistent copy of the file.
-func (ctw *InstanceTarWriter) WriteFile(name string, srcPath string, _ os.FileInfo, ignoreGrowth bool) error {
+func (ctw *InstanceTarWriter) WriteFile(name string, srcPath string, ignoreGrowth bool) error {
 	root, err := os.OpenRoot(filepath.Dir(srcPath))
 	if err != nil {
 		return fmt.Errorf("Failed opening root for %q: %w", srcPath, err)
