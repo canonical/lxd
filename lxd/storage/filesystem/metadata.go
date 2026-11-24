@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/osroot"
 )
 
@@ -52,12 +53,15 @@ func OpenOrCreateDirInRoot(parent *osroot.Root, name string, mode os.FileMode) (
 	return OpenDirInRoot(parent, name)
 }
 
+// maxRegularFileBytes defines the maximum size ReadRegularFileInRoot will read into memory.
+const maxRegularFileBytes = 1024 * 1024
+
 // OpenRegularInRoot opens name inside root for reading and ensures it is a regular file.
 func OpenRegularInRoot(root *osroot.Root, name string) (*os.File, error) {
 	return OpenRegularFileInRoot(root, name, os.O_RDONLY, 0)
 }
 
-// ReadRegularFileInRoot reads the whole regular file name inside root.
+// ReadRegularFileInRoot reads the regular file name inside root up to maxRegularFileBytes.
 func ReadRegularFileInRoot(root *osroot.Root, name string) ([]byte, error) {
 	f, err := OpenRegularInRoot(root, name)
 	if err != nil {
@@ -66,7 +70,12 @@ func ReadRegularFileInRoot(root *osroot.Root, name string) ([]byte, error) {
 
 	defer func() { _ = f.Close() }()
 
-	return io.ReadAll(f)
+	data, err := io.ReadAll(shared.MaxBytesReader(f, maxRegularFileBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	return data, nil
 }
 
 // WriteRegularFileInRoot writes data to the regular file name inside root, creating or truncating it.
