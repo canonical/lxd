@@ -1612,13 +1612,7 @@ func (d *btrfs) BackupVolume(vol VolumeCopy, projectName string, tarWriter *inst
 			return err
 		}
 
-		// Get info (importantly size) of the generated file for tarball header.
-		tmpFileInfo, err := os.Lstat(tmpFile.Name())
-		if err != nil {
-			return err
-		}
-
-		err = tarWriter.WriteFile(fileName, tmpFile.Name(), tmpFileInfo, false)
+		err = tarWriter.WriteFile(fileName, tmpFile.Name(), false)
 		if err != nil {
 			return err
 		}
