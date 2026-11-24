@@ -448,7 +448,8 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		defer func() { _ = destRoot.Close() }()
 
 		// Check for separate root file.
-		if shared.PathExists(imageRootfsFile) {
+		hasRootfsFile := shared.PathExists(imageRootfsFile)
+		if hasRootfsFile {
 			// Create the rootfs directory if missing and reject an existing "rootfs" entry from the
 			// metadata tarball that is not a directory (e.g. a symlink pointing outside the volume).
 			rootfsRoot, err := filesystem.OpenOrCreateDirInRoot(destRoot, "rootfs", 0755)
@@ -457,6 +458,12 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			}
 
 			_ = rootfsRoot.Close()
+
+			// Strip any other disallowed entries from the metadata area before unpacking rootfs.
+			err = stripImageMetadata(destPath)
+			if err != nil {
+				return -1, err
+			}
 
 			err = archive.Unpack(imageRootfsFile, rootfsPath, vol.IsBlockBacked(), sysOS, tracker)
 			if err != nil {
@@ -476,6 +483,14 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		}
 
 		_ = rootfsRoot.Close()
+
+		// Strip any other disallowed entries from the metadata area of a combined image tarball.
+		if !hasRootfsFile {
+			err = stripImageMetadata(destPath)
+			if err != nil {
+				return -1, err
+			}
+		}
 
 		// Done with this.
 		return 0, nil
@@ -595,6 +610,11 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, err
 		}
 
+		err = stripImageMetadata(destPath)
+		if err != nil {
+			return -1, err
+		}
+
 		// Convert the qcow2 format to a raw block device.
 		imgSize, err = convertBlockImage(vol, imageRootfsFile, destBlockFile)
 		if err != nil {
@@ -611,6 +631,11 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 
 		// Unpack the whole image.
 		err = archive.Unpack(imageFile, tempDir, vol.IsBlockBacked(), sysOS, tracker)
+		if err != nil {
+			return -1, err
+		}
+
+		err = stripImageMetadata(tempDir)
 		if err != nil {
 			return -1, err
 		}
