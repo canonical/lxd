@@ -90,6 +90,38 @@ func TestGetArchitectureFirmwareVarsCandidates(t *testing.T) {
 	}
 }
 
+func TestIsFirmwareVarsCandidate(t *testing.T) {
+	for _, valid := range []string{
+		"OVMF_VARS_4M.fd",
+		"OVMF_VARS.4MB.ms.fd",
+		"OVMF_VARS.4MB.CSM.fd",
+		"AAVMF_VARS.fd",
+		"RISCV_VIRT_VARS.fd",
+		"bios-256k.bin",
+	} {
+		if !IsFirmwareVarsCandidate(valid) {
+			t.Errorf("Expected %q to be a valid firmware vars candidate", valid)
+		}
+	}
+
+	for _, invalid := range []string{
+		"",
+		".",
+		"..",
+		"qemu.nvram",
+		"backup.yaml",
+		"metadata.yaml",
+		"rootfs",
+		"root.img",
+		"/etc/shadow",
+		"../OVMF_VARS.fd",
+	} {
+		if IsFirmwareVarsCandidate(invalid) {
+			t.Errorf("Expected %q not to be a valid firmware vars candidate", invalid)
+		}
+	}
+}
+
 // TestArchitectureInstallationsPreferenceOrder asserts that the firmware catalog lists the
 // preferred (new) firmware names ahead of the legacy ones. This ordering determines which
 // firmware a VM ends up using and, for existing VMs, the target name its NVRAM vars file is
