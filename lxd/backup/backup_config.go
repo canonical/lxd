@@ -55,7 +55,7 @@ func (c *Config) ToInstanceDBArgs(projectName string) *db.InstanceArgs {
 
 // ParseConfigYamlFile decodes the YAML file at path specified into a Config.
 // The file is opened through a root confined to its parent directory as it may come from an untrusted
-// source. It must resolve to a regular file (no FIFO or device) within that directory.
+// source. It must be a regular file (no symlink, FIFO or device) within that directory.
 func ParseConfigYamlFile(path string) (*Config, error) {
 	root, err := osroot.OpenRoot(filepath.Dir(path))
 	if err != nil {
@@ -64,7 +64,7 @@ func ParseConfigYamlFile(path string) (*Config, error) {
 
 	defer func() { _ = root.Close() }()
 
-	data, err := filesystem.ReadRegularFileInRoot(root, filepath.Base(path))
+	data, err := filesystem.ReadRegularFileNoFollowInRoot(root, filepath.Base(path))
 	if err != nil {
 		return nil, err
 	}
