@@ -1195,6 +1195,13 @@ auth_project_features() {
   # Members of test-group cannot delete the network.
   ! lxc_remote network delete "${remote}:blah-network" --project blah || false
 
+  # Members of test-group cannot create network ACLs unless they have can_create_network_acls in the default project.
+  ! lxc_remote network acl create "${remote}:blah-acl" --project blah || false
+  lxc auth group permission add test-group project default can_create_network_acls
+  lxc_remote network acl create "${remote}:blah-acl" --project blah
+  lxc network acl delete blah-acl --project default
+  lxc auth group permission remove test-group project default can_create_network_acls
+
   # Network clean up
   lxc network delete "${networkName}" --project blah
   lxc network delete blah-network --project blah
