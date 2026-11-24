@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,10 +16,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/auth"
+	"github.com/canonical/lxd/lxd/auth/oidc"
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/certificate"
 	"github.com/canonical/lxd/lxd/cluster"
@@ -136,6 +139,7 @@ var patches = []patch{
 	{name: "config_remove_legacy_nvidia_keys", stage: patchPreLoadClusterConfig, run: patchRemoveLegacyNvidiaConfigKeys},
 	{name: "instance_reattach_shared_devlxd_shmounts", stage: patchPostInstancesLoaded, run: patchReattachSharedDevLXDMounts},
 	{name: "config_remove_cluster_healing_threshold", stage: patchPreLoadClusterConfig, run: patchRemoveClusterHealingThreshold},
+	{name: "oidc_entra_id_subject_and_clear_session_tokens", stage: patchPreLoadClusterConfig, run: patchOIDCEntraIDSubjectAndClearSessionTokens},
 }
 
 type patch struct {
@@ -2491,6 +2495,129 @@ func patchRemoveClusterHealingThreshold(_ string, d *Daemon) error {
 
 		return nil
 	})
+}
+
+// patchOIDCEntraIDSubjectAndClearSessionTokens updates the subject of OIDC identities when the configured issuer is
+// Entra ID. For Entra ID, the subject is now "{tid}/{oid}" (tenant ID and object ID), which is extracted from the ID
+// tokens of existing sessions. Afterwards, all tokens stored in OIDC sessions are cleared as they are no longer used.
+// The patch is idempotent: once tokens are cleared, subsequent runs on other members have no sessions to inspect.
+func patchOIDCEntraIDSubjectAndClearSessionTokens(_ string, d *Daemon) error {
+	return d.State().DB.Cluster.Transaction(d.shutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var issuer string
+		row := tx.Tx().QueryRowContext(ctx, `SELECT value FROM config WHERE key = 'oidc.issuer'`)
+		err := row.Scan(&issuer)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+
+		isEntraID, err := oidc.IssuerIsEntraID(issuer)
+		if err != nil {
+			return err
+		}
+
+		if isEntraID {
+			err = patchOIDCEntraIDSubjects(ctx, tx)
+			if err != nil {
+				return err
+			}
+		}
+
+		// We no longer attempt to refresh any tokens server-side, so we should delete any existing tokens to prevent credential leakage.
+		_, err = tx.Tx().ExecContext(ctx, `UPDATE oidc_sessions SET access_token = '', id_token = '', refresh_token = ''`)
+		if err != nil {
+			return fmt.Errorf("Failed clearing OIDC session tokens: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// patchOIDCEntraIDSubjects sets the subject of each OIDC identity to "{tid}/{oid}" using the claims found in the ID
+// tokens of its sessions. The "tid", "oid" claims can be missing if the profile scope was not requested.
+func patchOIDCEntraIDSubjects(ctx context.Context, tx *db.ClusterTx) error {
+	type identityInfo struct {
+		metadata string
+		idTokens []string
+	}
+
+	identities := make(map[int64]*identityInfo)
+	var identityIDs []int64
+	stmt := `
+SELECT identities.id, identities.metadata, oidc_sessions.id_token
+FROM identities
+JOIN oidc_sessions ON oidc_sessions.identity_id = identities.id
+WHERE identities.auth_method = ? AND oidc_sessions.id_token != ''
+ORDER BY identities.id, oidc_sessions.expiry_date DESC`
+
+	err := query.Scan(ctx, tx.Tx(), stmt, func(scan func(dest ...any) error) error {
+		var id int64
+		var metadata string
+		var idToken string
+		err := scan(&id, &metadata, &idToken)
+		if err != nil {
+			return err
+		}
+
+		info, ok := identities[id]
+		if !ok {
+			info = &identityInfo{metadata: metadata}
+			identities[id] = info
+			identityIDs = append(identityIDs, id)
+		}
+
+		info.idTokens = append(info.idTokens, idToken)
+		return nil
+	}, dbCluster.AuthMethod(api.AuthenticationMethodOIDC))
+	if err != nil {
+		return fmt.Errorf("Failed getting OIDC identity sessions: %w", err)
+	}
+
+	parser := jwt.NewParser()
+	for _, id := range identityIDs {
+		info := identities[id]
+		subject := ""
+		for _, idToken := range info.idTokens {
+			claims := jwt.MapClaims{}
+			// Note that it is safe to parse these tokens as unverified because they were verified at login time.
+			_, _, err := parser.ParseUnverified(idToken, claims)
+			if err != nil {
+				logger.Warn("Failed parsing OIDC session ID token", logger.Ctx{"identityID": id, "err": err})
+				continue
+			}
+
+			tenantID, _ := claims["tid"].(string)
+			objectID, _ := claims["oid"].(string)
+			if tenantID == "" || objectID == "" {
+				continue
+			}
+
+			subject = tenantID + "/" + objectID
+			break
+		}
+
+		if subject == "" {
+			continue
+		}
+
+		var metadata dbCluster.OIDCMetadata
+		err = json.Unmarshal([]byte(info.metadata), &metadata)
+		if err != nil {
+			return fmt.Errorf("Failed unmarshaling OIDC metadata for identity %d: %w", id, err)
+		}
+
+		metadata.Subject = subject
+		metadataJSON, err := json.Marshal(metadata)
+		if err != nil {
+			return fmt.Errorf("Failed marshaling OIDC metadata for identity %d: %w", id, err)
+		}
+
+		_, err = tx.Tx().ExecContext(ctx, `UPDATE identities SET metadata = ? WHERE id = ?`, string(metadataJSON), id)
+		if err != nil {
+			return fmt.Errorf("Failed updating OIDC metadata for identity %d: %w", id, err)
+		}
+	}
+
+	return nil
 }
 
 // patchRemoveLegacyNvidiaConfigKeys removes the legacy NVIDIA instance-level configuration keys
