@@ -3499,6 +3499,20 @@ func doImageGet(ctx context.Context, tx *db.ClusterTx, project, fingerprint stri
 // project that has a matching fingerprint and secret in its metadata. Any operations with a matching secret are cancelled.
 // Both the full image fingerprint and secret must match for an operation to be returned (a nil operation is not found).
 func imageValidSecret(s *state.State, r *http.Request, projectName string, fingerprint string, secret string, tokenType operationtype.Type) (*api.Operation, error) {
+	// Tokens are usually single use. If the operation is in a final state, check if reuse is allowed.
+	// Reuse is only allowed for image download tokens to get image metadata, because the same token is used for metadata and export.
+	// Once the token has been consumed for export, it is canceled.
+	var allowReuse bool
+	switch tokenType {
+	case operationtype.ImageUploadToken:
+		// Upload tokens may not be reused.
+	case operationtype.ImageDownloadToken:
+		// Download tokens can be reused to fetch metadata, but not to download the image.
+		allowReuse = !strings.HasSuffix(r.URL.Path, "/export")
+	default:
+		return nil, fmt.Errorf("Token type %q does not contain an image secret", tokenType.Description())
+	}
+
 	ops, err := operationsGetByType(r.Context(), s, projectName, tokenType, false)
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting image token operations: %w", err)
@@ -3508,6 +3522,10 @@ func imageValidSecret(s *state.State, r *http.Request, projectName string, finge
 	var multipleMatches bool
 	secretBytes := []byte(secret)
 	for _, op := range ops {
+		if op.StatusCode != api.Running {
+			continue
+		}
+
 		if op.Metadata == nil {
 			continue
 		}
@@ -3524,10 +3542,12 @@ func imageValidSecret(s *state.State, r *http.Request, projectName string, finge
 		}
 
 		if subtle.ConstantTimeCompare([]byte(opSecretStr), secretBytes) == 1 {
-			// Token is single-use, so cancel it now.
-			err = operationCancelToken(r.Context(), s, projectName, op)
-			if err != nil {
-				return nil, fmt.Errorf("Failed canceling operation %q: %w", op.ID, err)
+			if !allowReuse {
+				// If the token cannot be reused, cancel it now.
+				err = operationCancelToken(r.Context(), s, projectName, op)
+				if err != nil {
+					return nil, fmt.Errorf("Failed canceling operation %q: %w", op.ID, err)
+				}
 			}
 
 			if op.Metadata["fingerprint"] != fingerprint {
