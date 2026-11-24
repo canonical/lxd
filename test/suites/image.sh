@@ -1039,49 +1039,67 @@ create_image_with_rootfs_symlink() {
 }
 
 test_image_with_templates_symlink() {
-  local tmpDir imgDir format tplListOut tplShowOut tplCreateOut tplDeleteOut expectErr
+  local tmpDir imgDir format out tplListOut tplShowOut tplCreateOut tplDeleteOut expectErr ct_templates_path
   expectErr="Entry \"templates\" is not a directory"
 
   for format in gnu ustar pax; do
-    sub_test "Reject top-level symlink for templates directory (${format})"
+    sub_test "Reject top-level symlink for templates directory on image unpack (${format})"
 
     imgDir=$(create_image_with_templates_symlink "${format}")
 
-    # Import image and initialize container.
+    # Import image and ensure instance initialization rejects the templates symlink.
     lxc image import "${imgDir}/image.tar" --alias image-templates-symlink
-    lxc init image-templates-symlink c-symlink
-
-    # Attempt creating and reading template file from the instance with injected top-level symlink.
-    if tplListOut=$(lxc config template list c-symlink 2>&1); then
-      echo "ERROR: Listing templates with a top-level symlink unexpectedly succeeded" >&2
+    if out=$(lxc init image-templates-symlink c-symlink 2>&1); then
+      echo "ERROR: Creating instance with a top-level templates symlink unexpectedly succeeded" >&2
       exit 1
     fi
 
-    if tplShowOut=$(lxc config template show c-symlink non-existing 2>&1); then
-      echo "ERROR: Showing a template with a top-level symlink unexpectedly succeeded" >&2
-      exit 1
-    fi
+    echo "${out}" | grep -qF "disallowed entries"
+    ! lxc info c-symlink || false
 
-    if tplCreateOut=$(lxc config template create c-symlink tpl1 2>&1); then
-      echo "ERROR: Creating a template with a top-level symlink unexpectedly succeeded" >&2
-      exit 1
-    fi
-
-    if tplDeleteOut=$(lxc config template delete c-symlink tpl1 2>&1); then
-      echo "ERROR: Deleting a template with a top-level symlink unexpectedly succeeded" >&2
-      exit 1
-    fi
-
-    echo "${tplListOut}" | grep "${expectErr}"
-    echo "${tplShowOut}" | grep "${expectErr}"
-    echo "${tplDeleteOut}" | grep "${expectErr}"
-    echo "${tplCreateOut}" | grep "${expectErr}"
-
-    lxc delete -f c-symlink
     lxc image delete image-templates-symlink
-
     rm -rf "${imgDir}"
   done
+
+  sub_test "Reject pre-existing top-level symlink for templates directory on template API"
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+  ensure_import_testimage
+  lxc launch testimage c-symlink
+  ct_templates_path="$(realpath "${LXD_DIR}/containers/c-symlink")/templates"
+  rm -rf "${ct_templates_path}"
+  ln -s "${tmpDir}" "${ct_templates_path}"
+  lxc stop -f c-symlink
+
+  # Attempt creating and reading template file from the instance with planted top-level symlink.
+  if tplListOut=$(lxc config template list c-symlink 2>&1); then
+    echo "ERROR: Listing templates with a top-level symlink unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if tplShowOut=$(lxc config template show c-symlink non-existing 2>&1); then
+    echo "ERROR: Showing a template with a top-level symlink unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if tplCreateOut=$(lxc config template create c-symlink tpl1 2>&1); then
+    echo "ERROR: Creating a template with a top-level symlink unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if tplDeleteOut=$(lxc config template delete c-symlink tpl1 2>&1); then
+    echo "ERROR: Deleting a template with a top-level symlink unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${tplListOut}" | grep -F "${expectErr}"
+  echo "${tplShowOut}" | grep -F "${expectErr}"
+  echo "${tplDeleteOut}" | grep -F "${expectErr}"
+  echo "${tplCreateOut}" | grep -F "${expectErr}"
+
+  lxc delete c-symlink
+  lxc image delete testimage
+  rm -rf "${tmpDir}"
 }
 
 create_image_with_templates_symlink() {
@@ -1111,8 +1129,10 @@ create_image_with_templates_symlink() {
 }
 
 test_image_with_exec_output_symlink() {
-  local tmpDir opID
+  local tmpDir opID out ct_exec_path
   tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+
+  sub_test "Reject top-level symlink for exec-output directory on image unpack"
 
   # Export image.
   lxc image export images:alpine/edge "${tmpDir}/image"
@@ -1129,11 +1149,26 @@ test_image_with_exec_output_symlink() {
   tar -cf- -C "${tmpDir}/repack" . | xz -c > "${tmpDir}/image"
   rm -rf "${tmpDir}/repack"
 
-  # Import image.
+  # Import image and ensure instance initialization rejects the exec-output symlink.
   lxc image import "${tmpDir}"/* --alias image-repack
-  lxc launch image-repack c-repack
+  if out=$(lxc launch image-repack c-repack 2>&1); then
+    echo "ERROR: Launching instance with a top-level exec-output symlink unexpectedly succeeded" >&2
+    exit 1
+  fi
 
-  # Exec with record-output via REST API and confirm output is written to symlinked host path.
+  echo "${out}" | grep -qF "disallowed entries"
+  ! lxc info c-repack || false
+  lxc image delete image-repack
+
+  sub_test "Reject pre-existing top-level symlink for exec-output directory on recorded exec"
+
+  ensure_import_testimage
+  lxc launch testimage c-repack
+  ct_exec_path="$(realpath "${LXD_DIR}/containers/c-repack")/exec-output"
+  rm -rf "${ct_exec_path}"
+  ln -s "${tmpDir}" "${ct_exec_path}"
+
+  # Exec with record-output via REST API and confirm output is not written to symlinked host path.
   opID=$(lxc query -X POST /1.0/instances/c-repack/exec -d '{
     "command":["cat", "/etc/os-release"],
     "record-output":true
@@ -1144,8 +1179,7 @@ test_image_with_exec_output_symlink() {
   echo "${op}" | jq --exit-status '.err | contains("Entry \"exec-output\" is not a directory")'
 
   lxc delete -f c-repack
-  lxc image delete image-repack
-
+  lxc image delete testimage
   rm -rf "${tmpDir}"
 }
 
