@@ -117,7 +117,7 @@ test_image_with_rootfs_symlink() {
 
 test_image_with_templates_symlink() {
     # shellcheck disable=SC2039,SC3043
-    local tmpDir imgDir imgTar out
+    local tmpDir imgDir imgTar out ctTemplatesPath
 
     tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
     imgDir="${tmpDir}/image"
@@ -137,8 +137,26 @@ test_image_with_templates_symlink() {
         tar -f "${imgTar}" --append "./templates"
     )
 
+    # Import the image and ensure instance creation rejects the templates symlink on image unpack.
     lxc image import "${imgTar}" --alias image-templates-symlink
-    lxc init image-templates-symlink c-templates-symlink
+    if out=$(lxc init image-templates-symlink c-templates-symlink 2>&1); then
+        echo "ERROR: Creating an instance with a top-level templates symlink unexpectedly succeeded" >&2
+        exit 1
+    fi
+
+    echo "${out}" | grep -qF "disallowed entries"
+    ! lxc info c-templates-symlink || false
+
+    lxc image delete image-templates-symlink
+
+    echo "==> Reject pre-existing top-level symlink for templates directory on template API"
+    ensure_import_testimage
+    lxc launch testimage c-templates-symlink
+    # shellcheck disable=SC2153
+    ctTemplatesPath="$(realpath "${LXD_DIR}/containers/c-templates-symlink")/templates"
+    rm -rf "${ctTemplatesPath}"
+    ln -s "${tmpDir}" "${ctTemplatesPath}"
+    lxc stop -f c-templates-symlink
 
     # Listing templates must reject the symlinked templates directory, not follow it.
     if out=$(lxc query "/1.0/instances/c-templates-symlink/metadata/templates" 2>&1); then
@@ -146,10 +164,10 @@ test_image_with_templates_symlink() {
         exit 1
     fi
 
-    echo "${out}" | grep -q "Entry \"templates\" is not a directory"
+    echo "${out}" | grep -qF "Entry \"templates\" is not a directory"
 
-    lxc delete -f c-templates-symlink
-    lxc image delete image-templates-symlink
+    lxc delete c-templates-symlink
+    lxc image delete testimage
     rm -rf "${tmpDir}"
 }
 
