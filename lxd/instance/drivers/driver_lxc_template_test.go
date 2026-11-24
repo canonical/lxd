@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	yaml "go.yaml.in/yaml/v2"
@@ -292,6 +293,54 @@ func TestTemplateApplyNowSecurity(t *testing.T) {
 		_, err = os.Stat(filepath.Join(rootfsDir, "etc", "target"))
 		if !os.IsNotExist(err) {
 			t.Fatalf("Expected no target file to be created, got err: %v", err)
+		}
+	})
+
+	t.Run("rejects FIFO template source", func(t *testing.T) {
+		meta := api.ImageMetadata{
+			Templates: map[string]*api.ImageMetadataTemplate{
+				"/etc/target": {
+					When:     []string{string(instance.TemplateTriggerCreate)},
+					Template: "pipe.tpl",
+				},
+			},
+		}
+
+		d, rootfsDir, templatesDir := newTemplateTestInstance(t, meta)
+
+		err := syscall.Mkfifo(filepath.Join(templatesDir, "pipe.tpl"), 0600)
+		if err != nil {
+			t.Fatalf("Failed creating FIFO template source: %v", err)
+		}
+
+		err = d.templateApplyNow(instance.TemplateTriggerCreate)
+		if err == nil {
+			t.Fatalf("Expected error for FIFO template source")
+		}
+
+		_, err = os.Stat(filepath.Join(rootfsDir, "etc", "target"))
+		if !os.IsNotExist(err) {
+			t.Fatalf("Expected no target file to be created, got err: %v", err)
+		}
+	})
+
+	t.Run("rejects FIFO metadata.yaml", func(t *testing.T) {
+		d, _, _ := newTemplateTestInstance(t, api.ImageMetadata{})
+
+		metaPath := filepath.Join(d.Path(), "metadata.yaml")
+		err := os.Remove(metaPath)
+		if err != nil {
+			t.Fatalf("Failed removing metadata.yaml: %v", err)
+		}
+
+		err = syscall.Mkfifo(metaPath, 0600)
+		if err != nil {
+			t.Fatalf("Failed creating FIFO metadata.yaml: %v", err)
+		}
+
+		err = d.templateApplyNow(instance.TemplateTriggerCreate)
+		if err == nil {
+			t.Fatalf("Expected error for FIFO metadata.yaml")
 		}
 	})
 
