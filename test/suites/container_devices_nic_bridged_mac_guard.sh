@@ -68,9 +68,8 @@ _mac_guard_assert_spoof_blocked() {
   # Configure attacker with victim's MAC and also bind victim's IP locally so it can
   # receive hijacked inbound UDP packets if the bridge FDB is poisoned.
   lxc exec -T -n "${attacker}" -- ip link set dev eth0 address "${victimMac}" up
-  lxc exec -T -n "${attacker}" -- ip address flush dev eth0
-  lxc exec -T -n "${attacker}" -- ip address add 192.0.2.3/24 dev eth0
-  lxc exec -T -n "${attacker}" -- ip address add 192.0.2.2/24 dev eth0
+  lxc exec -T -n "${attacker}" -- ip address replace 192.0.2.3/24 dev eth0
+  lxc exec -T -n "${attacker}" -- ip address replace 192.0.2.2/24 dev eth0
 
   # Attempt both ARP broadcast and unicast IPv4 frames carrying the spoofed source MAC.
   lxc exec -T -n "${attacker}" -- ip neigh flush dev eth0 >/dev/null 2>&1
@@ -152,8 +151,8 @@ EOF
 
   # Restore attacker's assigned MAC and IP and verify normal traffic still works.
   lxc exec -T -n "${attacker}" -- ip link set dev eth0 address "${attackerMac}" up
-  lxc exec -T -n "${attacker}" -- ip address flush dev eth0
-  lxc exec -T -n "${attacker}" -- ip address add 192.0.2.3/24 dev eth0
+  lxc exec -T -n "${attacker}" -- ip address del 192.0.2.2/24 dev eth0
+  lxc exec -T -n "${attacker}" -- ip address replace 192.0.2.3/24 dev eth0
   lxc exec -T -n "${attacker}" -- ip neigh flush dev eth0 >/dev/null 2>&1
   lxc exec -T -n "${attacker}" -- ping -4 -nc2 -i0.1 -W1 192.0.2.1 >/dev/null
   if ! _mac_guard_fdb_has "${bridgeName}" "${attackerHost}" "${attackerMac}"; then
