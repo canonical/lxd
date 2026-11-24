@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -173,6 +174,8 @@ func TestReadRegularFileInRoot(t *testing.T) {
 	}{
 		{name: "Regular file", plant: plantRegular("data"), wantData: "data"},
 		{name: "Empty regular file", plant: plantRegular(""), wantData: ""},
+		{name: "Regular file at size limit", plant: plantRegular(strings.Repeat("a", maxRegularFileBytes)), wantData: strings.Repeat("a", maxRegularFileBytes)},
+		{name: "Regular file exceeding size limit", plant: plantRegular(strings.Repeat("a", maxRegularFileBytes+1)), wantErr: true},
 		{name: "Missing", wantErr: true, errIs: fs.ErrNotExist},
 		{name: "FIFO", plant: plantFIFO, wantErr: true},
 		{name: "Directory", plant: plantDir, wantErr: true},
