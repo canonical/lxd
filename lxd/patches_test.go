@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
@@ -250,4 +254,170 @@ func Test_patchClusteringEventHubRoleToControlPlane(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+}
+
+func Test_patchOIDCEntraIDSubjectAndClearSessionTokens(t *testing.T) {
+	tenantID := uuid.NewString()
+	entraIssuer := "https://login.microsoftonline.com/" + tenantID + "/v2.0"
+
+	secret := make([]byte, 32)
+	_, err := rand.Read(secret)
+	require.NoError(t, err)
+
+	newIDToken := func(claims jwt.MapClaims) string {
+		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(secret)
+		require.NoError(t, err)
+		return token
+	}
+
+	type identity struct {
+		email    string
+		subject  string
+		idTokens []string
+	}
+
+	identities := []identity{
+		{
+			// The newest session contains tid and oid, the older one does not.
+			email:   "jane.doe@example.com",
+			subject: "jane-sub",
+			idTokens: []string{
+				newIDToken(jwt.MapClaims{"sub": "jane-sub", "tid": tenantID, "oid": "jane-oid"}),
+				newIDToken(jwt.MapClaims{"sub": "jane-sub"}),
+			},
+		},
+		{
+			// The newest session does not contain tid and oid, the older one does.
+			email:   "john.doe@example.com",
+			subject: "john-sub",
+			idTokens: []string{
+				newIDToken(jwt.MapClaims{"sub": "john-sub", "tid": tenantID}),
+				newIDToken(jwt.MapClaims{"sub": "john-sub", "tid": tenantID, "oid": "john-oid"}),
+			},
+		},
+		{
+			// No sessions contain both tid and oid.
+			email:   "joe.bloggs@example.com",
+			subject: "joe-sub",
+			idTokens: []string{
+				newIDToken(jwt.MapClaims{"sub": "joe-sub", "oid": "joe-oid"}),
+			},
+		},
+		{
+			// Sessions with invalid or empty ID tokens are ignored.
+			email:    "fred.bloggs@example.com",
+			subject:  "fred-sub",
+			idTokens: []string{"not-a-jwt", ""},
+		},
+		{
+			// No sessions.
+			email:   "alice@example.com",
+			subject: "alice-sub",
+		},
+	}
+
+	entraSubjects := map[string]string{
+		"jane.doe@example.com":    tenantID + "/jane-oid",
+		"john.doe@example.com":    tenantID + "/john-oid",
+		"joe.bloggs@example.com":  "joe-sub",
+		"fred.bloggs@example.com": "fred-sub",
+		"alice@example.com":       "alice-sub",
+	}
+
+	unchangedSubjects := make(map[string]string, len(identities))
+	for _, i := range identities {
+		unchangedSubjects[i.email] = i.subject
+	}
+
+	tests := []struct {
+		name             string
+		issuer           string
+		expectedSubjects map[string]string
+	}{
+		{
+			name:             "Entra ID issuer",
+			issuer:           entraIssuer,
+			expectedSubjects: entraSubjects,
+		},
+		{
+			name:             "Non Entra ID issuer",
+			issuer:           "https://auth.example.com",
+			expectedSubjects: unchangedSubjects,
+		},
+		{
+			name:             "No issuer",
+			expectedSubjects: unchangedSubjects,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster, cleanup := db.NewTestCluster(t)
+			defer cleanup()
+			ctx := cancel.New()
+
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				if tt.issuer != "" {
+					_, err := tx.Tx().ExecContext(ctx, `INSERT INTO config (key, value) VALUES ('oidc.issuer', ?)`, tt.issuer)
+					require.NoError(t, err)
+				}
+
+				for _, i := range identities {
+					metadata, err := json.Marshal(dbCluster.OIDCMetadata{Subject: i.subject, IdentityProviderGroups: []string{"group"}})
+					require.NoError(t, err)
+
+					identityID, err := query.Create(ctx, tx.Tx(), dbCluster.IdentitiesRow{
+						AuthMethod: api.AuthenticationMethodOIDC,
+						Type:       api.IdentityTypeOIDCClient,
+						Identifier: i.email,
+						Name:       i.email,
+						Metadata:   string(metadata),
+					})
+					require.NoError(t, err)
+
+					// Sessions are listed newest first.
+					for j, idToken := range i.idTokens {
+						expiry := time.Now().Add(time.Duration(len(i.idTokens)-j) * time.Hour)
+						_, err = tx.Tx().ExecContext(ctx, `
+INSERT INTO oidc_sessions (uuid, identity_id, id_token, access_token, refresh_token, ip, user_agent, expiry_date)
+VALUES (?, ?, ?, 'access', 'refresh', '127.0.0.1', 'test', ?)`, uuid.NewString(), identityID, idToken, expiry)
+						require.NoError(t, err)
+					}
+				}
+
+				return nil
+			})
+			require.NoError(t, err)
+
+			daemon := &Daemon{db: &db.DB{Cluster: cluster}, shutdownCtx: ctx}
+
+			// Run the patch twice to check that it is idempotent (e.g. when run on multiple cluster members).
+			for range 2 {
+				err = patchOIDCEntraIDSubjectAndClearSessionTokens("", daemon)
+				require.NoError(t, err)
+			}
+
+			err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				for email, expectedSubject := range tt.expectedSubjects {
+					row, err := dbCluster.GetIdentityByAuthenticationMethodAndIdentifier(ctx, tx.Tx(), api.AuthenticationMethodOIDC, email)
+					require.NoError(t, err)
+
+					metadata, err := row.OIDCMetadata()
+					require.NoError(t, err)
+					assert.Equal(t, expectedSubject, metadata.Subject, email)
+					assert.Equal(t, []string{"group"}, metadata.IdentityProviderGroups, email)
+				}
+
+				tokens, err := query.SelectStrings(ctx, tx.Tx(), `SELECT id_token || access_token || refresh_token FROM oidc_sessions`)
+				require.NoError(t, err)
+				assert.Len(t, tokens, 7)
+				for _, token := range tokens {
+					assert.Empty(t, token)
+				}
+
+				return nil
+			})
+			require.NoError(t, err)
+		})
+	}
 }
