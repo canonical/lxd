@@ -5067,7 +5067,7 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		_ = tarWriter.Close()
 		d.logger.Error("Failed exporting instance", ctxMap)
@@ -6848,7 +6848,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -6938,8 +6938,8 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 			return fmt.Errorf("Could not access template file: %w", err)
 		}
 
-		if tplFileStat.Mode()&os.ModeSymlink == os.ModeSymlink {
-			return errors.New("Template file is a symlink")
+		if !tplFileStat.Mode().IsRegular() {
+			return errors.New("Template file is not a regular file")
 		}
 
 		return nil
@@ -7021,8 +7021,8 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 				return fmt.Errorf("Failed creating template file %q: %w", tplPath, err)
 			}
 
-			// Read the template
-			tplString, err := filesystem.ReadRegularFileInRoot(templatesRoot, tpl.Template)
+			// Read the template.
+			tplString, err := filesystem.ReadRegularFileNoFollowInRoot(templatesRoot, tpl.Template)
 			if err != nil {
 				return fmt.Errorf("Failed to read template file: %w", err)
 			}

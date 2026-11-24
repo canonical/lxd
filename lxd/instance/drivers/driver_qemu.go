@@ -3445,7 +3445,7 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 	}
 
 	// Copy the template metadata itself too.
-	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err == nil {
 		defer func() { _ = metadataFile.Close() }()
 
@@ -3493,7 +3493,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, outputRoot *os
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
 		// If there's no metadata, just return.
 		if errors.Is(err, fs.ErrNotExist) {
@@ -3568,7 +3568,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, outputRoot *os
 			}
 
 			// Read the template.
-			tplString, err := filesystem.ReadRegularFileInRoot(templatesRoot, tpl.Template)
+			tplString, err := filesystem.ReadRegularFileNoFollowInRoot(templatesRoot, tpl.Template)
 			if err != nil {
 				return fmt.Errorf("Failed to read template file: %w", err)
 			}
@@ -6864,7 +6864,7 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := filesystem.OpenRegularInRoot(instanceRoot, "metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		_ = tarWriter.Close()
 		d.logger.Error("Failed exporting instance", ctxMap)
