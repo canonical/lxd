@@ -1496,6 +1496,12 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		imageUpload = true
 	}
 
+	// Enforce that if the caller sent an image upload secret, then it must be an image upload
+	// request (i.e. they must send an image payload and not place an image source in the request body).
+	if op != nil && !userCanCreateImages && !imageUpload {
+		return response.Forbidden(errors.New("Image upload tokens may only be used to upload image data"))
+	}
+
 	if imageUpload {
 		public, err := isImageUploadPublic(r, imageMetadata)
 		if err != nil {
