@@ -290,3 +290,130 @@ func TestWriteRegularFileInRoot(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAndReadRegularFileNoFollowInRoot(t *testing.T) {
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret")
+	require.NoError(t, os.WriteFile(secret, []byte("secret"), 0600))
+
+	tests := []struct {
+		name        string
+		plant       plantFunc
+		wantErr     bool
+		errIs       error
+		errContains string
+		wantData    string
+	}{
+		{name: "Regular file", plant: plantRegular("hello"), wantData: "hello"},
+		{name: "Regular file at size limit", plant: plantRegular(strings.Repeat("a", maxRegularFileBytes)), wantData: strings.Repeat("a", maxRegularFileBytes)},
+		{name: "Regular file exceeding size limit", plant: plantRegular(strings.Repeat("a", maxRegularFileBytes+1)), wantErr: true},
+		{name: "Missing", wantErr: true, errIs: fs.ErrNotExist},
+		{name: "FIFO", plant: plantFIFO, wantErr: true},
+		{name: "Directory", plant: plantDir, wantErr: true},
+		{name: "Char device", plant: plantCharDevice, wantErr: true},
+		{name: "Symlink to regular file in root", plant: plantSymlinkInRoot(plantRegular("hello")), wantErr: true, errContains: "not a regular file"},
+		{name: "Dangling symlink in root", plant: plantSymlink("missing-in-root"), wantErr: true, errContains: "not a regular file"},
+		{name: "Symlink escaping root", plant: plantSymlink(secret), wantErr: true, errContains: "path escapes from parent"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root, _ := openTestRoot(t, tc.plant)
+
+			var data []byte
+			var err error
+			withTimeout(t, func() {
+				data, err = ReadRegularFileNoFollowInRoot(root, plantName)
+			})
+
+			if tc.wantErr {
+				assert.Error(t, err)
+				assert.Nil(t, data)
+				if tc.errIs != nil {
+					assert.ErrorIs(t, err, tc.errIs)
+				}
+
+				if tc.errContains != "" {
+					assert.ErrorContains(t, err, tc.errContains)
+				}
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantData, string(data))
+		})
+	}
+}
+
+func TestWriteFileExclusiveInRoot(t *testing.T) {
+	oldUmask := unix.Umask(0)
+	t.Cleanup(func() { unix.Umask(oldUmask) })
+
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret")
+	require.NoError(t, os.WriteFile(secret, []byte("secret"), 0600))
+
+	t.Run("breaks hard link and replaces regular file", func(t *testing.T) {
+		dir := t.TempDir()
+		victim := filepath.Join(dir, "victim")
+		require.NoError(t, os.WriteFile(victim, []byte("original"), 0600))
+		require.NoError(t, os.Link(victim, filepath.Join(dir, "hardlink")))
+
+		root, err := os.OpenRoot(dir)
+		require.NoError(t, err)
+
+		defer func() { _ = root.Close() }()
+
+		for _, name := range []string{"hardlink", "fresh"} {
+			err = WriteFileExclusiveInRoot(root, name, []byte("updated-"+name), 0400)
+			require.NoError(t, err, name)
+
+			info, err := root.Lstat(name)
+			require.NoError(t, err, name)
+			assert.True(t, info.Mode().IsRegular(), name)
+			assert.Equal(t, os.FileMode(0400), info.Mode().Perm(), name)
+
+			got, err := ReadRegularFileNoFollowInRoot(root, name)
+			require.NoError(t, err, name)
+			assert.Equal(t, []byte("updated-"+name), got, name)
+		}
+
+		// Confirm the hard-linked victim file was untouched.
+		victimData, err := os.ReadFile(victim)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("original"), victimData)
+	})
+
+	t.Run("rejects symlinks and special files", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			plant       plantFunc
+			errContains string
+		}{
+			{name: "FIFO", plant: plantFIFO, errContains: "not a regular file"},
+			{name: "Directory", plant: plantDir, errContains: "not a regular file"},
+			{name: "Char device", plant: plantCharDevice, errContains: "not a regular file"},
+			{name: "Symlink to regular file in root", plant: plantSymlinkInRoot(plantRegular("old")), errContains: "not a regular file"},
+			{name: "Dangling symlink in root", plant: plantSymlink("missing-in-root"), errContains: "not a regular file"},
+			{name: "Symlink escaping root", plant: plantSymlink(secret), errContains: "path escapes from parent"},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				root, _ := openTestRoot(t, tc.plant)
+
+				var err error
+				withTimeout(t, func() {
+					err = WriteFileExclusiveInRoot(root, plantName, []byte("new"), 0400)
+				})
+
+				require.ErrorContains(t, err, tc.errContains)
+
+				data, readErr := os.ReadFile(secret)
+				require.NoError(t, readErr)
+				assert.Equal(t, "secret", string(data))
+			})
+		}
+	})
+}
