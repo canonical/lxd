@@ -759,22 +759,48 @@ run_images_public() {
   query /1.0/images/"${fingerprint}"/export?project=bar\&secret=bar | jq --exit-status '.error == "Not Found" and .error_code == 404'
 
   # Get a secret for "default-img" (in the default project).
-  secret="$(lxc -X POST query "/1.0/images/${fingerprint}/secret" | jq --exit-status --raw-output '.metadata.secret')"
+  created="$(lxc -X POST query "/1.0/images/${fingerprint}/secret")"
+  secret="$(echo "${created}" | jq --exit-status --raw-output '.metadata.secret')"
+  op_id="$(echo "${created}" | jq --exit-status --raw-output '.id')"
 
-  # All callers can view the image with a valid secret.
+  # All callers can view the image with a valid secret, and may do so more than once.
+  query /1.0/images/"${fingerprint}"?secret="${secret}" | jq --exit-status '.status_code == 200'
   query /1.0/images/"${fingerprint}"?secret="${secret}" | jq --exit-status '.status_code == 200'
 
+  # Viewing the image does not consume the token.
+  lxc query "/1.0/operations/${op_id}" | jq --exit-status '.status == "Running"'
+
   # All callers can export the image with a valid secret.
-  query /1.0/images/"${fingerprint}"/export?secret="${secret}" -o /dev/null
+  [ "$(query /1.0/images/"${fingerprint}"/export?secret="${secret}" -o /dev/null -w '%{http_code}')" = "200" ]
+
+  # Exporting the image consumes the token.
+  lxc query "/1.0/operations/${op_id}" | jq --exit-status '.status == "Cancelled"'
+
+  # The secret can no longer be used to export or view the image.
+  query /1.0/images/"${fingerprint}"/export?secret="${secret}" | jq --exit-status '.error == "Not Found" and .error_code == 404'
+  query /1.0/images/"${fingerprint}"?secret="${secret}" | jq --exit-status '.error == "Not Found" and .error_code == 404'
+
+  # Get another secret for "default-img" and use it to export the image without viewing it first.
+  secret="$(lxc -X POST query "/1.0/images/${fingerprint}/secret" | jq --exit-status --raw-output '.metadata.secret')"
+  [ "$(query /1.0/images/"${fingerprint}"/export?secret="${secret}" -o /dev/null -w '%{http_code}')" = "200" ]
+
+  # The secret can only be used once to export the image.
+  query /1.0/images/"${fingerprint}"/export?secret="${secret}" | jq --exit-status '.error == "Not Found" and .error_code == 404'
+  query /1.0/images/"${fingerprint}"?secret="${secret}" | jq --exit-status '.error == "Not Found" and .error_code == 404'
 
   # Get a secret for "foo-img" (in the foo project).
   secret="$(lxc -X POST query "/1.0/images/${fingerprint}/secret?project=foo" | jq --exit-status --raw-output '.metadata.secret')"
 
-  # All callers can view the image with a valid secret.
+  # All callers can view the image with a valid secret, and may do so more than once.
+  query /1.0/images/"${fingerprint}"?project=foo\&secret="${secret}" | jq --exit-status '.status_code == 200'
   query /1.0/images/"${fingerprint}"?project=foo\&secret="${secret}" | jq --exit-status '.status_code == 200'
 
   # All callers can export the image with a valid secret.
-  query /1.0/images/"${fingerprint}"/export?project=foo\&secret="${secret}" -o /dev/null
+  [ "$(query /1.0/images/"${fingerprint}"/export?project=foo\&secret="${secret}" -o /dev/null -w '%{http_code}')" = "200" ]
+
+  # The secret can no longer be used to export or view the image.
+  query /1.0/images/"${fingerprint}"/export?project=foo\&secret="${secret}" | jq --exit-status '.error == "Not Found" and .error_code == 404'
+  query /1.0/images/"${fingerprint}"?project=foo\&secret="${secret}" | jq --exit-status '.error == "Not Found" and .error_code == 404'
 
   # The secrets do not work 5 seconds after being used.
   sleep 5
