@@ -731,6 +731,12 @@ func ImageUnpack(s *state.State, projectName string, imageFile string, vol drive
 
 		defer func() { _ = rootfsRoot.Close() }()
 
+		// Strip any other disallowed entries from the metadata area before unpacking rootfs.
+		err = stripImageMetadata(destPath)
+		if err != nil {
+			return -1, err
+		}
+
 		// Try unpacking a separate rootfs file if present.
 		err = archive.UnpackImage(s, imageRootfsFile, rootfsPath, vol.IsBlockBacked(), progressHandler)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -859,6 +865,11 @@ func ImageUnpack(s *state.State, projectName string, imageFile string, vol drive
 			return -1, err
 		}
 
+		err = stripImageMetadata(destPath)
+		if err != nil {
+			return -1, err
+		}
+
 		// Convert the qcow2 format to a raw block device.
 		imgSize, err = convertBlockImage(imageRootfsFile, destBlockFile, progressHandler)
 		if err != nil {
@@ -875,6 +886,11 @@ func ImageUnpack(s *state.State, projectName string, imageFile string, vol drive
 
 		// Unpack the whole image.
 		err = archive.UnpackImage(s, imageFile, tempDir, vol.IsBlockBacked(), progressHandler)
+		if err != nil {
+			return -1, err
+		}
+
+		err = stripImageMetadata(tempDir)
 		if err != nil {
 			return -1, err
 		}
