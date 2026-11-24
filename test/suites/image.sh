@@ -1188,7 +1188,7 @@ test_image_import_metadata_not_regular_file() {
 
   sub_test "Reject metadata that is overridden with a non-regular file when unpacking into an instance volume"
 
-  for m in metadata.yaml backup.yaml; do
+  for m in metadata.yaml backup.yaml root.img; do
     tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
     imgDir="${tmpDir}/image"
     imgTar="${tmpDir}/image.tar"
@@ -1202,7 +1202,7 @@ test_image_import_metadata_not_regular_file() {
     # Append the non-regular metadata file to the archive.
     # In case of the metadata.yaml, this will allow importing the image as the first regular metadata.yaml passes the checks.
     # But the second metadata.yaml will persist on the filesystem after unpacking the image which will trigger the error below.
-    if [ ! "${m}" = "backup.yaml" ]; then
+    if [ "${m}" = "metadata.yaml" ]; then
         # As the metadata.yaml is always present, remove it before creating the symlink with the same name.
         rm "${imgDir}/${m}"
     fi
