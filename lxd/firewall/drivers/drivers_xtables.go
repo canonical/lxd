@@ -840,6 +840,26 @@ func (d Xtables) InstanceSetupBridgeFilter(projectName string, instanceName stri
 		}
 	}
 
+	// ebtables cannot read the DHCP payload, so iptables drops DHCPv4 packets from the instance whose chaddr is
+	// not the instance MAC. The ebtables rules above drop frames with any other source MAC, so the source MAC
+	// identifies the instance.
+	// The u32 match reads the IPv4 header length to find the UDP header, and compares chaddr 36 bytes after it.
+	mac, err := net.ParseMAC(hwAddr)
+	if err != nil {
+		return err
+	}
+
+	// The match below compares 6 bytes of chaddr and the Ethernet source MAC.
+	if len(mac) != 6 {
+		return fmt.Errorf("Invalid MAC address %q: Must be 6 bytes", hwAddr)
+	}
+
+	chaddr := "0>>22&0x3C@36=0x" + hex.EncodeToString(mac[:4]) + "&&0>>22&0x3C@40>>16=0x" + hex.EncodeToString(mac[4:6])
+	err = d.iptablesPrepend(4, comment, "raw", "PREROUTING", "-i", parentName, "-m", "mac", "--mac-source", mac.String(), "-p", "udp", "--dport", "67", "-m", "u32", "!", "--u32", chaddr, "-j", "DROP")
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -890,8 +910,13 @@ func (d Xtables) InstanceClearBridgeFilter(projectName string, instanceName stri
 
 	ebtablesMu.Unlock()
 
-	// Remove any ip6tables rules added as part of bridge filtering.
-	err := d.iptablesClear(6, []string{comment}, "filter")
+	// Remove any iptables and ip6tables rules added as part of bridge filtering.
+	err := d.iptablesClear(4, []string{comment}, "raw")
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	err = d.iptablesClear(6, []string{comment}, "filter")
 	if err != nil {
 		errs = append(errs, err)
 	}
