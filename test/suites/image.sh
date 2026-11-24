@@ -1258,3 +1258,64 @@ test_image_secret_handling() {
   kill_go_proc "${mon_pid}" || true
   rm -f "${monfile}"
 }
+
+# image_upload_token_secret creates an image upload token for the given fingerprint and prints its secret.
+# Usage: image_upload_token_secret <fingerprint>
+image_upload_token_secret() {
+  lxc query -X POST /1.0/images --data "{\"source\":{\"type\":\"image\",\"mode\":\"push\",\"fingerprint\":\"${1}\"}}" | jq --exit-status --raw-output '.metadata.secret'
+}
+
+# untrusted_images_post sends an untrusted POST request to /1.0/images using an image upload token.
+# Usage: untrusted_images_post <secret> <fingerprint> [curl args...]
+untrusted_images_post() {
+  curl --insecure --silent -X POST -H "X-LXD-secret: ${1}" -H "X-LXD-fingerprint: ${2}" "${@:3}" "https://${LXD_ADDR}/1.0/images"
+}
+
+test_image_upload_token_restrictions() {
+  ensure_import_testimage
+
+  local tmpDir imgFile fingerprint testimage_fingerprint secret op_id
+  tmpDir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  imgFile="${tmpDir}/image.tar.xz"
+  testimage_fingerprint="$(lxc query /1.0/images/aliases/testimage | jq --exit-status --raw-output '.target')"
+
+  # Build a minimal unified image tarball to upload.
+  mkdir -p "${tmpDir}/image/rootfs"
+  printf '%s\n' "architecture: $(uname -m)" "creation_date: $(date +%s)" > "${tmpDir}/image/metadata.yaml"
+  tar -cf- -C "${tmpDir}/image" . | xz -c > "${imgFile}"
+  fingerprint="$(sha256sum "${imgFile}" | cut -d' ' -f1)"
+
+  local error_msg="Image upload tokens may only be used to upload image data"
+
+  sub_test "Image upload token cannot be used with a JSON image source"
+  secret="$(image_upload_token_secret "${fingerprint}")"
+  untrusted_images_post "${secret}" "${fingerprint}" -H "Content-Type: application/json" --data "{\"source\":{\"type\":\"image\",\"fingerprint\":\"${testimage_fingerprint}\"}}" | \
+    jq --exit-status --arg msg "${error_msg}" '.error_code == 403 and .error == $msg'
+
+  # The token is single use, so it cannot subsequently be used to upload image data.
+  untrusted_images_post "${secret}" "${fingerprint}" -H "Content-Type: application/octet-stream" --data-binary "@${imgFile}" | jq --exit-status '.error_code == 403'
+  ! lxc image info "${fingerprint}" || false
+
+  sub_test "Image upload token cannot be used with a JSON image source without a JSON content type"
+  secret="$(image_upload_token_secret "${fingerprint}")"
+  untrusted_images_post "${secret}" "${fingerprint}" -H "Content-Type: application/octet-stream" --data "{\"source\":{\"type\":\"image\",\"fingerprint\":\"${testimage_fingerprint}\"}}" | \
+    jq --exit-status --arg msg "${error_msg}" '.error_code == 403 and .error == $msg'
+
+  sub_test "Image upload token cannot be used to issue another image upload token"
+  secret="$(image_upload_token_secret "${fingerprint}")"
+  untrusted_images_post "${secret}" "${fingerprint}" -H "Content-Type: application/json" --data "{\"source\":{\"type\":\"image\",\"mode\":\"push\",\"fingerprint\":\"${fingerprint}\"}}" | \
+    jq --exit-status --arg msg "${error_msg}" '.error_code == 403 and .error == $msg'
+
+  # No image was created by any of the rejected requests.
+  ! lxc image info "${fingerprint}" || false
+
+  sub_test "Image upload token can be used to upload image data"
+  secret="$(image_upload_token_secret "${fingerprint}")"
+  op_id="$(untrusted_images_post "${secret}" "${fingerprint}" -H "Content-Type: application/octet-stream" --data-binary "@${imgFile}" | jq --exit-status --raw-output '.metadata.id')"
+  lxc query "/1.0/operations/${op_id}/wait" | jq --exit-status '.status == "Success"'
+  lxc image info "${fingerprint}"
+
+  # Clean up.
+  lxc image delete "${fingerprint}"
+  rm -rf "${tmpDir}"
+}
