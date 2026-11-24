@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pkg/errors"
@@ -390,6 +392,107 @@ func (b *lxdBackend) ApplyPatch(name string) error {
 	return nil
 }
 
+// checkMetadata inspects the instance's metadata area (everything outside the guest rootfs) for
+// entries other than directories or single-link regular files. When remove is true, disallowed
+// entries are unlinked so they are neutralized even if the caller cannot cleanly revert. Relative
+// paths of disallowed entries are returned.
+func checkMetadata(instPath string, remove bool) ([]string, error) {
+	rootfsPath := filepath.Join(instPath, "rootfs")
+
+	var disallowed []string
+
+	err := filepath.WalkDir(instPath, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+
+		// Do not descend into the guest's own root filesystem.
+		if path == rootfsPath && info.IsDir() {
+			return filepath.SkipDir
+		}
+
+		// Keep directories.
+		if info.IsDir() {
+			return nil
+		}
+
+		// Keep regular files only if they have no extra hard links (fail closed if Stat_t is unavailable).
+		if info.Mode().IsRegular() {
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if ok && stat.Nlink <= 1 {
+				return nil
+			}
+		}
+
+		relPath, err := filepath.Rel(instPath, path)
+		if err != nil {
+			return err
+		}
+
+		if remove {
+			err = os.Remove(path)
+			if err != nil {
+				return err
+			}
+		}
+
+		disallowed = append(disallowed, relPath)
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return disallowed, nil
+}
+
+// stripImageMetadata strips disallowed entries from an unpacked image directory and errors if any were found.
+func stripImageMetadata(path string) error {
+	disallowed, err := checkMetadata(path, true)
+	if err != nil {
+		return err
+	}
+
+	if len(disallowed) > 0 {
+		return fmt.Errorf("Image metadata contained disallowed entries: %v", disallowed)
+	}
+
+	return nil
+}
+
+// stripVolumeMetadata mounts the instance volume (or snapshot), checks and (for writable volumes)
+// strips disallowed metadata entries, and returns an error if any were found.
+func (b *lxdBackend) stripVolumeMetadata(vol drivers.Volume, op *operations.Operation) error {
+	// Only the filesystem part of a VM holds metadata.
+	if vol.IsVMBlock() {
+		vol = vol.NewVMBlockFilesystemVolume()
+	}
+
+	// Snapshots are mounted read-only via MountVolumeSnapshot; rejecting them causes the caller's
+	// revert hook to delete the entire imported/migrated instance and its snapshots.
+	remove := !vol.IsSnapshot()
+
+	return vol.MountTask(func(mountPath string, _ *operations.Operation) error {
+		disallowed, err := checkMetadata(mountPath, remove)
+		if err != nil {
+			return err
+		}
+
+		if len(disallowed) > 0 {
+			b.logger.Warn("Disallowed entries found in instance metadata", log.Ctx{"volume": vol.Name(), "paths": disallowed})
+			return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
+		}
+
+		return nil
+	}, op)
+}
+
 // ensureInstanceSymlink creates a symlink in the instance directory to the instance's mount path
 // if doesn't exist already.
 func (b *lxdBackend) ensureInstanceSymlink(instanceType instancetype.Type, projectName string, instanceName string, mountPath string) error {
@@ -677,6 +780,24 @@ func (b *lxdBackend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.
 		revert.Add(revertHook)
 	}
 
+	// Strip disallowed entries before any host-side use of the metadata area.
+	err = b.stripVolumeMetadata(vol, op)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Backup metadata check failed: %w", err)
+	}
+
+	for _, snapName := range srcBackup.Snapshots {
+		snapVol, err := vol.NewSnapshot(snapName)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		err = b.stripVolumeMetadata(snapVol, op)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Backup snapshot %q metadata check failed: %w", snapName, err)
+		}
+	}
+
 	err = b.ensureInstanceSymlink(instanceType, srcBackup.Project, srcBackup.Name, vol.MountPath())
 	if err != nil {
 		return nil, nil, err
@@ -888,6 +1009,12 @@ func (b *lxdBackend) CreateInstanceFromCopy(inst instance.Instance, src instance
 		if err != nil {
 			return err
 		}
+
+		// Strip disallowed entries from copied data (cross-pool copies are checked in CreateInstanceFromMigration).
+		err = b.stripVolumeMetadata(vol, op)
+		if err != nil {
+			return err
+		}
 	} else {
 		// We are copying volumes between storage pools so use migration system as it will
 		// be able to negotiate a common transfer method between pool types.
@@ -1051,6 +1178,12 @@ func (b *lxdBackend) RefreshInstance(inst instance.Instance, src instance.Instan
 	if b.Name() == srcPool.Name() {
 		logger.Debug("RefreshInstance same-pool mode detected")
 		err = b.driver.RefreshVolume(vol, srcVol, srcSnapVols, op)
+		if err != nil {
+			return err
+		}
+
+		// Strip disallowed entries from refreshed data (cross-pool refreshes are checked in CreateInstanceFromMigration).
+		err = b.stripVolumeMetadata(vol, op)
 		if err != nil {
 			return err
 		}
@@ -1260,6 +1393,12 @@ func (b *lxdBackend) CreateInstanceFromImage(inst instance.Instance, fingerprint
 		}
 	}
 
+	// Strip disallowed entries from data introduced by the image.
+	err = b.stripVolumeMetadata(vol, op)
+	if err != nil {
+		return err
+	}
+
 	err = b.ensureInstanceSymlink(inst.Type(), inst.Project(), inst.Name(), vol.MountPath())
 	if err != nil {
 		return err
@@ -1383,6 +1522,24 @@ func (b *lxdBackend) CreateInstanceFromMigration(inst instance.Instance, conn io
 	if err != nil {
 		conn.Close()
 		return err
+	}
+
+	// Strip disallowed entries from migrated data.
+	err = b.stripVolumeMetadata(vol, op)
+	if err != nil {
+		return err
+	}
+
+	for _, snapName := range args.Snapshots {
+		snapVol, err := vol.NewSnapshot(snapName)
+		if err != nil {
+			return err
+		}
+
+		err = b.stripVolumeMetadata(snapVol, op)
+		if err != nil {
+			return err
+		}
 	}
 
 	err = b.ensureInstanceSymlink(inst.Type(), inst.Project(), inst.Name(), vol.MountPath())
@@ -2217,36 +2374,41 @@ func (b *lxdBackend) RestoreInstanceSnapshot(inst instance.Instance, src instanc
 	err = b.driver.RestoreVolume(vol, snapshotName, op)
 	if err != nil {
 		snapErr, ok := err.(drivers.ErrDeleteSnapshots)
-		if ok {
-			// We need to delete some snapshots and try again.
-			snaps, err := inst.Snapshots()
-			if err != nil {
-				return err
-			}
-
-			// Go through all the snapshots.
-			for _, snap := range snaps {
-				_, snapName, _ := shared.InstanceGetParentAndSnapshotName(snap.Name())
-				if !shared.StringInSlice(snapName, snapErr.Snapshots) {
-					continue
-				}
-
-				// Delete snapshot instance if listed in the error as one that needs removing.
-				err := snap.Delete(true)
-				if err != nil {
-					return err
-				}
-			}
-
-			// Now try restoring again.
-			err = b.driver.RestoreVolume(vol, snapshotName, op)
-			if err != nil {
-				return err
-			}
-
-			return nil
+		if !ok {
+			return err
 		}
 
+		// We need to delete some snapshots and try again.
+		snaps, err := inst.Snapshots()
+		if err != nil {
+			return err
+		}
+
+		// Go through all the snapshots.
+		for _, snap := range snaps {
+			_, snapName, _ := shared.InstanceGetParentAndSnapshotName(snap.Name())
+			if !shared.StringInSlice(snapName, snapErr.Snapshots) {
+				continue
+			}
+
+			// Delete snapshot instance if listed in the error as one that needs removing.
+			err := snap.Delete(true)
+			if err != nil {
+				return err
+			}
+		}
+
+		// Now try restoring again.
+		err = b.driver.RestoreVolume(vol, snapshotName, op)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Strip disallowed entries materialized from the snapshot (restore cannot be reverted,
+	// so stripping neutralizes them even though an error is returned).
+	err = b.stripVolumeMetadata(vol, op)
+	if err != nil {
 		return err
 	}
 
@@ -3696,8 +3858,8 @@ func (b *lxdBackend) UpdateInstanceBackupFile(inst instance.Instance, op *operat
 
 		defer func() { _ = instRoot.Close() }()
 
-		// Write the YAML.
-		err = filesystem.WriteRegularFileInRoot(instRoot, "backup.yaml", data, 0400)
+		// Write the YAML exclusively so we never write through a planted hard link or special file.
+		err = filesystem.WriteFileExclusiveInRoot(instRoot, "backup.yaml", data, 0400)
 		if err != nil {
 			return errors.Wrap(err, "Failed writing backup.yaml")
 		}
