@@ -16,6 +16,7 @@ import (
 
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/linux"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/ucred"
@@ -67,6 +68,11 @@ func (containerAuthenticator) AuthenticateInstance(d *Daemon, r *http.Request) (
 		return nil, api.NewStatusError(http.StatusInternalServerError, err.Error())
 	}
 
+	// The lookup only describes the caller if it still held its PID afterwards.
+	if !pidMapper.PeerAlive(unixConn) {
+		return nil, api.NewStatusError(http.StatusInternalServerError, errPIDNotInContainer.Error())
+	}
+
 	// Access control
 	rootUID := uint32(0)
 
@@ -108,12 +114,18 @@ func (containerAuthenticator) AuthenticateInstance(d *Daemon, r *http.Request) (
  * from our http handlers, since there appears to be no way to pass information
  * around here.
  */
-var pidMapper = ConnPidMapper{m: map[*net.UnixConn]*unix.Ucred{}}
+var pidMapper = ConnPidMapper{m: map[*net.UnixConn]connPeer{}}
+
+// connPeer identifies the process that opened a devLXD connection.
+type connPeer struct {
+	cred  *unix.Ucred
+	pidFd *os.File // Tells the process apart from a later one that reuses its PID.
+}
 
 // ConnPidMapper is threadsafe cache of unix connections to process IDs. We use this in hoistReq to determine
 // the instance that the connection has been made from.
 type ConnPidMapper struct {
-	m     map[*net.UnixConn]*unix.Ucred
+	m     map[*net.UnixConn]connPeer
 	mLock sync.Mutex
 }
 
@@ -131,12 +143,24 @@ func (m *ConnPidMapper) ConnStateHandler(conn net.Conn, state http.ConnState) {
 		cred, err := ucred.GetCred(unixConn)
 		if err != nil {
 			logger.Debug("Error getting ucred for devlxd connection", logger.Ctx{"err": err})
-		} else {
-			m.mLock.Lock()
-			m.m[unixConn] = cred
-			m.mLock.Unlock()
+			return
 		}
 
+		// Without a pidfd the connection gets no identity and its requests are refused.
+		pidFd, err := peerPidFd(unixConn, cred.Pid)
+		if errors.Is(err, unix.ESRCH) {
+			logger.Debug("Peer of devlxd connection already exited", logger.Ctx{"pid": cred.Pid})
+			return
+		}
+
+		if err != nil {
+			logger.Warn("Failed getting pidfd for devlxd connection", logger.Ctx{"pid": cred.Pid, "err": err})
+			return
+		}
+
+		m.mLock.Lock()
+		m.m[unixConn] = connPeer{cred: cred, pidFd: pidFd}
+		m.mLock.Unlock()
 	case http.StateActive:
 		return
 	case http.StateIdle:
@@ -150,16 +174,48 @@ func (m *ConnPidMapper) ConnStateHandler(conn net.Conn, state http.ConnState) {
 		 * more. Whatever the case, we want to forget about it since we
 		 * won't see it either.
 		 */
-		m.mLock.Lock()
-		delete(m.m, unixConn)
-		m.mLock.Unlock()
+		m.forget(unixConn)
 	case http.StateClosed:
-		m.mLock.Lock()
-		delete(m.m, unixConn)
-		m.mLock.Unlock()
+		m.forget(unixConn)
 	default:
 		logger.Debug("Unknown state for devlxd connection", logger.Ctx{"state": state.String()})
 	}
+}
+
+// peerPidFd returns a pidfd for the process that opened a devLXD connection.
+func peerPidFd(conn *net.UnixConn, pid int32) (*os.File, error) {
+	pidFd, err := ucred.GetPeerPidFd(conn)
+	if !errors.Is(err, unix.ENOPROTOOPT) {
+		return pidFd, err
+	}
+
+	// Kernels older than 6.5 cannot tell, so pin the process that holds the PID now.
+	// That can only be wrong if the PID was reused before the connection was accepted.
+	return pidFdOpen(pid)
+}
+
+// pidFdOpen returns a pidfd for the process that currently has the given PID.
+func pidFdOpen(pid int32) (*os.File, error) {
+	fd, err := unix.PidfdOpen(int(pid), 0)
+	if err != nil {
+		return nil, err
+	}
+
+	return os.NewFile(uintptr(fd), "pidfd"), nil
+}
+
+// forget drops the stored peer of a connection and closes its pidfd.
+func (m *ConnPidMapper) forget(conn *net.UnixConn) {
+	m.mLock.Lock()
+	defer m.mLock.Unlock()
+
+	peer, ok := m.m[conn]
+	if !ok {
+		return
+	}
+
+	_ = peer.pidFd.Close()
+	delete(m.m, conn)
 }
 
 // GetConnUcred returns a previously stored ucred associated to a connection.
@@ -167,7 +223,22 @@ func (m *ConnPidMapper) ConnStateHandler(conn net.Conn, state http.ConnState) {
 func (m *ConnPidMapper) GetConnUcred(conn *net.UnixConn) *unix.Ucred {
 	m.mLock.Lock()
 	defer m.mLock.Unlock()
-	return pidMapper.m[conn]
+	return m.m[conn].cred
+}
+
+// PeerAlive reports whether the process that opened the connection still exists.
+// Until it is gone, its PID cannot belong to another process.
+func (m *ConnPidMapper) PeerAlive(conn *net.UnixConn) bool {
+	m.mLock.Lock()
+	defer m.mLock.Unlock()
+
+	peer, ok := m.m[conn]
+	if !ok {
+		return false
+	}
+
+	// The lock keeps forget from closing the pidfd while it is in use.
+	return linux.PidfdSendSignal(int(peer.pidFd.Fd()), 0, 0) == nil
 }
 
 // getLXCMonitorContainer returns the container instance for the candidateMonitorPID, but only if:
