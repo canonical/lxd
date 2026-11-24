@@ -301,6 +301,52 @@ test_backup_import_with_project() {
 
   rm -rf "${LXD_DIR}/traversal" "${LXD_DIR}/c1-traversal.tar.gz"
 
+  # Special files, symlinks and hard links in the metadata area must be rejected on import.
+  mkdir "${LXD_DIR}/special"
+  tar -xzf "${LXD_DIR}/c1.tar.gz" -C "${LXD_DIR}/special"
+  mkfifo "${LXD_DIR}/special/backup/container/pipe"
+  tar -czf "${LXD_DIR}/c1-special.tar.gz" -C "${LXD_DIR}/special" backup
+
+  OUTPUT="$(! lxc import "${LXD_DIR}/c1-special.tar.gz" 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "special file in the instance metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c1 || false
+  rm -rf "${LXD_DIR}/special" "${LXD_DIR}/c1-special.tar.gz"
+
+  mkdir "${LXD_DIR}/symlink"
+  tar -xzf "${LXD_DIR}/c1.tar.gz" -C "${LXD_DIR}/symlink"
+  mkdir -p "${LXD_DIR}/symlink/backup/container/templates"
+  ln -s /etc/shadow "${LXD_DIR}/symlink/backup/container/templates/shadow.tpl"
+  tar -czf "${LXD_DIR}/c1-symlink.tar.gz" -C "${LXD_DIR}/symlink" backup
+
+  OUTPUT="$(! lxc import "${LXD_DIR}/c1-symlink.tar.gz" 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "symlink in the instance metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c1 || false
+  rm -rf "${LXD_DIR}/symlink" "${LXD_DIR}/c1-symlink.tar.gz"
+
+  mkdir "${LXD_DIR}/hardlink"
+  tar -xzf "${LXD_DIR}/c1.tar.gz" -C "${LXD_DIR}/hardlink"
+  mkdir -p "${LXD_DIR}/hardlink/backup/container/templates"
+  touch "${LXD_DIR}/hardlink/backup/container/rootfs/guestfile"
+  ln "${LXD_DIR}/hardlink/backup/container/rootfs/guestfile" "${LXD_DIR}/hardlink/backup/container/templates/linked.tpl"
+  tar -czf "${LXD_DIR}/c1-hardlink.tar.gz" -C "${LXD_DIR}/hardlink" backup
+
+  OUTPUT="$(! lxc import "${LXD_DIR}/c1-hardlink.tar.gz" 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "hard link in the instance metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c1 || false
+  rm -rf "${LXD_DIR}/hardlink" "${LXD_DIR}/c1-hardlink.tar.gz"
+
   # with snapshots
 
   if [ "$lxd_backend" = "btrfs" ] || [ "$lxd_backend" = "zfs" ]; then
@@ -309,6 +355,22 @@ test_backup_import_with_project() {
 
   lxc export c2 "${LXD_DIR}/c2.tar.gz"
   lxc delete --force c2
+
+  # Disallowed entries hidden inside a snapshot's metadata area must also be rejected on import.
+  mkdir "${LXD_DIR}/snap-symlink"
+  tar -xzf "${LXD_DIR}/c2.tar.gz" -C "${LXD_DIR}/snap-symlink"
+  mkdir -p "${LXD_DIR}/snap-symlink/backup/snapshots/snap0/templates"
+  ln -s /etc/shadow "${LXD_DIR}/snap-symlink/backup/snapshots/snap0/templates/shadow.tpl"
+  tar -czf "${LXD_DIR}/c2-snap-symlink.tar.gz" -C "${LXD_DIR}/snap-symlink" backup
+
+  OUTPUT="$(! lxc import "${LXD_DIR}/c2-snap-symlink.tar.gz" 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "symlink in snapshot metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c2 || false
+  rm -rf "${LXD_DIR}/snap-symlink" "${LXD_DIR}/c2-snap-symlink.tar.gz"
 
   lxc import "${LXD_DIR}/c2.tar.gz"
   lxc info c2 | grep snap0
