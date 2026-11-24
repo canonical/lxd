@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/canonical/lxd/shared"
 )
 
@@ -96,4 +98,137 @@ func CopyToRegularFileInRoot(root *os.Root, name string, r io.Reader, perm os.Fi
 	}
 
 	return f.Close()
+}
+
+// OpenRegularFileNoFollowInRoot opens name inside root for reading only if it is a regular file,
+// refusing symlinks (including intra-root symlinks), FIFOs, device nodes, sockets and directories
+// without blocking on a FIFO.
+func OpenRegularFileNoFollowInRoot(root *os.Root, name string) (*os.File, error) {
+	info, err := root.Stat(name)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// Distinguish a dangling intra-root symlink from a missing entry.
+			_, lerr := root.Lstat(name)
+			if lerr == nil {
+				return nil, fmt.Errorf("Entry %q is not a regular file", name)
+			}
+		}
+
+		return nil, err
+	}
+
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("Entry %q is not a regular file", name)
+	}
+
+	linfo, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("Entry %q is not a regular file", name)
+	}
+
+	f, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("Entry %q is not a regular file", name)
+	}
+
+	return f, nil
+}
+
+// ReadRegularFileNoFollowInRoot reads the regular file name inside root up to maxRegularFileBytes
+// without following symlinks.
+func ReadRegularFileNoFollowInRoot(root *os.Root, name string) ([]byte, error) {
+	f, err := OpenRegularFileNoFollowInRoot(root, name)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(shared.MaxBytesReader(f, maxRegularFileBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	return data, nil
+}
+
+// CreateExclusiveInRoot validates that any existing entry at name inside root is a regular file
+// (refusing symlinks, FIFOs, device nodes, sockets and directories), removes it if present so
+// planted hard links are broken, and creates a new regular file exclusively with O_EXCL.
+func CreateExclusiveInRoot(root *os.Root, name string, perm os.FileMode) (*os.File, error) {
+	info, err := root.Stat(name)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+
+		_, lerr := root.Lstat(name)
+		if lerr == nil {
+			return nil, fmt.Errorf("Entry %q is not a regular file", name)
+		}
+
+		if !errors.Is(lerr, fs.ErrNotExist) {
+			return nil, lerr
+		}
+	} else {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("Entry %q is not a regular file", name)
+		}
+
+		linfo, err := root.Lstat(name)
+		if err != nil {
+			return nil, err
+		}
+
+		if !linfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("Entry %q is not a regular file", name)
+		}
+
+		// Remove the existing regular file so writes never follow a planted hard link.
+		err = root.Remove(name)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+	}
+
+	return root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+}
+
+// WriteFileExclusiveInRoot replaces name inside root with a newly created regular file containing
+// data, refusing non-regular entries and breaking any planted hard link on an existing regular file.
+func WriteFileExclusiveInRoot(root *os.Root, name string, data []byte, perm os.FileMode) error {
+	f, err := CreateExclusiveInRoot(root, name, perm)
+	if err != nil {
+		return err
+	}
+
+	_, err = f.Write(data)
+	if err != nil {
+		_ = f.Close()
+		_ = root.Remove(name)
+		return err
+	}
+
+	err = f.Close()
+	if err != nil {
+		_ = root.Remove(name)
+		return err
+	}
+
+	return nil
 }
