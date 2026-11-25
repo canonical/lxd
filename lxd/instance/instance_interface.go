@@ -15,6 +15,7 @@ import (
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/idmap"
+	"github.com/canonical/lxd/shared/osroot"
 )
 
 // HookStart hook used when instance has started.
@@ -133,6 +134,7 @@ type Instance interface {
 
 	// Paths.
 	Path() string
+	OpenRoot() (*osroot.Root, error)
 	RootfsPath() (string, error)
 	TemplatesPath() (string, error)
 	StatePath() string

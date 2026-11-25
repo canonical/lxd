@@ -30,6 +30,7 @@ import (
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
+	"github.com/canonical/lxd/shared/osroot"
 )
 
 // ErrInstanceIsStopped indicates that the instance is stopped.
@@ -319,6 +320,12 @@ func (d *common) LogPath() string {
 // Path returns the instance's path.
 func (d *common) Path() string {
 	return storagePools.InstancePath(d.dbType, d.project, d.name, d.snapshot)
+}
+
+// OpenRoot opens the instance's root directory as a confined *osroot.Root.
+// Caller must close the returned Root.
+func (d *common) OpenRoot() (*osroot.Root, error) {
+	return osroot.OpenRoot(d.Path())
 }
 
 // RootfsPath returns the instance's rootfs path.
