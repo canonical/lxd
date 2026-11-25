@@ -208,3 +208,28 @@ func Test_IsCompressionAlgorithm(t *testing.T) {
 		}
 	}
 }
+
+func Test_IsNoParentPathComponent(t *testing.T) {
+	tests := []struct {
+		value   string
+		wantErr bool
+	}{
+		{"", false},
+		{"/dev/tpm0", false},
+		{"dev/tpm0", false},
+		{"/dev/..tpm", false},
+		{"..", true},
+		{"../etc", true},
+		{"/dev/../../etc/x", true},
+		{"/dev/..", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			err := validate.IsNoParentPathComponent(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("IsNoParentPathComponent(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}

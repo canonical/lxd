@@ -808,6 +808,15 @@ func IsAbsFilePath(value string) error {
 	return nil
 }
 
+// IsNoParentPathComponent checks that value has no ".." path component.
+func IsNoParentPathComponent(value string) error {
+	if stringInSlice("..", strings.Split(value, "/")) {
+		return fmt.Errorf(`Must not contain ".." path components`)
+	}
+
+	return nil
+}
+
 // ParseNetworkVLANRange parses a VLAN range in the form "number" or "start-end".
 // Returns the start number and the number of items in the range.
 func ParseNetworkVLANRange(vlan string) (int, int, error) {
