@@ -2143,6 +2143,13 @@ func updateSelfIdentityUnprivileged(s *state.State, r *http.Request, id dbCluste
 		return response.SmartError(err)
 	}
 
+	if fingerprint != id.Identifier {
+		err = certificateValidateRemoval(r.Context(), s)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// We need to get the identity certificate and groups for the ETag check.
 		// A filter is not required below because the caller is updating themselves and they are able to view
@@ -2205,6 +2212,13 @@ func updateIdentityPrivileged(s *state.State, r *http.Request, id dbCluster.Iden
 		fingerprint, err = validateIdentityCert(s.Endpoints.NetworkCert(), identityPut.TLSCertificate)
 		if err != nil {
 			return response.SmartError(err)
+		}
+
+		if fingerprint != id.Identifier {
+			err = certificateValidateRemoval(r.Context(), s)
+			if err != nil {
+				return response.SmartError(err)
+			}
 		}
 	}
 
@@ -2430,6 +2444,13 @@ func patchIdentityPrivileged(s *state.State, r *http.Request, id dbCluster.Ident
 		if err != nil {
 			return response.SmartError(err)
 		}
+
+		if fingerprint != id.Identifier {
+			err = certificateValidateRemoval(r.Context(), s)
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
 	}
 
 	// Get a permission checker for use in the group filtering function below.
@@ -2524,6 +2545,11 @@ func patchSelfIdentityUnprivileged(s *state.State, r *http.Request, id dbCluster
 		// certificate is identical to the existing certificate there is no reason to perform the update and we can
 		// return without an error (making the request idempotent).
 		return response.EmptySyncResponse
+	}
+
+	err = certificateValidateRemoval(r.Context(), s)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {

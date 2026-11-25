@@ -965,6 +965,13 @@ func doCertificateUpdate(ctx context.Context, d *Daemon, cert dbCluster.Certific
 		if err != nil {
 			return response.BadRequest(err)
 		}
+
+		if cert.Fingerprint != oldFingerprint {
+			err = certificateValidateRemoval(r.Context(), s)
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
 	}
 
 	// Reject projects list without restricted flag to prevent misleading configurations.
@@ -1059,6 +1066,13 @@ func doCertificateUpdateUnprivileged(ctx context.Context, s *state.State, cert d
 	oldFingerprint := cert.Fingerprint
 	newCertificate := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: x509Cert.Raw}))
 	newFingerprint := shared.CertFingerprint(x509Cert)
+
+	if newFingerprint != oldFingerprint {
+		err = certificateValidateRemoval(ctx, s)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
 
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		// Re-read the record inside the transaction and apply the change to that fresh copy. The record passed in
