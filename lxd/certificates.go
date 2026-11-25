@@ -1164,6 +1164,11 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 			}
 		}
 
+		err = certificateValidateRemoval(s, r)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			// Perform the delete with the expanded fingerprint.
 			return dbCluster.DeleteCertificate(ctx, tx.Tx(), certInfo.Fingerprint)
@@ -1213,6 +1218,22 @@ func certificateValidate(cert *x509.Certificate) error {
 		if pubKey.Size()*8 < 2048 {
 			return fmt.Errorf("RSA key is too weak (minimum of 2048bit)")
 		}
+	}
+
+	return nil
+}
+
+// certificateValidateRemoval checks whether the caller may delete a certificate, or replace it with another one.
+// While core.trust_ca_certificates is enabled, a CA-signed certificate that is not in the trust store authenticates as
+// an unrestricted client, so removing one grants its holder admin access. That requires permission to edit the server
+// configuration, the same permission that enables core.trust_ca_certificates.
+func certificateValidateRemoval(s *state.State, r *http.Request) error {
+	if !s.GlobalConfig.TrustCACertificates() {
+		return nil
+	}
+
+	if !s.Authorizer.UserIsAdmin(r) {
+		return api.StatusErrorf(http.StatusForbidden, "The certificate can only be deleted or replaced by a client that can edit the server configuration while core.trust_ca_certificates is enabled")
 	}
 
 	return nil
