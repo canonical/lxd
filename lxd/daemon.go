@@ -632,8 +632,11 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (*request.
 			}
 
 			// If we have a not found error and `core.trust_ca_certificates` is true, then the identity is implicitly
-			// trusted because their certificate was signed by the CA.
-			if trustCACertificates {
+			// trusted because their certificate was signed by the CA. This only applies when its public key is not
+			// already enrolled in the trust store. Otherwise a restricted or metrics-only client could escape its
+			// trust store entry by presenting a re-encoded certificate (same key, new fingerprint). Such a
+			// certificate is not trusted.
+			if trustCACertificates && !d.identityCache.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo) {
 				return &request.RequestorArgs{
 					Trusted:  true,
 					Username: fingerprint,
