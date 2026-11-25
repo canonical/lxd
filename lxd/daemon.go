@@ -417,6 +417,43 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted b
 	return false, "", "", nil
 }
 
+// tlsUserAccess returns the access of a TLS client from the trust store certificates and project restrictions. The
+// fingerprint is that of the certificate the client authenticated with. A certificate that is not in the trust store
+// is rejected unless caTrusted is set. Authenticate matched every other certificate against the trust store earlier in
+// the request, so a missing certificate was removed or replaced since then and must not be treated as unrestricted.
+func tlsUserAccess(certs map[certificate.Type]map[string]x509.Certificate, projects map[string][]string, fingerprint string, caTrusted bool) (*auth.UserAccess, error) {
+	_, isClient := certs[certificate.TypeClient][fingerprint]
+	_, isMetrics := certs[certificate.TypeMetrics][fingerprint]
+	if !isClient && !isMetrics {
+		if caTrusted {
+			return &auth.UserAccess{Admin: true}, nil
+		}
+
+		return nil, fmt.Errorf("Certificate %q is not in the trust store", fingerprint)
+	}
+
+	// Check if we have restrictions on the key.
+	certProjects, ok := projects[fingerprint]
+	if !ok {
+		return &auth.UserAccess{Admin: true}, nil
+	}
+
+	ua := &auth.UserAccess{Projects: map[string][]string{}}
+	for _, projectName := range certProjects {
+		ua.Projects[projectName] = []string{
+			"view",
+			"manage-containers",
+			"manage-images",
+			"manage-networks",
+			"manage-profiles",
+			"manage-storage-volumes",
+			"operate-containers",
+		}
+	}
+
+	return ua, nil
+}
+
 // State creates a new State instance linked to our internal db and os.
 func (d *Daemon) State() *state.State {
 	// If the daemon is shutting down, the context will be cancelled.
@@ -540,29 +577,21 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 
 				// Regular TLS clients.
 				if protocol == "tls" {
-					certProjects := d.clientCerts.GetProjects()
+					certs, projects := d.clientCerts.GetCertificatesAndProjects()
 
-					// Check if we have restrictions on the key.
-					if certProjects != nil {
-						projects, ok := certProjects[username]
-						if ok {
-							ua.Admin = false
-							ua.Projects = map[string][]string{}
-							for _, projectName := range projects {
-								ua.Projects[projectName] = []string{
-									"view",
-									"manage-containers",
-									"manage-images",
-									"manage-networks",
-									"manage-profiles",
-									"manage-storage-volumes",
-									"operate-containers",
-								}
-							}
+					// A certificate that is not in the trust store is only trusted through its CA signature while
+					// `core.trust_ca_certificates` is enabled, under the same condition as in Authenticate.
+					var caTrusted bool
+					if d.endpoints.NetworkCert().CA() != nil && d.globalConfig.TrustCACertificates() {
+						peerCertificate, err := request.GetPeerCertificate(r)
+						if err != nil {
+							return nil, err
 						}
+
+						caTrusted = !d.clientCerts.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo)
 					}
 
-					return ua, nil
+					return tlsUserAccess(certs, projects, username, caTrusted)
 				}
 
 				// If no external authentication configured, we're done now.
