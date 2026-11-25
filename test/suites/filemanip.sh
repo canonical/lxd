@@ -1,3 +1,42 @@
+# _file_mount_start starts "lxc file mount" in the background and waits until it is ready.
+# Usage: _file_mount_start <instance> <output file> [extra flags...]. Sets mountPID.
+_file_mount_start() {
+  local instance="${1}"
+  local out_file="${2}"
+  shift 2
+
+  local cmd
+  cmd=$(unset -f lxc; command -v lxc)
+  "${cmd}" file mount "${instance}" --listen=127.0.0.1:2022 "$@" > "${out_file}" &
+  mountPID=$!
+
+  for _ in $(seq 100); do
+    # The login line is printed last, after the listener and host key are set up.
+    if grep -qE '^Login ' "${out_file}"; then
+      return 0
+    fi
+
+    if ! kill -0 "${mountPID}" 2>/dev/null; then
+      echo "lxc file mount exited during startup" >&2
+      cat "${out_file}" >&2
+      return 1
+    fi
+
+    sleep 0.1
+  done
+
+  echo "lxc file mount not ready after 10s" >&2
+  cat "${out_file}" >&2
+  return 1
+}
+
+# _file_mount_stop stops the mount started by _file_mount_start.
+_file_mount_stop() {
+  kill -9 "${mountPID}" 2>/dev/null || true
+  # Wait for exit so the listener releases port 2022 before the next mount.
+  wait "${mountPID}" 2>/dev/null || true
+}
+
 test_filemanip() {
   # Workaround for shellcheck getting confused by "cd"
   set -e
@@ -128,15 +167,84 @@ test_filemanip() {
   fi
 
   # Test SFTP functionality.
-  cmd=$(unset -f lxc; command -v lxc)
-  $cmd file mount filemanip --listen=127.0.0.1:2022 --no-auth &
-  mountPID=$!
-  sleep 1
+  NOAUTH_FILE="$(mktemp)"
+  _file_mount_start filemanip "${NOAUTH_FILE}" --no-auth
+  rm "${NOAUTH_FILE}"
 
   output=$(curl -s -S --insecure sftp://127.0.0.1:2022/foo || true)
-  kill -9 ${mountPID}
+  _file_mount_stop
   lxc delete filemanip -f
   [ "$output" = "foo" ]
+
+  sub_test "Verify special files cannot be transferred"
+  # Plant a device node (/dev/null's major:minor, so an unfixed read returns at once instead of
+  # timing out) and a FIFO in an instance, then stop it: a stopped instance's forkfile runs as
+  # host root.
+  lxc launch testimage filemanip-special -c security.privileged=true
+  lxc exec filemanip-special --project=test -- sh -c '
+    mknod -m 666 /special-dev c 1 3
+    ln -s /special-dev /special-dev-link
+    mkfifo /special-fifo
+    echo regular > /regular
+  '
+
+  # A running instance's device nodes are refused through the files API too.
+  my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=/dev/null&project=test" | jq --exit-status '.error_code == 400 and (.error | contains("Cannot transfer special file"))'
+
+  lxc stop -f filemanip-special
+
+  # HEAD only stats the path, so it still reports special files.
+  for special_path in /special-dev /special-fifo; do
+    head_headers="$(my_curl --max-time 5 -sS -D - -o /dev/null -I "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=${special_path}&project=test")"
+    grep -iq '^X-LXD-type: file' <<< "${head_headers}"
+  done
+
+  # GET and POST refuse device nodes and FIFOs, also through a symlink, without hanging.
+  for special_path in /special-dev /special-fifo; do
+    my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=${special_path}&project=test" | jq --exit-status '.error_code == 400 and (.error | contains("Cannot transfer special file"))'
+  done
+
+  for special_path in /special-dev /special-dev-link /special-fifo; do
+    my_curl --max-time 5 -X POST --data-binary "payload" "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=${special_path}&project=test" | jq --exit-status '.error_code == 400 and (.error | contains("Cannot transfer special file"))'
+  done
+
+  [ "$(lxc file pull filemanip-special/regular -)" = "regular" ]
+
+  # The SFTP path (lxc file mount) cannot open the device node either.
+  NOAUTH_FILE="$(mktemp)"
+  _file_mount_start filemanip-special "${NOAUTH_FILE}" --no-auth
+  rm "${NOAUTH_FILE}"
+
+  for special_path in /special-dev /special-dev-link; do
+    if curl -s -S --insecure --max-time 5 -o /dev/null "sftp://127.0.0.1:2022${special_path}"; then
+      echo "ERROR: SFTP read succeeded on device node ${special_path}"
+      exit 1
+    fi
+
+    if curl -s -S --insecure --max-time 5 -T "${TEST_DIR}/filemanip" "sftp://127.0.0.1:2022${special_path}"; then
+      echo "ERROR: SFTP write succeeded on device node ${special_path}"
+      exit 1
+    fi
+  done
+
+  [ "$(curl -s -S --insecure --max-time 5 sftp://127.0.0.1:2022/regular)" = "regular" ]
+
+  # Reading the FIFO over lxc file mount blocks, but it must not keep forkfile busy forever: starting
+  # the instance stops forkfile and kills it once the stop timeout passes, instead of waiting for the
+  # blocked read. The read itself only ends when the client gives up, so end it here.
+  curl -s -S --insecure --max-time 120 -o /dev/null "sftp://127.0.0.1:2022/special-fifo" &
+  fifoPID=$!
+  sleep 2
+  timeout 90 lxc start filemanip-special
+  kill "${fifoPID}" 2>/dev/null || true
+  wait "${fifoPID}" || true
+
+  _file_mount_stop
+
+  # Special files can still be deleted.
+  lxc file delete filemanip-special/special-dev
+  lxc file delete filemanip-special/special-fifo
+  lxc delete -f filemanip-special
 
   rm "${TEST_DIR}"/source/baz
   rm -rf "${TEST_DIR}/dest"
