@@ -328,6 +328,26 @@ static int manip_file_in_ns(struct file_args *args)
 		return -1;
 	}
 
+	// Refuse special files (device nodes, FIFOs, sockets) before opening them:
+	// a device node would reach the matching host device, and a FIFO would block
+	// the transfer until another process opened its other end.
+	if (!is_put && exists && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+		errno = 0;
+		error("error: Cannot transfer special file");
+		return -1;
+	}
+
+	if (is_put) {
+		struct stat target_st;
+		// stat() follows symlinks, so this also covers a symlink pointing at a
+		// special file.
+		if (stat(container, &target_st) == 0 && !S_ISREG(target_st.st_mode) && !S_ISDIR(target_st.st_mode)) {
+			errno = 0;
+			error("error: Cannot transfer special file");
+			return -1;
+		}
+	}
+
 	umask(0);
 	container_fd = open(container, container_open_flags, 0);
 	if (container_fd < 0) {

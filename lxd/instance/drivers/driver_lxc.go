@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/ioutil"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -5490,6 +5491,10 @@ func (d *lxc) FilePull(srcpath string, dstpath string) (int64, int64, os.FileMod
 				return -1, -1, 0, "", nil, os.ErrNotExist
 			}
 
+			if errStr == "Cannot transfer special file" {
+				return -1, -1, 0, "", nil, api.StatusErrorf(http.StatusBadRequest, "Cannot transfer special file %q in instance %q", srcpath, d.Name())
+			}
+
 			return -1, -1, 0, "", nil, fmt.Errorf(errStr)
 		}
 
@@ -5641,6 +5646,10 @@ func (d *lxc) FilePush(fileType string, srcpath string, dstpath string, uid int6
 			errno := strings.TrimPrefix(line, "errno: ")
 			if errno == "2" {
 				return os.ErrNotExist
+			}
+
+			if errStr == "Cannot transfer special file" {
+				return api.StatusErrorf(http.StatusBadRequest, "Cannot transfer special file %q in instance %q", dstpath, d.Name())
 			}
 
 			return fmt.Errorf(errStr)
