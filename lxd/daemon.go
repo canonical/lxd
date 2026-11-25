@@ -173,6 +173,10 @@ type Daemon struct {
 	// internalSecrets holds the current in-memory value of the secrets
 	internalSecrets   dbCluster.AuthSecrets
 	internalSecretsMu sync.Mutex
+
+	// identityCacheMu serializes identity cache refreshes, so that a refresh that read the database earlier
+	// cannot replace the result of one that read it later.
+	identityCacheMu sync.Mutex
 }
 
 // DaemonConfig holds configuration values for Daemon.
