@@ -54,6 +54,12 @@ func (c *Config) ParseRemote(raw string) (remoteName string, resourceName string
 
 // GetInstanceServer returns a InstanceServer struct for the remote.
 func (c *Config) GetInstanceServer(name string) (lxd.InstanceServer, error) {
+	return c.GetInstanceServerWithConnectionArgs(name, nil)
+}
+
+// GetInstanceServerWithConnectionArgs returns a InstanceServer struct for the remote. The transport wrapper of the
+// given connection arguments, if set, overrides the default one for the remote.
+func (c *Config) GetInstanceServerWithConnectionArgs(name string, inArgs *lxd.ConnectionArgs) (lxd.InstanceServer, error) {
 	// Handle "local" on non-Linux
 	if name == "local" && runtime.GOOS != "linux" {
 		return nil, ErrNotLinux
@@ -74,6 +80,10 @@ func (c *Config) GetInstanceServer(name string) (lxd.InstanceServer, error) {
 	args, err := c.getConnectionArgs(name)
 	if err != nil {
 		return nil, err
+	}
+
+	if inArgs != nil && inArgs.TransportWrapper != nil {
+		args.TransportWrapper = inArgs.TransportWrapper
 	}
 
 	// Unix socket
