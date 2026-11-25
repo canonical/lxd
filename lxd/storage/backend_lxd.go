@@ -493,6 +493,24 @@ func (b *lxdBackend) stripVolumeMetadata(vol drivers.Volume, op *operations.Oper
 	}, op)
 }
 
+// stripSnapshotVolumesMetadata checks disallowed metadata entries on each target snapshot listed
+// in snapshotNames (if any).
+func (b *lxdBackend) stripSnapshotVolumesMetadata(vol drivers.Volume, snapshotNames []string, op *operations.Operation) error {
+	for _, snapName := range snapshotNames {
+		snapVol, err := vol.NewSnapshot(snapName)
+		if err != nil {
+			return err
+		}
+
+		err = b.stripVolumeMetadata(snapVol, op)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // ensureInstanceSymlink creates a symlink in the instance directory to the instance's mount path
 // if doesn't exist already.
 func (b *lxdBackend) ensureInstanceSymlink(instanceType instancetype.Type, projectName string, instanceName string, mountPath string) error {
@@ -1010,8 +1028,41 @@ func (b *lxdBackend) CreateInstanceFromCopy(inst instance.Instance, src instance
 			return err
 		}
 
+		var copiedSnapshots []drivers.Volume
+		var copiedSnapshotNames []string
+		if snapshots {
+			copiedSnapshots, err = vol.Snapshots(op)
+			if err != nil {
+				return err
+			}
+
+			copiedSnapshotNames = make([]string, 0, len(copiedSnapshots))
+			for _, snapVol := range copiedSnapshots {
+				_, snapName, _ := shared.InstanceGetParentAndSnapshotName(snapVol.Name())
+				copiedSnapshotNames = append(copiedSnapshotNames, snapName)
+			}
+		}
+
+		revert.Add(func() {
+			for i := len(copiedSnapshots) - 1; i >= 0; i-- {
+				_ = b.driver.DeleteVolumeSnapshot(copiedSnapshots[i], op)
+			}
+
+			if b.driver.HasVolume(vol) {
+				_ = b.driver.DeleteVolume(vol, op)
+			}
+
+			_ = b.removeInstanceSymlink(inst.Type(), inst.Project(), inst.Name())
+			_ = b.removeInstanceSnapshotSymlinkIfUnused(inst.Type(), inst.Project(), inst.Name())
+		})
+
 		// Strip disallowed entries from copied data (cross-pool copies are checked in CreateInstanceFromMigration).
 		err = b.stripVolumeMetadata(vol, op)
+		if err != nil {
+			return err
+		}
+
+		err = b.stripSnapshotVolumesMetadata(vol, copiedSnapshotNames, op)
 		if err != nil {
 			return err
 		}
@@ -1175,15 +1226,48 @@ func (b *lxdBackend) RefreshInstance(inst instance.Instance, src instance.Instan
 		return err
 	}
 
+	revert := revert.New()
+	defer revert.Fail()
+
 	if b.Name() == srcPool.Name() {
 		logger.Debug("RefreshInstance same-pool mode detected")
+
+		// Track which target snapshots do not yet exist on storage so revert only removes snapshots
+		// created by this refresh, never pre-existing ones.
+		snapshotNames := make([]string, 0, len(srcSnapVols))
+		newSnapshots := make([]drivers.Volume, 0, len(srcSnapVols))
+		for _, srcSnapVol := range srcSnapVols {
+			_, snapName, _ := shared.InstanceGetParentAndSnapshotName(srcSnapVol.Name())
+			snapshotNames = append(snapshotNames, snapName)
+
+			snapVol, err := vol.NewSnapshot(snapName)
+			if err != nil {
+				return err
+			}
+
+			if !b.driver.HasVolume(snapVol) {
+				newSnapshots = append(newSnapshots, snapVol)
+			}
+		}
+
 		err = b.driver.RefreshVolume(vol, srcVol, srcSnapVols, op)
 		if err != nil {
 			return err
 		}
 
+		revert.Add(func() {
+			for i := len(newSnapshots) - 1; i >= 0; i-- {
+				_ = b.driver.DeleteVolumeSnapshot(newSnapshots[i], op)
+			}
+		})
+
 		// Strip disallowed entries from refreshed data (cross-pool refreshes are checked in CreateInstanceFromMigration).
 		err = b.stripVolumeMetadata(vol, op)
+		if err != nil {
+			return err
+		}
+
+		err = b.stripSnapshotVolumesMetadata(vol, snapshotNames, op)
 		if err != nil {
 			return err
 		}
@@ -1273,6 +1357,7 @@ func (b *lxdBackend) RefreshInstance(inst instance.Instance, src instance.Instan
 		return err
 	}
 
+	revert.Success()
 	return nil
 }
 
@@ -1518,11 +1603,44 @@ func (b *lxdBackend) CreateInstanceFromMigration(inst instance.Instance, conn io
 		}
 	}
 
+	// Track which received snapshots do not yet exist on storage so revert only removes snapshots
+	// created by this migration, never pre-existing ones on a refresh.
+	newSnapshots := make([]drivers.Volume, 0, len(args.Snapshots))
+	for _, snapName := range args.Snapshots {
+		snapVol, err := vol.NewSnapshot(snapName)
+		if err != nil {
+			return err
+		}
+
+		if !b.driver.HasVolume(snapVol) {
+			newSnapshots = append(newSnapshots, snapVol)
+		}
+	}
+
 	err = b.driver.CreateVolumeFromMigration(vol, conn, args, &preFiller, op)
 	if err != nil {
 		conn.Close()
 		return err
 	}
+
+	defer func() {
+		if !revert {
+			return
+		}
+
+		for i := len(newSnapshots) - 1; i >= 0; i-- {
+			_ = b.driver.DeleteVolumeSnapshot(newSnapshots[i], op)
+		}
+
+		if !args.Refresh {
+			if b.driver.HasVolume(vol) {
+				_ = b.driver.DeleteVolume(vol, op)
+			}
+
+			_ = b.removeInstanceSymlink(inst.Type(), inst.Project(), inst.Name())
+			_ = b.removeInstanceSnapshotSymlinkIfUnused(inst.Type(), inst.Project(), inst.Name())
+		}
+	}()
 
 	// Strip disallowed entries from migrated data.
 	err = b.stripVolumeMetadata(vol, op)
@@ -1530,16 +1648,9 @@ func (b *lxdBackend) CreateInstanceFromMigration(inst instance.Instance, conn io
 		return err
 	}
 
-	for _, snapName := range args.Snapshots {
-		snapVol, err := vol.NewSnapshot(snapName)
-		if err != nil {
-			return err
-		}
-
-		err = b.stripVolumeMetadata(snapVol, op)
-		if err != nil {
-			return err
-		}
+	err = b.stripSnapshotVolumesMetadata(vol, args.Snapshots, op)
+	if err != nil {
+		return err
 	}
 
 	err = b.ensureInstanceSymlink(inst.Type(), inst.Project(), inst.Name(), vol.MountPath())
