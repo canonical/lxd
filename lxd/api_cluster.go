@@ -1890,7 +1890,15 @@ func clusterNodePost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.RenameNode(ctx, memberName, req.ServerName)
+		err := tx.RenameNode(ctx, memberName, req.ServerName)
+		if err != nil {
+			return err
+		}
+
+		// Keep the member's server certificate trust store entry in sync with the member name. The entry is keyed
+		// by name, so leaving it under the old name would strand it when the member is later removed, which keeps
+		// the removed member's server certificate trusted.
+		return dbCluster.RenameCertificateByNameAndType(ctx, tx.Tx(), memberName, req.ServerName, certificate.TypeServer)
 	})
 	if err != nil {
 		return response.SmartError(err)
