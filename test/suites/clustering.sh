@@ -213,6 +213,17 @@ test_clustering_membership() {
   # The node isn't clustered anymore.
   ! LXD_DIR="${LXD_FOUR_DIR}" lxc cluster list || false
 
+  sub_test "Renaming a cluster member renames its server certificate trust store entry"
+  # A renamed member's server certificate trust store entry (keyed by member name) must be renamed too. Otherwise the
+  # entry is stranded under the old name and stays trusted after the member is removed (GHSA-q3xj-r9qq-p638).
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5'")" = 1 ]
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5 node5renamed
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5'")" = 0 ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5renamed'")" = 1 ]
+  # Rename back so the rest of the test is unaffected.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5renamed node5
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5'")" = 1 ]
+
   # Generate a join token for the sixth node.
   LXD_DIR="${LXD_ONE_DIR}" lxc cluster list
   token="$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster add --quiet node6)"
@@ -5938,6 +5949,21 @@ test_clustering_link_auth() {
 
   # Verify volatile.addresses was not changed.
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster link get lxd_two volatile.addresses)" != "99.99.99.99:8443" ]
+
+  sub_test "Check cluster link deletion requires server can_edit while core.trust_ca_certificates is enabled"
+
+  # Deleting the cluster link deletes its identity. With core.trust_ca_certificates enabled, a CA-signed certificate
+  # that is not in the trust store authenticates as an unrestricted PKI client, so only a client that can edit the
+  # server configuration may delete it, even if the remote cluster can delete cluster links (GHSA-q3xj-r9qq-p638).
+  lxd_two_fingerprint="$(cert_fingerprint "${LXD_TWO_DIR}/cluster.crt")"
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group create link-deleters
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add link-deleters server can_delete_cluster_links
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth identity group add "tls/${lxd_two_fingerprint}" link-deleters
+  LXD_DIR="${LXD_ONE_DIR}" lxc config set core.trust_ca_certificates true
+  LXD_CONF="${LXD_TWO_DIR}" CERTNAME="cluster" CACERT="${LXD_ONE_DIR}/cluster.crt" trusted_curl -X DELETE "https://${LXD_ONE_ADDR}/1.0/cluster/links/lxd_two" | jq --exit-status '.error_code == 403'
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth identity list --format csv | grep -F "${lxd_two_fingerprint}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc config unset core.trust_ca_certificates
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group delete link-deleters
 
   sub_test "Check cluster link deletion and trust removal"
 
