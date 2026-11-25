@@ -368,13 +368,18 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted b
 		trusted, _, fingerprint := util.CheckCASignature(*peerCertificate, d.endpoints.NetworkCert())
 		if !trusted {
 			return false, "", "", nil
-		} else if trustCACertificates {
-			// If trusted and `core.trust_ca_certificates` is true, don't continue to mTLS check.
+		}
+
+		// If trusted and `core.trust_ca_certificates` is true, don't continue to mTLS check. This only applies when
+		// the public key is not already enrolled in the trust store. Otherwise a restricted or metrics-only client
+		// could escape its trust store entry by presenting a re-encoded certificate (same key, new fingerprint) or by
+		// reaching a non-metrics route. Such a certificate must authenticate through its trust store entry below.
+		if trustCACertificates && !d.clientCerts.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo) {
 			return true, fingerprint, "tls", nil
 		}
 
-		// We are trusted by the CA. But because `core.trust_ca_certificates` is false, we also need to check that
-		// the client certificate is in the trust store.
+		// We are trusted by the CA. But because `core.trust_ca_certificates` is false, or the certificate's public key
+		// is in the trust store, we also need to check that the client certificate is in the trust store.
 		var cert x509.Certificate
 		var found bool
 		for _, certType := range candidateCertificateTypes {
