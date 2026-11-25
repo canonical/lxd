@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -281,4 +282,55 @@ func TestOpenRootAndFS(t *testing.T) {
 	require.NoError(t, sub.Close())
 	_, err = sub.Open("file")
 	require.True(t, errors.Is(err, os.ErrClosed))
+}
+
+func TestConcurrentClose(t *testing.T) {
+	rootDir, _ := setup(t)
+
+	for i := 0; i < 16; i++ {
+		root, err := OpenRoot(rootDir)
+		require.NoError(t, err)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+
+				for j := 0; j < 20; j++ {
+					_, statErr := root.Stat("dir/file")
+					if statErr != nil {
+						assert.ErrorIs(t, statErr, os.ErrClosed)
+						return
+					}
+
+					f, openErr := root.Open("link-in")
+					if openErr != nil {
+						assert.ErrorIs(t, openErr, os.ErrClosed)
+						return
+					}
+
+					_ = f.Close()
+				}
+			}()
+		}
+
+		for c := 0; c < 2; c++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				assert.NoError(t, root.Close())
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+
+		_, err = root.Open("dir/file")
+		require.ErrorIs(t, err, os.ErrClosed)
+	}
 }

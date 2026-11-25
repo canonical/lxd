@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -28,6 +29,7 @@ var errPathEscapes = errors.New("path escapes from parent")
 // It mirrors the subset of os.Root that LXD uses, and is safe for concurrent use.
 type Root struct {
 	name string
+	mu   sync.RWMutex
 	fd   int
 }
 
@@ -49,6 +51,9 @@ func (r *Root) Name() string {
 
 // Close closes the Root.
 func (r *Root) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	if r.fd < 0 {
 		return nil
 	}
@@ -84,6 +89,9 @@ func splitPath(name string) []string {
 // directory reached through "." or ".."). If final returns a *followSymlink, the walk continues with
 // the symlink target in place of the last component.
 func (r *Root) walk(name string, final func(dirFd int, base string) error) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
 	if r.fd < 0 {
 		return os.ErrClosed
 	}
