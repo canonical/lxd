@@ -116,7 +116,13 @@ func ProxyFromConfig(httpsProxy string, httpProxy string, noProxy string) func(r
 	}
 }
 
+// hasPort returns whether s ends in a port. Without brackets, more than one
+// colon means an IPv6 address or subnet, which has no port.
 func hasPort(s string) bool {
+	if !strings.Contains(s, "]") && strings.Count(s, ":") > 1 {
+		return false
+	}
+
 	return strings.LastIndex(s, ":") > strings.LastIndex(s, "]")
 }
 
@@ -165,6 +171,18 @@ func useProxy(addr string, noProxy string) (bool, error) {
 		}
 
 		if addr == p {
+			return false, nil
+		}
+
+		// Compare IP addresses as addresses, not as text: the entry may lack the
+		// brackets the request has, or spell the address differently
+		// (2001:db8:0:0::1 for 2001:db8::1).
+		pip := net.ParseIP(p)
+		if pip == nil && strings.HasPrefix(p, "[") && strings.HasSuffix(p, "]") {
+			pip = net.ParseIP(p[1 : len(p)-1])
+		}
+
+		if pip != nil && ip != nil && pip.Equal(ip) {
 			return false, nil
 		}
 
