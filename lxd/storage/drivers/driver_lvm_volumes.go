@@ -149,19 +149,7 @@ func (d *lvm) CreateVolumeFromCopy(vol VolumeCopy, srcVol VolumeCopy, allowIncon
 
 	// We can use optimised copying when the pool is backed by an LVM thinpool.
 	if d.usesThinpool() {
-		err = d.copyThinpoolVolume(vol.Volume, srcVol.Volume, srcSnapshots, false)
-		if err != nil {
-			return err
-		}
-
-		// For VMs, also copy the filesystem volume.
-		if vol.IsVMBlock() {
-			srcFSVol := srcVol.NewVMBlockFilesystemVolume()
-			fsVol := vol.NewVMBlockFilesystemVolume()
-			return d.copyThinpoolVolume(fsVol, srcFSVol, srcSnapshots, false)
-		}
-
-		return nil
+		return d.copyThinpoolVolume(vol.Volume, srcVol.Volume, srcSnapshots, false)
 	}
 
 	// Otherwise run the generic copy.

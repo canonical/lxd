@@ -491,19 +491,59 @@ func (d *lvm) resizeLogicalVolume(lvPath string, sizeBytes int64) error {
 	return nil
 }
 
-// copyThinpoolVolume makes an optimised copy of a thinpool volume by using thinpool snapshots.
+// copyThinpoolVolume makes an optimised copy of a thinpool volume (and for VMs its config
+// filesystem volume) by using thinpool snapshots under a single reverter.
 func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []string, refresh bool) error {
-	revert := revert.New()
-	defer revert.Fail()
+	reverter := revert.New()
+	defer reverter.Fail()
 
-	removeVols := []string{}
+	removeVolPaths, err := d.copyOneThinpoolVolume(reverter, vol, srcVol, srcSnapshots, refresh)
+	if err != nil {
+		return err
+	}
+
+	// For VMs, also copy or refresh the config filesystem volume under the same reverter so a
+	// failure rolls back the block volume and its snapshots too.
+	if vol.IsVMBlock() {
+		srcFSVol := srcVol.NewVMBlockFilesystemVolume()
+		fsVol := vol.NewVMBlockFilesystemVolume()
+
+		fsRemoveVolPaths, err := d.copyOneThinpoolVolume(reverter, fsVol, srcFSVol, srcSnapshots, refresh)
+		if err != nil {
+			return err
+		}
+
+		removeVolPaths = append(removeVolPaths, fsRemoveVolPaths...)
+	}
+
+	// Commit the replacements before removing the saved originals so a failure while cleaning up
+	// a tmpVolSuffix LV never triggers rollback after an earlier original was already deleted.
+	reverter.Success()
+
+	// Clean up original volumes left that were renamed with a tmpVolSuffix suffix.
+	// The replacements are already committed, so log cleanup failures and continue rather than
+	// returning an error that would cause the caller to roll back DB records and skip validation.
+	for _, removeVolPath := range removeVolPaths {
+		err := d.removeLogicalVolume(removeVolPath)
+		if err != nil {
+			d.logger.Warn("Failed removing temporary LVM volume", logger.Ctx{"dev": removeVolPath, "err": err})
+		}
+	}
+
+	return nil
+}
+
+// copyOneThinpoolVolume copies or refreshes a single thinpool LV and its snapshots, registering
+// rollback hooks on reverter and returning any temporarily renamed LV paths to remove on commit.
+func (d *lvm) copyOneThinpoolVolume(reverter *revert.Reverter, vol, srcVol Volume, srcSnapshots []string, refresh bool) ([]string, error) {
+	removeVolPaths := []string{}
 
 	// If copying snapshots is indicated, check the source isn't itself a snapshot.
 	if len(srcSnapshots) > 0 && !srcVol.IsSnapshot() {
 		// Create the parent snapshot directory.
 		err := createParentSnapshotDirIfMissing(d.name, vol.volType, vol.name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		for _, srcSnapshot := range srcSnapshots {
@@ -512,24 +552,24 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []string, refr
 
 			volExists, err := d.HasVolume(newSnapVol)
 			if err != nil {
-				return err
+				return nil, err
 			}
 
 			if volExists {
-				return fmt.Errorf("LVM snapshot volume already exists %q", newSnapVol.name)
+				return nil, fmt.Errorf("LVM snapshot volume already exists %q", newSnapVol.name)
 			}
 
 			newSnapVolPath := newSnapVol.MountPath()
 			err = newSnapVol.EnsureMountPath()
 			if err != nil {
-				return err
+				return nil, err
 			}
 
-			revert.Add(func() { _ = os.RemoveAll(newSnapVolPath) })
+			reverter.Add(func() { _ = os.RemoveAll(newSnapVolPath) })
 
 			srcSnapshot, err := srcVol.NewSnapshot(srcSnapshot)
 			if err != nil {
-				return err
+				return nil, err
 			}
 
 			// We do not modify the original snapshot so as to avoid damaging if it is corrupted for
@@ -537,11 +577,12 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []string, refr
 			// this will be done at restore time to be safe.
 			_, err = d.createLogicalVolumeSnapshot(d.config["lvm.vg_name"], srcSnapshot, newSnapVol, true, d.usesThinpool())
 			if err != nil {
-				return fmt.Errorf("Error creating LVM logical volume snapshot: %w", err)
+				return nil, fmt.Errorf("Error creating LVM logical volume snapshot: %w", err)
 			}
 
-			revert.Add(func() {
-				_ = d.removeLogicalVolume(d.lvmDevPath(d.config["lvm.vg_name"], newSnapVol.volType, newSnapVol.contentType, newSnapVol.name))
+			snapDevPath := d.lvmDevPath(d.config["lvm.vg_name"], newSnapVol.volType, newSnapVol.contentType, newSnapVol.name)
+			reverter.Add(func() {
+				_ = d.removeLogicalVolume(snapDevPath)
 			})
 		}
 	}
@@ -549,12 +590,12 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []string, refr
 	// Handle copying the main volume.
 	volExists, err := d.HasVolume(vol)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if volExists {
 		if !refresh {
-			return fmt.Errorf("LVM volume already exists %q", vol.name)
+			return nil, fmt.Errorf("LVM volume already exists %q", vol.name)
 		}
 
 		newVolDevPath := d.lvmDevPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name)
@@ -564,13 +605,13 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []string, refr
 		// Rename existing volume to temporary new name so we can revert if needed.
 		err := d.renameLogicalVolume(newVolDevPath, tmpVolDevPath)
 		if err != nil {
-			return fmt.Errorf("Error temporarily renaming original LVM logical volume: %w", err)
+			return nil, fmt.Errorf("Error temporarily renaming original LVM logical volume: %w", err)
 		}
 
 		// Record this volume to be removed at the very end.
-		removeVols = append(removeVols, tmpVolName)
+		removeVolPaths = append(removeVolPaths, tmpVolDevPath)
 
-		revert.Add(func() {
+		reverter.Add(func() {
 			// Rename the original volume back to the original name.
 			_ = d.renameLogicalVolume(tmpVolDevPath, newVolDevPath)
 		})
@@ -578,21 +619,21 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []string, refr
 		volPath := vol.MountPath()
 		err := vol.EnsureMountPath()
 		if err != nil {
-			return err
+			return nil, err
 		}
 
-		revert.Add(func() { _ = os.RemoveAll(volPath) })
+		reverter.Add(func() { _ = os.RemoveAll(volPath) })
 	}
 
 	// Create snapshot of source volume as new volume.
 	_, err = d.createLogicalVolumeSnapshot(d.config["lvm.vg_name"], srcVol, vol, false, d.usesThinpool())
 	if err != nil {
-		return fmt.Errorf("Error creating LVM logical volume snapshot: %w", err)
+		return nil, fmt.Errorf("Error creating LVM logical volume snapshot: %w", err)
 	}
 
 	volDevPath := d.lvmDevPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name)
 
-	revert.Add(func() {
+	reverter.Add(func() {
 		_ = d.removeLogicalVolume(volDevPath)
 	})
 
@@ -603,13 +644,13 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []string, refr
 		if regenerateFilesystemUUIDNeeded(vol.ConfigBlockFilesystem()) {
 			_, err = d.activateVolume(vol)
 			if err != nil {
-				return err
+				return nil, err
 			}
 
 			d.logger.Debug("Regenerating filesystem UUID", logger.Ctx{"dev": volDevPath, "fs": vol.ConfigBlockFilesystem()})
 			err = regenerateFilesystemUUID(vol.ConfigBlockFilesystem(), volDevPath)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 
@@ -618,7 +659,7 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []string, refr
 			return vol.EnsureMountPath()
 		}, nil)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -626,19 +667,10 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []string, refr
 	// to give the caller more control over the size being used.
 	err = d.SetVolumeQuota(vol, vol.config["size"], false, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// Finally clean up original volumes left that were renamed with a tmpVolSuffix suffix.
-	for _, removeVolName := range removeVols {
-		err := d.removeLogicalVolume(d.lvmDevPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, removeVolName))
-		if err != nil {
-			return fmt.Errorf("Error removing LVM volume %q: %w", vol.name, err)
-		}
-	}
-
-	revert.Success()
-	return nil
+	return removeVolPaths, nil
 }
 
 // logicalVolumeSize gets the size in bytes of a logical volume.
