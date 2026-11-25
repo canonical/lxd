@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -994,7 +995,8 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 		// In order to prevent possible future security issues, the certificate information is
 		// reset in case a non-admin user is performing the update.
 		certProjects := req.Projects
-		if !s.Authorizer.UserIsAdmin(r) {
+		userIsAdmin := s.Authorizer.UserIsAdmin(r)
+		if !userIsAdmin {
 			if r.TLS == nil {
 				response.Forbidden(fmt.Errorf("Cannot update certificate information"))
 			}
@@ -1066,7 +1068,40 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 		}
 
 		// Update the database record.
-		err = s.DB.UpdateCertificate(context.Background(), dbInfo.Fingerprint, dbCert, certProjects)
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			// A caller that is not an administrator writes back the restricted flag, name and projects that were
+			// read in an earlier transaction. An administrator could have changed them in the meantime, and writing
+			// back the stale copy would silently revert that change and let a restricted client escape its
+			// restriction. Re-read the record inside this transaction and reject the request if any of them
+			// changed, rather than reverting the administrator's change.
+			if !userIsAdmin {
+				current, err := dbCluster.GetCertificate(ctx, tx.Tx(), dbInfo.Fingerprint)
+				if err != nil {
+					return err
+				}
+
+				currentInfo, err := current.ToAPI(ctx, tx.Tx())
+				if err != nil {
+					return err
+				}
+
+				if currentInfo.Restricted != dbInfo.Restricted || currentInfo.Name != dbInfo.Name || !slices.Equal(currentInfo.Projects, dbInfo.Projects) {
+					return api.StatusErrorf(http.StatusConflict, "Certificate was modified concurrently, please retry")
+				}
+			}
+
+			id, err := dbCluster.GetCertificateID(ctx, tx.Tx(), dbInfo.Fingerprint)
+			if err != nil {
+				return err
+			}
+
+			err = dbCluster.UpdateCertificate(ctx, tx.Tx(), dbInfo.Fingerprint, dbCert)
+			if err != nil {
+				return err
+			}
+
+			return dbCluster.UpdateCertificateProjects(ctx, tx.Tx(), int(id), certProjects)
+		})
 		if err != nil {
 			return response.SmartError(err)
 		}
