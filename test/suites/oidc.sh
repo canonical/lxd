@@ -55,12 +55,20 @@ test_oidc() {
   # OIDC user should be added to identities table.
   [ "$(lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 5 AND identifier = 'test-user@example.com' AND auth_method = 2")" = 1 ]
 
-  sub_test "Verify email_verified claim string values"
+  sub_test "Verify an unverified email cannot be used to take over an existing identity"
   lxc remote remove oidc
 
+  # Another IdP user (different subject) claims the same email address without having verified it. This must fail and
+  # the existing identity must remain pinned to the original subject.
+  update_oidc_user '.name = "other-user" | .email_verified = false'
+  ! lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc || false
+  [ "$(lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 5 AND identifier = 'test-user@example.com' AND json_extract(metadata, '$.subject') = 'test-user'")" = 1 ]
+
+  sub_test "Verify email_verified claim string values"
   # Delete the identity so that the email address is checked again (subjects of known identities are not re-checked
   # via /userinfo).
   lxc auth identity delete oidc/test-user@example.com
+  set_oidc test-user test-user@example.com
   update_oidc_user '.email_verified = "true"'
   lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc
   lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted" and .auth_user_name == "test-user@example.com"'
