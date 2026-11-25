@@ -316,6 +316,55 @@ test_clustering_membership() {
   LXD_DIR="${LXD_TWO_DIR}" lxc cluster list-tokens
   ! LXD_DIR="${LXD_TWO_DIR}" lxc cluster list-tokens | grep node7 || false
 
+  sub_test "Token secrets held by other members are only returned to sufficiently privileged callers"
+  # Operations are held by the member that created them, so the tokens are created on the first member and queried via the second member.
+  local join_token join_secret cert_token
+  join_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster add --quiet node8)"
+  join_secret="$(echo "${join_token}" | base64 -d | jq --exit-status --raw-output '.secret')"
+  cert_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name token-secrets --quiet)"
+
+  # The admin sees the secrets via the second member.
+  LXD_DIR="${LXD_TWO_DIR}" lxc query "/1.0/operations?project=default&recursion=1" | jq --exit-status --arg secret "${join_secret}" '[.[][] | select(.class == "token" and .metadata.serverName == "node8" and .metadata.secret == $secret)] | length == 1'
+  LXD_DIR="${LXD_TWO_DIR}" lxc config trust list-tokens --format json | jq --exit-status --arg token "${cert_token}" '[.[] | select(.ClientName == "token-secrets" and .Token == $token)] | length == 1'
+
+  # The viewer can see operations in the default project, but does not have `can_edit` on `server` so must not see token secrets.
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group create token-viewer
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add token-viewer project default can_view
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add token-viewer project default can_view_operations
+
+  local viewer_conf fresh_conf identity_token viewer_output join_op_id
+  viewer_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  fresh_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  LXD_CONF="${viewer_conf}" gen_cert_and_key "client"
+  LXD_CONF="${fresh_conf}" gen_cert_and_key "client"
+  identity_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc auth identity create tls/token-viewer --quiet --group token-viewer)"
+  LXD_CONF="${viewer_conf}" lxc_remote remote add token-viewer "https://100.64.1.102:8443" --token "${identity_token}"
+
+  viewer_output="$(LXD_CONF="${viewer_conf}" lxc_remote query "token-viewer:/1.0/operations?project=default&recursion=1")"
+  echo "${viewer_output}" | jq --exit-status '[.[][] | select(.class == "token")] | length >= 2 and all(.metadata | has("secret") | not)'
+  ! echo "${viewer_output}" | grep -F "${join_secret}" || false
+  join_op_id="$(echo "${viewer_output}" | jq --exit-status --raw-output 'first(.[][] | select(.class == "token" and .metadata.serverName == "node8")) | .id')"
+
+  # Requests for a single operation are forwarded to the member holding it, which checks the original caller.
+  viewer_output="$(LXD_CONF="${viewer_conf}" lxc_remote query "token-viewer:/1.0/operations/${join_op_id}")"
+  echo "${viewer_output}" | jq --exit-status '.class == "token" and (.metadata | has("secret") | not)'
+  ! echo "${viewer_output}" | grep -F "${join_secret}" || false
+  LXD_DIR="${LXD_TWO_DIR}" lxc query "/1.0/operations/${join_op_id}" | jq --exit-status --arg secret "${join_secret}" '.metadata.secret == $secret'
+
+  LXD_CONF="${viewer_conf}" lxc_remote cluster list-tokens token-viewer: --format json | jq --exit-status 'length == 0'
+  LXD_CONF="${viewer_conf}" lxc_remote config trust list-tokens token-viewer: --format json | jq --exit-status 'length == 0'
+
+  sub_test "Tokens held by other members can still be used"
+  LXD_CONF="${fresh_conf}" lxc_remote remote add token-secrets "https://100.64.1.102:8443" --token "${cert_token}"
+  ! LXD_DIR="${LXD_ONE_DIR}" lxc config trust list-tokens --format json | grep -F token-secrets || false
+
+  # Clean up
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster revoke-token node8
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust remove "$(cert_fingerprint "${fresh_conf}/client.crt")"
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth identity delete tls/token-viewer
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group delete token-viewer
+  rm -rf "${viewer_conf}" "${fresh_conf}"
+
   # Set cluster token expiry to 30 seconds
   LXD_DIR="${LXD_ONE_DIR}" lxc config set cluster.join_token_expiry=30S
 
