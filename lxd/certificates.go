@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -1075,6 +1076,27 @@ func doCertificateUpdate(ctx context.Context, d *Daemon, dbInfo api.Certificate,
 
 	// Update the database record.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		// A caller that cannot edit the certificate writes back the restricted flag, name and projects that were read
+		// in an earlier transaction. An administrator could have changed them in the meantime, and writing back the
+		// stale copy would silently revert that change and let a restricted client escape its restriction. Re-read
+		// the record inside this transaction and reject the request if any of them changed, rather than reverting
+		// the administrator's change.
+		if !userCanEditCertificate {
+			current, err := dbCluster.GetCertificate(ctx, tx.Tx(), dbInfo.Fingerprint)
+			if err != nil {
+				return err
+			}
+
+			currentInfo, err := current.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			if currentInfo.Restricted != dbInfo.Restricted || currentInfo.Name != dbInfo.Name || !slices.Equal(currentInfo.Projects, dbInfo.Projects) {
+				return api.StatusErrorf(http.StatusConflict, "Certificate was modified concurrently, please retry")
+			}
+		}
+
 		id, err := dbCluster.GetCertificateID(ctx, tx.Tx(), dbInfo.Fingerprint)
 		if err != nil {
 			return err
