@@ -1175,20 +1175,35 @@ func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, er
 		// If copying snapshots is indicated, check the source isn't itself a snapshot.
 		if len(refreshSnapshots) > 0 && !srcVol.IsSnapshot() {
 			for _, refreshSnapshot := range refreshSnapshots {
+				found := false
+				var srcSnapVol Volume
+				for _, snapshot := range srcVol.Snapshots {
+					_, snapshotName, _ := api.GetParentAndSnapshotName(snapshot.name)
+					if snapshotName == refreshSnapshot {
+						srcSnapVol = snapshot
+						found = true
+						break
+					}
+				}
+
+				if !found {
+					return fmt.Errorf("Source snapshot %q missing in volume's list", refreshSnapshot)
+				}
+
 				// Mount the source snapshot and copy it to the target main volume.
 				// A snapshot will then be taken next so it is stored in the correct volume and
 				// subsequent filesystem rsync transfers benefit from only transferring the files
 				// that changed between snapshots.
-				err := srcVol.MountTask(func(srcMountPath string, progressReporter ioprogress.ProgressReporter) error {
-					if srcVol.contentType != ContentTypeBlock || srcVol.volType != VolumeTypeCustom {
+				err := srcSnapVol.MountTask(func(srcMountPath string, progressReporter ioprogress.ProgressReporter) error {
+					if srcSnapVol.contentType != ContentTypeBlock || srcSnapVol.volType != VolumeTypeCustom {
 						err := sendFSVol(srcMountPath, targetMountPath)
 						if err != nil {
 							return err
 						}
 					}
 
-					if srcVol.IsVMBlock() || srcVol.contentType == ContentTypeBlock && srcVol.volType == VolumeTypeCustom {
-						err := sendBlockVol(srcVol.Volume, vol.Volume)
+					if srcSnapVol.IsVMBlock() || srcSnapVol.contentType == ContentTypeBlock && srcSnapVol.volType == VolumeTypeCustom {
+						err := sendBlockVol(srcSnapVol, vol.Volume)
 						if err != nil {
 							return err
 						}
@@ -1200,7 +1215,7 @@ func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, er
 					return err
 				}
 
-				found := false
+				found = false
 				var snapVol Volume
 				for _, snapshot := range vol.Snapshots {
 					_, snapshotName, _ := api.GetParentAndSnapshotName(snapshot.name)
