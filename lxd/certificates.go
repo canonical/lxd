@@ -772,6 +772,10 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
+		// Reload the cache to add the new certificate. This runs before the notification below so that the local
+		// cache is refreshed even when notifying another cluster member fails.
+		s.UpdateCertificateCache()
+
 		// Notify other nodes about the new certificate.
 		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
@@ -792,10 +796,10 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 		if err != nil {
 			return response.SmartError(err)
 		}
+	} else {
+		// Reload the cache.
+		s.UpdateCertificateCache()
 	}
-
-	// Reload the cache.
-	s.UpdateCertificateCache()
 
 	lc := lifecycle.CertificateCreated.Event(fingerprint, request.CreateRequestor(r), nil)
 	s.Events.SendLifecycle(api.ProjectDefaultName, lc)
@@ -1141,6 +1145,10 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 			return response.SmartError(err)
 		}
 
+		// Reload the cache before notifying other cluster members, so that a failed notification cannot leave a
+		// replaced certificate trusted on this member.
+		s.UpdateCertificateCache()
+
 		// Notify other nodes about the new certificate.
 		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
@@ -1153,10 +1161,10 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 		if err != nil {
 			return response.SmartError(err)
 		}
+	} else {
+		// Reload the cache.
+		s.UpdateCertificateCache()
 	}
-
-	// Reload the cache.
-	s.UpdateCertificateCache()
 
 	s.Events.SendLifecycle(api.ProjectDefaultName, lifecycle.CertificateUpdated.Event(dbInfo.Fingerprint, request.CreateRequestor(r), nil))
 
@@ -1247,6 +1255,10 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
+		// Reload the cache before notifying other cluster members, so that a failed notification cannot leave a
+		// removed certificate trusted on this member.
+		s.UpdateCertificateCache()
+
 		// Notify other nodes about the new certificate.
 		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
@@ -1259,10 +1271,10 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 		if err != nil {
 			return response.SmartError(err)
 		}
+	} else {
+		// Reload the cache.
+		s.UpdateCertificateCache()
 	}
-
-	// Reload the cache.
-	s.UpdateCertificateCache()
 
 	s.Events.SendLifecycle(api.ProjectDefaultName, lifecycle.CertificateDeleted.Event(fingerprint, request.CreateRequestor(r), nil))
 
