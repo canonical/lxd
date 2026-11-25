@@ -1704,7 +1704,7 @@ test_clustering_update_cert() {
 
   sub_test "Token fingerprint is enforced for a cluster certificate signed by a CA the client trusts"
   # shellcheck disable=2039,3043
-  local ca_dir conf_dir name token url output
+  local ca_dir conf_dir name token url output lxc_bin
   url="https://100.64.1.101:8443"
   ca_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
   conf_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
@@ -1734,8 +1734,10 @@ test_clustering_update_cert() {
   LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${ca_dir}/new.crt" "${ca_dir}/new.key" -q
 
   # The certificate verifies but is not the one the token was issued for, so the token must not be sent.
-  [ "$(DEBUG="" LXD_CONF="${conf_dir}" lxc remote add cluster "${token}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
-  [ "$(DEBUG="" LXD_CONF="${conf_dir}" lxc remote add cluster "${url}" --password "${token}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
+  # Call the binary directly, the lxc wrapper's shell trace would end up in the compared output.
+  lxc_bin="$(unset -f lxc; command -v lxc)"
+  [ "$(LXD_CONF="${conf_dir}" "${lxc_bin}" remote add cluster "${token}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
+  [ "$(LXD_CONF="${conf_dir}" "${lxc_bin}" remote add cluster "${url}" --password "${token}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
 
   # The same applies to a token given as the password when the certificate is accepted.
   output="$(! DEBUG="" LXD_CONF="${conf_dir}" lxc remote add cluster "${url}" --accept-certificate --password "${token}" 2>&1 || echo fail)"
