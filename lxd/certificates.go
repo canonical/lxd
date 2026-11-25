@@ -1065,6 +1065,13 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 			if err != nil {
 				return response.BadRequest(err)
 			}
+
+			if dbCert.Fingerprint != dbInfo.Fingerprint {
+				err = certificateValidateRemoval(s, r)
+				if err != nil {
+					return response.SmartError(err)
+				}
+			}
 		}
 
 		// Update the database record.
