@@ -116,4 +116,37 @@ test_filemanip() {
     [ "$(stat -c %u "${LXD_DIR}/containers/idmap/rootfs")" = "0" ]
     lxc delete idmap --force
   fi
+
+  # Verify special files cannot be transferred.
+  # Plant a device node (/dev/null's major:minor, so an unfixed read returns at once instead of
+  # timing out) and a FIFO in an instance, then stop it: a stopped instance's forkfile runs as
+  # host root.
+  lxc launch testimage filemanip-special -c security.privileged=true
+  lxc exec filemanip-special -- sh -c '
+    mknod -m 666 /special-dev c 1 3
+    ln -s /special-dev /special-dev-link
+    mkfifo /special-fifo
+    echo regular > /regular
+  '
+
+  # A running instance's device nodes are refused through the files API too.
+  my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=/dev/null" | jq --exit-status '.error_code == 400 and (.error | contains("Cannot transfer special file"))'
+
+  lxc stop -f filemanip-special
+
+  # GET and POST refuse device nodes and FIFOs, also through a symlink, without hanging.
+  for special_path in /special-dev /special-fifo; do
+    my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=${special_path}" | jq --exit-status '.error_code == 400 and (.error | contains("Cannot transfer special file"))'
+  done
+
+  for special_path in /special-dev /special-dev-link /special-fifo; do
+    my_curl --max-time 5 -X POST --data-binary "payload" "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=${special_path}" | jq --exit-status '.error_code == 400 and (.error | contains("Cannot transfer special file"))'
+  done
+
+  [ "$(lxc file pull filemanip-special/regular -)" = "regular" ]
+
+  # Special files can still be deleted.
+  lxc file delete filemanip-special/special-dev
+  lxc file delete filemanip-special/special-fifo
+  lxc delete -f filemanip-special
 }
