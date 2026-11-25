@@ -1364,7 +1364,7 @@ test_image_import_device_node() {
   # Create device nodes from within a privileged container.
   # The /dev node is created in the rootfs by detaching the runtime /dev tmpfs first.
   lxc launch testimage c-mknod -c security.privileged=true
-  lxc exec c-mknod -- sh -c 'umount -l /dev && mknod /dev/devnode c 1 3'
+  lxc exec c-mknod -- sh -c 'umount -l /dev && mknod /dev/devnode c 1 3 && mknod /dev/.devnode c 1 3'
   lxc exec c-mknod -- sh -c 'mkdir -p /root && mknod /root/devnode c 1 3'
   lxc stop -f c-mknod
 
@@ -1381,6 +1381,7 @@ test_image_import_device_node() {
   tar -xpf "${imgTar}" --numeric-owner -C "${tmpDir}/src-all"
   rm "${imgTar}"
   [ -c "${tmpDir}/src-all/rootfs/dev/devnode" ]
+  [ -c "${tmpDir}/src-all/rootfs/dev/.devnode" ]
   [ -c "${tmpDir}/src-all/rootfs/root/devnode" ]
 
   # Create a copy of the image that only contains the device node under /dev.
@@ -1407,9 +1408,9 @@ test_image_import_device_node() {
     import_device_node_image "${format}" "${tmpDir}/src-devonly" "${tmpDir}/out" image-mknod
     lxc init image-mknod c2
 
-    # The /dev directory must exist in the unpacked rootfs but the device node must not.
+    # The /dev directory must exist in the unpacked rootfs but the device nodes must not.
     lxc query "/1.0/instances/c2/files?path=/dev" > /dev/null
-    if lxc file pull c2/dev/devnode "${tmpDir}/devnode"; then
+    if lxc file pull c2/dev/devnode "${tmpDir}/devnode" || lxc file pull c2/dev/.devnode "${tmpDir}/devnode-hidden"; then
       echo "ERROR: Device node under /dev unexpectedly present in the unpacked ${format} image" >&2
       exit 1
     fi
