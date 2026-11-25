@@ -571,6 +571,45 @@ fine_grained: true"
   lxc_remote auth identity group add "oidc:tls/${tls_identity_fingerprint}" tls-identity-editors
   lxc auth group delete tls-identity-editors
 
+  sub_test "Only server can_edit can delete or replace TLS identities while core.trust_ca_certificates is enabled"
+
+  # A CA-signed certificate that is not in the trust store authenticates as an unrestricted PKI client while
+  # core.trust_ca_certificates is enabled, so deleting or replacing a TLS identity grants its holder admin access
+  # (GHSA-q3xj-r9qq-p638).
+  LXD_CONF="${TEST_DIR}" gen_cert_and_key "victim"
+  LXD_CONF="${TEST_DIR}" gen_cert_and_key "victim-new"
+  victim_new_cert="$(jq --exit-status --null-input --arg cert "$(< "${TEST_DIR}/victim-new.crt")" '{tls_certificate: $cert}')"
+  lxc auth identity create tls/victim "${TEST_DIR}/victim.crt"
+  lxc auth identity create tls/victim-pending
+  lxc auth group create identity-managers
+  lxc auth group permission add identity-managers server can_delete_identities
+  lxc auth group permission add identity-managers server can_edit_identities
+  lxc auth identity group add "tls/${tls_identity_fingerprint}" identity-managers
+  lxc config set core.trust_ca_certificates true
+
+  # Permission to delete or edit identities is not enough.
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim || false
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim-pending || false
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete "tls:tls/${tls_identity_fingerprint}" || false
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote query -X PATCH tls:/1.0/auth/identities/tls/victim --data "${victim_new_cert}" || false
+  lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim.crt")"
+  lxc auth identity list --format csv | grep -F victim-pending
+
+  # Permission to edit the server configuration is enough.
+  lxc auth group permission add identity-managers server can_edit
+  LXD_CONF="${LXD_CONF2}" lxc_remote query -X PATCH tls:/1.0/auth/identities/tls/victim --data "${victim_new_cert}"
+  lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim-new.crt")"
+  LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim
+  LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim-pending
+  lxc auth group permission remove identity-managers server can_edit
+
+  # With core.trust_ca_certificates disabled, permission to delete identities is enough again.
+  lxc config unset core.trust_ca_certificates
+  lxc auth identity create tls/victim "${TEST_DIR}/victim.crt"
+  LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim
+  ! lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim.crt")" || false
+  lxc auth group delete identity-managers
+
   # The TLS identity can see and delete itself
   LXD_CONF="${LXD_CONF2}" lxc_remote auth identity list tls: --format csv | grep -wF "${tls_identity_fingerprint}"
   [ "$(lxd sql global --format csv "SELECT COUNT(*) FROM certificates WHERE fingerprint = '${tls_identity_fingerprint}'")" = 1 ]
