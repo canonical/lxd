@@ -302,9 +302,24 @@ func (c *cmdFilePull) Run(cmd *cobra.Command, args []string) error {
 					targetIsDir = true
 				}
 
-				err := c.file.recursivePullFile(resource.server, pathSpec[0], pathSpec[1], target, target)
+				// Open target as a sandboxed root so all recursive writes are
+				// confined to the destination tree, preventing path traversal
+				// and symlink-escape attacks from a malicious server.
+				root, err := openFileRoot(target)
 				if err != nil {
 					return err
+				}
+
+				err = c.file.recursivePullFile(resource.server, pathSpec[0], pathSpec[1], root, "")
+				// Capture close error separately; check pull error first so it is
+				// not masked by a close error when both occur.
+				closeErr := root.Close()
+				if err != nil {
+					return err
+				}
+
+				if closeErr != nil {
+					return closeErr
 				}
 
 				continue
@@ -659,47 +674,44 @@ func (c *cmdFilePush) Run(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func (c *cmdFile) recursivePullFile(d lxd.InstanceServer, inst string, p string, targetDir string, basePath string) error {
+func (c *cmdFile) recursivePullFile(d lxd.InstanceServer, inst string, p string, root *fileRoot, relDir string) error {
 	buf, resp, err := d.GetInstanceFile(inst, p)
 	if err != nil {
 		return err
 	}
 
-	target := filepath.Join(targetDir, filepath.Base(p))
-
-	// Check if the target path is within the base directory.
-	err = shared.SecurePathCheck(basePath, target, false)
-	if err != nil {
-		return err
-	}
-
-	logger.Infof("Pulling %s from %s (%s)", target, p, resp.Type)
+	// relTarget is the path of the entry relative to the root, used for all
+	// host-side file operations. absTarget is only used for log messages.
+	relTarget := filepath.Join(relDir, filepath.Base(p))
+	absTarget := filepath.Join(root.Name(), relTarget)
+	logger.Infof("Pulling %s from %s (%s)", absTarget, p, resp.Type)
 
 	if resp.Type == "directory" {
-		// If symlink exist locally with the name, delete it before proceeding.
-		fi, err := os.Lstat(target)
-
-		// If error is "file does not exist", return it.
+		// If target is a symlink, remove it so we always create a real directory.
+		// root.MkdirAll and root.Chmod follow symlinks; leaving one in place could
+		// cause writes or permission changes outside the destination tree.
+		fi, err := root.Lstat(relTarget)
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
 
+		// Remove existing symlink to prevent writes outside the destination tree.
 		if err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			logger.Infof("Removing existing symlink at %s", target)
-			err = os.Remove(target)
+			err = root.Remove(relTarget)
 			if err != nil {
 				return err
 			}
 		}
 
-		err = os.MkdirAll(target, os.FileMode(resp.Mode))
+		// Create directory within the sandboxed root.
+		err = root.MkdirAll(relTarget, os.FileMode(resp.Mode))
 		if err != nil {
 			return err
 		}
 
 		// Explicit Chmod so permissions match the source even when the directory
-		// already existed (os.MkdirAll does not update permissions on existing dirs).
-		err = os.Chmod(target, os.FileMode(resp.Mode))
+		// already existed (root.MkdirAll does not update permissions on existing dirs).
+		err = root.Chmod(relTarget, os.FileMode(resp.Mode))
 		if err != nil {
 			return err
 		}
@@ -707,25 +719,30 @@ func (c *cmdFile) recursivePullFile(d lxd.InstanceServer, inst string, p string,
 		for _, ent := range resp.Entries {
 			nextP := path.Join(p, ent)
 
-			err := c.recursivePullFile(d, inst, nextP, target, basePath)
+			err := c.recursivePullFile(d, inst, nextP, root, relTarget)
 			if err != nil {
 				return err
 			}
 		}
 	} else if resp.Type == "file" {
-		f, err := os.Create(target)
+		// Open file within sandboxed root. O_TRUNC ensures clean overwrites.
+		f, err := root.OpenFile(relTarget, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(resp.Mode))
 		if err != nil {
 			return err
 		}
-		defer f.Close()
 
-		err = os.Chmod(target, os.FileMode(resp.Mode))
+		defer func() { _ = f.Close() }()
+
+		// If file exists, root.OpenFile would not apply the source file mode.
+		// root.Chmod used in this case to make sure the destination file maintains
+		// the same file mode as the source.
+		err = root.Chmod(relTarget, os.FileMode(resp.Mode))
 		if err != nil {
 			return err
 		}
 
 		progress := utils.ProgressRenderer{
-			Format: fmt.Sprintf(i18n.G("Pulling %s from %s: %%s"), p, target),
+			Format: fmt.Sprintf(i18n.G("Pulling %s from %s: %%s"), p, absTarget),
 			Quiet:  c.global.flagQuiet,
 		}
 
@@ -746,31 +763,52 @@ func (c *cmdFile) recursivePullFile(d lxd.InstanceServer, inst string, p string,
 			progress.Done("")
 			return err
 		}
-		progress.Done("")
-	} else if resp.Type == "symlink" {
-		// If target already exists and is a directory, refuse to overwrite.
-		// If it's a file or symlink, remove and recreate:
-		fi, err := os.Lstat(target)
-		if err == nil {
-			if fi.IsDir() {
-				return fmt.Errorf(i18n.G("Cannot overwrite directory %q with symlink"), target)
-			}
 
-			// Remove the existing symlink or file and recreate it with the correct target.
-			err = os.Remove(target)
-			if err != nil {
-				return err
-			}
+		err = f.Close()
+		if err != nil {
+			progress.Done("")
+			return err
 		}
 
+		progress.Done("")
+	} else if resp.Type == "symlink" {
 		linkTarget, err := ioutil.ReadAll(buf)
 		if err != nil {
 			return err
 		}
 
-		err = os.Symlink(strings.TrimSpace(string(linkTarget)), target)
+		symlinkTarget := strings.TrimSpace(string(linkTarget))
+
+		// Create symlink within the sandboxed root.
+		err = root.Symlink(symlinkTarget, relTarget)
 		if err != nil {
-			return err
+			// Only handle the case where the target already exists; propagate all other errors.
+			if !os.IsExist(err) {
+				return err
+			}
+
+			// Use Lstat to inspect the target itself, not what it points to,
+			// so a symlink to directory is correctly identified as a symlink.
+			fi, err := root.Lstat(relTarget)
+			if err != nil {
+				return err
+			}
+
+			// Refuse to replace a directory with a symlink, consistent with cp -r behaviour.
+			if fi.IsDir() {
+				return fmt.Errorf(i18n.G("Cannot overwrite directory %q with symlink"), absTarget)
+			}
+
+			// Remove the existing symlink or file and recreate it with the correct target.
+			err = root.Remove(relTarget)
+			if err != nil {
+				return err
+			}
+
+			err = root.Symlink(symlinkTarget, relTarget)
+			if err != nil {
+				return err
+			}
 		}
 	} else {
 		return fmt.Errorf(i18n.G("Unknown file type '%s'"), resp.Type)
