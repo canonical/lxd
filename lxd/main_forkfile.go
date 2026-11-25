@@ -23,14 +23,18 @@ package main
 #include <stdlib.h>
 #include <string.h>
 #include <sys/capability.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "lxd.h"
 #include "macro.h"
 #include "memory_utils.h"
+#include "mount_utils.h"
+#include "syscall_numbers.h"
 
 define_cleanup_function(cap_t, cap_free);
 #define __do_cap_free call_cleaner(cap_free)
@@ -225,13 +229,61 @@ void forkfile(void)
 			_exit(1);
 		}
 	} else {
+		struct lxc_mount_attr nodev_attr = {
+			.attr_set = MOUNT_ATTR_NODEV,
+		};
+		// Where the rootfs bind is mounted before it becomes the root.
+		// pivot_root() below detaches everything else, this included.
+		static const char bind_path[] = "/tmp";
+
+		// A stopped container's forkfile runs as root on the host with no device
+		// cgroup, so a device node in the instance's filesystem (from an imported
+		// image or backup) would open the matching host device. Make a nodev bind
+		// of the rootfs the root of a private mount namespace, so the kernel
+		// refuses to open any device node. This must happen before
+		// forkfile_drop_caps() drops CAP_SYS_ADMIN below.
+		//
+		// Enter the rootfs before unsharing, so that "." is this namespace's copy
+		// of it and can be used as the bind source.
 		if (fchdir(rootfs_fd) < 0) {
 			error("error: fchdir");
 			_exit(1);
 		}
 
-		if (chroot(".") < 0) {
-			error("error: chroot");
+		if (unshare(CLONE_NEWNS) < 0) {
+			error("error: unshare mount namespace");
+			_exit(1);
+		}
+
+		if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) {
+			error("error: make mounts private");
+			_exit(1);
+		}
+
+		if (mount(".", bind_path, NULL, MS_BIND | MS_REC, NULL) < 0) {
+			error("error: bind rootfs");
+			_exit(1);
+		}
+
+		if (lxd_mount_setattr(AT_FDCWD, bind_path, AT_RECURSIVE, &nodev_attr, sizeof(nodev_attr)) < 0) {
+			error("error: set rootfs nodev");
+			_exit(1);
+		}
+
+		// Make the bind the root and detach the old root, so this namespace does
+		// not keep other instances' mounts busy.
+		if (chdir(bind_path) < 0) {
+			error("error: chdir rootfs");
+			_exit(1);
+		}
+
+		if (syscall(SYS_pivot_root, ".", ".") < 0) {
+			error("error: pivot_root");
+			_exit(1);
+		}
+
+		if (umount2(".", MNT_DETACH) < 0) {
+			error("error: detach old root");
 			_exit(1);
 		}
 
