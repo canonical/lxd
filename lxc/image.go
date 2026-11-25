@@ -533,6 +533,8 @@ func (c *cmdImageExport) Run(cmd *cobra.Command, args []string) error {
 	// Download the image
 	resp, err := remoteServer.GetImageFile(fingerprint, req)
 	if err != nil {
+		_ = dest.Close()
+		_ = destRootfs.Close()
 		os.Remove(targetMeta)
 		os.Remove(targetRootfs)
 		progress.Done("")
@@ -548,6 +550,17 @@ func (c *cmdImageExport) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	err = dest.Truncate(resp.MetaSize)
+	if err != nil {
+		return err
+	}
+
+	// Close files before removing or renaming them (required on Windows).
+	err = dest.Close()
+	if err != nil {
+		return err
+	}
+
+	err = destRootfs.Close()
 	if err != nil {
 		return err
 	}
