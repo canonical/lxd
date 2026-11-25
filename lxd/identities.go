@@ -1744,6 +1744,14 @@ func identityDelete(d *Daemon, r *http.Request) response.Response {
 	}
 
 	s := d.State()
+
+	if identityType.AuthenticationMethod() == api.AuthenticationMethodTLS {
+		err = certificateValidateRemoval(r.Context(), s)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return dbCluster.DeleteIdentity(ctx, tx.Tx(), id.AuthMethod, id.Identifier)
 	})

@@ -1196,6 +1196,11 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
+	err = certificateValidateRemoval(r.Context(), s)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Perform the delete with the expanded fingerprint.
 		return dbCluster.DeleteCertificate(ctx, tx.Tx(), certInfo.Fingerprint)
@@ -1256,4 +1261,21 @@ func certificateValidate(networkCert *shared.CertInfo, cert *x509.Certificate) e
 	}
 
 	return nil
+}
+
+// certificateValidateRemoval checks whether the caller may delete a TLS identity or certificate, or replace its
+// certificate with another one. While core.trust_ca_certificates is enabled, a CA-signed certificate that is not in the
+// trust store authenticates as an unrestricted PKI client, so removing one grants its holder admin access. That
+// requires permission to edit the server configuration, the same permission that enables core.trust_ca_certificates.
+func certificateValidateRemoval(ctx context.Context, s *state.State) error {
+	if !s.GlobalConfig.TrustCACertificates() {
+		return nil
+	}
+
+	err := s.Authorizer.CheckPermission(ctx, entity.ServerURL(), auth.EntitlementCanEdit)
+	if auth.IsDeniedError(err) {
+		return api.NewStatusError(http.StatusForbidden, "The certificate can only be deleted or replaced by a client that can edit the server configuration while core.trust_ca_certificates is enabled")
+	}
+
+	return err
 }
