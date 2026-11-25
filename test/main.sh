@@ -296,6 +296,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_image_import_metadata "import image with invalid metadata"
     run_test test_image_import_metadata_not_regular_file "import image with non-regular metadata file"
     run_test test_image_import_device_node "import image with device nodes"
+    run_test test_image_import_vm_qcow2_external_file "import VM image with qcow2 backing or data file"
     run_test test_exec "exec"
     run_test test_concurrent_exec "concurrent exec"
     run_test test_concurrent "concurrent startup"
