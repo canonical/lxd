@@ -2700,6 +2700,10 @@ func identityDelete(d *Daemon, r *http.Request) response.Response {
 func newIdentityNotificationFunc(s *state.State, r *http.Request, networkCert *shared.CertInfo, serverCert *shared.CertInfo) identityNotificationFunc {
 	return func(action lifecycle.IdentityAction, authenticationMethod string, identifier string, updateCache bool, emitUserEvent bool) (*api.EventLifecycle, error) {
 		if updateCache {
+			// Reload the local identity cache before notifying other cluster members, so that a failed
+			// notification cannot leave a removed or replaced certificate trusted on this member.
+			s.UpdateIdentityCache()
+
 			// Send a notification to other cluster members to refresh their identity cache.
 			notifier, err := cluster.NewNotifier(s, networkCert, serverCert, cluster.NotifyAlive)
 			if err != nil {
@@ -2713,9 +2717,6 @@ func newIdentityNotificationFunc(s *state.State, r *http.Request, networkCert *s
 			if err != nil {
 				return nil, err
 			}
-
-			// Reload the identity cache to add the new certificate.
-			s.UpdateIdentityCache()
 		}
 
 		lc := action.Event(authenticationMethod, identifier, request.CreateRequestor(r.Context()), nil)
