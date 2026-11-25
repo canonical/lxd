@@ -29,7 +29,7 @@ export ARCH="${LIB_ARCH##*/}"
 
 # Root tools load configuration from HOME, so only root may write to it.
 export HOME="${SNAP_COMMON}/home"
-install -d -m 0700 "${HOME}"
+install -d -m 0700 -o root -g root "${HOME}"
 export LXD_DIR="${SNAP_COMMON}/lxd/"
 export LXD_LXC_TEMPLATE_CONFIG="${SNAP_CURRENT}/lxc/config/"
 export LXD_LXC_HOOK="${SNAP_CURRENT}/lxc/hooks/"
