@@ -29,6 +29,11 @@ import (
 var debug bool
 
 var operationsLock sync.Mutex
+
+// viewableSecretOperationTypes are the types of operations whose secrets are returned to sufficiently privileged
+// callers when getting or listing operations. This allows for listing cluster join and certificate add tokens
+// (lxc cluster list-tokens and lxc config trust list-tokens).
+var viewableSecretOperationTypes = []operationtype.Type{operationtype.ClusterJoinToken, operationtype.CertificateAddToken}
 var operations = make(map[string]*Operation)
 
 // OperationClass represents the OperationClass type.
@@ -537,20 +542,7 @@ func (op *Operation) render(withSecrets bool) (string, *api.Operation, error) {
 	maps.Copy(metadata, op.metadata)
 
 	if !withSecrets {
-		switch op.class {
-		case OperationClassWebsocket:
-			for _, key := range api.WebsocketSecretKeys {
-				delete(metadata, key)
-			}
-
-		case OperationClassToken:
-			delete(metadata, "secret")
-		}
-
-		// Image download tasks created by image uploads using a push token contain a secret for waiting on the operation.
-		if op.dbOpType == operationtype.ImageDownload {
-			delete(metadata, "secret")
-		}
+		redactSecrets(metadata, op.class.String(), op.dbOpType)
 	}
 
 	// Put together the response struct.
@@ -589,9 +581,56 @@ func (op *Operation) render(withSecrets bool) (string, *api.Operation, error) {
 // Returns URL of operation and operation info.
 func (op *Operation) RenderForCaller(canViewOperationSecrets bool) (string, *api.Operation, error) {
 	// Secrets are only included in the response to allow for listing cluster join and certificate add tokens.
-	includeSecrets := canViewOperationSecrets && slices.Contains([]operationtype.Type{operationtype.ClusterJoinToken, operationtype.CertificateAddToken}, op.dbOpType)
+	includeSecrets := canViewOperationSecrets && slices.Contains(viewableSecretOperationTypes, op.dbOpType)
 
 	return op.render(includeSecrets)
+}
+
+// RenderWithTokenSecrets renders the operation structure, keeping the secret of token operations only.
+// It is used for token validation and for cluster internal operation listings, as tokens may be validated by any
+// cluster member. Operations rendered by another cluster member using this function must be passed to
+// [RedactSecrets] before they are returned to an API caller.
+// Returns URL of operation and operation info.
+func (op *Operation) RenderWithTokenSecrets() (string, *api.Operation, error) {
+	return op.render(op.class == OperationClassToken)
+}
+
+// RedactSecrets removes secrets from an operation that was rendered by another cluster member (see
+// [Operation.RenderWithTokenSecrets]), applying the same rules as [Operation.RenderForCaller]. The opType must be the
+// type of the operation as recorded in the database. If the type is not known, [operationtype.Unknown] must be given,
+// and the "secret" metadata key is removed regardless of the operation class.
+func RedactSecrets(op *api.Operation, opType operationtype.Type, canViewOperationSecrets bool) {
+	if op == nil || op.Metadata == nil {
+		return
+	}
+
+	if canViewOperationSecrets && slices.Contains(viewableSecretOperationTypes, opType) {
+		return
+	}
+
+	redactSecrets(op.Metadata, op.Class, opType)
+
+	if opType == operationtype.Unknown {
+		delete(op.Metadata, "secret")
+	}
+}
+
+// redactSecrets removes secrets from the given operation metadata based on the operation class and type.
+func redactSecrets(metadata map[string]any, class string, opType operationtype.Type) {
+	switch class {
+	case api.OperationClassWebsocket:
+		for _, key := range api.WebsocketSecretKeys {
+			delete(metadata, key)
+		}
+
+	case api.OperationClassToken:
+		delete(metadata, "secret")
+	}
+
+	// Image download tasks created by image uploads using a push token contain a secret for waiting on the operation.
+	if opType == operationtype.ImageDownload {
+		delete(metadata, "secret")
+	}
 }
 
 // Wait for the operation to be done.
