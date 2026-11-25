@@ -4,6 +4,7 @@ test_container_devices_disk() {
 
   lxc init testimage foo
 
+  test_container_devices_disk_path_validation
   test_container_devices_disk_shift
   test_container_devices_raw_mount_options
   test_container_devices_disk_ceph
@@ -11,6 +12,29 @@ test_container_devices_disk() {
   test_container_devices_disk_socket
 
   lxc delete -f foo
+}
+
+test_container_devices_disk_path_validation() {
+  # shellcheck disable=SC2039,SC3043
+  local err
+
+  # A disk or unix device path with a parent directory component is rejected.
+  err="$(! lxc config device add foo mnt-escape disk source=/tmp path=/mnt/../../etc 2>&1 || echo fail)"
+  [ "$(echo "${err}" | tail -1)" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  err="$(! lxc config device add foo unix-escape unix-char major=1 minor=3 path=/dev/../../etc/null 2>&1 || echo fail)"
+  [ "$(echo "${err}" | tail -1)" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  # The source is used as the path inside the container when path is not set.
+  err="$(! lxc config device add foo unix-escape unix-char major=1 minor=3 "source=${TEST_DIR}/dev/../../etc/null" 2>&1 || echo fail)"
+  [ "$(echo "${err}" | tail -1)" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  # A normal path is still accepted.
+  lxc config device add foo mnt-ok disk source=/tmp path=/mnt/ok
+  lxc config device remove foo mnt-ok
 }
 
 test_container_devices_disk_shift() {
