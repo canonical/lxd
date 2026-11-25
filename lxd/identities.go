@@ -1324,6 +1324,13 @@ func updateSelfIdentityUnprivileged(s *state.State, r *http.Request, id dbCluste
 		return response.SmartError(err)
 	}
 
+	if fingerprint != id.Identifier {
+		err = certificateValidateRemoval(r.Context(), s)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// We need to perform an ETag check. To do so we need to convert the DB Identity to an API identity and this
 	// requires a permission checker on groups. We know that the caller is updating themselves and they are able to view
 	// all groups that they are a member of, so we can return true for any url here.
@@ -1385,6 +1392,13 @@ func updateIdentityPrivileged(s *state.State, r *http.Request, id dbCluster.Iden
 		fingerprint, metadata, err = validateIdentityCert(s.Endpoints.NetworkCert(), identityPut.TLSCertificate)
 		if err != nil {
 			return response.SmartError(err)
+		}
+
+		if fingerprint != id.Identifier {
+			err = certificateValidateRemoval(r.Context(), s)
+			if err != nil {
+				return response.SmartError(err)
+			}
 		}
 	}
 
@@ -1564,6 +1578,13 @@ func patchIdentityPrivileged(s *state.State, r *http.Request, id dbCluster.Ident
 		if err != nil {
 			return response.SmartError(err)
 		}
+
+		if fingerprint != id.Identifier {
+			err = certificateValidateRemoval(r.Context(), s)
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
 	}
 
 	// We need to perform an ETag check. To do so we need to convert the DB Identity to an API identity and this
@@ -1646,6 +1667,11 @@ func patchSelfIdentityUnprivileged(s *state.State, r *http.Request, id dbCluster
 		// certificate is identical to the existing certificate there is no reason to perform the update and we can
 		// return without an error (making the request idempotent).
 		return response.EmptySyncResponse
+	}
+
+	err = certificateValidateRemoval(r.Context(), s)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// We need to perform an ETag check. To do so we need to convert the DB Identity to an API identity and this
