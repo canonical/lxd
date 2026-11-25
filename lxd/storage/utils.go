@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -487,25 +488,20 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, fmt.Errorf("Failed reading image info %q: %w", imgPath, err)
 		}
 
-		imgInfo := struct {
-			Format      string `json:"format"`
-			VirtualSize int64  `json:"virtual-size"`
-		}{}
-
-		err = json.Unmarshal([]byte(imgJSON), &imgInfo)
+		imgFormat, imgVirtualSize, err := parseQemuImageInfo(imgJSON)
 		if err != nil {
-			return -1, fmt.Errorf("Failed unmarshalling image info %q: %w (%q)", imgPath, err, imgJSON)
+			return -1, fmt.Errorf("Failed parsing image info %q: %w", imgPath, err)
 		}
 
 		// Belt and braces qcow2 check.
-		if imgInfo.Format != "qcow2" {
-			return -1, fmt.Errorf("Unexpected image format %q", imgInfo.Format)
+		if imgFormat != "qcow2" {
+			return -1, fmt.Errorf("Unexpected image format %q", imgFormat)
 		}
 
 		// Check whether image is allowed to be unpacked into pool volume. Create a partial image volume
 		// struct and then use it to check that target volume size can be set as needed.
 		imgVolConfig := map[string]string{
-			"volatile.rootfs.size": fmt.Sprintf("%d", imgInfo.VirtualSize),
+			"volatile.rootfs.size": fmt.Sprintf("%d", imgVirtualSize),
 		}
 
 		imgVol := drivers.NewVolume(nil, "", drivers.VolumeTypeImage, drivers.ContentTypeBlock, "", imgVolConfig, nil)
@@ -524,7 +520,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 
 			// If the target volume's size is smaller than the image unpack size, then we need to
 			// increase the target volume's size.
-			if volSizeBytes < imgInfo.VirtualSize {
+			if volSizeBytes < imgVirtualSize {
 				l.Debug("Increasing volume size", logger.Ctx{"imgPath": imgPath, "dstPath": dstPath, "oldSize": volSizeBytes, "newSize": newVolSize, "allowUnsafeResize": allowUnsafeResize})
 				err = vol.SetQuota(newVolSize, allowUnsafeResize, nil)
 				if err != nil {
@@ -567,7 +563,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, fmt.Errorf("Failed converting image to raw at %q: %w", dstPath, err)
 		}
 
-		return imgInfo.VirtualSize, nil
+		return imgVirtualSize, nil
 	}
 
 	var imgSize int64
@@ -622,6 +618,36 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 	}
 
 	return imgSize, nil
+}
+
+// parseQemuImageInfo parses the JSON output of qemu-img info and returns the format and virtual size.
+// Images referring to other files are rejected, as qemu-img would open them as root on the host.
+func parseQemuImageInfo(out string) (format string, bytes int64, err error) {
+	imgInfo := struct {
+		Format         string `json:"format"`
+		VirtualSize    int64  `json:"virtual-size"` // Image size after unpacking.
+		BackingFile    string `json:"backing-filename"`
+		FormatSpecific struct {
+			Data struct {
+				DataFile string `json:"data-file"`
+			} `json:"data"`
+		} `json:"format-specific"`
+	}{}
+
+	err = json.Unmarshal([]byte(out), &imgInfo)
+	if err != nil {
+		return "", -1, fmt.Errorf("Failed unmarshalling image info: %v", err)
+	}
+
+	if imgInfo.BackingFile != "" {
+		return "", -1, errors.New("Image with a backing file is not allowed")
+	}
+
+	if imgInfo.FormatSpecific.Data.DataFile != "" {
+		return "", -1, errors.New("Image with an external data file is not allowed")
+	}
+
+	return imgInfo.Format, imgInfo.VirtualSize, nil
 }
 
 // InstanceContentType returns the instance's content type.
