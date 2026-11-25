@@ -192,7 +192,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		"ceph.cluster_name": validate.IsAny,
 		"ceph.user_name":    validate.IsAny,
 		"boot.priority":     validate.Optional(validate.IsUint32),
-		"path":              validate.IsAny,
+		"path":              validate.IsNoParentPathComponent,
 		"io.cache":          validate.Optional(validate.IsOneOf("none", "writeback", "unsafe")),
 	}
 
