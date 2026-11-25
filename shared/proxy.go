@@ -170,6 +170,11 @@ func useProxy(addr string, noProxy string) (bool, error) {
 			p = p[:strings.LastIndex(p, ":")]
 		}
 
+		if len(p) == 0 {
+			// The entry held nothing but a port.
+			continue
+		}
+
 		if addr == p {
 			return false, nil
 		}
