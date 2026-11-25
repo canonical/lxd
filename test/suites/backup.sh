@@ -229,7 +229,6 @@ EOF
     lxc exec c1 --project test -- hostname
 
     # Test recover after pool DB config deletion too.
-    poolConfigBefore=$(lxd sql global --format csv "SELECT key,value FROM storage_pools_config JOIN storage_pools ON storage_pools.id = storage_pools_config.storage_pool_id WHERE storage_pools.name = '${poolName}' ORDER BY key")
     poolSource=$(lxc storage get "${poolName}" source)
     poolExtraConfig=""
 
@@ -268,17 +267,13 @@ yes
 yes
 EOF
 
-    # Check recovered pool config (from instance backup file) matches what originally was there.
+    # Check recovered pool config matches the user supplied config.
+    # The instance backup file does not contain the pool config, so it cannot be used to restore it.
     lxc storage show "${poolName}"
-    poolConfigAfter=$(lxd sql global --format csv "SELECT key,value FROM storage_pools_config JOIN storage_pools ON storage_pools.id = storage_pools_config.storage_pool_id WHERE storage_pools.name = '${poolName}' ORDER BY key")
-    echo "Before:"
-    echo "${poolConfigBefore}"
-
-    echo "After:"
-    echo "${poolConfigAfter}"
-
-    [ "${poolConfigBefore}" = "${poolConfigAfter}" ]
-    lxc storage show "${poolName}"
+    [ "$(lxc storage get "${poolName}" source)" = "${poolSource}" ]
+    for poolConfig in ${poolExtraConfig}; do
+      [ "$(lxc storage get "${poolName}" "${poolConfig%%=*}")" = "${poolConfig#*=}" ]
+    done
 
     lxc info c1 | grep snap0
     lxc exec c1 --project test -- ls
