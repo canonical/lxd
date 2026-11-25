@@ -731,6 +731,10 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Reload the identity cache to add the new certificate. This runs before the notification below so that
+	// the local cache is refreshed even when notifying another cluster member fails.
+	s.UpdateIdentityCache()
+
 	// Send a notification to other cluster members to refresh their identity cache.
 	notifier, err := cluster.NewNotifier(s, networkCert, s.ServerCert(), cluster.NotifyAlive)
 	if err != nil {
@@ -750,9 +754,6 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
-
-	// Reload the identity cache to add the new certificate.
-	s.UpdateIdentityCache()
 
 	lc := lifecycle.CertificateCreated.Event(fingerprint, request.CreateRequestor(r.Context()), nil)
 	s.Events.SendLifecycle("", lc)
@@ -1139,9 +1140,6 @@ func doCertificateUpdate(ctx context.Context, d *Daemon, dbInfo api.Certificate,
 		return response.SmartError(err)
 	}
 
-	// Reload the identity cache.
-	s.UpdateIdentityCache()
-
 	s.Events.SendLifecycle("", lifecycle.CertificateUpdated.Event(dbInfo.Fingerprint, request.CreateRequestor(r.Context()), nil))
 
 	return response.EmptySyncResponse
@@ -1262,9 +1260,6 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
-
-	// Reload the cache.
-	s.UpdateIdentityCache()
 
 	s.Events.SendLifecycle("", lifecycle.CertificateDeleted.Event(fingerprint, request.CreateRequestor(r.Context()), nil))
 

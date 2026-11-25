@@ -1818,9 +1818,6 @@ func newIdentityNotificationFunc(s *state.State, r *http.Request, networkCert *s
 			if err != nil {
 				return nil, err
 			}
-
-			// Reload the identity cache to add the new certificate.
-			s.UpdateIdentityCache()
 		}
 
 		lc := action.Event(authenticationMethod, identifier, request.CreateRequestor(r.Context()), nil)
