@@ -282,6 +282,17 @@ test_clustering_membership() {
   # The node isn't clustered anymore.
   ! LXD_DIR="${LXD_FOUR_DIR}" lxc cluster list || false
 
+  sub_test "Renaming a cluster member renames its server certificate trust store entry"
+  # A renamed member's server certificate trust store entry (keyed by member name) must be renamed too. Otherwise the
+  # entry is stranded under the old name and stays trusted after the member is removed (GHSA-q3xj-r9qq-p638).
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5'")" = 1 ]
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5 node5renamed
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5'")" = 0 ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5renamed'")" = 1 ]
+  # Rename back so the rest of the test is unaffected.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5renamed node5
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5'")" = 1 ]
+
   # Generate a join token for the sixth node.
   LXD_DIR="${LXD_ONE_DIR}" lxc cluster list
   token="$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster add --quiet node6)"
