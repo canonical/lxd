@@ -62,6 +62,7 @@ import (
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/device/nictype"
 	"github.com/canonical/lxd/lxd/instance"
+	"github.com/canonical/lxd/lxd/instance/drivers/edk2"
 	"github.com/canonical/lxd/lxd/instance/drivers/qmp"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/instance/operationlock"
@@ -113,32 +114,6 @@ const qemuBlockDevIDPrefix = "lxd_"
 
 // qemuMigrationNBDExportName is the name of the disk device export by the migration NBD server.
 const qemuMigrationNBDExportName = "lxd_root"
-
-// OVMF firmwares.
-type ovmfFirmware struct {
-	code string
-	vars string
-}
-
-var ovmfGenericFirmwares = []ovmfFirmware{
-	{code: "OVMF_CODE.4MB.fd", vars: "OVMF_VARS.4MB.fd"},
-	{code: "OVMF_CODE.2MB.fd", vars: "OVMF_VARS.2MB.fd"},
-	{code: "OVMF_CODE.fd", vars: "OVMF_VARS.fd"},
-	{code: "OVMF_CODE.fd", vars: "qemu.nvram"},
-}
-
-var ovmfSecurebootFirmwares = []ovmfFirmware{
-	{code: "OVMF_CODE.4MB.fd", vars: "OVMF_VARS.4MB.ms.fd"},
-	{code: "OVMF_CODE.2MB.fd", vars: "OVMF_VARS.2MB.ms.fd"},
-	{code: "OVMF_CODE.fd", vars: "OVMF_VARS.ms.fd"},
-	{code: "OVMF_CODE.fd", vars: "qemu.nvram"},
-}
-
-var ovmfCSMFirmwares = []ovmfFirmware{
-	{code: "OVMF_CODE.4MB.CSM.fd", vars: "OVMF_VARS.4MB.CSM.fd"},
-	{code: "OVMF_CODE.2MB.CSM.fd", vars: "OVMF_VARS.2MB.CSM.fd"},
-	{code: "OVMF_CODE.CSM.fd", vars: "OVMF_VARS.CSM.fd"},
-}
 
 // qemuSparseUSBPorts is the amount of sparse USB ports for VMs.
 // 4 are reserved, and the other 4 can be used for any USB device.
@@ -2025,9 +2000,9 @@ func (d *qemu) setupNvram(instanceRoot *os.Root) error {
 	d.logger.Debug("Generating NVRAM")
 
 	// Cleanup existing variables.
-	for _, firmwares := range [][]ovmfFirmware{ovmfGenericFirmwares, ovmfSecurebootFirmwares, ovmfCSMFirmwares} {
+	for _, firmwares := range [][]edk2.FirmwarePair{edk2.GenericFirmwares, edk2.SecurebootFirmwares, edk2.CSMFirmwares} {
 		for _, firmware := range firmwares {
-			err := instanceRoot.Remove(firmware.vars)
+			err := instanceRoot.Remove(firmware.Vars)
 			if err != nil && !os.IsNotExist(err) {
 				return err
 			}
@@ -2035,18 +2010,18 @@ func (d *qemu) setupNvram(instanceRoot *os.Root) error {
 	}
 
 	// Determine expected firmware.
-	firmwares := ovmfGenericFirmwares
+	firmwares := edk2.GenericFirmwares
 	if shared.IsTrue(d.expandedConfig["security.csm"]) {
-		firmwares = ovmfCSMFirmwares
+		firmwares = edk2.CSMFirmwares
 	} else if shared.IsTrueOrEmpty(d.expandedConfig["security.secureboot"]) {
-		firmwares = ovmfSecurebootFirmwares
+		firmwares = edk2.SecurebootFirmwares
 	}
 
 	// Find the template file.
 	var ovmfVarsPath string
 	var ovmfVarsName string
 	for _, firmware := range firmwares {
-		varsPath := filepath.Join(d.ovmfPath(), firmware.vars)
+		varsPath := filepath.Join(d.ovmfPath(), firmware.Vars)
 		varsPath, err = filepath.EvalSymlinks(varsPath)
 		if err != nil {
 			continue
@@ -2054,7 +2029,7 @@ func (d *qemu) setupNvram(instanceRoot *os.Root) error {
 
 		if shared.PathExists(varsPath) {
 			ovmfVarsPath = varsPath
-			ovmfVarsName = firmware.vars
+			ovmfVarsName = firmware.Vars
 			break
 		}
 	}
@@ -3083,17 +3058,17 @@ func (d *qemu) generateQemuConfigFile(cpuInfo *cpuTopology, mountInfo *storagePo
 		}
 
 		// Determine expected firmware.
-		firmwares := ovmfGenericFirmwares
+		firmwares := edk2.GenericFirmwares
 		if shared.IsTrue(d.expandedConfig["security.csm"]) {
-			firmwares = ovmfCSMFirmwares
+			firmwares = edk2.CSMFirmwares
 		} else if shared.IsTrueOrEmpty(d.expandedConfig["security.secureboot"]) {
-			firmwares = ovmfSecurebootFirmwares
+			firmwares = edk2.SecurebootFirmwares
 		}
 
 		var ovmfCode string
 		for _, firmware := range firmwares {
-			if shared.PathExists(filepath.Join(d.Path(), firmware.vars)) {
-				ovmfCode = firmware.code
+			if shared.PathExists(filepath.Join(d.Path(), firmware.Vars)) {
+				ovmfCode = firmware.Code
 				break
 			}
 		}
@@ -8283,9 +8258,9 @@ func (d *qemu) checkFeatures(hostArch int, qemuPath string) (map[string]any, err
 	if d.architectureSupportsUEFI(hostArch) {
 		// Locate a UEFI firmware to use for the feature checks.
 		var ovmfCode string
-		for _, firmware := range ovmfGenericFirmwares {
-			if shared.PathExists(filepath.Join(d.ovmfPath(), firmware.code)) {
-				ovmfCode = firmware.code
+		for _, firmware := range edk2.GenericFirmwares {
+			if shared.PathExists(filepath.Join(d.ovmfPath(), firmware.Code)) {
+				ovmfCode = firmware.Code
 				break
 			}
 		}
