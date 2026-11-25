@@ -2800,6 +2800,9 @@ func validateIdentityCert(networkCert *shared.CertInfo, cert string) (fingerprin
 func updateIdentityCache(d *Daemon) {
 	s := d.State()
 
+	d.identityCacheMu.Lock()
+	defer d.identityCacheMu.Unlock()
+
 	logger.Debug("Refreshing identity cache")
 
 	identityTypes := identity.Types()
@@ -2924,6 +2927,9 @@ func updateIdentityCache(d *Daemon) {
 
 // updateIdentityCacheFromLocal loads trusted server certificates from local database into the identity cache.
 func updateIdentityCacheFromLocal(d *Daemon) error {
+	d.identityCacheMu.Lock()
+	defer d.identityCacheMu.Unlock()
+
 	logger.Debug("Refreshing identity cache with local trusted certificates")
 
 	var localServerCerts []dbCluster.CertificateLegacy
