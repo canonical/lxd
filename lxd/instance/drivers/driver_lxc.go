@@ -6182,45 +6182,84 @@ func (d *lxc) FileSFTPNoLock() (*sftp.Client, error) {
 	return d.fileSFTPConnToClient(conn)
 }
 
+// forkfileStopTimeout bounds how long StopForkFile waits for forkfile to finish its file operations after
+// asking it to stop. A request blocked on a FIFO never finishes on its own.
+const forkfileStopTimeout = 30 * time.Second
+
 // StopForkFile attempts to send SIGTERM (if force is true) or SIGINT to forkfile then waits for it to exit.
+// After SIGINT, forkfile is killed if it has not exited within forkfileStopTimeout.
 func (d *lxc) StopForkFile(force bool) {
+	lockName := d.forkfileRunningLockName()
+
 	// Make sure that when the function exits, no forkfile is running by acquiring the lock (which indicates
 	// that forkfile isn't running and holding the lock) and then releasing it.
-	defer func() {
-		unlock, err := locking.Lock(context.TODO(), d.forkfileRunningLockName())
+	waitStopped := func(ctx context.Context) bool {
+		unlock, err := locking.Lock(ctx, lockName)
 		if err != nil {
-			return
+			return false
 		}
 
 		unlock()
-	}()
 
-	content, err := os.ReadFile(filepath.Join(d.LogPath(), "forkfile.pid"))
-	if err != nil {
-		return
+		return true
 	}
 
-	pid, err := strconv.ParseUint(strings.TrimSpace(string(content)), 10, 32)
-	if err != nil {
-		return
+	// readPID returns the PID recorded for the running forkfile. The spawner removes the PID file as soon
+	// as it has reaped forkfile, before unmounting the rootfs and releasing the lock.
+	readPID := func() (int, bool) {
+		content, err := os.ReadFile(filepath.Join(d.LogPath(), "forkfile.pid"))
+		if err != nil {
+			return 0, false
+		}
+
+		pid, err := strconv.ParseUint(strings.TrimSpace(string(content)), 10, 32)
+		if err != nil || pid > math.MaxInt {
+			return 0, false
+		}
+
+		return int(pid), true
 	}
 
-	// Bound check the PID.
-	if pid > math.MaxInt {
+	validPID, ok := readPID()
+	if !ok {
+		waitStopped(context.TODO())
 		return
 	}
-
-	validPID := int(pid)
 
 	d.logger.Debug("Stopping forkfile", logger.Ctx{"pid": validPID, "force": force})
 
 	if force {
 		// Forcefully kill the running process.
 		_ = unix.Kill(validPID, unix.SIGTERM)
-	} else {
-		// Try to send SIGINT to forkfile to indicate it should not accept any new connection.
-		_ = unix.Kill(validPID, unix.SIGINT)
+		waitStopped(context.TODO())
+		return
 	}
+
+	// Send SIGINT to indicate that forkfile should not accept any new connection and exit once the
+	// current ones are done. If it has already exited, only wait for the spawner to finish cleaning up.
+	err := unix.Kill(validPID, unix.SIGINT)
+	if errors.Is(err, unix.ESRCH) {
+		waitStopped(context.TODO())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), forkfileStopTimeout)
+	defer cancel()
+
+	if waitStopped(ctx) {
+		return
+	}
+
+	// Only kill forkfile if it is still recorded as running. Once its PID file is gone it has been reaped
+	// and the spawner is still cleaning up (for example unmounting the rootfs), and its PID may have been
+	// reused.
+	currentPID, ok := readPID()
+	if ok && currentPID == validPID {
+		d.logger.Warn("Forkfile did not stop in time, killing it", logger.Ctx{"pid": validPID, "timeout": forkfileStopTimeout})
+		_ = unix.Kill(validPID, unix.SIGKILL)
+	}
+
+	waitStopped(context.TODO())
 }
 
 // Console attaches to the instance console.
