@@ -185,6 +185,21 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 		}
 	}
 
+	// Restoring a snapshot re-applies its config and devices to the instance, so
+	// check the project's current restrictions before restoring it.
+	snapConfig := api.InstancePut{
+		Config:   source.LocalConfig(),
+		Devices:  source.LocalDevices().CloneNative(),
+		Profiles: source.Profiles(),
+	}
+
+	err = s.Cluster.Transaction(func(tx *db.ClusterTx) error {
+		return projecthelpers.AllowInstanceUpdate(tx, projectName, name, snapConfig, inst.LocalConfig())
+	})
+	if err != nil {
+		return err
+	}
+
 	err = inst.Restore(source, stateful)
 	if err != nil {
 		return err
