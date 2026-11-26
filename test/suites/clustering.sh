@@ -1969,6 +1969,41 @@ test_clustering_update_cert() {
   LXD_DIR="${LXD_ONE_DIR}" lxc info --target node2 | grep -F "server_name: node2"
   LXD_DIR="${LXD_TWO_DIR}" lxc info --target node1 | grep -F "server_name: node1"
 
+  sub_test "Verify an event stream is closed when the CRL reloaded by a certificate update revokes its certificate"
+  # Updating the cluster certificate also reads the CA and the revocation list from disk (GHSA-q3xj-r9qq-p638).
+  cp -R /usr/share/easy-rsa "${TEST_DIR}/stream-pki"
+  (
+    cd "${TEST_DIR}/stream-pki" || exit 1
+
+    cat << EOF > vars
+set_var EASYRSA_ALGO ec
+set_var EASYRSA_BATCH yes
+EOF
+
+    ./easyrsa init-pki
+    echo "lxd" | ./easyrsa build-ca nopass
+    ./easyrsa build-client-full stream nopass
+    ./easyrsa gen-crl
+  )
+
+  local pki_dir="${TEST_DIR}/stream-pki/pki"
+  cp "${pki_dir}/ca.crt" "${LXD_ONE_DIR}/cluster.ca"
+  cp "${pki_dir}/ca.crt" "${LXD_TWO_DIR}/cluster.ca"
+  cp "${pki_dir}/crl.pem" "${LXD_ONE_DIR}/ca.crl"
+  cp "${pki_dir}/crl.pem" "${LXD_TWO_DIR}/ca.crl"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${cert_path}" "${key_path}" -q
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust add "${pki_dir}/issued/stream.crt"
+
+  tls_stream_open 100.64.1.102:8443 "${pki_dir}/issued/stream.crt" "${pki_dir}/private/stream.key" /1.0/events websocket "Sec-WebSocket-Version: 13" "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+  local stream_pid="${TLS_STREAM_PID}"
+
+  (cd "${TEST_DIR}/stream-pki" && ./easyrsa --batch revoke stream && ./easyrsa gen-crl)
+  cp "${pki_dir}/crl.pem" "${LXD_ONE_DIR}/ca.crl"
+  cp "${pki_dir}/crl.pem" "${LXD_TWO_DIR}/ca.crl"
+  kill -0 "${stream_pid}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${cert_path}" "${key_path}" -q
+  tls_stream_wait_closed "${stream_pid}"
+
   rm "${cert_path}" "${key_path}"
 
   LXD_DIR="${LXD_TWO_DIR}" lxd shutdown
@@ -5624,8 +5659,43 @@ test_clustering_force_removal() {
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv 'SELECT COUNT(*) FROM instances WHERE name = "foo"')" = 2 ]
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv 'SELECT COUNT(*) FROM storage_volumes WHERE name = "foo"')" = 4 ]
 
+  # Open event and SFTP streams before the third member is removed (GHSA-q3xj-r9qq-p638).
+  gen_cert_and_key stream-client
+  # shellcheck disable=SC2153
+  local client_crt="${LXD_CONF}/stream-client.crt"
+  local client_key="${LXD_CONF}/stream-client.key"
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust add "${client_crt}"
+
+  local ws_headers=("Sec-WebSocket-Version: 13" "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==")
+
+  # An SFTP session that the third member forwards to the instance on the second member.
+  tls_stream_open 100.64.1.103:8443 "${client_crt}" "${client_key}" "/1.0/instances/foo/sftp?project=foo" sftp
+  local forwarded_sftp_pid="${TLS_STREAM_PID}"
+
+  # An event stream that the third member opens on the first member on behalf of a Unix socket caller.
+  tls_stream_open 100.64.1.101:8443 "${LXD_THREE_DIR}/server.crt" "${LXD_THREE_DIR}/server.key" /1.0/events websocket "${ws_headers[@]}" "X-LXD-forwarded-address: 100.64.1.103:8443" "X-LXD-forwarded-protocol: unix" "X-LXD-forwarded-username: root"
+  local forwarded_events_pid="${TLS_STREAM_PID}"
+
+  # An SFTP session that the first member forwards to the instance on the second member.
+  tls_stream_open 100.64.1.101:8443 "${client_crt}" "${client_key}" "/1.0/instances/foo/sftp?project=foo" sftp
+  local client_sftp_pid="${TLS_STREAM_PID}"
+
   # Force remove the third node.
   LXD_DIR="${LXD_ONE_DIR}" lxc cluster remove node3 --force --yes
+
+  sub_test "Verify streams authenticated with the certificate of a removed member are closed"
+  # The first member refreshes its trust store when it removes the member, the second member on its next heartbeat.
+  tls_stream_wait_closed "${forwarded_events_pid}"
+  tls_stream_wait_closed "${forwarded_sftp_pid}" 60
+  kill -0 "${client_sftp_pid}"
+
+  sub_test "Verify streams of a TLS client are closed when its certificate is removed from the trust store"
+  tls_stream_open 100.64.1.101:8443 "${client_crt}" "${client_key}" /1.0/events websocket "${ws_headers[@]}"
+  local client_events_pid="${TLS_STREAM_PID}"
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust remove "$(cert_fingerprint "${client_crt}")"
+  tls_stream_wait_closed "${client_events_pid}"
+  tls_stream_wait_closed "${client_sftp_pid}"
 
   # Check the instance on the removed node is gone.
   ! LXD_DIR="${LXD_ONE_DIR}" lxc config show foo || false
