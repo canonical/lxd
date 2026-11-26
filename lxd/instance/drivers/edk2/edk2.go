@@ -2,6 +2,7 @@
 package edk2
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -34,11 +35,35 @@ var CSMFirmwares = []FirmwarePair{
 	{Code: "OVMF_CODE.CSM.fd", Vars: "OVMF_VARS.CSM.fd"},
 }
 
+// additionalFirmwareVarsCandidates lists firmware vars file names used by newer LXD releases
+// and other architectures/distributions so that VMs migrated or imported into LXD 5.0 with a
+// qemu.nvram symlink targeting one of them are not rejected during metadata validation.
+var additionalFirmwareVarsCandidates = []string{
+	"OVMF_VARS_4M.fd",
+	"OVMF_VARS_4M.ms.fd",
+	"OVMF_VARS_4M.secboot.fd",
+	"OVMF_VARS.4m.fd",
+	"OVMF_VARS.secboot.fd",
+	"AAVMF_VARS.fd",
+	"AAVMF_VARS.ms.fd",
+	"RISCV_VIRT_VARS.fd",
+	"ovmf-x86_64-4m-vars.bin",
+	"ovmf-x86_64-vars.bin",
+	"ovmf-x86_64-ms-4m-vars.bin",
+	"ovmf-x86_64-ms-vars.bin",
+	"bios-256k.bin",
+	"seabios.bin",
+}
+
 // IsFirmwareVarsCandidate reports whether name is a known firmware vars file name
 // that a VM's qemu.nvram symlink may legitimately point to.
 func IsFirmwareVarsCandidate(name string) bool {
 	if name == "" || name == "qemu.nvram" || strings.Contains(name, "/") {
 		return false
+	}
+
+	if slices.Contains(additionalFirmwareVarsCandidates, name) {
+		return true
 	}
 
 	for _, firmwares := range [][]FirmwarePair{GenericFirmwares, SecurebootFirmwares, CSMFirmwares} {
