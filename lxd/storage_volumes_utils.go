@@ -4,24 +4,28 @@ import (
 	"fmt"
 
 	"github.com/pkg/errors"
+	log "gopkg.in/inconshreveable/log15.v2"
 
 	"github.com/canonical/lxd/lxd/db"
+	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/project"
+	"github.com/canonical/lxd/lxd/revert"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
+	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/version"
 )
 
 var supportedVolumeTypes = []int{db.StoragePoolVolumeTypeContainer, db.StoragePoolVolumeTypeVM, db.StoragePoolVolumeTypeCustom, db.StoragePoolVolumeTypeImage}
 var supportedVolumeTypesInstances = []int{db.StoragePoolVolumeTypeContainer, db.StoragePoolVolumeTypeVM}
 
-func storagePoolVolumeUpdateUsers(d *Daemon, projectName string, oldPoolName string, oldVol *api.StorageVolume, newPoolName string, newVol *api.StorageVolume) error {
+func storagePoolVolumeUpdateUsers(d *Daemon, projectName string, oldPoolName string, oldVol *api.StorageVolume, newPoolName string, newVol *api.StorageVolume, reverter *revert.Reverter) error {
 	s := d.State()
-
 	type instanceUser struct {
+		id            int
 		projectName   string
 		instanceName  string
 		usedByDevices []string
@@ -29,9 +33,10 @@ func storagePoolVolumeUpdateUsers(d *Daemon, projectName string, oldPoolName str
 
 	var instanceUsers []instanceUser
 
-	// Get all instances that are using the volume with a local (non-expanded) device.
+	// Collect users first. The callback runs inside a database transaction.
 	err := storagePools.VolumeUsedByInstanceDevices(s, oldPoolName, projectName, oldVol, false, func(dbInst db.Instance, _ db.Project, _ []api.Profile, usedByDevices []string) error {
 		instanceUsers = append(instanceUsers, instanceUser{
+			id:            dbInst.ID,
 			projectName:   dbInst.Project,
 			instanceName:  dbInst.Name,
 			usedByDevices: usedByDevices,
@@ -43,83 +48,121 @@ func storagePoolVolumeUpdateUsers(d *Daemon, projectName string, oldPoolName str
 		return err
 	}
 
-	// Iterate over all instances and update their devices.
 	for _, user := range instanceUsers {
-		err = storagePoolVolumeUpdateInstanceUser(s, user.projectName, user.instanceName, user.usedByDevices, newPoolName, newVol.Name)
+		err = storagePoolVolumeUpdateInstanceUser(s, user.projectName, user.instanceName, user.id, user.usedByDevices, oldPoolName, oldVol.Name, newPoolName, newVol.Name, reverter)
 		if err != nil {
 			return err
 		}
 	}
 
-	// Update all profiles that are using the volume with a device.
-	err = storagePools.VolumeUsedByProfileDevices(s, oldPoolName, projectName, oldVol, func(profile db.Profile, p db.Project, usedByDevices []string) error {
-		for _, dev := range profile.Devices {
-			if shared.StringInSlice(dev.Name, usedByDevices) {
-				dev.Config["pool"] = newPoolName
-				dev.Config["source"] = newVol.Name
+	return storagePools.VolumeUsedByProfileDevices(s, oldPoolName, projectName, oldVol, func(dbProfile db.Profile, _ db.Project, usedByDevices []string) error {
+		profileID := int64(dbProfile.ID)
+		profile := *db.ProfileToAPI(&dbProfile)
+		profileProjectName := dbProfile.Project
+		devices := deviceConfig.NewDevices(profile.Devices)
+		changed := storagePoolVolumeUpdateDeviceSources(devices, usedByDevices, oldPoolName, oldVol.Name, newPoolName, newVol.Name)
+		if len(changed) == 0 {
+			return nil
+		}
+
+		// A profile update can fail after persisting its settings.
+		reverter.Add(func() {
+			id, current, err := d.cluster.GetProfile(dbProfile.Project, profile.Name)
+			if err != nil {
+				if errors.Cause(err) != db.ErrNoSuchObject {
+					logger.Error("Failed loading profile for volume reference rollback", log.Ctx{"project": dbProfile.Project, "profile": profile.Name, "err": err})
+				}
+
+				return
 			}
-		}
 
-		pUpdate := api.ProfilePut{}
-		pUpdate.Config = profile.Config
-		pUpdate.Description = profile.Description
-		pUpdate.Devices = db.DevicesToAPI(profile.Devices)
-		apiProfile := db.ProfileToAPI(&profile)
-		err = doProfileUpdate(d, profile.Project, profile.Name, int64(profile.ID), apiProfile, pUpdate)
-		if err != nil {
-			return err
-		}
+			if id != profileID {
+				return
+			}
 
-		return nil
+			devices := deviceConfig.NewDevices(current.Devices)
+			if len(storagePoolVolumeUpdateDeviceSources(devices, changed, newPoolName, newVol.Name, oldPoolName, oldVol.Name)) == 0 {
+				return
+			}
+
+			restore := current.ProfilePut
+			restore.Devices = devices.CloneNative()
+			err = doProfileUpdate(d, profileProjectName, profile.Name, profileID, current, restore)
+			if err != nil {
+				logger.Error("Failed reverting profile volume references", log.Ctx{"project": dbProfile.Project, "profile": profile.Name, "err": err})
+			}
+		})
+
+		req := profile.ProfilePut
+		req.Devices = devices.CloneNative()
+		return doProfileUpdate(d, profileProjectName, profile.Name, profileID, &profile, req)
 	})
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
-// storagePoolVolumeUpdateInstanceUser updates the devices of a single instance that refer to a renamed or moved
-// custom volume. The instance operation lock is held while the instance is reloaded from the database and
-// updated, so that concurrent instance updates are neither lost nor overwritten by a stale copy.
-func storagePoolVolumeUpdateInstanceUser(s *state.State, projectName string, instanceName string, usedByDevices []string, newPoolName string, newVolName string) error {
+// storagePoolVolumeUpdateDeviceSources rewrites only disk devices still pointing to the expected volume.
+// It returns the device names that changed so rollback can limit itself to those devices.
+func storagePoolVolumeUpdateDeviceSources(devices deviceConfig.Devices, names []string, oldPoolName string, oldVolName string, newPoolName string, newVolName string) []string {
+	var changed []string
+	for _, name := range names {
+		dev := devices[name]
+		if dev["type"] != "disk" || dev["pool"] != oldPoolName || dev["source"] != oldVolName {
+			continue
+		}
+
+		dev["pool"] = newPoolName
+		dev["source"] = newVolName
+		changed = append(changed, name)
+	}
+
+	return changed
+}
+
+// storagePoolVolumeUpdateInstanceUser updates or reverts a single instance's volume references.
+// Load the current state under the operation lock to preserve other instance settings.
+func storagePoolVolumeUpdateInstanceUser(s *state.State, projectName string, instanceName string, instanceID int, usedByDevices []string, oldPoolName string, oldVolName string, newPoolName string, newVolName string, reverter *revert.Reverter) error {
 	unlock := instanceOperationLock(projectName, instanceName)
+
 	defer unlock()
 
-	// Load the current instance state while holding the lock to avoid writing back a stale copy.
 	inst, err := instance.LoadByProjectAndName(s, projectName, instanceName)
 	if err != nil {
 		if errors.Cause(err) == db.ErrNoSuchObject {
-			return nil // The instance was deleted in the meantime.
+			return nil
 		}
 
 		return err
 	}
 
-	localDevices := inst.LocalDevices()
-	newDevices := localDevices.Clone()
-
-	for _, devName := range usedByDevices {
-		_, exists := newDevices[devName]
-		if exists {
-			newDevices[devName]["pool"] = newPoolName
-			newDevices[devName]["source"] = newVolName
-		}
+	if inst.ID() != instanceID {
+		return nil
 	}
 
-	args := db.InstanceArgs{
+	devices := inst.LocalDevices().Clone()
+	changed := storagePoolVolumeUpdateDeviceSources(devices, usedByDevices, oldPoolName, oldVolName, newPoolName, newVolName)
+	if len(changed) == 0 {
+		return nil
+	}
+
+	if reverter != nil {
+		reverter.Add(func() {
+			err := storagePoolVolumeUpdateInstanceUser(s, projectName, instanceName, instanceID, changed, newPoolName, newVolName, oldPoolName, oldVolName, nil)
+			if err != nil {
+				logger.Error("Failed reverting instance volume references", log.Ctx{"project": projectName, "instance": instanceName, "err": err})
+			}
+		})
+	}
+
+	return inst.Update(db.InstanceArgs{
 		Architecture: inst.Architecture(),
 		Description:  inst.Description(),
 		Config:       inst.LocalConfig(),
-		Devices:      newDevices,
+		Devices:      devices,
 		Ephemeral:    inst.IsEphemeral(),
 		Profiles:     inst.Profiles(),
 		Project:      inst.Project(),
 		Type:         inst.Type(),
 		Snapshot:     inst.IsSnapshot(),
-	}
-
-	return inst.Update(args, false)
+	}, false)
 }
 
 // volumeUsedBy = append(volumeUsedBy, fmt.Sprintf("/%s/containers/%s", version.APIVersion, ct))
