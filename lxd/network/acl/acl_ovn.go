@@ -50,6 +50,14 @@ func OVNACLPortGroupName(networkACLID int64) openvswitch.OVNPortGroup {
 	return openvswitch.OVNPortGroup(fmt.Sprintf("%s%d", ovnACLPortGroupPrefix, networkACLID))
 }
 
+// OVNACLPortGroupMatchesID indicates whether the port group belongs to the Network ACL ID.
+func OVNACLPortGroupMatchesID(portGroup openvswitch.OVNPortGroup, networkACLID int64) bool {
+	prefix := string(OVNACLPortGroupName(networkACLID))
+
+	// Match the ID as a whole (bare prefix or prefix and separator), so that ACL 1 does not match ACL 10.
+	return string(portGroup) == prefix || strings.HasPrefix(string(portGroup), prefix+"_")
+}
+
 // OVNACLNetworkPortGroupName returns the port group name for a Network ACL ID and Network ID.
 func OVNACLNetworkPortGroupName(networkACLID int64, networkID int64) openvswitch.OVNPortGroup {
 	// OVN doesn't match port groups that have a "-" in them. So use an "_" for the separator.
@@ -907,12 +915,11 @@ func OVNPortGroupDeleteIfUnused(ctx context.Context, s *state.State, l logger.Lo
 		return fmt.Errorf("Failed getting port groups for project %q: %w", aclProjectName, err)
 	}
 
-	// hasKeeperPrefix indicates if the port group provided matches the prefix of one of the keepACLs.
+	// hasKeeperPrefix indicates if the port group provided belongs to one of the keepACLs.
 	// This will include ACL network port groups too.
 	hasKeeperPrefix := func(portGroup openvswitch.OVNPortGroup) bool {
 		for _, keepACLName := range keepACLs {
-			keepACLPortGroup := OVNACLPortGroupName(aclNameIDs[keepACLName])
-			if strings.HasPrefix(string(portGroup), string(keepACLPortGroup)) {
+			if OVNACLPortGroupMatchesID(portGroup, aclNameIDs[keepACLName]) {
 				return true
 			}
 		}
