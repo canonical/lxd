@@ -1659,12 +1659,15 @@ func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
 
 	rulesUsePeer := func(rules []api.NetworkACLRule) bool {
 		for _, rule := range rules {
-			for _, subject := range shared.SplitNTrimSpace(rule.Source, ",", -1, true) {
-				if !strings.HasPrefix(subject, "@") {
+			// Peers are named in the source of ingress rules and the destination of egress rules.
+			subjects := append(shared.SplitNTrimSpace(rule.Source, ",", -1, true), shared.SplitNTrimSpace(rule.Destination, ",", -1, true)...)
+			for _, subject := range subjects {
+				subject, found := strings.CutPrefix(subject, "@")
+				if !found {
 					continue
 				}
 
-				peerParts := strings.SplitN(strings.TrimPrefix(subject, "@"), "/", 2)
+				peerParts := strings.SplitN(subject, "/", 2)
 				if len(peerParts) != 2 {
 					continue // Not a valid network/peer name combination.
 				}
