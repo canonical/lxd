@@ -648,7 +648,7 @@ func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotPanics(t, func() {
-		err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", api.InstancePut{}, map[string]string{})
+		err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", api.InstancePut{}, map[string]string{}, false)
 	})
 
 	require.Error(t, err)
