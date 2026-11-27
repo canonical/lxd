@@ -1813,6 +1813,78 @@ func (o *OVN) PortGroupSetACLRules(portGroupName OVNPortGroup, matchReplace map[
 	return nil
 }
 
+// UpdatePortGroupACLRulesFunc updates in place the ACL rules of a port group that the update function changes.
+// The update function returns whether it changed the rule. All updates are applied in a single transaction.
+// Returns the number of rules updated.
+func (o *OVN) UpdatePortGroupACLRulesFunc(portGroupName OVNPortGroup, update func(rule *OVNACLRule) bool) (int, error) {
+	output, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=_uuid,direction,action,priority,match", "find", "acl",
+		fmt.Sprintf("external_ids:%s=%s", ovnExtIDLXDPortGroup, string(portGroupName)),
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	r := csv.NewReader(strings.NewReader(output))
+	records, err := r.ReadAll()
+	if err != nil {
+		return 0, fmt.Errorf("Failed parsing ACL rules for port group %q: %w", portGroupName, err)
+	}
+
+	var args []string
+	updated := 0
+
+	for _, record := range records {
+		if len(record) != 5 {
+			return 0, fmt.Errorf("Unexpected column count %d in ACL rule output for port group %q", len(record), portGroupName)
+		}
+
+		priority, err := strconv.Atoi(record[3])
+		if err != nil {
+			return 0, fmt.Errorf("Failed parsing ACL rule priority %q for port group %q: %w", record[3], portGroupName, err)
+		}
+
+		rule := OVNACLRule{
+			Direction: record[1],
+			Action:    record[2],
+			Priority:  priority,
+			Match:     record[4],
+		}
+
+		if !update(&rule) {
+			continue
+		}
+
+		if len(args) > 0 {
+			args = append(args, "--")
+		}
+
+		// The log settings are not updated.
+		args = append(args, "set", "acl", record[0],
+			"direction="+rule.Direction,
+			"action="+rule.Action,
+			"priority="+strconv.Itoa(rule.Priority),
+			"match="+strconv.Quote(rule.Match),
+		)
+
+		if rule.Direction == "from-lport" {
+			args = append(args, "options:apply-after-lb=true")
+		} else {
+			args = append(args, "options={}")
+		}
+
+		updated++
+	}
+
+	if updated > 0 {
+		_, err = o.nbctl(args...)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	return updated, nil
+}
+
 // aclRuleAddAppendArgs adds the commands to args that add the provided ACL rules to the specified OVN entity.
 // Returns args with the ACL rule add commands added to it.
 func (o *OVN) aclRuleAddAppendArgs(args []string, entityTable string, entityName string, externalIDs map[string]string, matchReplace map[string]string, aclRules ...OVNACLRule) []string {
@@ -1833,6 +1905,10 @@ func (o *OVN) aclRuleAddAppendArgs(args []string, entityTable string, entityName
 			"priority="+strconv.Itoa(rule.Priority),
 			"match="+strconv.Quote(rule.Match),
 		)
+
+		if rule.Direction == "from-lport" {
+			args = append(args, "options:apply-after-lb=true")
+		}
 
 		if rule.Log {
 			args = append(args, "log=true")
