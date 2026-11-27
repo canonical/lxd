@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +38,8 @@ import (
 	instanceDrivers "github.com/canonical/lxd/lxd/instance/drivers"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/network"
+	"github.com/canonical/lxd/lxd/network/acl"
+	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
@@ -140,7 +143,11 @@ var patches = []patch{
 	{name: "instance_reattach_shared_devlxd_shmounts", stage: patchPostInstancesLoaded, run: patchReattachSharedDevLXDMounts},
 	{name: "config_remove_cluster_healing_threshold", stage: patchPreLoadClusterConfig, run: patchRemoveClusterHealingThreshold},
 	{name: "oidc_entra_id_subject_and_clear_session_tokens", stage: patchPreLoadClusterConfig, run: patchOIDCEntraIDSubjectAndClearSessionTokens},
+	{name: "network_ovn_acl_rules", stage: patchPostDaemonStorage, run: patchGenericNetwork(patchNetworkOVNACLRules)},
 }
+
+// errRetryNextTime can be returned by a patch to skip marking it applied so it runs again on next startup.
+var errRetryNextTime = errors.New("Retry patch on next startup")
 
 type patch struct {
 	name  string
@@ -150,6 +157,10 @@ type patch struct {
 
 func (p *patch) apply(d *Daemon) error {
 	err := p.run(p.name, d)
+	if errors.Is(err, errRetryNextTime) {
+		return nil
+	}
+
 	if err != nil {
 		return fmt.Errorf("Failed applying patch %q: %w", p.name, err)
 	}
@@ -2774,6 +2785,204 @@ func patchReattachSharedDevLXDMounts(name string, d *Daemon) error {
 		logger.Info("Patch finished re-attaching devLXD mounts", logger.Ctx{"name": name, "attempted": attempted})
 	}
 
+	return nil
+}
+
+func patchNetworkOVNACLRules(_ string, d *Daemon) error {
+	s := d.State()
+
+	// Only run on a single cluster member to avoid concurrent OVN database updates.
+	isSelectedMember, err := selectedPatchClusterMember(s)
+	if err != nil {
+		return err
+	}
+
+	if !isSelectedMember {
+		return nil
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	// Get all created networks across all projects.
+	var networks map[string]map[int64]api.Network
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		networks, err = tx.GetCreatedNetworks(ctx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	hasOVNNetworks := false
+	for _, projectNetworks := range networks {
+		for _, netInfo := range projectNetworks {
+			if netInfo.Type == "ovn" {
+				hasOVNNetworks = true
+				break
+			}
+		}
+
+		if hasOVNNetworks {
+			break
+		}
+	}
+
+	if !hasOVNNetworks {
+		return nil
+	}
+
+	ovnnb, err := openvswitch.NewOVN(s.GlobalConfig.NetworkOVNNorthboundConnection(), s.GlobalConfig.NetworkOVNSSL)
+	if err != nil {
+		logger.Error("Failed connecting to OVN northbound database", logger.Ctx{"err": err})
+
+		return errRetryNextTime
+	}
+
+	// Update the baseline rules of the existing networks and find those with pre-split instance NIC default rules.
+	legacyNetworks := map[int64]string{}
+	for _, projectNetworks := range networks {
+		for netID, netInfo := range projectNetworks {
+			if netInfo.Type != "ovn" {
+				continue
+			}
+
+			intRouterIPs := []net.IP{}
+			for _, key := range []string{"ipv4.address", "ipv6.address"} {
+				intRouterIP, _, err := net.ParseCIDR(netInfo.Config[key])
+				if err == nil {
+					intRouterIPs = append(intRouterIPs, intRouterIP)
+				}
+			}
+
+			err = acl.OVNUpgradeNetworkBaselineRules(ovnnb, acl.OVNIntSwitchName(netID), acl.OVNIntSwitchRouterPortName(netID), intRouterIPs)
+			if api.StatusErrorCheck(err, http.StatusNotFound) {
+				continue
+			}
+
+			// The egress default rules can't be moved without the from-lport baseline rules.
+			if err != nil {
+				logger.Error("Failed updating OVN baseline ACL rules", logger.Ctx{"network": netInfo.Name, "err": err})
+
+				return errRetryNextTime
+			}
+
+			legacy, err := acl.OVNInstanceNICDefaultRulesNeedUpgrade(ovnnb, netID)
+			if api.StatusErrorCheck(err, http.StatusNotFound) {
+				continue
+			}
+
+			if err != nil {
+				logger.Error("Failed checking OVN instance NIC default ACL rules", logger.Ctx{"network": netInfo.Name, "err": err})
+
+				return errRetryNextTime
+			}
+
+			if legacy {
+				legacyNetworks[netID] = netInfo.Name
+			}
+		}
+	}
+
+	// Get the ACLs of all projects.
+	projectACLs := make(map[string]map[string]int64)
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		projectNames, err := dbCluster.GetProjectNames(ctx, tx.Tx())
+		if err != nil {
+			return fmt.Errorf("Failed loading projects: %w", err)
+		}
+
+		for _, projectName := range projectNames {
+			aclNameIDs, err := tx.GetNetworkACLIDsByNames(ctx, projectName)
+			if err != nil {
+				return fmt.Errorf("Failed loading network ACLs for project %q: %w", projectName, err)
+			}
+
+			if len(aclNameIDs) > 0 {
+				projectACLs[projectName] = aclNameIDs
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	reapplyACLs := func(transitional bool) error {
+		for projectName, aclNameIDs := range projectACLs {
+			for aclName := range aclNameIDs {
+				// Get networks using this ACL directly or via a NIC.
+				aclNets := map[string]acl.NetworkACLUsage{}
+				err = acl.NetworkUsage(context.TODO(), s, projectName, []string{aclName}, aclNets)
+				if err != nil {
+					return fmt.Errorf("Failed getting ACL network usage: %w", err)
+				}
+
+				aclOVNNets := map[string]acl.NetworkACLUsage{}
+				for k, v := range aclNets {
+					if v.Type != "ovn" {
+						continue
+					}
+
+					aclOVNNets[k] = v
+				}
+
+				if len(aclOVNNets) < 1 {
+					continue
+				}
+
+				var cleanup revert.Hook
+				if transitional {
+					cleanup, err = acl.OVNEnsureACLsTransitional(context.TODO(), s, logger.AddContext(logger.Ctx{}), ovnnb, projectName, aclNameIDs, aclOVNNets, []string{aclName})
+				} else {
+					cleanup, err = acl.OVNEnsureACLs(context.TODO(), s, logger.AddContext(logger.Ctx{}), ovnnb, projectName, aclNameIDs, aclOVNNets, []string{aclName}, true)
+				}
+
+				// An ACL that can't be applied mustn't prevent startup.
+				if err != nil {
+					logger.Warn("Failed ensuring ACL is configured in OVN", logger.Ctx{"project": projectName, "networkACL": aclName, "err": err})
+
+					continue
+				}
+
+				reverter.Add(cleanup)
+			}
+		}
+
+		return nil
+	}
+
+	// Egress rules and default rules used to be to-lport rules, they are now from-lport ones.
+	// To avoid NICs ever being left with a default rule in one direction and their egress rules in the other,
+	// first add the from-lport egress rules, then move the NIC default rules and only then drop the to-lport egress rules.
+	if len(legacyNetworks) > 0 {
+		err = reapplyACLs(true)
+		if err != nil {
+			return err
+		}
+
+		for netID, netName := range legacyNetworks {
+			err = acl.OVNUpgradeInstanceNICDefaultRules(ovnnb, netID)
+			if err != nil {
+				logger.Error("Failed moving OVN instance NIC default ACL rules", logger.Ctx{"network": netName, "err": err})
+
+				// Keep the egress rules in both directions until all NICs are moved.
+				reverter.Success()
+				return errRetryNextTime
+			}
+		}
+	}
+
+	// Re-apply the ACL rules on all ACL port groups.
+	err = reapplyACLs(false)
+	if err != nil {
+		return err
+	}
+
+	reverter.Success()
 	return nil
 }
 
