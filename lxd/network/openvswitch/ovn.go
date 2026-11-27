@@ -1100,6 +1100,54 @@ func (o *OVN) logicalSwitchDNSRecordsDelete(switchName OVNSwitch) error {
 	return nil
 }
 
+// LogicalSwitchACLRules returns the ACL rules applied directly to a logical switch.
+func (o *OVN) LogicalSwitchACLRules(switchName OVNSwitch) ([]OVNACLRule, error) {
+	output, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=_uuid", "find", "logical_switch", "name="+string(switchName))
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(output) == "" {
+		return nil, api.StatusErrorf(http.StatusNotFound, "Logical switch %q not found", switchName)
+	}
+
+	output, err = o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=direction,action,priority,match,log,name", "find", "acl",
+		fmt.Sprintf("external_ids:%s=%s", ovnExtIDLXDSwitch, string(switchName)),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	r := csv.NewReader(strings.NewReader(output))
+	records, err := r.ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("Failed parsing ACL rules for logical switch %q: %w", switchName, err)
+	}
+
+	rules := make([]OVNACLRule, 0, len(records))
+	for _, record := range records {
+		if len(record) != 6 {
+			return nil, fmt.Errorf("Unexpected column count %d in ACL rule output for logical switch %q", len(record), switchName)
+		}
+
+		priority, err := strconv.Atoi(record[2])
+		if err != nil {
+			return nil, fmt.Errorf("Failed parsing ACL rule priority %q for logical switch %q: %w", record[2], switchName, err)
+		}
+
+		rules = append(rules, OVNACLRule{
+			Direction: record[0],
+			Action:    record[1],
+			Priority:  priority,
+			Match:     record[3],
+			Log:       record[4] == "true",
+			LogName:   record[5],
+		})
+	}
+
+	return rules, nil
+}
+
 // LogicalSwitchSetACLRules applies a set of rules to the specified logical switch. Any existing rules are removed.
 func (o *OVN) LogicalSwitchSetACLRules(switchName OVNSwitch, aclRules ...OVNACLRule) error {
 	// Remove any existing rules assigned to the entity.
