@@ -3,6 +3,7 @@ package acl
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,9 @@ import (
 // OVN ACL rule priorities.
 const ovnACLPriorityPortGroupDefaultAction = 0
 const ovnACLPriorityNICDefaultActionIngress = 100
+
+// ovnACLNameMaxLength is the longest ACL name (the label of its log entries) that OVN accepts.
+const ovnACLNameMaxLength = 63
 
 // Egress rules are from-lport and ingress rules are to-lport, which OVN evaluates as separate tables.
 // Traffic between two NICs has to pass both, so the priorities only compare within a direction.
@@ -1113,6 +1117,19 @@ func OVNPortGroupInstanceNICSchedule(portUUID openvswitch.OVNSwitchPortUUID, cha
 	}
 }
 
+// ovnInstanceNICLogPrefix shortens a log prefix that would make the NIC default rule names too long for OVN.
+func ovnInstanceNICLogPrefix(logPrefix string) string {
+	maxLength := ovnACLNameMaxLength - len("-ingress")
+	if len(logPrefix) <= maxLength {
+		return logPrefix
+	}
+
+	// Keep the start of the prefix and replace the rest with a hash of the whole.
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(logPrefix)))[:8]
+
+	return fmt.Sprintf("%s-%s", logPrefix[:maxLength-len(hash)-1], hash)
+}
+
 // OVNApplyInstanceNICDefaultRules applies instance NIC default rules to per-network port group.
 func OVNApplyInstanceNICDefaultRules(client *openvswitch.OVN, switchPortGroup openvswitch.OVNPortGroup, logPrefix string, nicPortName openvswitch.OVNSwitchPort, ingressAction string, ingressLogged bool, egressAction string, egressLogged bool) error {
 	if !slices.Contains(ValidActions, ingressAction) {
@@ -1131,6 +1148,9 @@ func OVNApplyInstanceNICDefaultRules(client *openvswitch.OVN, switchPortGroup op
 	if egressAction == "allow" {
 		egressAction = "allow-related"
 	}
+
+	// The prefix holds the device name, which can be too long for an OVN ACL name.
+	logPrefix = ovnInstanceNICLogPrefix(logPrefix)
 
 	rules := []openvswitch.OVNACLRule{
 		{
