@@ -26,12 +26,17 @@ Depending on complexity, large changes should be split into smaller, logical com
 
 `Signed-off-by` is a Developer Certificate of Origin (DCO) certification — a legal assertion that you wrote or have the right to submit the code. Only a human submitter can make this certification. AI agents must not add a `Signed-off-by` line.
 
+A `pre-push` hook (`.githooks/pre-push`) rejects pushes that contain commits without a sign-off or a signature, or `fixup!`, `squash!` and `amend!` commits that were not folded into their target. Merge commits are exempt from the sign-off requirement but still need a signature. Enable it once per clone with `git config core.hooksPath .githooks`. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## Commit message
 
 - Commit message title should be a single line, usually limited to 120 chars.
 - Commit message title and body should be separated by a blank line.
 - Commit message body should usually be line-wrapped to 80 chars.
+  - Git does not wrap for you, so set your editor's text width to 80 or wrap by hand.
+  - Leave lines that cannot be broken without losing meaning, such as URLs and pasted command output, unwrapped.
+- Markdown is allowed in the commit message body: inline code in backticks, `-` or `*` bullet lists, and fenced code blocks for commands, reproducers, log snippets, and diffs. Git shows the message unrendered, so keep it readable as plain text.
+  - Do not wrap lines inside a fenced code block, since wrapping would change the command or output. A language tag such as `bash` or `diff` on the opening fence is optional.
 - Add a `GHSA: https://github.com/canonical/lxd/security/advisories/GHSA-<id>`
   trailer to every commit that is part of an advisory fix, including tests and
   follow-up commits. If the commit fixes a sub-issue, append
