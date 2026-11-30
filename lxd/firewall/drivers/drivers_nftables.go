@@ -394,6 +394,18 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 		return errors.Wrapf(err, "Failed adding bridge filter rules for instance device %q (%s)", deviceLabel, tplFields["family"])
 	}
 
+	ingressFields := map[string]any{
+		"namespace": nftablesNamespace,
+		"chainName": "ingress" + nftablesChainSeparator + deviceLabel,
+		"hostName":  hostName,
+		"hwAddr":    hwAddr,
+	}
+
+	err = d.applyNftConfigRaw(nftablesInstanceBridgeFilterIngress, ingressFields)
+	if err != nil {
+		return fmt.Errorf("Failed adding ingress filter rules for instance device %q (netdev): %w", deviceLabel, err)
+	}
+
 	return nil
 }
 
@@ -405,6 +417,11 @@ func (d Nftables) InstanceClearBridgeFilter(projectName string, instanceName str
 	err := d.removeChains([]string{"bridge"}, deviceLabel, "prert", "in", "fwd")
 	if err != nil {
 		return errors.Wrapf(err, "Failed clearing bridge filter rules for instance device %q", deviceLabel)
+	}
+
+	err = d.removeChains([]string{"netdev"}, deviceLabel, "ingress")
+	if err != nil {
+		return fmt.Errorf("Failed clearing ingress filter rules for instance device %q: %w", deviceLabel, err)
 	}
 
 	return nil
@@ -525,6 +542,22 @@ func (d Nftables) applyNftConfig(tpl *template.Template, tplFields map[string]in
 
 	config := &strings.Builder{}
 	err = nftablesCommonTable.Execute(config, tplFields)
+	if err != nil {
+		return errors.Wrapf(err, "Failed running %q template", tpl.Name())
+	}
+
+	_, err = shared.RunCommand("nft", config.String())
+	if err != nil {
+		return errors.Wrapf(err, "Failed apply nftables config")
+	}
+
+	return nil
+}
+
+// applyNftConfigRaw applies a standalone nftables config template that is not wrapped in a table block.
+func (d Nftables) applyNftConfigRaw(tpl *template.Template, tplFields map[string]any) error {
+	config := &strings.Builder{}
+	err := tpl.Execute(config, tplFields)
 	if err != nil {
 		return errors.Wrapf(err, "Failed running %q template", tpl.Name())
 	}
