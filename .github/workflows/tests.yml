@@ -335,6 +335,7 @@ jobs:
             /home/runner/go/bin/nvidia-ctk
             /home/runner/go/bin/sysinfo
             /home/runner/go/bin/threadmknod
+            /home/runner/go/bin/setxattr
           retention-days: 3
 
       - name: Pick fast backend for system tests
