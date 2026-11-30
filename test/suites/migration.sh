@@ -719,6 +719,20 @@ migration() {
   # Clean up instance
   lxc_remote delete l2:pull-source
 
+  # Wait for running migration operations on a remote to finish after a failed copy or refresh.
+  # In push/relay mode, the CLI can return the source error before the target finishes unwinding
+  # its server-side operation lock (or vice versa for relay sources).
+  wait_for_migration_ops() {
+    local remote="$1"
+    local description="$2"
+    local op_ids op_id
+
+    read -r -a op_ids <<< "$(lxc_remote query "${remote}:/1.0/operations?recursion=1&all-projects=true" | jq --exit-status --raw-output --arg desc "${description}" '[.running[]? | select(.description == $desc) | .id] | join(" ")')"
+    for op_id in "${op_ids[@]}"; do
+      lxc_remote query "${remote}:/1.0/operations/${op_id}/wait?timeout=30" > /dev/null || true
+    done
+  }
+
   # The snapshot check does not depend on the storage driver, so run it once.
   if [ "${lxd_backend}" = "dir" ]; then
     sub_test "Restricted project refuses a received snapshot with forbidden config"
@@ -734,6 +748,7 @@ migration() {
     # The live instance is now unprivileged, but snap0 still carries "security.privileged".
     # Pushing into the restricted project must refuse the snapshot, not record it unchecked.
     ! lxc_remote copy l2:snap-source l1:snap-target --target-project restricted --mode=push || false
+    wait_for_migration_ops l1 "Creating instance"
     ! lxc_remote info l1:snap-target --project restricted || false
 
     # The client shows the error of the source, so read the refusal from the log of the target.
@@ -795,16 +810,13 @@ migration() {
 
   for mode in push relay; do
     ! lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode="${mode}" || false
+    wait_for_migration_ops l1 "Creating instance"
     ! lxc_remote info l1:snap-target --project no-snapshots || false
   done
 
   # A relay source can outlive the failed copy, and the next migration of the same instance waits for it
   # and inherits its error, so wait for it to end before copying again.
-  local op_ids op_id
-  read -r -a op_ids <<< "$(lxc_remote query l2:"/1.0/operations?recursion=1" | jq --exit-status --raw-output '[.running[]? | select(.description == "Migrating instance") | .id] | join(" ")')"
-  for op_id in "${op_ids[@]}"; do
-    lxc_remote query l2:"/1.0/operations/${op_id}/wait?timeout=30" > /dev/null || true
-  done
+  wait_for_migration_ops l2 "Migrating instance"
 
   # Copying the same instance without its snapshots must still be allowed, otherwise the
   # rejections above could be caused by some other restriction.
@@ -820,6 +832,7 @@ migration() {
   lxc_remote snapshot l2:snap-source snap1
   lxc_remote delete l2:snap-source/snap0
   refresh_err="$(! CLIENT_DEBUG="" SHELL_TRACING="" lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push --refresh 2>&1 || echo fail)"
+  wait_for_migration_ops l1 "Creating instance"
   grep -F "does not allow for snapshot creation" <<< "${refresh_err}"
   lxc_remote config show l1:snap-target/snap0 --project no-snapshots > /dev/null
   ! lxc_remote config show l1:snap-target/snap1 --project no-snapshots || false
@@ -841,6 +854,7 @@ migration() {
   lxc_remote config unset l2:snap-source security.privileged
   lxc_remote delete l2:snap-source/snap1
   ! lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push --refresh || false
+  wait_for_migration_ops l1 "Creating instance"
   # The client shows the error of the source, so read the refusal from the log of the target.
   grep -F 'Snapshot \"snap-target/snap2\" cannot be placed in project \"no-snapshots\": Invalid value \"true\" for config \"security.privileged\"' "${LXD_DIR}/lxd.log"
   lxc_remote config show l1:snap-target/snap1 --project no-snapshots > /dev/null
