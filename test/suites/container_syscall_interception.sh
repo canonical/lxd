@@ -20,7 +20,7 @@ test_container_syscall_interception() {
   fi
 
   lxc stop -f c1
-  lxc config set c1 security.syscalls.intercept.mknod=true
+  lxc config set c1 security.syscalls.intercept.mknod=true security.syscalls.intercept.setxattr=true
   lxc start c1
 
   sub_test "Intercepted mknod creates the device node"
@@ -30,6 +30,22 @@ test_container_syscall_interception() {
   sub_test "Intercepted mknod works from a thread other than the main one"
   lxc exec c1 -- /root/threadmknod /root/null-thread
   lxc exec c1 -- test -c /root/null-thread
+
+  sub_test "Intercepted setxattr on a FIFO without a writer does not block"
+  lxc file push --quiet "$(command -v setxattr)" c1/root/setxattr
+  fifo="/root/test.fifo"
+  lxc exec c1 -- mkfifo "${fifo}"
+
+  # Access the FIFO through the container's mount namespace to stay storage backend agnostic.
+  fifo_host="/proc/$(lxc query /1.0/instances/c1/state | jq --exit-status .pid)/root${fifo}"
+
+  if ! timeout 30 lxc exec c1 -- /root/setxattr "${fifo}"; then
+    echo "ERROR: Intercepted setxattr on a FIFO failed or blocked" >&2
+    : <> "${fifo_host}"
+    exit 1
+  fi
+
+  [ "$(setxattr "${fifo_host}" get)" = "y" ]
 
   lxc delete -f c1
 }
