@@ -110,7 +110,7 @@ In addition to the sign-off requirement, contributors must also cryptographicall
 
 ### Pre-push hook
 
-LXD provides a `pre-push` Git hook in [`.githooks/pre-push`](https://github.com/canonical/lxd/blob/main/.githooks/pre-push). Before a push goes out, it checks every commit being pushed and rejects the push if a commit lacks a **Signed-off-by** line or a cryptographic signature. The hook is a reminder to review each commit before you adopt it with your sign-off and signature. It does not replace review.
+LXD provides a `pre-push` Git hook in [`.githooks/pre-push`](https://github.com/canonical/lxd/blob/main/.githooks/pre-push). Before a push goes out, it checks every commit being pushed and rejects the push if a commit lacks a **Signed-off-by** line or a cryptographic signature, or if it is a `fixup!`, `squash!` or `amend!` commit that has not been folded into the commit it belongs to. Merge commits are exempt from the **Signed-off-by** requirement because Git creates them without one, but they still need a cryptographic signature. The hook is a reminder to review each commit before you adopt it with your sign-off and signature. It does not replace review.
 
 Enable the hook once in your clone:
 
@@ -128,7 +128,7 @@ If the hook rejects a push, review the commits, then add your sign-off and signa
 git rebase -i --exec "git commit --amend --no-edit -s -S" <base>
 ```
 
-Replace `<base>` with the commit your branch is based on, such as `upstream/main`. Use `git push --no-verify` only when you have a good reason to skip the check.
+Fold any `fixup!`, `squash!` or `amend!` commits first with `git rebase -i --autosquash <base>`. Replace `<base>` with the commit your branch is based on, such as `upstream/main`. Use `git push --no-verify` only when you have a good reason to skip the check.
 
 ### Updating a pull request
 
@@ -140,7 +140,7 @@ Fold the fix into the commit it belongs to, for example with `git commit --fixup
 git push --force-with-lease
 ```
 
-The pre-push hook checks every rewritten commit, so each one needs a sign-off and a signature before the push goes through.
+The pre-push hook checks every rewritten commit, so each one needs a sign-off and a signature, and no `fixup!` commits may remain, before the push goes through.
 
 ### Make-generated files
 

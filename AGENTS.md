@@ -122,7 +122,7 @@ See [`COMMITS.md`](COMMITS.md) for the full commit prefix table, message wrappin
 - A forced push is the expected way to fix a commit already sent to a PR. Do not avoid a rewrite because the commit was pushed, and do not add a commit on top to correct it.
 - Generated-file drift from `make static-analysis` stays uncommitted for a human, as described under Validate before committing, unless it fixes an issue in an earlier commit. In that case, fold it into that commit with the fixup and autosquash steps above, even if the user did not say yes at session start.
 - Never run `git push`, pushing is reserved for a human, after review.
-- The `pre-push` hook (`.githooks/pre-push`, enabled with `git config core.hooksPath .githooks`) rejects pushes with unsigned commits or missing sign-offs. Do not work around it. Leave commits unsigned and without sign-off so a human can review, adopt, and sign them.
+- The `pre-push` hook (`.githooks/pre-push`, enabled with `git config core.hooksPath .githooks`) rejects pushes with unsigned commits, missing sign-offs or leftover `fixup!`, `squash!` and `amend!` commits. Do not work around it. Leave commits unsigned and without sign-off so a human can review, adopt, and sign them.
 
 ### Error messages
 

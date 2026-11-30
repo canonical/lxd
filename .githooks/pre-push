@@ -1,5 +1,6 @@
 #!/bin/bash
-# Reject pushes containing commits that lack a Signed-off-by line or a cryptographic signature.
+# Reject pushes containing commits that lack a Signed-off-by line or a cryptographic signature,
+# or that are still fixup!, squash! or amend! commits waiting to be autosquashed.
 # Enable once per clone with: git config core.hooksPath .githooks
 # Bypass with: git push --no-verify
 
@@ -39,6 +40,11 @@ while read -r _ local_sha _ remote_sha; do
 		header=${raw%%$'\n\n'*}
 		show=$(git show -s --format='%h %s%n%B' "$sha")
 		subject=${show%%$'\n'*}
+
+		if [[ ${show#* } =~ ^(fixup|squash|amend)! ]]; then
+			echo "pre-push: autosquash commit (fold it with 'git rebase -i --autosquash'): $subject" >&2
+			failed=1
+		fi
 
 		# Match the whole header field name: gpgsig-sha256 is used by SHA-256 repos.
 		if [[ $header != *$'\ngpgsig '* && $header != *$'\ngpgsig-sha256 '* ]]; then
