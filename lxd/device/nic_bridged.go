@@ -1023,6 +1023,10 @@ func (d *nicBridged) setupHostFilters(oldConfig deviceConfig.Device) (revert.Hoo
 
 	// Setup network filters.
 	if shared.IsTrue(d.config["security.mac_filtering"]) || shared.IsTrue(d.config["security.ipv4_filtering"]) || shared.IsTrue(d.config["security.ipv6_filtering"]) {
+		if d.state.Firewall.String() == "xtables" {
+			d.logger.Warn("Full support for MAC filtering requires the nftables firewall driver, but the xtables firewall driver is in use")
+		}
+
 		err := d.setFilters()
 		if err != nil {
 			return nil, err
