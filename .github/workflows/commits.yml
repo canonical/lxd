@@ -6,6 +6,8 @@ on:
       - synchronize
       - reopened
       - edited
+      - labeled
+      - unlabeled
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -37,7 +39,12 @@ jobs:
           exit 1
 
   ghsa:
-    if: ${{ github.repository == 'canonical/lxd-private' }}
+    # Non-security changes (severity-none) have no advisory to reference.
+    if: >-
+      ${{
+        github.repository == 'canonical/lxd-private' &&
+        !contains(github.event.pull_request.labels.*.name, 'severity-none')
+      }}
     permissions:
       pull-requests: read
     name: GHSA references

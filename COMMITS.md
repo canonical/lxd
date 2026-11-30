@@ -36,3 +36,5 @@ Depending on complexity, large changes should be split into smaller, logical com
   trailer to every commit that is part of an advisory fix, including tests and
   follow-up commits. If the commit fixes a sub-issue, append
   ` (issue <number>[letter])` to the trailer, for example `(issue 1a)`.
+  Pull requests that are not security fixes must carry the `severity-none`
+  label instead, which exempts them from the GHSA link and trailer checks.
