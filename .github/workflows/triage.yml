@@ -104,12 +104,6 @@ jobs:
             fi
           }
 
-          if [[ -z "${CURRENT_EMBARGO_WAVE}" ]]; then
-            fail "CURRENT_EMBARGO_WAVE is not set."
-          fi
-
-          validate_date "${CURRENT_EMBARGO_WAVE}" "CURRENT_EMBARGO_WAVE"
-
           if ! jq --exit-status '
             type == "array" and
             all(.[]; type == "object" and (.name | type == "string"))
@@ -118,13 +112,20 @@ jobs:
           fi
 
           mapfile -t labels < <(jq -r '.[].name' <<< "${PR_LABELS}")
+          embargo_labels=()
           embargo_dates=()
           severity_labels=()
 
           for label in "${labels[@]}"; do
             if [[ "${label}" == embargo-* ]]; then
+              embargo_labels+=("${label}")
+
+              if [[ "${label}" == "embargo-no-date" ]]; then
+                continue
+              fi
+
               if [[ ! "${label}" =~ ^embargo-(20[23][0-9]-[0-9]{2}-[0-9]{2})$ ]]; then
-                fail "Every embargo label must match embargo-YYYY-MM-DD for a year from 2020-2039."
+                fail "Every embargo label must match embargo-YYYY-MM-DD for a year from 2020-2039, or be embargo-no-date."
               fi
 
               embargo_date="${BASH_REMATCH[1]}"
@@ -139,13 +140,27 @@ jobs:
             fi
           done
 
-          if [[ "${#embargo_dates[@]}" -ne 1 ]]; then
-            fail "The pull request must have exactly one embargo-YYYY-MM-DD label."
-          fi
-
           if [[ "${#severity_labels[@]}" -ne 1 ]]; then
             fail "The pull request must have exactly one severity label."
           fi
+
+          if [[ "${severity_labels[0]}" == "severity-none" && "${#embargo_labels[@]}" -eq 0 ]]; then
+            exit 0
+          fi
+
+          if [[ "${#embargo_labels[@]}" -ne 1 ]]; then
+            fail "The pull request must have exactly one embargo-YYYY-MM-DD or embargo-no-date label."
+          fi
+
+          if [[ "${embargo_labels[0]}" == "embargo-no-date" ]]; then
+            exit 0
+          fi
+
+          if [[ -z "${CURRENT_EMBARGO_WAVE}" ]]; then
+            fail "CURRENT_EMBARGO_WAVE is not set."
+          fi
+
+          validate_date "${CURRENT_EMBARGO_WAVE}" "CURRENT_EMBARGO_WAVE"
 
           if [[ "${embargo_dates[0]}" > "${CURRENT_EMBARGO_WAVE}" ]]; then
             fail "The pull request embargo wave is after CURRENT_EMBARGO_WAVE."
