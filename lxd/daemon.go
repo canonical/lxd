@@ -708,10 +708,9 @@ func (d *Daemon) handleOIDCAuthenticationResult(r *http.Request, result *oidc.Au
 		}
 
 		action = lifecycle.IdentityCreated
-	} else if id.Subject != result.Subject || id.Name != result.Name {
-		// The OIDC subject of the user with this email address has changed (this should be rare). Replace the
-		// subject in the identity metadata and refresh the cache.
-		idMetadata := dbCluster.OIDCMetadata{Subject: result.Subject}
+	} else if id.Subject == result.Subject && id.Name != result.Name {
+		// The subject is the same, but the name has changed. This is only used for display purposes so it is safe to update.
+		idMetadata := dbCluster.OIDCMetadata{Subject: id.Subject}
 		b, err := json.Marshal(idMetadata)
 		if err != nil {
 			return fmt.Errorf("Failed to marshal OIDC identity metadata: %w", err)
@@ -731,6 +730,11 @@ func (d *Daemon) handleOIDCAuthenticationResult(r *http.Request, result *oidc.Au
 		}
 
 		action = lifecycle.IdentityUpdated
+	} else if id.Subject != result.Subject {
+		// The IdP subject for a given email address may not change.
+		// Return an internal server error so that nothing is leaked to the end user.
+		// The existing OIDC identity must be deleted by an administrator for the new login to proceed.
+		return api.NewGenericStatusError(http.StatusInternalServerError)
 	}
 
 	if action != "" {
