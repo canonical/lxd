@@ -92,6 +92,12 @@ _mac_guard_assert_spoof_blocked() {
   fi
   lxc exec -T -n "${attacker}" -- arp -i eth0 -d 192.0.2.1 >/dev/null 2>&1 || true
 
+  # Send a spoofed LLDP frame, which the bridge learns from without traversing bridge prerouting.
+  # Only the nftables driver blocks these.
+  if lxc query /1.0 | jq --exit-status '.environment.firewall == "nftables"' >/dev/null; then
+    nsenter -t "${attackerPid}" -n python3 -c 'import socket, sys; s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW); s.bind(("eth0", 0)); s.send(bytes.fromhex("0180c200000e" + sys.argv[1].replace(":", "") + "88cc").ljust(60, b"\0"))' "${victimMac}"
+  fi
+
   # Check end-to-end inbound traffic delivery before victim transmits anything that
   # would reclaim a poisoned FDB entry.
   rm -f "${workDir}/victim.ready" "${workDir}/victim.out" "${workDir}/attacker.ready" "${workDir}/attacker.out"
