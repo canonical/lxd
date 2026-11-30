@@ -28,12 +28,12 @@ sphinx-sitemap==2.9.0
 sphinx-llm==1.1.0
 
 ## Vale dependencies 
-vale==3.27.0.0
+vale==3.28.1.0
 
 # LXD custom dependencies
 gitpython==3.2.1
 linkify-it-py==2.2.0
-pyyaml==6.0.3
+pyyaml==6.0.4
 sphinx-copybutton==0.5.2
 sphinx-remove-toctrees==1.0.0.post1
 watchfiles==1.3.0
