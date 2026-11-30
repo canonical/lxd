@@ -129,8 +129,13 @@ threadmknod:
 	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/threadmknod
 	@echo "$@ built successfully"
 
+.PHONY: setxattr
+setxattr:
+	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/setxattr
+	@echo "$@ built successfully"
+
 .PHONY: test-binaries
-test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod
+test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr
 	@echo "$@ built successfully"
 
 .PHONY: dqlite
