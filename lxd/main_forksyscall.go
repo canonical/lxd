@@ -317,7 +317,7 @@ static void setxattr_emulate(void)
 		_exit(EXIT_FAILURE);
 	}
 
-	target_fd = open(target, O_RDONLY | O_CLOEXEC);
+	target_fd = open(target, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
 	if (target_fd < 0) {
 		fprintf(stderr, "%d", errno);
 		_exit(EXIT_FAILURE);
