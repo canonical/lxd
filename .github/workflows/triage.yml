@@ -131,8 +131,8 @@ jobs:
               validate_date "${embargo_date}" "The embargo label date"
               embargo_dates+=("${embargo_date}")
             elif [[ "${label}" == severity-* ]]; then
-              if [[ ! "${label}" =~ ^severity-(critical|high|moderate|low)$ ]]; then
-                fail "Every severity label must match severity-critical, severity-high, severity-moderate, or severity-low."
+              if [[ ! "${label}" =~ ^severity-(critical|high|moderate|low|none)$ ]]; then
+                fail "Every severity label must match severity-critical, severity-high, severity-moderate, severity-low, or severity-none."
               fi
 
               severity_labels+=("${label}")

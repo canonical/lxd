@@ -32,9 +32,9 @@ Depending on complexity, large changes should be split into smaller, logical com
 - Commit message title should be a single line, usually limited to 120 chars.
 - Commit message title and body should be separated by a blank line.
 - Commit message body should usually be line-wrapped to 80 chars.
-- If the commit fixes an advisory, add the sentence "Fixes advisory: <advisory-link>" as the first paragraph of the commit message body.
-  - If the commit fixes a sub-issue in the advisory, use the sentence "Fixes issue #<x> of advisory: <advisory-link>"
-  - A commit that contains tests for the advisory fix should also carry the "Fixes advisory" paragraph.
 - Add a `GHSA: https://github.com/canonical/lxd/security/advisories/GHSA-<id>`
   trailer to every commit that is part of an advisory fix, including tests and
-  follow-up commits.
+  follow-up commits. If the commit fixes a sub-issue, append
+  ` (issue <number>[letter])` to the trailer, for example `(issue 1a)`.
+  Pull requests that are not security fixes must carry the `severity-none`
+  label instead, which exempts them from the GHSA link and trailer checks.
