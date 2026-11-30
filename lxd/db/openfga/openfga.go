@@ -15,6 +15,7 @@ import (
 
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/openfga/openfga/pkg/storage"
+	"github.com/openfga/openfga/pkg/storage/adapter"
 
 	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/db"
@@ -828,6 +829,11 @@ WHERE auth_groups_permissions.entitlement = ? AND auth_groups_permissions.entity
 	}
 
 	return entityURLStrs, nil
+}
+
+// Querier returns nil as this datastore doesn't support the typed query surface, which tells OpenFGA to use the other read methods.
+func (*openfgaStore) Querier(consistency openfgav1.ConsistencyPreference) adapter.Querier {
+	return nil
 }
 
 // ReadPage is not implemented. It is not required for the functionality we need.
