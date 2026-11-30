@@ -1270,7 +1270,14 @@ func replicateInstance(ctx context.Context, s *state.State, op *operations.Opera
 
 		destOpCancelled = true
 
-		return destOp.WaitContext(ctx)
+		err = destOp.WaitContext(ctx)
+		if err != nil && ctx.Err() != nil {
+			// The run was cancelled while the target was finalizing, so stop the sink too.
+			cancelTargetOperation(dstClient, destOp.Get().ID)
+			return fmt.Errorf("Replication of instance %q cancelled: %w", instName, ctx.Err())
+		}
+
+		return err
 	}
 
 	srcRenderRes, _, err := inst.Render()
@@ -1357,7 +1364,14 @@ func replicateInstance(ctx context.Context, s *state.State, op *operations.Opera
 		return fmt.Errorf("Replication of instance %q failed on source: %w", instName, err)
 	}
 
-	return destOp.WaitContext(ctx)
+	err = destOp.WaitContext(ctx)
+	if err != nil && ctx.Err() != nil {
+		// The run was cancelled while the target was finalizing, so stop the sink too.
+		cancelTargetOperation(dstClient, destOp.Get().ID)
+		return fmt.Errorf("Replication of instance %q cancelled: %w", instName, ctx.Err())
+	}
+
+	return err
 }
 
 // cancelTargetOperation cancels an operation on the target cluster. The target client sends every request with the
