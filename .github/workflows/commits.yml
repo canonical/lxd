@@ -74,7 +74,7 @@ jobs:
           trap cleanup EXIT
 
           ghsa_link_pattern='https://github\.com/canonical/lxd/security/advisories/GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}'
-          ghsa_trailer_pattern='^GHSA:[[:space:]]+https://github\.com/canonical/lxd/security/advisories/GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$'
+          ghsa_trailer_pattern="^GHSA: ${ghsa_link_pattern}( \(issue [0-9]+[a-z]?\))?\$"
 
           if [[ ! "${PR_BODY}" =~ ${ghsa_link_pattern} ]]; then
             fail "The pull request description must link to a canonical/lxd GitHub Security Advisory."
