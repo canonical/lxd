@@ -604,6 +604,23 @@ migration() {
   lxc_remote project switch l1:default
   lxc_remote project delete l1:proj
 
+  # Wait for running migration operations on a remote to finish after a failed copy or refresh.
+  # In push/relay mode, the CLI can return the source error before the target finishes unwinding
+  # its server-side operation lock (or vice versa for relay sources).
+  wait_for_migration_ops() {
+    # shellcheck disable=2039,3043
+    local remote="$1"
+    # shellcheck disable=2039,3043
+    local description="$2"
+    # shellcheck disable=2039,3043
+    local op_ids op_id
+
+    read -r -a op_ids <<< "$(lxc_remote query "${remote}:/1.0/operations?recursion=1&all-projects=true" | jq --exit-status --raw-output --arg desc "${description}" '[.running[]? | select(.description == $desc) | .id] | join(" ")')"
+    for op_id in "${op_ids[@]}"; do
+      lxc_remote query "${remote}:/1.0/operations/${op_id}/wait?timeout=30" > /dev/null || true
+    done
+  }
+
   # The snapshot check does not depend on the storage driver, so run it once.
   if [ "${lxd_backend}" = "dir" ]; then
     sub_test "Restricted project refuses a received snapshot with forbidden config"
@@ -626,6 +643,7 @@ migration() {
 
     # Pushing into the restricted project must refuse the snapshot too.
     ! lxc_remote copy l2:snap-source l1:snap-target --target-project restricted --mode=push || false
+    wait_for_migration_ops l1 "Creating instance"
     ! lxc_remote info l1:snap-target --project restricted || false
 
     # A snapshot with permitted config does not count against the instance limit of the project.
