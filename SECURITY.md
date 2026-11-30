@@ -58,7 +58,7 @@ for instructions.
 
 Please adhere to the following when submitting your report:
 
-- Provide a concise, readable summary of the vulnerability.
+- Provide a concise, readable summary of the vulnerability in English.
 - Validate the vulnerability against the `edge` risk level of a snap track
   and/or the corresponding branch of the LXD repo. The `main` branch corresponds
   to the `latest/edge` channel, and the `stable-{series}` branches correspond to
