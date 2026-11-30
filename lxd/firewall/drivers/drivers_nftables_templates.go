@@ -282,6 +282,16 @@ chain fwd{{.chainSeparator}}{{.deviceLabel}} {
 }
 `))
 
+// nftablesInstanceBridgeFilterIngress drops spoofed Ethernet source MACs on ingress to the host interface.
+// This runs before the bridge, so also covers link-local frames that the bridge learns from without passing
+// them through its prerouting hook. The chain is flushed so that applying it again does not add a duplicate rule.
+var nftablesInstanceBridgeFilterIngress = template.Must(template.New("nftablesInstanceBridgeFilterIngress").Parse(`
+add table netdev {{.namespace}}
+add chain netdev {{.namespace}} {{.chainName}} { type filter hook ingress device "{{.hostName}}" priority -300 ; policy accept ; }
+flush chain netdev {{.namespace}} {{.chainName}}
+add rule netdev {{.namespace}} {{.chainName}} ether saddr != {{.hwAddr}} drop
+`))
+
 // nftablesInstanceRPFilter defines the rules to perform reverse path filtering.
 var nftablesInstanceRPFilter = template.Must(template.New("nftablesInstanceRPFilter").Parse(`
 chain prert{{.chainSeparator}}{{.deviceLabel}} {

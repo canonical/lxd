@@ -398,6 +398,18 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 		return fmt.Errorf("Failed adding bridge filter rules for instance device %q (%s): %w", deviceLabel, tplFields["family"], err)
 	}
 
+	ingressFields := map[string]any{
+		"namespace": nftablesNamespace,
+		"chainName": "ingress" + nftablesChainSeparator + deviceLabel,
+		"hostName":  hostName,
+		"hwAddr":    hwAddr,
+	}
+
+	err = d.applyNftConfigRaw(nftablesInstanceBridgeFilterIngress, ingressFields)
+	if err != nil {
+		return fmt.Errorf("Failed adding ingress filter rules for instance device %q (netdev): %w", deviceLabel, err)
+	}
+
 	return nil
 }
 
@@ -409,6 +421,11 @@ func (d Nftables) InstanceClearBridgeFilter(projectName string, instanceName str
 	err := d.removeChains([]string{"bridge"}, deviceLabel, "prert", "in", "fwd")
 	if err != nil {
 		return fmt.Errorf("Failed clearing bridge filter rules for instance device %q: %w", deviceLabel, err)
+	}
+
+	err = d.removeChains([]string{"netdev"}, deviceLabel, "ingress")
+	if err != nil {
+		return fmt.Errorf("Failed clearing ingress filter rules for instance device %q: %w", deviceLabel, err)
 	}
 
 	return nil
