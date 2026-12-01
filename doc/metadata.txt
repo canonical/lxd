@@ -5421,6 +5421,28 @@ The OIDC client ID used by the LXD CLI. This configuration value overrides the c
 to the LXD CLI.
 ```
 
+```{config:option} oidc.email.verification_claim server-oidc
+:defaultdesc: "`email_verified` (or `xms_edov` for Microsoft Entra ID)."
+:scope: "global"
+:shortdesc: "Claim to inspect for email verification."
+:type: "string"
+The claim used to check that the email of the authenticating identity has been verified.
+LXD will assert that the value associated with this claim is `true`, or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.
+
+The default value is `email_verified`, or `xms_edov` if using Microsoft Entra ID.
+
+Some identity providers do not set a claim that corresponds to email verification (or intentionally set `email_verified` to false).
+Verification of this claim can be disabled by setting the value to `none`.
+This has security implications.
+An attacker may spoof an email address to attempt to authenticate to the cluster.
+If this happens, and an existing user exists with the same email address, the login is rejected.
+If there are no existing identities with the spoofed email address, the login would be allowed, and login attempts from the email owner would be rejected.
+You should not skip verification unless you have reviewed the email verification behavior of your configured identity provider and understand the implications.
+
+Changing this value from `none` to any other value revokes all OIDC sessions.
+
+```
+
 ```{config:option} oidc.groups.claim server-oidc
 :scope: "global"
 :shortdesc: "A claim used for mapping identity provider groups to LXD groups."
@@ -5434,7 +5456,7 @@ The value of the claim is expected to be a JSON string array.
 :scope: "global"
 :shortdesc: "OpenID Connect Discovery URL for the provider"
 :type: "string"
-
+This value cannot be changed while OIDC identities exist.
 ```
 
 ```{config:option} oidc.scopes server-oidc
