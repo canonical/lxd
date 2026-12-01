@@ -741,7 +741,7 @@ var ConfigSchema = config.Schema{
 		"oidc.client.secret": {},
 
 		// lxdmeta:generate(entities=server; group=oidc; key=oidc.issuer)
-		//
+		// This value cannot be changed while OIDC identities exist.
 		// ---
 		//  type: string
 		//  scope: global
