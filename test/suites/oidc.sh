@@ -130,6 +130,123 @@ test_oidc() {
   lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted" and .auth_user_name == "test-user@example.com"'
   update_oidc_user '.email_verified = true'
 
+  sub_test "Verify custom email verification claim"
+  lxc remote remove oidc
+  lxc config set oidc.email.verification_claim=custom_email_verified
+
+  # The configured claim is not present. This should fail even though "email_verified" is true.
+  ! lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc || false
+
+  for value in false '"false"' '"no"' '"0"' '""' '"foo"' 0 1 null '{}' '[]'; do
+    echo "==> Check login fails when custom_email_verified is ${value}"
+    # shellcheck disable=SC2016 # $value is a jq variable.
+    update_oidc_user --argjson value "${value}" '.extra_claims.custom_email_verified = $value'
+    ! lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc || false
+  done
+
+  # The "email_verified" claim is ignored when a different claim is configured.
+  update_oidc_user '.email_verified = false'
+  for value in true '"true"' '"1"' '"yes"' '"on"'; do
+    echo "==> Check login succeeds when custom_email_verified is ${value}"
+    # shellcheck disable=SC2016 # $value is a jq variable.
+    update_oidc_user --argjson value "${value}" '.extra_claims.custom_email_verified = $value'
+    lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc
+    lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted" and .auth_user_name == "test-user@example.com"'
+    lxc remote remove oidc
+  done
+
+  sub_test "Verify xms_edov email verification claim"
+  lxc config set oidc.email.verification_claim=xms_edov
+  update_oidc_user '.email_verified = true | del(.extra_claims)'
+
+  # The configured claim is not present. This should fail even though "email_verified" is true.
+  ! lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc || false
+
+  # The xms_edov claim must be a boolean, string values are not accepted.
+  for value in false '"false"' '"true"' '"1"' 0 1 null; do
+    echo "==> Check login fails when xms_edov is ${value}"
+    # shellcheck disable=SC2016 # $value is a jq variable.
+    update_oidc_user --argjson value "${value}" '.extra_claims.xms_edov = $value'
+    ! lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc || false
+  done
+
+  update_oidc_user '.email_verified = false | .extra_claims.xms_edov = true'
+  lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc
+  lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted" and .auth_user_name == "test-user@example.com"'
+  lxc remote remove oidc
+
+  sub_test "Verify email verification can be skipped"
+  lxc config set oidc.email.verification_claim=none
+  for value in false '"false"' null; do
+    echo "==> Check login succeeds when email_verified is ${value} and verification is skipped"
+    # shellcheck disable=SC2016 # $value is a jq variable.
+    update_oidc_user --argjson value "${value}" '.email_verified = $value | del(.extra_claims)'
+    lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc
+    lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted" and .auth_user_name == "test-user@example.com"'
+    lxc remote remove oidc
+  done
+
+  # Reverting to the default should require "email_verified" again.
+  lxc config unset oidc.email.verification_claim
+  update_oidc_user '.email_verified = false'
+  ! lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc || false
+  update_oidc_user '.email_verified = true'
+  lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc
+  lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted"'
+
+  sub_test "Verify OIDC sessions are revoked when email verification is re-enabled"
+  [ "$(lxc auth oidc-session list --format csv | wc -l)" -gt 0 ]
+  session_count="$(lxc auth oidc-session list --format csv | wc -l)"
+
+  # Changing the claim when it was not previously "none" should not revoke sessions.
+  lxc config set oidc.email.verification_claim=custom_email_verified
+  [ "$(lxc auth oidc-session list --format csv | wc -l)" = "${session_count}" ]
+  lxc config unset oidc.email.verification_claim
+  [ "$(lxc auth oidc-session list --format csv | wc -l)" = "${session_count}" ]
+  lxc remote remove oidc
+
+  for new_claim in "" custom_email_verified; do
+    echo "==> Check sessions are revoked when email verification claim is changed from none to '${new_claim}'"
+    lxc config set oidc.email.verification_claim=none
+
+    # Log in with an unverified email.
+    update_oidc_user '.email_verified = false'
+    lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc
+    lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted"'
+    [ "$(lxc auth oidc-session list --format csv | wc -l)" -gt 0 ]
+
+    # Re-enabling email verification should revoke all sessions.
+    lxc config set oidc.email.verification_claim="${new_claim}"
+    [ "$(lxc auth oidc-session list --format csv | wc -l)" = 0 ]
+
+    # The user is no longer trusted and cannot re-authenticate because their email is not verified.
+    ! lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted"' || false
+    [ "$(lxc auth oidc-session list --format csv | wc -l)" = 0 ]
+    lxc remote remove oidc
+  done
+
+  # Re-authenticate with a verified email.
+  lxc config unset oidc.email.verification_claim
+  update_oidc_user '.email_verified = true'
+  lxc remote add --accept-certificate oidc "${LXD_ADDR}" --auth-type oidc
+  lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted"'
+  [ "$(lxc auth oidc-session list --format csv | wc -l)" = 1 ]
+
+  sub_test "Verify oidc.issuer cannot be changed while OIDC identities exist"
+  oidc_issuer="$(lxc config get oidc.issuer)"
+  other_issuer="http://127.0.0.1:${oidc_port}/other"
+  ! lxc config set oidc.issuer="${other_issuer}" || false
+  ! lxc config unset oidc.issuer || false
+  ! lxc config set oidc.issuer="" oidc.client.id="" oidc.device.client.id="" || false
+  curl -s -X PATCH --unix-socket "${LXD_DIR}/unix.socket" --data "{\"config\": {\"oidc.issuer\": \"${other_issuer}\"}}" lxd/1.0 | \
+    jq --exit-status '.error_code == 400 and .error == "OIDC issuer cannot be changed while OIDC identities exist"'
+  [ "$(lxc config get oidc.issuer)" = "${oidc_issuer}" ]
+  [ -n "$(lxc config get oidc.client.id)" ]
+
+  # Setting the issuer to its current value is not a change.
+  lxc config set oidc.issuer="${oidc_issuer}"
+  lxc query oidc:/1.0 | jq --exit-status '.auth == "trusted"'
+
   sub_test "Verify access token audience"
   lxc remote remove oidc
   lxc config set oidc.audience=lxd-test-audience
