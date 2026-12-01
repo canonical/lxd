@@ -38,8 +38,8 @@ set_oidc() {
 }
 
 # update_oidc_user applies the given jq arguments to the mini-oidc user file.
-# Supported fields are "name", "email", "email_verified" (any JSON value, omitted if unset), and "audience" (a list
-# of strings added to the access token audience).
+# Supported fields are "name", "email", "email_verified" (any JSON value, omitted if unset), "audience" (a list
+# of strings added to the access token audience), and "extra_claims" (an object of additional claims).
 # Example: update_oidc_user '.email_verified = false'
 update_oidc_user() {
   jq "$@" "${TEST_DIR}/oidc.user" > "${TEST_DIR}/oidc.user.tmp"
