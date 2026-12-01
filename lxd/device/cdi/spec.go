@@ -6,14 +6,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi"
 	"github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi/transform"
 	"go.yaml.in/yaml/v2"
+	cdicache "tags.cncf.io/container-device-interface/pkg/cdi"
 	"tags.cncf.io/container-device-interface/specs-go"
 
 	"github.com/canonical/lxd/lxd/instance"
@@ -24,6 +27,10 @@ import (
 const (
 	// defaultNvidiaTegraMountSpecPath is default location of CSV files that define the modifications required to the OCI spec.
 	defaultNvidiaTegraMountSpecPath = "/etc/nvidia-container-runtime/host-files-for-container.d"
+
+	// cdiTestSpecDirsEnv is an internal test-only environment variable naming colon-separated
+	// directories to search for pre-generated CDI specs before falling back to vendor generation.
+	cdiTestSpecDirsEnv = "LXD_TEST_CDI_SPEC_DIRS"
 )
 
 // defaultNvidiaTegraCSVFiles returns the default CSV files for the Nvidia Tegra platform.
@@ -241,8 +248,74 @@ func generateAMDSpec(isCore bool, cdiID ID, inst instance.Instance) (*specs.Spec
 	return &spec, nil
 }
 
+func testCDISpecDirs() []string {
+	rawSpecDirs := os.Getenv(cdiTestSpecDirsEnv)
+	if rawSpecDirs == "" {
+		return nil
+	}
+
+	parts := filepath.SplitList(rawSpecDirs)
+	specDirs := make([]string, 0, len(parts))
+	for _, dir := range parts {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+
+		specDirs = append(specDirs, shared.HostPathFollow(dir))
+	}
+
+	return specDirs
+}
+
+// findSpecInCDICache looks up a CDI spec containing the requested device in specDirs.
+func findSpecInCDICache(cdiID ID, specDirs ...string) (*specs.Spec, error) {
+	if len(specDirs) == 0 {
+		return nil, nil
+	}
+
+	options := []cdicache.Option{
+		cdicache.WithAutoRefresh(false),
+		cdicache.WithSpecDirs(specDirs...),
+	}
+
+	cache, err := cdicache.NewCache(options...)
+	if err != nil {
+		return nil, fmt.Errorf("Failed creating CDI cache: %w", err)
+	}
+
+	device := cache.GetDevice(cdiID.String())
+	if device == nil {
+		cacheErrors := cache.GetErrors()
+		if len(cacheErrors) > 0 {
+			errs := make([]error, 0, len(cacheErrors))
+			for _, specPath := range slices.Sorted(maps.Keys(cacheErrors)) {
+				errs = append(errs, fmt.Errorf("%s: %w", specPath, errors.Join(cacheErrors[specPath]...)))
+			}
+
+			return nil, fmt.Errorf("Failed loading CDI specs from cache: %w", errors.Join(errs...))
+		}
+
+		return nil, nil
+	}
+
+	return device.GetSpec().Spec, nil
+}
+
 // generateSpec generates a CDI spec for the given CDI ID.
 var generateSpec = func(isCore bool, cdiID ID, inst instance.Instance) (*specs.Spec, error) {
+	specDirs := testCDISpecDirs()
+	if len(specDirs) > 0 {
+		spec, err := findSpecInCDICache(cdiID, specDirs...)
+		if err != nil {
+			return nil, err
+		}
+
+		if spec != nil {
+			return spec, nil
+		}
+	}
+
 	switch cdiID.Vendor {
 	case NVIDIA:
 		return generateNvidiaSpec(isCore, cdiID, inst)
