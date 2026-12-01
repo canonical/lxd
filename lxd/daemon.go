@@ -2497,7 +2497,7 @@ func initializeDbObject(d *Daemon) error {
 func initializeOIDCVerifier(d *Daemon) {
 	// If no issuer or client ID, then nothing to set up.
 	d.globalConfigMu.Lock()
-	issuer, clientID, _, _, _, _, _ := d.globalConfig.OIDCServer()
+	issuer, clientID, _, _, _, _, _, _ := d.globalConfig.OIDCServer()
 	if issuer == "" || clientID == "" {
 		d.globalConfigMu.Unlock()
 		return
@@ -2521,7 +2521,7 @@ func initializeOIDCVerifier(d *Daemon) {
 
 		// If no issuer or client ID, then nothing to set up. These values may have been unset via /1.0, if so, cancel retries by returning nil.
 		d.globalConfigMu.Lock()
-		issuer, clientID, clientSecret, scopes, audience, groupsClaim, deviceClientID := d.globalConfig.OIDCServer()
+		issuer, clientID, clientSecret, scopes, audience, groupsClaim, deviceClientID, emailVerificationClaim := d.globalConfig.OIDCServer()
 		if issuer == "" || clientID == "" {
 			d.globalConfigMu.Unlock()
 			return nil
@@ -2544,7 +2544,7 @@ func initializeOIDCVerifier(d *Daemon) {
 		sessionHandler := dbOIDC.NewSessionHandler(d.db.Cluster, d.events, expiryFunc)
 
 		var err error
-		verifier, err = oidc.NewVerifier(d.shutdownCtx, issuer, clientID, clientSecret, scopes, audience, groupsClaim, deviceClientID, d.globalConfig.ClusterUUID(), d.endpoints.NetworkAddress(), d.getCoreAuthSecrets, httpClientFunc, sessionHandler)
+		verifier, err = oidc.NewVerifier(d.shutdownCtx, issuer, clientID, clientSecret, scopes, audience, groupsClaim, deviceClientID, emailVerificationClaim, d.globalConfig.ClusterUUID(), d.endpoints.NetworkAddress(), d.getCoreAuthSecrets, httpClientFunc, sessionHandler)
 		if err != nil {
 			return err
 		}
