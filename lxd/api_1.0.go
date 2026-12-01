@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -843,6 +844,39 @@ func validateOIDCConfiguration(config *clusterConfig.Config, requestConfig map[s
 	return nil
 }
 
+// applyOIDCConfigurationChanges enforces constraints on OIDC configuration changes that require database access.
+// It must be called within the same transaction that updates the cluster configuration.
+func applyOIDCConfigurationChanges(ctx context.Context, tx *sql.Tx, oldConfig map[string]string, changed map[string]string) error {
+	// Uniqueness of an identity is enforced as the (iss, sub) pair. See https://openid.net/specs/openid-connect-core-1_0-final.html#ClaimStability.
+	// We store the subject of each identity along with their email, and enforce that the subject does not change.
+	// If the issuer changes, we cannot guarantee identity uniqueness, so this cannot be allowed while OIDC identities exist on the system.
+	_, issuerChanged := changed["oidc.issuer"]
+	if issuerChanged {
+		oidcIdentitiesExist, err := dbCluster.OIDCIdentitiesExist(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		if oidcIdentitiesExist {
+			return api.NewStatusError(http.StatusBadRequest, "OIDC issuer cannot be changed while OIDC identities exist")
+		}
+	}
+
+	// If email verification was skipped, existing sessions may have been created for identities whose email address
+	// would not pass verification. Revoke all sessions so that every identity must re-authenticate.
+	newEmailVerificationClaim, emailVerificationClaimChanged := changed["oidc.email.verification_claim"]
+	if emailVerificationClaimChanged && oldConfig["oidc.email.verification_claim"] == "none" && newEmailVerificationClaim != "none" {
+		err := dbCluster.DeleteAllOIDCSessions(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		logger.Info("Revoked all OIDC sessions due to enabling email verification")
+	}
+
+	return nil
+}
+
 func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) response.Response {
 	s := d.State()
 
@@ -1007,7 +1041,11 @@ func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 			clusterChanged, err = newClusterConfig.Replace(tx, stringReqConfig)
 		}
 
-		return err
+		if err != nil {
+			return err
+		}
+
+		return applyOIDCConfigurationChanges(ctx, tx.Tx(), oldClusterConfig, clusterChanged)
 	})
 	if err != nil {
 		switch err.(type) {
