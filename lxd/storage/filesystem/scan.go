@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // rootWrapper wraps an [os.Root] to implement [fs.FS] for use in [fs.WalkDir] in [SecurityScan].
@@ -18,11 +19,24 @@ func (r *rootWrapper) Open(name string) (fs.File, error) {
 }
 
 // isDeviceNode is extracted into a helper and passed into security scan to allow unit tests without sudo.
+// Overlay whiteout files (character devices with device number 0:0) are not considered device nodes.
 func isDeviceNode(info fs.FileInfo) bool {
-	return info.Mode()&fs.ModeDevice != 0
+	if info.Mode()&fs.ModeDevice == 0 {
+		return false
+	}
+
+	if info.Mode()&fs.ModeCharDevice != 0 {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if ok && stat.Rdev == 0 {
+			return false
+		}
+	}
+
+	return true
 }
 
 // SecurityScan walks the filesystem tree under root and returns an error if any entry is a block or character device node.
+// Overlay whiteout files (character devices with device number 0:0) are not considered device nodes.
 // Symlinks are not followed. If the filesystem is an unpacked image, metadata files are checked for regularity.
 func SecurityScan(root string, isImage bool) error {
 	return securityScan(root, isImage, isDeviceNode)
