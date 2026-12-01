@@ -284,6 +284,60 @@ var topLevelImageServerResourceNameFuncs = map[string]func(server lxd.ImageServe
 	},
 }
 
+// cmpAliases returns the names of the built-in and user-defined aliases that start with toComplete, with the
+// alias expansion as description. Only the first word of multi-word aliases is returned. Names that match an
+// existing subcommand of cmd are skipped as Cobra already suggests those.
+func (g *cmdGlobal) cmpAliases(cmd *cobra.Command, toComplete string) ([]string, cobra.ShellCompDirective) {
+	aliases := map[string]string{}
+	for name, target := range defaultAliases {
+		aliases[name] = target
+	}
+
+	// User-defined aliases take precedence over the built-in ones.
+	if g.conf != nil {
+		for name, target := range g.conf.Aliases {
+			aliases[name] = target
+		}
+	}
+
+	descriptions := map[string]string{}
+	for name, target := range aliases {
+		first, _, multiWord := strings.Cut(name, " ")
+		if !strings.HasPrefix(first, toComplete) {
+			continue
+		}
+
+		subCmd, _, err := cmd.Find([]string{first})
+		if err == nil && subCmd != cmd {
+			continue
+		}
+
+		_, found := descriptions[first]
+		if multiWord {
+			if !found {
+				descriptions[first] = ""
+			}
+
+			continue
+		}
+
+		descriptions[first] = target
+	}
+
+	results := make([]string, 0, len(descriptions))
+	for name, description := range descriptions {
+		if description == "" {
+			results = append(results, name)
+		} else {
+			results = append(results, name+"\t"+description)
+		}
+	}
+
+	slices.Sort(results)
+
+	return results, cobra.ShellCompDirectiveNoFileComp
+}
+
 // cmpTopLevelResource is used for general comparison of `<remote>:<resource>` arguments.
 // If no `:` is present in the partial argument `toComplete`, resources from the default remote are returned alongside
 // a list of remote names. The default project for the given remote is used to get the resource list.

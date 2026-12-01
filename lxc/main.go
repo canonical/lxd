@@ -134,6 +134,15 @@ For help with any of those, simply call them with --help.`)
 		return nil, cobra.ShellCompDirectiveError
 	})
 
+	// Complete aliases alongside the subcommands.
+	app.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		if len(args) != 0 {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+
+		return globalCmd.cmpAliases(cmd, toComplete)
+	}
+
 	// Wrappers
 	app.PersistentPreRunE = globalCmd.PreRun
 	app.PersistentPostRunE = globalCmd.PostRun
