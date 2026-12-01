@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	clusterConfig "github.com/canonical/lxd/lxd/cluster/config"
 	"github.com/canonical/lxd/lxd/config"
 	"github.com/canonical/lxd/lxd/db"
+	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	instanceDrivers "github.com/canonical/lxd/lxd/instance/drivers"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/lifecycle"
@@ -628,6 +630,27 @@ func api10Patch(d *Daemon, r *http.Request) response.Response {
 	return doAPI10Update(d, r, req, true)
 }
 
+// applyOIDCConfigurationChanges enforces constraints on OIDC configuration changes that require database access.
+// It must be called within the same transaction that updates the cluster configuration.
+func applyOIDCConfigurationChanges(ctx context.Context, tx *sql.Tx, oldConfig map[string]any, changed map[string]string) error {
+	// Uniqueness of an identity is enforced as the (iss, sub) pair. See https://openid.net/specs/openid-connect-core-1_0-final.html#ClaimStability.
+	// We store the subject of each identity along with their email, and enforce that the subject does not change.
+	// If the issuer changes, we cannot guarantee identity uniqueness, so this cannot be allowed while OIDC identities exist on the system.
+	_, issuerChanged := changed["oidc.issuer"]
+	if issuerChanged {
+		oidcIdentitiesExist, err := dbCluster.OIDCIdentitiesExist(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		if oidcIdentitiesExist {
+			return api.NewStatusError(http.StatusBadRequest, "OIDC issuer cannot be changed while OIDC identities exist")
+		}
+	}
+
+	return nil
+}
+
 func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) response.Response {
 	s := d.State()
 
@@ -767,7 +790,11 @@ func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 			clusterChanged, err = newClusterConfig.Replace(tx, req.Config)
 		}
 
-		return err
+		if err != nil {
+			return err
+		}
+
+		return applyOIDCConfigurationChanges(ctx, tx.Tx(), oldClusterConfig, clusterChanged)
 	})
 	if err != nil {
 		switch err.(type) {
