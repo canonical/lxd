@@ -237,7 +237,7 @@ func (c *Config) AuthSecretExpiry() string {
 }
 
 // OIDCServer returns all the OpenID Connect settings needed to connect to a server.
-func (c *Config) OIDCServer() (issuer string, clientID string, clientSecret string, scopes []string, audience string, groupsClaim string, deviceClientID string) {
+func (c *Config) OIDCServer() (issuer string, clientID string, clientSecret string, scopes []string, audience string, groupsClaim string, deviceClientID string, emailVerificationClaim string) {
 	// The default value of oidc.device.client.id is oidc.client.id.
 	clientID = c.m.GetString("oidc.client.id")
 	deviceClientID = c.m.GetString("oidc.device.client.id")
@@ -245,7 +245,7 @@ func (c *Config) OIDCServer() (issuer string, clientID string, clientSecret stri
 		deviceClientID = clientID
 	}
 
-	return c.m.GetString("oidc.issuer"), clientID, c.m.GetString("oidc.client.secret"), strings.Fields(c.m.GetString("oidc.scopes")), c.m.GetString("oidc.audience"), c.m.GetString("oidc.groups.claim"), deviceClientID
+	return c.m.GetString("oidc.issuer"), clientID, c.m.GetString("oidc.client.secret"), strings.Fields(c.m.GetString("oidc.scopes")), c.m.GetString("oidc.audience"), c.m.GetString("oidc.groups.claim"), deviceClientID, c.m.GetString("oidc.email.verification_claim")
 }
 
 // OIDCDeviceClientID returns the raw value of "oidc.device.client.id".
@@ -271,7 +271,7 @@ func (c *Config) Dump() map[string]string {
 // API response.
 func (c *Config) DumpPublic(trusted bool) map[string]any {
 	conf := make(map[string]any, 4)
-	issuer, _, _, _, audience, _, deviceClientID := c.OIDCServer()
+	issuer, _, _, _, audience, _, deviceClientID, _ := c.OIDCServer()
 	if issuer != "" && deviceClientID != "" {
 		conf["oidc.issuer"] = issuer
 		conf["oidc.device.client.id"] = deviceClientID
@@ -827,6 +827,29 @@ var ConfigSchema = config.Schema{
 		//  shortdesc: OpenID Connect client ID (CLI)
 		//  defaultdesc: The value of `oidc.client.id` if set.
 		"oidc.device.client.id": {},
+
+		// lxdmeta:generate(entities=server; group=oidc; key=oidc.email.verification_claim)
+		// The claim used to check that the email of the authenticating identity has been verified.
+		// LXD will assert that the value associated with this claim is `true`, or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.
+		//
+		// The default value is `email_verified`, or `xms_edov` if using Microsoft Entra ID.
+		//
+		// Some identity providers do not set a claim that corresponds to email verification (or intentionally set `email_verified` to false).
+		// Verification of this claim can be disabled by setting the value to `none`.
+		// This has security implications.
+		// An attacker may spoof an email address to attempt to authenticate to the cluster.
+		// If this happens, and an existing user exists with the same email address, the login is rejected.
+		// If there are no existing identities with the spoofed email address, the login would be allowed, and login attempts from the email owner would be rejected.
+		// You should not skip verification unless you have reviewed the email verification behavior of your configured identity provider and understand the implications.
+		//
+		// Changing this value from `none` to any other value revokes all OIDC sessions.
+		//
+		// ---
+		//  type: string
+		//  scope: global
+		//  shortdesc: Claim to inspect for email verification.
+		//  defaultdesc: `email_verified` (or `xms_edov` for Microsoft Entra ID).
+		"oidc.email.verification_claim": {},
 
 		// OVN networking global keys.
 
