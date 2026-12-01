@@ -63,6 +63,15 @@ const (
 	// entraIDIssuerHost is the domain of Entra ID.
 	// We need to have Entra ID specific logic to be able to determine if email addresses have been verified.
 	entraIDIssuerHost = "login.microsoftonline.com"
+
+	// emailVerifiedClaim is the default email verification claim. This is an optional claim in the OIDC spec.
+	emailVerifiedClaim = "email_verified"
+
+	// xmsEdovClaim is the default email verification claim for Entra ID. Entra ID doesn't verify emails itself and
+	// instead works on a delegated trust model. The xms_edov claim essentially verifies that the tenant owns the domain
+	// of the email. Entra ID trusts that the domain administrator manages these emails appropriately. This check
+	// ensures a malicious admin in one tenant cannot spoof the email of a different tenant.
+	xmsEdovClaim = "xms_edov"
 )
 
 type relyingPartyInfo struct {
@@ -76,18 +85,19 @@ type Verifier struct {
 	relyingPartyInfoMu sync.Mutex
 	relyingPartyInfo   atomic.Pointer[relyingPartyInfo]
 
-	clientID       string
-	clientSecret   string
-	issuer         string
-	isEntraID      bool
-	scopes         []string
-	audience       string
-	groupsClaim    string
-	deviceClientID string
-	secretsFunc    func(ctx context.Context) (cluster.AuthSecrets, error)
-	httpClientFunc func() (*http.Client, error)
-	clusterUUID    string
-	sessionHandler SessionHandler
+	clientID               string
+	clientSecret           string
+	issuer                 string
+	isEntraID              bool
+	scopes                 []string
+	audience               string
+	groupsClaim            string
+	deviceClientID         string
+	secretsFunc            func(ctx context.Context) (cluster.AuthSecrets, error)
+	httpClientFunc         func() (*http.Client, error)
+	clusterUUID            string
+	emailVerificationClaim string
+	sessionHandler         SessionHandler
 
 	// host is used for setting a valid callback URL when setting the relyingParty.
 	// When creating the relyingParty, the OIDC library performs discovery (e.g. it calls the /well-known/oidc-configuration endpoint).
@@ -554,14 +564,14 @@ func (o *Verifier) getEmailFromClaims(claims map[string]any) (string, error) {
 
 // checkEmailIsVerified inspects the claims and returns an error if the email is not verified.
 func (o *Verifier) checkEmailIsVerified(claims map[string]any) error {
-	if o.isEntraID {
-		// Entra ID requires special handling. It doesn't verify emails itself and instead
-		// works on a delegated trust model. The xms_edov claim essentially verifies that
-		// the tenant owns domain of the email. Entra ID trusts that the domain administrator
-		// manages these emails appropriately. This check ensures a malicious admin in one
-		// tenant cannot spoof the email of a different tenant.
-		const xmsEdovClaim = "xms_edov"
+	// Skip if "none". An explicit warning is given on the configuration about this, and this is not the default value.
+	// Some IdPs have no concept of email verification. For example, AD FS considers emails to be attributes specified
+	// by the domain administrator, so it doesn't consider them special or verify them in any way.
+	if o.emailVerificationClaim == "none" {
+		return nil
+	}
 
+	if o.emailVerificationClaim == xmsEdovClaim {
 		xmsEdovAny, ok := claims[xmsEdovClaim]
 		if !ok {
 			// If not present, return an insufficient claim error to indicate that the caller can try to read this claim
@@ -581,13 +591,12 @@ func (o *Verifier) checkEmailIsVerified(claims map[string]any) error {
 		return nil
 	}
 
-	const emailVerifiedClaim = "email_verified"
-	emailVerifiedAny, ok := claims[emailVerifiedClaim]
+	emailVerifiedAny, ok := claims[o.emailVerificationClaim]
 	if !ok {
 		// Return an insufficient claim error only if the email claim is not present. This allows access token verification
 		// to attempt to retrieve the claim by other means (such as /userinfo). Hard errors are returned if the claim is
 		// present and its value is false or invalid.
-		return insufficientClaimErr{err: fmt.Errorf("The %q claim is required", emailVerifiedClaim)}
+		return insufficientClaimErr{err: fmt.Errorf("The %q claim is required", o.emailVerificationClaim)}
 	}
 
 	switch emailVerified := emailVerifiedAny.(type) {
@@ -602,7 +611,7 @@ func (o *Verifier) checkEmailIsVerified(claims map[string]any) error {
 		}
 
 	default:
-		return fmt.Errorf("The %q claim is not an expected type (expected %T or %T, got %T)", emailVerifiedClaim, true, "", emailVerified)
+		return fmt.Errorf("The %q claim is not an expected type (expected %T or %T, got %T)", o.emailVerificationClaim, true, "", emailVerified)
 	}
 
 	return errors.New("Email must be verified")
@@ -1059,26 +1068,34 @@ func IssuerIsEntraID(issuer string) (bool, error) {
 }
 
 // NewVerifier returns a Verifier.
-func NewVerifier(ctx context.Context, issuer string, clientID string, clientSecret string, scopes []string, audience string, groupsClaim string, deviceClientID string, clusterUUID string, networkAddress string, secretsFunc func(ctx context.Context) (cluster.AuthSecrets, error), httpClientFunc func() (*http.Client, error), sessionHandler SessionHandler) (*Verifier, error) {
+func NewVerifier(ctx context.Context, issuer string, clientID string, clientSecret string, scopes []string, audience string, groupsClaim string, deviceClientID string, emailVerificationClaim string, clusterUUID string, networkAddress string, secretsFunc func(ctx context.Context) (cluster.AuthSecrets, error), httpClientFunc func() (*http.Client, error), sessionHandler SessionHandler) (*Verifier, error) {
 	isEntraID, err := IssuerIsEntraID(issuer)
 	if err != nil {
 		return nil, err
 	}
 
+	if emailVerificationClaim == "" {
+		emailVerificationClaim = emailVerifiedClaim
+		if isEntraID {
+			emailVerificationClaim = xmsEdovClaim
+		}
+	}
+
 	verifier := &Verifier{
-		issuer:         issuer,
-		isEntraID:      isEntraID,
-		clientID:       clientID,
-		clientSecret:   clientSecret,
-		scopes:         scopes,
-		audience:       audience,
-		groupsClaim:    groupsClaim,
-		deviceClientID: deviceClientID,
-		clusterUUID:    clusterUUID,
-		secretsFunc:    secretsFunc,
-		httpClientFunc: httpClientFunc,
-		sessionHandler: sessionHandler,
-		accessTokens:   make(map[string]time.Time),
+		issuer:                 issuer,
+		isEntraID:              isEntraID,
+		clientID:               clientID,
+		clientSecret:           clientSecret,
+		scopes:                 scopes,
+		audience:               audience,
+		groupsClaim:            groupsClaim,
+		deviceClientID:         deviceClientID,
+		emailVerificationClaim: emailVerificationClaim,
+		clusterUUID:            clusterUUID,
+		secretsFunc:            secretsFunc,
+		httpClientFunc:         httpClientFunc,
+		sessionHandler:         sessionHandler,
+		accessTokens:           make(map[string]time.Time),
 	}
 
 	// Ensure configuration is valid with daemon's network address.
