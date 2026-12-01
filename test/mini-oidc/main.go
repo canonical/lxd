@@ -114,6 +114,9 @@ type user struct {
 
 	// Audience is added to the audience of issued access tokens (in addition to the client ID).
 	Audience []string `json:"audience"`
+
+	// ExtraClaims are returned as additional claims. They take precedence over the claims above.
+	ExtraClaims map[string]any `json:"extra_claims"`
 }
 
 func readUser() user {
@@ -141,8 +144,13 @@ func (u user) toStorageUser() *storage.User {
 		Email:    u.Email,
 	}
 
+	storageUser.ExtraClaims = map[string]any{}
 	if u.EmailVerified != nil {
-		storageUser.ExtraClaims = map[string]any{"email_verified": u.EmailVerified}
+		storageUser.ExtraClaims["email_verified"] = u.EmailVerified
+	}
+
+	for k, v := range u.ExtraClaims {
+		storageUser.ExtraClaims[k] = v
 	}
 
 	return storageUser
