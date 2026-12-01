@@ -150,16 +150,21 @@ exec_args() {
 
   sub_test "Exec handles large multi-page argument payloads"
   # The payload must stay within the kernel execve limits that still apply inside the instance.
-  local chunk
-  chunk="$(head -c 65536 /dev/zero | tr '\0' 'x')"
-  local env_args=()
-  local i
-  for i in $(seq 16); do
-    env_args+=(--env "BIG${i}=${chunk}")
-  done
+  # Build the payload and run `lxc exec` in a subshell with xtrace disabled so the 1 MiB arguments
+  # are not dumped to test logs while keeping tracing intact in the parent shell.
+  local total_len
+  total_len="$(
+    { set +x; } 2>/dev/null
+    chunk="$(head -c 65536 /dev/zero | tr '\0' 'x')"
+    env_args=()
+    for i in $(seq 16); do
+      env_args+=(--env "BIG${i}=${chunk}")
+    done
 
-  # shellcheck disable=SC2016
-  [ "$("${lxc_bin}" exec x1 "${env_args[@]}" -- sh -c 'n=0; for i in $(seq 16); do eval "n=\$((n + \${#BIG${i}}))"; done; printf %s "${n}"')" = "1048576" ]
+    # shellcheck disable=SC2016
+    "${lxc_bin}" exec x1 "${env_args[@]}" -- sh -c 'n=0; for i in $(seq 16); do eval "n=\$((n + \${#BIG${i}}))"; done; printf %s "${n}"'
+  )"
+  [ "${total_len}" = "1048576" ]
 
   sub_test "Exec environment and command are not exposed in the forkexec command line"
   local secret
