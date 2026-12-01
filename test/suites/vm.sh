@@ -194,7 +194,9 @@ test_vm_pcie_bus() {
 
   ensure_import_ubuntu_vm_image
 
-  lxc launch ubuntu-vm v1 --vm -c limits.memory=384MiB -d "${SMALL_VM_ROOT_DISK}"
+  # Disable Secure Boot (non-SMM OVMF) so the immediate force-restarts/stops below cannot
+  # interrupt first-boot Secure Boot NVRAM updates and trigger a >90s SMM flash reclaim.
+  lxc launch ubuntu-vm v1 --vm -c limits.memory=384MiB -c boot.mode=uefi-nosecureboot -d "${SMALL_VM_ROOT_DISK}"
 
   # Check initial boot bus allocation.
   [ "$(lxc config get v1 volatile.eth0.bus)" = "4" ]
