@@ -280,6 +280,22 @@ func TestSecurityScan(t *testing.T) {
 	}
 }
 
+func TestSecurityScanAllowsWhiteouts(t *testing.T) {
+	for _, isImage := range []bool{false, true} {
+		dir := t.TempDir()
+		scanTestMkdir(t, filepath.Join(dir, "rootfs", "etc"))
+
+		// Creating a whiteout (0:0 character device) does not require CAP_MKNOD since Linux 5.8.
+		err := unix.Mknod(filepath.Join(dir, "rootfs", "etc", "removed"), unix.S_IFCHR, 0)
+		if err != nil {
+			t.Skipf("Cannot create whiteout device: %v", err)
+		}
+
+		err = SecurityScan(dir, isImage)
+		require.NoError(t, err)
+	}
+}
+
 func TestSecurityScanMissingRoot(t *testing.T) {
 	for _, isImage := range []bool{false, true} {
 		err := SecurityScan(filepath.Join(t.TempDir(), "does-not-exist"), isImage)
