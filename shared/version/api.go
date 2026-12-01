@@ -463,6 +463,7 @@ var APIExtensions = []string{
 	"projects_force_delete",
 	"vm_persistent_bus",
 	"ovn_nic_acceleration_parent",
+	"oidc_email_verification_claim",
 }
 
 // APIExtensionsCount returns the number of available API extensions.
