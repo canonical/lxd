@@ -5986,6 +5986,15 @@
 						}
 					},
 					{
+						"oidc.email.verification_claim": {
+							"defaultdesc": "`email_verified` (or `xms_edov` for Microsoft Entra ID).",
+							"longdesc": "The claim used to check that the email of the authenticating identity has been verified.\nLXD will assert that the value associated with this claim is `true`, or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.\n\nThe default value is `email_verified`, or `xms_edov` if using Microsoft Entra ID.\n\nSome identity providers do not set a claim that corresponds to email verification (or intentionally set `email_verified` to false).\nVerification of this claim can be disabled by setting the value to `none`.\nThis has security implications.\nAn attacker may spoof an email address to attempt to authenticate to the cluster.\nIf this happens, and an existing user exists with the same email address, the login is rejected.\nIf there are no existing identities with the spoofed email address, the login would be allowed, and login attempts from the email owner would be rejected.\nYou should not skip verification unless you have reviewed the email verification behavior of your configured identity provider and understand the implications.\n\nChanging this value from `none` to any other value revokes all OIDC sessions.\n",
+							"scope": "global",
+							"shortdesc": "Claim to inspect for email verification.",
+							"type": "string"
+						}
+					},
+					{
 						"oidc.groups.claim": {
 							"longdesc": "Specify a custom token claim to denote groups defined at the identity provider.\nThe contents of this claim can be mapped to LXD groups for managing access control.\nThe value of the claim is expected to be a JSON string array.",
 							"scope": "global",
@@ -5995,7 +6004,7 @@
 					},
 					{
 						"oidc.issuer": {
-							"longdesc": "",
+							"longdesc": "This value cannot be changed while OIDC identities exist.",
 							"scope": "global",
 							"shortdesc": "OpenID Connect Discovery URL for the provider",
 							"type": "string"
