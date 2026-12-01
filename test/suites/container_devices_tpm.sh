@@ -21,6 +21,10 @@ test_container_devices_tpm() {
   lxc exec "${ctName}" -- stat /dev/tpm0
   lxc exec "${ctName}" -- stat /dev/tpmrm0
 
+  # Check that both nodes carry the kernel's device numbers for the same TPM
+  tpmSysfsDev="$(grep -lxF "$(stat -c '%Hr:%Lr' "${LXD_DIR}/devices/${ctName}/unix.test--dev1.dev-tpm0")" /sys/class/tpm/tpm*/dev)"
+  [ "$(stat -c '%Hr:%Lr' "${LXD_DIR}/devices/${ctName}/unix.test--dev1.dev-tpmrm0")" = "$(< "${tpmSysfsDev//tpm/tpmrm}")" ]
+
   # Remove device
   lxc config device rm "${ctName}" test-dev1
   ! lxc exec "${ctName}" -- stat /dev/tpm0
