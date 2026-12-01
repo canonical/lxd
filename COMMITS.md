@@ -43,3 +43,7 @@ A `pre-push` hook (`.githooks/pre-push`) rejects pushes that contain commits wit
   ` (issue <number>[letter])` to the trailer, for example `(issue 1a)`.
   Pull requests that are not security fixes must carry the `severity-none`
   label instead, which exempts them from the GHSA link and trailer checks.
+  Private security fixes must carry one `severity-*` label and either an
+  `embargo-YYYY-MM-DD` label for coordinated release or `embargo-no-date` when
+  there is no embargo date. A `severity-none` pull request can omit the embargo
+  label, or carry an `embargo-YYYY-MM-DD` label to coordinate its public replay.
