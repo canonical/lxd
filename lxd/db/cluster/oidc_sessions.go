@@ -193,3 +193,13 @@ func DeleteOIDCSessionByUUID(ctx context.Context, tx *sql.Tx, sessionID uuid.UUI
 
 	return nil
 }
+
+// DeleteAllOIDCSessions deletes all OIDC sessions.
+func DeleteAllOIDCSessions(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM oidc_sessions`)
+	if err != nil {
+		return fmt.Errorf("Failed deleting OIDC sessions: %w", err)
+	}
+
+	return nil
+}

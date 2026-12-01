@@ -796,3 +796,13 @@ func setIdentityCertificate(ctx context.Context, tx *sql.Tx, create bool, identi
 
 	return nil
 }
+
+// OIDCIdentitiesExist returns true if there are any OIDC identities.
+func OIDCIdentitiesExist(ctx context.Context, tx *sql.Tx) (bool, error) {
+	count, err := query.Count(ctx, tx, "identities", "auth_method = ?", authMethodOIDC)
+	if err != nil {
+		return false, fmt.Errorf("Failed counting OIDC identities: %w", err)
+	}
+
+	return count > 0, nil
+}
