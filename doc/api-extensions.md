@@ -3818,3 +3818,12 @@ New `lxc` commands:
 * `lxc bitmap list` and `lxc bitmap show` list the bitmaps of an instance snapshot.
 * `lxc nbd` exports an instance snapshot over NBD, with `--previous-snapshot-uuid` to limit the bitmaps.
 * `lxc storage volume nbd --writable` serves a storage volume read-write over NBD.
+
+(extension-oidc-email-verification-claim)=
+## `oidc_email_verification_claim`
+
+This adds support for the {config:option}`server-oidc:oidc.email.verification_claim` configuration key.
+
+The default value is `email_verified`, or `xms_edov` if the issuer is Microsoft Entra ID.
+On authentication, LXD will verify that this claim is `true` or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.
+Changing the value from `none` to any other value revokes all OIDC sessions.
