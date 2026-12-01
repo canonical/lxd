@@ -39,8 +39,9 @@ func main() {
 		GrantTypeRefreshToken:   true,
 		RequestObjectSupported:  true,
 		DeviceAuthorization: op.DeviceAuthorizationConfig{
-			Lifetime:     5 * time.Minute,
-			PollInterval: 5 * time.Second,
+			Lifetime: 5 * time.Minute,
+			// Poll as frequently as possible (the interval is sent in whole seconds) to speed up tests.
+			PollInterval: time.Second,
 			UserFormPath: "/device",
 			UserCode:     op.UserCodeBase20,
 		},
