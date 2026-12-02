@@ -6851,6 +6851,10 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 		d.expiryDate = oldExpiryDate
 	})
 
+	if userRequested {
+		internalConfigKeyPolicy.Apply(args.Config, oldLocalConfig)
+	}
+
 	// Apply the various changes to local vars.
 	d.description = args.Description
 	d.architecture = args.Architecture
