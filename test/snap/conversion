@@ -296,6 +296,10 @@ IMAGE_PATH="${tmpdir}/backup/virtual-machine.img"
 # conversion API extension, the conversion tool must fallback to migration
 # mode and successfully transfer the VM disk.
 for driver in btrfs ceph dir lvm zfs; do
+    if [ "${driver}" = "zfs" ] && ! hasSupportedStorageDriver zfs; then
+        echo "Skipping ${driver} storage driver, not supported by ${LXD_SNAP_CHANNEL} on this kernel"
+        continue
+    fi
     conversion_vm alpine-raw "${driver}" "${IMAGE_PATH}" "no"
 done
 

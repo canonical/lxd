@@ -22,12 +22,25 @@ if ! hasNeededAPIExtension storage_buckets_local; then
     [ "${driver}" = "ceph" ] && filteredList="${filteredList} ${driver}"
   done
   poolDriverList="${filteredList# }"
-  if [ -z "${poolDriverList}" ]; then
-    echo "Skipping test as no supported pool drivers found"
-    # shellcheck disable=SC2034
-    FAIL=0
-    exit 0
-  fi
+fi
+
+if ! hasSupportedStorageDriver zfs; then
+  filteredList=""
+  for driver in $poolDriverList; do
+    if [ "${driver}" = "zfs" ]; then
+      echo "Skipping ${driver} storage driver, not supported by ${LXD_SNAP_CHANNEL} on this kernel"
+      continue
+    fi
+    filteredList="${filteredList} ${driver}"
+  done
+  poolDriverList="${filteredList# }"
+fi
+
+if [ -z "${poolDriverList}" ]; then
+  echo "Skipping test as no supported pool drivers found"
+  # shellcheck disable=SC2034
+  FAIL=0
+  exit 0
 fi
 
 # Check if any local (non-ceph) pool drivers will be tested, which require MinIO.
