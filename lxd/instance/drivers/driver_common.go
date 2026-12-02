@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -781,7 +782,8 @@ func (d *common) rebuildCommon(ctx context.Context, inst instance.Instance, img 
 
 // deleteAttachedVolumeSnapshots deletes the attached volume snapshots for a snapshot instance.
 // When diskVolumesMode is "all-exclusive", it deletes the attached volume snapshots.
-func (d *common) deleteAttachedVolumeSnapshots(ctx context.Context, snapInst instance.Instance, diskVolumesMode string, progressReporter ioprogress.ProgressReporter) error {
+// Only snapshots of volumes attached to the parent instance are deleted.
+func (d *common) deleteAttachedVolumeSnapshots(ctx context.Context, snapInst instance.Instance, parent instance.Instance, diskVolumesMode string, progressReporter ioprogress.ProgressReporter) error {
 	// Get attached volume snapshot UUIDs from the snapshot instance.
 	attachedVolumeUUIDs, err := parseVolatileAttachedVolumes(snapInst)
 	if err != nil {
@@ -792,8 +794,18 @@ func (d *common) deleteAttachedVolumeSnapshots(ctx context.Context, snapInst ins
 		return nil
 	}
 
+	attachedVolumes, err := d.getAttachedVolumes(parent)
+	if err != nil {
+		return fmt.Errorf("Failed getting attached volumes: %w", err)
+	}
+
+	sharedVolumeNames, err := d.sharedAttachedVolumes(parent, attachedVolumes)
+	if err != nil {
+		return fmt.Errorf("Failed checking shared status of attached volumes: %w", err)
+	}
+
 	// Get attached volume snapshots.
-	toDelete, err := d.getAttachedVolumeSnapshots(snapInst, attachedVolumeUUIDs)
+	toDelete, err := d.getAttachedVolumeSnapshots(snapInst, attachedVolumeUUIDs, attachedVolumes)
 	if err != nil {
 		return fmt.Errorf("Failed getting attached volume snapshots: %w", err)
 	}
@@ -806,6 +818,15 @@ func (d *common) deleteAttachedVolumeSnapshots(ctx context.Context, snapInst ins
 	// Delete the attached volume snapshots.
 	storageCache := storagePools.NewStorageCache(pool) // Create storage cache for pool lookups.
 	for _, vol := range toDelete {
+		// A volume another instance also attaches is not exclusive to this one, so its snapshots are left alone,
+		// as an all-exclusive snapshot leaves the volume out and a restore refuses it.
+		volName, _, _ := api.GetParentAndSnapshotName(vol.Name)
+		_, isShared := sharedVolumeNames[vol.Pool+"/"+volName]
+		if isShared {
+			d.logger.Warn("Skipping volume snapshot of a volume attached to another instance", logger.Ctx{"pool": vol.Pool, "volume": vol.Name, "project": vol.Project})
+			continue
+		}
+
 		pool, err := storageCache.GetPool(vol.Pool)
 		if err != nil {
 			return fmt.Errorf("Failed loading storage pool %q: %w", vol.Pool, err)
@@ -908,7 +929,7 @@ func (d *common) deleteCommon(ctx context.Context, inst instance.Instance, force
 	if isSnapshot {
 		// Delete attached volume snapshots (if requested).
 		if diskVolumesMode == api.DiskVolumesModeAllExclusive {
-			err = d.deleteAttachedVolumeSnapshots(ctx, inst, diskVolumesMode, progressReporter)
+			err = d.deleteAttachedVolumeSnapshots(ctx, inst, parent, diskVolumesMode, progressReporter)
 			if err != nil {
 				return fmt.Errorf("Failed deleting attached volume snapshots: %w", err)
 			}
@@ -937,6 +958,19 @@ func (d *common) runHooks(hooks []func() error) error {
 	return nil
 }
 
+// internalConfigKeyPolicy lists the config keys that only LXD writes. A user-requested instance update must not
+// set, change or clear them, so it is applied with the instance's current config as the source. A nil source
+// keeps the values of the request.
+//
+//   - "volatile.attached_volumes" records which volume snapshot each device maps to when an instance snapshot of
+//     attached custom volumes is created. An all-exclusive delete or restore of the instance snapshot acts on the
+//     volume snapshots it names (GHSA-38x5-q5r6-cc48).
+var internalConfigKeyPolicy = api.ConfigKeyPolicy{
+	Immutable: []string{
+		"volatile.attached_volumes",
+	},
+}
+
 // parseVolatileAttachedVolumes returns the device name to snapshot UUID map an all-exclusive snapshot records.
 // A snapshot of an instance with no snapshottable attached volumes records nothing, so an absent key means
 // the snapshot captured the root volume alone rather than that a record was lost.
@@ -955,9 +989,10 @@ func parseVolatileAttachedVolumes(snapInst instance.Instance) (map[string]string
 	return attachedVolumeUUIDs, nil
 }
 
-// getAttachedVolumeSnapshots returns storage volume snapshots matching the snapshot UUIDs stored in "volatile.attached_volumes".
+// getAttachedVolumeSnapshots returns storage volume snapshots matching the snapshot UUIDs stored in "volatile.attached_volumes"
+// that are snapshots of a volume in attachedVolumes.
 // Used for multi-volume instance snapshot restores and deletes.
-func (d *common) getAttachedVolumeSnapshots(inst instance.Instance, volatileAttachedVolumes map[string]string) ([]*db.StorageVolume, error) {
+func (d *common) getAttachedVolumeSnapshots(inst instance.Instance, volatileAttachedVolumes map[string]string, attachedVolumes map[string]db.StorageVolume) ([]*db.StorageVolume, error) {
 	// An empty record means the snapshot captured the root volume alone. Querying with no UUIDs would filter
 	// nothing and return every custom volume in the project.
 	if len(volatileAttachedVolumes) == 0 {
@@ -984,28 +1019,61 @@ func (d *common) getAttachedVolumeSnapshots(inst instance.Instance, volatileAtta
 	err := d.state.DB.Cluster.Transaction(d.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 		volumes, err = tx.GetStorageVolumes(ctx, true, filter)
-		if err != nil {
-			return err
-		}
 
-		// Validate that all volumes are snapshots
-		for _, vol := range volumes {
-			_, _, isSnap := api.GetParentAndSnapshotName(vol.Name)
-			if !isSnap {
-				return fmt.Errorf("Volume %q with uuid %q is not a snapshot", vol.Name, vol.Config["volatile.uuid"])
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// A recorded UUID can also be the UUID of a volume that is not a snapshot. It is skipped, as an error naming
+	// it would disclose a volume the instance does not attach.
+	attached, others := volumeSnapshotsOfAttachedVolumes(volumes, attachedVolumes)
+	for _, vol := range others {
+		d.logger.Warn("Skipping volume that is not a snapshot of a volume attached to the instance", logger.Ctx{"pool": vol.Pool, "volume": vol.Name, "project": vol.Project})
+	}
+
+	return attached, nil
+}
+
+// volumeSnapshotsOfAttachedVolumes splits volSnapshots into the snapshots of a volume in attachedVolumes and
+// the others.
+// The "volatile.attached_volumes" of an instance snapshot made by an older LXD, or recovered from a storage pool,
+// can name a snapshot of any custom volume, and an all-exclusive delete or restore must only act on volumes the
+// instance attaches. The volume is matched rather than the device, whose name can change after the snapshot.
+func volumeSnapshotsOfAttachedVolumes(volSnapshots []*db.StorageVolume, attachedVolumes map[string]db.StorageVolume) (attached []*db.StorageVolume, others []*db.StorageVolume) {
+	for _, volSnapshot := range volSnapshots {
+		isAttached := false
+		for _, vol := range attachedVolumes {
+			if isSnapshotOf(volSnapshot, vol) {
+				isAttached = true
+				break
 			}
 		}
 
-		return nil
-	})
+		if isAttached {
+			attached = append(attached, volSnapshot)
+		} else {
+			others = append(others, volSnapshot)
+		}
+	}
 
-	return volumes, err
+	return attached, others
+}
+
+// isSnapshotOf reports whether volSnapshot is a snapshot of vol.
+func isSnapshotOf(volSnapshot *db.StorageVolume, vol db.StorageVolume) bool {
+	parentName, _, isSnapshot := api.GetParentAndSnapshotName(volSnapshot.Name)
+
+	return isSnapshot && vol.Project == volSnapshot.Project && vol.Pool == volSnapshot.Pool && vol.Name == parentName
 }
 
 // getAttachedVolumes returns a map of device names to storage volumes that are attached to the instance.
 func (d *common) getAttachedVolumes(inst instance.Instance) (attachedVolumes map[string]db.StorageVolume, err error) {
+	devices := inst.ExpandedDevices()
+
 	// Retrieve the instance's root disk volume storage pool.
-	_, rootDiskDevice, err := d.getRootDiskDevice()
+	_, rootDiskDevice, err := api.GetRootDiskDevice(devices.CloneNative())
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting root disk: %w", err)
 	}
@@ -1031,7 +1099,7 @@ func (d *common) getAttachedVolumes(inst instance.Instance) (attachedVolumes map
 	// device's source resolves.
 	storageProject := project.StorageVolumeProjectFromRecord(&instanceProject, dbCluster.StoragePoolVolumeTypeCustom)
 
-	for name, dev := range d.expandedDevices.Filter(filters.IsCustomVolumeDisk) {
+	for name, dev := range devices.Filter(filters.IsCustomVolumeDisk) {
 		// Storage cache lookup.
 		pool, err := storageCache.GetPool(dev["pool"])
 		if err != nil {
@@ -1183,11 +1251,17 @@ func (d *common) snapshotCommon(ctx context.Context, inst instance.Instance, nam
 		}
 	}
 
+	// "volatile.attached_volumes" is set below only from the volume snapshots this snapshot creates. A value on
+	// the instance, such as one stored by an older LXD, must not be inherited, as an all-exclusive delete of the
+	// snapshot deletes every volume snapshot the key references.
+	snapConfig := maps.Clone(inst.LocalConfig())
+	delete(snapConfig, "volatile.attached_volumes")
+
 	// Setup the arguments.
 	args := db.InstanceArgs{
 		Project:      inst.Project().Name,
 		Architecture: inst.Architecture(),
-		Config:       inst.LocalConfig(),
+		Config:       snapConfig,
 		Type:         inst.Type(),
 		Snapshot:     true,
 		Devices:      inst.LocalDevices(),
@@ -1576,13 +1650,13 @@ func (d *common) resolveRestoreSnapshots(inst instance.Instance, source instance
 	}
 
 	// Get attached volumes (map of device name -> volume).
-	attachedVolumes, err := d.getAttachedVolumes(source)
+	attachedVolumes, err := d.getAttachedVolumes(inst)
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting attached volumes: %w", err)
 	}
 
 	// Get attached volume snapshots.
-	attachedVolumeSnapshots, err := d.getAttachedVolumeSnapshots(source, attachedVolumeUUIDs)
+	attachedVolumeSnapshots, err := d.getAttachedVolumeSnapshots(source, attachedVolumeUUIDs, attachedVolumes)
 	if err != nil {
 		return nil, err
 	}
@@ -1619,15 +1693,25 @@ func (d *common) resolveRestoreSnapshots(inst instance.Instance, source instance
 	}
 
 	// Only the volumes the snapshot recorded are restored, so only those have to be exclusive now. A
-	// volume the snapshot skipped as shared is left alone either way.
-	for deviceName := range attachedVolumeUUIDs {
-		v, ok := attachedVolumes[deviceName]
-		if !ok {
+	// volume the snapshot skipped as shared is left alone either way. A volume is matched by the volume
+	// snapshots to restore rather than by the device it was recorded under, whose name can change after the
+	// snapshot.
+	for _, v := range attachedVolumes {
+		_, isShared := sharedVolumeNames[v.Pool+"/"+v.Name]
+		if !isShared {
 			continue
 		}
 
-		_, isShared := sharedVolumeNames[v.Pool+"/"+v.Name]
-		if isShared {
+		isRecorded := slices.ContainsFunc(restoreSnapshots, func(volSnapshot *db.StorageVolume) bool {
+			return isSnapshotOf(volSnapshot, v)
+		})
+
+		// A volume attached through more than one device is reported once.
+		isReported := slices.ContainsFunc(shared, func(sharedVol db.StorageVolume) bool {
+			return sharedVol.Pool == v.Pool && sharedVol.Name == v.Name
+		})
+
+		if isRecorded && !isReported {
 			shared = append(shared, v)
 		}
 	}

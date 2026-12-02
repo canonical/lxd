@@ -125,3 +125,52 @@ func TestMigrateReceiveCustomVolumesSnapshotRestriction(t *testing.T) {
 		})
 	}
 }
+
+func TestVolumeSnapshotsOfAttachedVolumes(t *testing.T) {
+	volume := func(projectName string, poolName string, name string) *db.StorageVolume {
+		return &db.StorageVolume{StorageVolume: api.StorageVolume{Project: projectName, Pool: poolName, Name: name}}
+	}
+
+	attachedVolumes := map[string]db.StorageVolume{"data": *volume(api.ProjectDefaultName, "pool1", "vol1")}
+
+	tests := []struct {
+		name         string
+		volSnapshot  *db.StorageVolume
+		wantAttached bool
+	}{
+		{
+			name:         "Snapshot of an attached volume",
+			volSnapshot:  volume(api.ProjectDefaultName, "pool1", "vol1/snap0"),
+			wantAttached: true,
+		},
+		{
+			name:        "Snapshot of another volume",
+			volSnapshot: volume(api.ProjectDefaultName, "pool1", "vol2/snap0"),
+		},
+		{
+			name:        "Snapshot of a volume with the same name in another pool",
+			volSnapshot: volume(api.ProjectDefaultName, "pool2", "vol1/snap0"),
+		},
+		{
+			name:        "Snapshot of a volume with the same name in another project",
+			volSnapshot: volume("p1", "pool1", "vol1/snap0"),
+		},
+		{
+			name:        "Attached volume itself",
+			volSnapshot: volume(api.ProjectDefaultName, "pool1", "vol1"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			attached, others := volumeSnapshotsOfAttachedVolumes([]*db.StorageVolume{tt.volSnapshot}, attachedVolumes)
+			if tt.wantAttached {
+				assert.Equal(t, []*db.StorageVolume{tt.volSnapshot}, attached)
+				assert.Empty(t, others)
+			} else {
+				assert.Empty(t, attached)
+				assert.Equal(t, []*db.StorageVolume{tt.volSnapshot}, others)
+			}
+		})
+	}
+}

@@ -4042,6 +4042,10 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 		}
 	}()
 
+	if userRequested {
+		internalConfigKeyPolicy.Apply(args.Config, oldLocalConfig)
+	}
+
 	// Apply the various changes
 	d.description = args.Description
 	d.architecture = args.Architecture
