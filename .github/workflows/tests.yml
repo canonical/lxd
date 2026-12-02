@@ -59,7 +59,7 @@ jobs:
           rm lxd-test.tar.gz
 
       - name: Build or restore LXD C dependencies
-        uses: ./.github/actions/cache-lxd-builddeps
+        uses: ./.github/actions/cache-dqlite-liblxc
         with:
           export-env: true
 
@@ -228,7 +228,7 @@ jobs:
           path: /home/runner/go/deps
 
       - name: Build or restore LXD C dependencies
-        uses: ./.github/actions/cache-lxd-builddeps
+        uses: ./.github/actions/cache-dqlite-liblxc
         with:
           export-env: true
 
