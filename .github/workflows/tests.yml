@@ -781,7 +781,7 @@ jobs:
           - ubuntu-latest
           - macos-latest
           - windows-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ ((github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && matrix.os == 'ubuntu-latest') && 'lxd-private' || matrix.os }}
     needs: code-tests
 
     steps:
