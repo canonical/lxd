@@ -653,8 +653,236 @@ test_snapshot_multi_volume() {
   lxc storage volume detach "${poolName}" vol-custom-name c1
   lxc storage volume delete "${poolName}" vol-custom-name
 
+  # Unlike a copy, a move keeps the custom volume snapshots "volatile.attached_volumes" names.
+  echo "Check a local move keeps \"volatile.attached_volumes\" on the snapshots."
+  lxc init --empty c4 -d "${SMALL_ROOT_DISK}"
+  lxc storage volume create "${poolName}" vol-move
+  lxc storage volume attach "${poolName}" vol-move c4 /mnt
+  lxc snapshot c4 c4-snap0 --disk-volumes=all-exclusive
+  local attachedVolumes
+  attachedVolumes="$(lxc config get c4/c4-snap0 volatile.attached_volumes)"
+  [ -n "${attachedVolumes}" ]
+  lxc project create move-target -c features.storage.volumes=false
+  lxc move c4 --target-project move-target
+  [ "$(lxc config get c4/c4-snap0 volatile.attached_volumes --project move-target)" = "${attachedVolumes}" ]
+  lxc delete c4 --project move-target
+  lxc project delete move-target
+  lxc storage volume delete "${poolName}" vol-move
+
   # Cleanup.
   lxc delete c1 -f
   lxc storage volume delete "${poolName}" shared
   lxc storage volume delete "${poolName}" non-shared
+}
+
+# Regression test for GHSA-38x5-q5r6-cc48: an instance create or update must not be able to set, change or
+# clear "volatile.attached_volumes", a new snapshot must not inherit it from the instance, a migration, a copy or a
+# backup import must not store it on a snapshot, and an all-exclusive delete or restore must not act on a
+# snapshot of a volume the instance does not attach.
+test_snapshot_volatile_attached_volumes_forgery() {
+  ensure_import_testimage
+
+  local poolName
+  poolName="lxdtest-$(basename "${LXD_DIR}")"
+
+  echo "Check a forged \"volatile.attached_volumes\" given when creating an instance is dropped rather than persisted."
+  lxc init --empty c1 -d "${SMALL_ROOT_DISK}" -c volatile.attached_volumes='{"mnt":"00000000-0000-0000-0000-000000000000"}'
+  [ "$(lxc config get c1 volatile.attached_volumes || echo fail)" = "" ]
+
+  echo "Check a forged \"volatile.attached_volumes\" with no prior value is dropped rather than persisted."
+  lxc config set c1 volatile.attached_volumes='{"mnt":"00000000-0000-0000-0000-000000000000"}'
+  [ "$(lxc config get c1 volatile.attached_volumes || echo fail)" = "" ]
+
+  echo "Check the forged mapping cannot be used to delete a custom volume snapshot the instance never attached."
+  lxc storage volume create "${poolName}" victim
+  lxc storage volume snapshot "${poolName}" victim vsnap
+  local victimUUID
+  victimUUID="$(lxc storage volume show "${poolName}" victim/vsnap | yq -r --exit-status '.config."volatile.uuid"')"
+  local forged="{\"mnt\":\"${victimUUID}\"}"
+
+  lxc config set c1 "volatile.attached_volumes=${forged}"
+  [ "$(lxc config get c1 volatile.attached_volumes || echo fail)" = "" ]
+  lxc query -X PATCH /1.0/instances/c1 -d "$(jq --null-input --exit-status --arg forged "${forged}" '{config: {"volatile.attached_volumes": $forged}}')"
+  [ "$(lxc config get c1 volatile.attached_volumes || echo fail)" = "" ]
+
+  lxc snapshot c1 c1-snap0
+  [ "$(lxc config get c1/c1-snap0 volatile.attached_volumes || echo fail)" = "" ]
+  lxc delete c1/c1-snap0 --disk-volumes=all-exclusive
+
+  echo "Check the victim volume snapshot survived."
+  lxc storage volume show "${poolName}" victim/vsnap
+
+  if [ "${LXD_VM_TESTS}" = "1" ]; then
+    echo "Check the same forged mapping on a virtual machine."
+    lxc init --empty --vm v1 --device "${SMALL_ROOT_DISK}"
+    lxc config set v1 "volatile.attached_volumes=${forged}"
+    [ "$(lxc config get v1 volatile.attached_volumes || echo fail)" = "" ]
+    lxc snapshot v1 v1-snap0
+    [ "$(lxc config get v1/v1-snap0 volatile.attached_volumes || echo fail)" = "" ]
+    lxc delete v1/v1-snap0 --disk-volumes=all-exclusive
+    lxc storage volume show "${poolName}" victim/vsnap
+    lxc delete v1
+  fi
+
+  echo "Check a value stored on the instance by an older LXD cannot be changed or cleared, and is not inherited by a new snapshot."
+  lxd sql global "INSERT INTO instances_config (instance_id, key, value) SELECT id, 'volatile.attached_volumes', '${forged}' FROM instances WHERE name = 'c1'" | grep -xF "Rows affected: 1"
+  [ "$(lxc config get c1 volatile.attached_volumes)" = "${forged}" ]
+  lxc config set c1 volatile.attached_volumes='{"mnt":"00000000-0000-0000-0000-000000000000"}'
+  [ "$(lxc config get c1 volatile.attached_volumes)" = "${forged}" ]
+  lxc config unset c1 volatile.attached_volumes
+  [ "$(lxc config get c1 volatile.attached_volumes)" = "${forged}" ]
+  lxc snapshot c1 c1-snap1
+  [ "$(lxc config get c1/c1-snap1 volatile.attached_volumes || echo fail)" = "" ]
+  lxc delete c1/c1-snap1 --disk-volumes=all-exclusive
+  lxc storage volume show "${poolName}" victim/vsnap
+
+  echo "Check a forged mapping on a snapshot made by an older LXD is not used by an all-exclusive restore or delete."
+  # The file is written after the victim volume snapshot, so restoring the volume from it removes the file. A
+  # volume attached to a running instance cannot be restored, so c2 is stopped for the restore.
+  lxc launch testimage c2 -d "${SMALL_ROOT_DISK}"
+  lxc storage volume attach "${poolName}" victim c2 /mnt
+  lxc exec c2 -- touch /mnt/after-vsnap
+  lxc stop -f c2
+  lxc snapshot c1 c1-snap2
+  lxd sql global "INSERT INTO instances_snapshots_config (instance_snapshot_id, key, value) SELECT instances_snapshots.id, 'volatile.attached_volumes', '${forged}' FROM instances_snapshots JOIN instances ON instances.id = instances_snapshots.instance_id WHERE instances.name = 'c1' AND instances_snapshots.name = 'c1-snap2'" | grep -xF "Rows affected: 1"
+  [ "$(lxc config get c1/c1-snap2 volatile.attached_volumes)" = "${forged}" ]
+  lxc restore c1 c1-snap2 --disk-volumes=all-exclusive
+  lxc start c2
+  lxc exec c2 -- test -f /mnt/after-vsnap
+  lxc delete c1/c1-snap2 --disk-volumes=all-exclusive
+  lxc storage volume show "${poolName}" victim/vsnap
+
+  echo "Check a forged mapping is not used for a volume the instance attaches together with another instance."
+  # The device names differ from the one the forged mapping records, so only the volume can match them.
+  lxc storage volume attach "${poolName}" victim c1 data /mnt
+  lxc storage volume attach "${poolName}" victim c1 data2 /mnt2
+  lxc snapshot c1 c1-snap3
+  lxd sql global "INSERT INTO instances_snapshots_config (instance_snapshot_id, key, value) SELECT instances_snapshots.id, 'volatile.attached_volumes', '${forged}' FROM instances_snapshots JOIN instances ON instances.id = instances_snapshots.instance_id WHERE instances.name = 'c1' AND instances_snapshots.name = 'c1-snap3'" | grep -xF "Rows affected: 1"
+  local restoreErr
+  if restoreErr="$(lxc restore c1 c1-snap3 --disk-volumes=all-exclusive 2>&1)"; then
+    echo "ERROR: An all-exclusive restore of a volume shared with another instance succeeded"
+    exit 1
+  fi
+
+  # The volume is reported once, although two devices attach it.
+  [ "$(grep -cxF "victim (volume is shared)" <<< "${restoreErr}")" = "1" ]
+  lxc exec c2 -- test -f /mnt/after-vsnap
+  lxc delete c1/c1-snap3 --disk-volumes=all-exclusive
+  lxc storage volume show "${poolName}" victim/vsnap
+
+  echo "Check a forged mapping naming a volume that is not a snapshot is skipped by an all-exclusive delete."
+  local victimVolumeUUID
+  victimVolumeUUID="$(lxc storage volume show "${poolName}" victim | yq -r --exit-status '.config."volatile.uuid"')"
+  lxc snapshot c1 c1-snap4
+  lxd sql global "INSERT INTO instances_snapshots_config (instance_snapshot_id, key, value) SELECT instances_snapshots.id, 'volatile.attached_volumes', '{\"mnt\":\"${victimVolumeUUID}\"}' FROM instances_snapshots JOIN instances ON instances.id = instances_snapshots.instance_id WHERE instances.name = 'c1' AND instances_snapshots.name = 'c1-snap4'" | grep -xF "Rows affected: 1"
+  lxc delete c1/c1-snap4 --disk-volumes=all-exclusive
+  lxc storage volume show "${poolName}" victim
+
+  echo "Check a forged mapping on a snapshot received through a migration or a local copy is dropped."
+  ensure_has_localhost_remote "${LXD_ADDR}"
+  lxc snapshot c1 c1-snap5
+  lxd sql global "INSERT INTO instances_snapshots_config (instance_snapshot_id, key, value) SELECT instances_snapshots.id, 'volatile.attached_volumes', '${forged}' FROM instances_snapshots JOIN instances ON instances.id = instances_snapshots.instance_id WHERE instances.name = 'c1' AND instances_snapshots.name = 'c1-snap5'" | grep -xF "Rows affected: 1"
+  lxc copy c1 localhost:c3
+  [ "$(lxc config get c3/c1-snap5 volatile.attached_volumes || echo fail)" = "" ]
+  lxc delete c3
+  lxc copy c1 c3
+  [ "$(lxc config get c3/c1-snap5 volatile.attached_volumes || echo fail)" = "" ]
+  lxc delete c3
+
+  echo "Check a forged mapping on an instance and a snapshot in an imported backup is dropped."
+  # The victim volume is attached to c1 alone from here on, so an all-exclusive delete acts on its snapshots.
+  lxc delete -f c2
+  lxc export c1 "${LXD_DIR}/c1.tar.gz"
+  lxc delete c1
+  lxc import "${LXD_DIR}/c1.tar.gz"
+  rm "${LXD_DIR}/c1.tar.gz"
+  [ "$(lxc config get c1 volatile.attached_volumes || echo fail)" = "" ]
+  [ "$(lxc config get c1/c1-snap5 volatile.attached_volumes || echo fail)" = "" ]
+  lxc delete c1/c1-snap5 --disk-volumes=all-exclusive
+  lxc storage volume show "${poolName}" victim/vsnap
+
+  # Cleanup.
+  lxc delete c1
+  lxc storage volume delete "${poolName}" victim
+}
+
+# An all-exclusive snapshot, restore or snapshot delete acts on the custom volumes attached to the instance, so
+# each requires the entitlement on the volume that the storage volume endpoint requires for the same action.
+test_snapshot_multi_volume_permissions() {
+  local poolName
+  poolName="lxdtest-$(basename "${LXD_DIR}")"
+
+  lxc init --empty c1 -d "${SMALL_ROOT_DISK}"
+  lxc storage volume create "${poolName}" vol1
+  lxc storage volume attach "${poolName}" vol1 c1 /mnt
+  lxc snapshot c1 c1-snap0 --disk-volumes=all-exclusive
+  lxc query "/1.0/storage-pools/${poolName}/volumes/custom/vol1/snapshots" | jq --exit-status 'length == 1'
+
+  echo "Set up a fine-grained TLS identity that can edit and snapshot the instance, and view the volume."
+  local conf
+  conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  LXD_CONF="${conf}" gen_cert_and_key "client"
+  lxc auth group create snapshotters
+  lxc auth group permission add snapshotters project default can_view # Required to grant entitlements on project resources.
+  lxc auth group permission add snapshotters instance c1 can_edit project=default
+  lxc auth group permission add snapshotters instance c1 can_manage_snapshots project=default
+  lxc auth group permission add snapshotters storage_volume vol1 can_view project=default pool="${poolName}" type=custom
+  local token
+  token="$(lxc auth identity create tls/snapshotter --quiet --group snapshotters)"
+  LXD_CONF="${conf}" lxc_remote remote add restricted "${token}"
+
+  echo "Check the identity cannot snapshot, restore or delete in all-exclusive mode without entitlements on the volume."
+  local output
+  if output="$(LXD_CONF="${conf}" lxc_remote snapshot restricted:c1 c1-snap1 --disk-volumes=all-exclusive 2>&1)"; then
+    echo "ERROR: An all-exclusive snapshot succeeded without can_manage_snapshots on the attached volume"
+    exit 1
+  fi
+
+  grep -wF "Forbidden" <<< "${output}"
+
+  if output="$(LXD_CONF="${conf}" lxc_remote restore restricted:c1 c1-snap0 --disk-volumes=all-exclusive 2>&1)"; then
+    echo "ERROR: An all-exclusive restore succeeded without can_edit on the attached volume"
+    exit 1
+  fi
+
+  grep -wF "Forbidden" <<< "${output}"
+
+  if output="$(LXD_CONF="${conf}" lxc_remote delete restricted:c1/c1-snap0 --disk-volumes=all-exclusive 2>&1)"; then
+    echo "ERROR: An all-exclusive snapshot delete succeeded without can_manage_snapshots on the attached volume"
+    exit 1
+  fi
+
+  grep -wF "Forbidden" <<< "${output}"
+  lxc config show c1/c1-snap0 > /dev/null
+  lxc query "/1.0/storage-pools/${poolName}/volumes/custom/vol1/snapshots" | jq --exit-status 'length == 1'
+
+  echo "Check the identity can snapshot, restore and delete in root mode."
+  LXD_CONF="${conf}" lxc_remote snapshot restricted:c1 c1-snap1
+  LXD_CONF="${conf}" lxc_remote restore restricted:c1 c1-snap1
+  LXD_CONF="${conf}" lxc_remote delete restricted:c1/c1-snap1
+  lxc query "/1.0/storage-pools/${poolName}/volumes/custom/vol1/snapshots" | jq --exit-status 'length == 1'
+
+  echo "Check can_manage_snapshots on the volume allows an all-exclusive snapshot and delete, but not a restore."
+  lxc auth group permission add snapshotters storage_volume vol1 can_manage_snapshots project=default pool="${poolName}" type=custom
+  LXD_CONF="${conf}" lxc_remote snapshot restricted:c1 c1-snap1 --disk-volumes=all-exclusive
+  lxc query "/1.0/storage-pools/${poolName}/volumes/custom/vol1/snapshots" | jq --exit-status 'length == 2'
+
+  if output="$(LXD_CONF="${conf}" lxc_remote restore restricted:c1 c1-snap1 --disk-volumes=all-exclusive 2>&1)"; then
+    echo "ERROR: An all-exclusive restore succeeded without can_edit on the attached volume"
+    exit 1
+  fi
+
+  grep -wF "Forbidden" <<< "${output}"
+  LXD_CONF="${conf}" lxc_remote delete restricted:c1/c1-snap1 --disk-volumes=all-exclusive
+  lxc query "/1.0/storage-pools/${poolName}/volumes/custom/vol1/snapshots" | jq --exit-status 'length == 1'
+
+  echo "Check can_edit on the volume allows an all-exclusive restore."
+  lxc auth group permission add snapshotters storage_volume vol1 can_edit project=default pool="${poolName}" type=custom
+  LXD_CONF="${conf}" lxc_remote restore restricted:c1 c1-snap0 --disk-volumes=all-exclusive
+
+  # Cleanup.
+  lxc auth identity delete tls/snapshotter
+  lxc auth group delete snapshotters
+  lxc delete c1
+  lxc storage volume delete "${poolName}" vol1
 }

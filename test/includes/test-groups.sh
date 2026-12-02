@@ -304,6 +304,8 @@ readonly test_group_standalone_storage=(
     "snapshot_volume_db_recovery"
     "snapshot_fail"
     "snapshot_multi_volume"
+    "snapshot_multi_volume_permissions"
+    "snapshot_volatile_attached_volumes_forgery"
     "storage_volume_recover"
     "storage_volume_recover_by_container"
     "storage"
