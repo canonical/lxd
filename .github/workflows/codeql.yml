@@ -66,11 +66,32 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Go
+        if: matrix.language == 'go'
+        # zizmor: ignore[cache-poisoning]
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+
+      # Install C headers and build tools needed to compile LXD's CGO code (Go only).
+      - name: Install LXD build dependencies
+        if: matrix.language == 'go'
+        uses: $/.github/actions/install-lxd-builddeps
+
+      # Build or restore dqlite/liblxc from the daily cache (Go only). On a cache
+      # miss the action builds from the checked-out workspace.
+      - name: Build or restore dqlite/liblxc dependencies
+        if: matrix.language == 'go'
+        uses: $/.github/actions/cache-dqlite-liblxc
+        with:
+          export-env: true
+
       # Initializes the CodeQL tools for scanning.
       - name: Initialize CodeQL
         uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.language == 'go' && 'manual' || 'none' }}
           # If you wish to specify custom queries, you can do so here or in a config file.
           # By default, queries listed here will override any specified in a config file.
           # Prefix the list here with "+" to use these queries and those in the config file.
@@ -78,21 +99,17 @@ jobs:
           # For more details on CodeQL's query packs, refer to: https://docs.github.com/en/code-security/code-scanning/automatically-scanning-your-code-for-vulnerabilities-and-errors/configuring-code-scanning#using-queries-in-ql-packs
           # queries: security-extended,security-and-quality
 
-
       # Autobuild attempts to build any compiled languages (C/C++, C#, Go, Java, or Swift).
-      # If this step fails, then you should remove it and run the build manually (see below)
       - name: Autobuild
+        if: matrix.language != 'go'
         uses: github/codeql-action/autobuild@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
 
-      # ℹ️ Command-line programs to run using the OS shell.
-      # 📚 See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsrun
-
-      #   If the Autobuild fails above, remove it and uncomment the following three lines.
-      #   modify them (or add more) to build your code if your project, please refer to the EXAMPLE below for guidance.
-
-      # - run: |
-      #     echo "Run, Build Application using script"
-      #     ./location_of_script_within_repo/buildscript.sh
+      # Manual build for Go to ensure all CGO packages are compiled with the correct headers.
+      - name: Build LXD
+        if: matrix.language == 'go'
+        run: |
+          set -eux
+          make all
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
