@@ -7,7 +7,12 @@ set -eu
 install_lxd
 
 # Configure LXD
-lxd init --auto --storage-backend zfs --storage-create-loop 24
+poolDriver="zfs"
+if ! ensureZFSSupport; then
+    echo "${LXD_SNAP_CHANNEL} does not support ${poolDriver} on this kernel, falling back to btrfs"
+    poolDriver="btrfs"
+fi
+lxd init --auto --storage-backend "${poolDriver}" --storage-create-loop 24
 
 # Test
 set -x
