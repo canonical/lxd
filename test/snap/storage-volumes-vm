@@ -13,6 +13,10 @@ IMAGE="${TEST_IMG:-ubuntu-minimal-daily:24.04}"
 
 poolDriverList="${1:-dir btrfs lvm lvm-thin zfs ceph}"
 
+if echo "${poolDriverList}" | grep -wF "zfs"; then
+    ensureZFSSupport || true
+fi
+
 # Configure LXD
 lxc project switch default
 lxc network create lxdbr0
@@ -84,6 +88,10 @@ instance_multi_volume_snapshot_test() {
 
 for poolDriver in $poolDriverList
 do
+	if [ "${poolDriver}" = "zfs" ] && ! hasSupportedStorageDriver zfs; then
+		echo "Skipping ${poolDriver} storage driver, not supported by ${LXD_SNAP_CHANNEL} on this kernel"
+		continue
+	fi
 	echo "==> Create storage pool using driver ${poolDriver}"
 	if [ "${poolDriver}" = "dir" ]; then
 		lxc storage create "${poolName}" "${poolDriver}" volume.size=3584MiB
