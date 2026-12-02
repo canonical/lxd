@@ -69,6 +69,10 @@ else
 fi
 
 for poolDriver in $poolDriverList; do
+        if [ "${poolDriver}" = "zfs" ] && ! hasSupportedStorageDriver zfs; then
+                echo "Skipping ${poolDriver} storage driver, not supported by ${LXD_SNAP_CHANNEL} on this kernel"
+                continue
+        fi
         poolName="vmpool-${poolDriver}-$$"
         echo "==> Create storage pool using driver ${poolDriver}"
         if [ "${poolDriver}" = "dir" ] || [ "${poolDriver}" = "ceph" ]; then
@@ -231,10 +235,13 @@ for poolDriver in $poolDriverList; do
         echo "==> Create storage pool using different driver than ${poolDriver}"
         if [ "${poolDriver}" != "dir" ]; then
                 lxc storage create "${poolName}2" dir
-        else
-                # Falback to ZFS in case the selected driver is dir to
+        elif hasSupportedStorageDriver zfs; then
+                # Fallback to ZFS in case the selected driver is dir to
                 # also allow testing migration to a different driver if dir.
-                lxc storage create "${poolName}2" zfs
+                lxc storage create "${poolName}2" zfs size=20GiB
+        else
+                # Fallback to btrfs when ZFS is not supported.
+                lxc storage create "${poolName}2" btrfs size=20GiB
         fi
 
         echo "==> Checking VM can be migrated with snapshots (different storage pool)"
@@ -546,11 +553,19 @@ for poolDriver in $poolDriverList; do
 
         echo "==> Copy to different storage pool with different driver and check size"
         dstPoolDriver=zfs # Use ZFS storage pool as that has fixed volumes not files.
-        if [ "${poolDriver}" = "zfs" ]; then
-                dstPoolDriver=lvm # Use something different when testing ZFS.
+        dstPoolConfig=()
+        if [ "${poolDriver}" = "zfs" ] || ! hasSupportedStorageDriver zfs; then
+                if [ "${poolDriver}" = "lvm" ] || [ "${poolDriver}" = "lvm-thin" ]; then
+                        dstPoolDriver=btrfs # Use something different when testing LVM without ZFS.
+                else
+                        dstPoolDriver=lvm # Use something different when testing ZFS or when ZFS is unsupported.
+                        if [ "${poolDriver}" != "powerflex" ]; then
+                                dstPoolConfig=(lvm.use_thinpool=false)
+                        fi
+                fi
         fi
 
-        lxc storage create "${poolName}-${dstPoolDriver}" "${dstPoolDriver}" size=20GiB
+        lxc storage create "${poolName}-${dstPoolDriver}" "${dstPoolDriver}" size=20GiB "${dstPoolConfig[@]}"
         lxc copy v1 v2 -s "${poolName}-${dstPoolDriver}"
         lxc start v2
         waitInstanceReady v2
