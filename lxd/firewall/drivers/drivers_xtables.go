@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/kballard/go-shellquote"
 	"github.com/pkg/errors"
 
 	"github.com/canonical/lxd/lxd/project"
@@ -876,12 +877,17 @@ func (d Xtables) iptablesClear(ipVersion uint, comments []string, fromTables ...
 					continue
 				}
 
+				// Split the listed rule as a shell would, without running one.
+				fields, err := shellquote.Split(line)
+				if err != nil {
+					return fmt.Errorf("Failed parsing IPv%d rule %q: %w", ipVersion, line, err)
+				}
+
 				// Remove the entry.
-				fields := strings.Fields(line)
 				fields[0] = "-D"
 
 				args = append(baseArgs, fields...)
-				_, err = shared.TryRunCommand("sh", "-c", fmt.Sprintf("%s %s", cmd, strings.Join(args, " ")))
+				_, err = shared.TryRunCommand(cmd, args...)
 				if err != nil {
 					return err
 				}
