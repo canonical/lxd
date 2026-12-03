@@ -781,6 +781,44 @@ migration() {
   lxc_remote storage volume copy l2:"$remote_pool2"/pull-vol-source l1:"$remote_pool1"/pull-vol-relay --target-project restricted --mode=relay
   lxc_remote storage volume delete l1:"$remote_pool1" pull-vol-relay --project restricted
 
+  sub_test "Restricted project prevents push mode migration from the source"
+
+  # Push mode makes the source server connect to a client-chosen target URL, so a restricted
+  # project that owns the source instance, snapshot or custom volume must not be allowed to use it.
+  lxc_remote project set l1:restricted restricted.snapshots=allow
+  lxc_remote init --empty l1:push-src --project restricted
+  lxc_remote snapshot l1:push-src --project restricted
+  lxc_remote storage volume create l1:"$remote_pool1" push-vol-src size="${minimal_size}" --project restricted
+  lxc_remote storage volume snapshot l1:"$remote_pool1" push-vol-src --project restricted
+
+  # The restricted project exists only on l1, so --target-project default keeps the destination on l2 in a
+  # project that exists. Otherwise the push fails on l2 before it reaches the source restriction on l1. Each
+  # copy uses a distinct destination name, because a rejected push can leave its destination pending until it
+  # times out.
+  push_err="$(lxc_remote copy l1:push-src l2:push-dst --project restricted --target-project default --mode=push 2>&1 || true)"
+  echo "${push_err}" | grep -qF "Restricted projects are not allowed to use push mode migration"
+  push_err="$(lxc_remote copy l1:push-src/snap0 l2:push-dst-snap --project restricted --target-project default --mode=push 2>&1 || true)"
+  echo "${push_err}" | grep -qF "Restricted projects are not allowed to use push mode migration"
+  push_err="$(lxc_remote storage volume copy l1:"$remote_pool1"/push-vol-src l2:"$remote_pool2"/push-vol-dst --project restricted --target-project default --mode=push 2>&1 || true)"
+  echo "${push_err}" | grep -qF "Restricted projects are not allowed to use push mode migration"
+  push_err="$(lxc_remote storage volume copy l1:"$remote_pool1"/push-vol-src/snap0 l2:"$remote_pool2"/push-vol-dst-snap --project restricted --target-project default --mode=push 2>&1 || true)"
+  echo "${push_err}" | grep -qF "Restricted projects are not allowed to use push mode migration"
+
+  # A cluster link to the target allows the push, because the server admin configured the destination.
+  link_token="$(LXD_DIR="${lxd2_dir}" lxc cluster link create l1 --quiet)"
+  lxc cluster link create l2 --token "${link_token}"
+  lxc_remote copy l1:push-src l2:push-dst-link --project restricted --target-project default --mode=push
+  lxc_remote delete l2:push-dst-link
+  lxc cluster link delete l2
+  LXD_DIR="${lxd2_dir}" lxc cluster link delete l1
+
+  # Relay mode keeps the source server from connecting out, because the client moves the data.
+  lxc_remote copy l1:push-src l2:push-dst-relay --project restricted --target-project default --mode=relay
+  lxc_remote delete l2:push-dst-relay
+
+  lxc_remote delete l1:push-src --project restricted
+  lxc_remote storage volume delete l1:"$remote_pool1" push-vol-src --project restricted
+
   # Clean up volume and restricted project
   lxc_remote storage volume delete l2:"$remote_pool2" pull-vol-source
   lxc_remote project delete l1:restricted
