@@ -16,11 +16,32 @@ import (
 	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
+	"github.com/canonical/lxd/lxd/project/limits"
+	"github.com/canonical/lxd/lxd/response"
+	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/shared/api"
 )
+
+// denyRestrictedPushModeMigration denies a push mode migration from a restricted project unless the target is a
+// configured cluster link, because push mode makes this server connect to the target URL. It returns nil when the
+// migration is allowed.
+func denyRestrictedPushModeMigration(r *http.Request, s *state.State, operationURL string, certificatePEM string, projectConfigs ...map[string]string) response.Response {
+	err := limits.AllowPushModeMigration(projectConfigs...)
+	if err == nil {
+		return nil
+	}
+
+	pushErr := cluster.AllowRestrictedPushMigration(r.Context(), s, operationURL, certificatePEM)
+	if pushErr != nil {
+		return response.Forbidden(fmt.Errorf("%w: %w", err, pushErr))
+	}
+
+	return nil
+}
 
 type migrationFields struct {
 	controlLock sync.Mutex
