@@ -990,10 +990,18 @@ test_instance_shutdown_action_vm() {
   lxc_monitor_start "${monfile}" --type=lifecycle --format=json
   local mon_pid="${LXC_MONITOR_PID}"
 
-  # Restart through the API, then guest initiated power off.
-  lxc restart v1
+  # The minimal image runs no logind, so a graceful stop or restart through the ACPI power button never completes.
+  # Reboot and power off from inside the guest instead.
+  local pid
+  pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')"
+  lxc exec v1 -- systemctl reboot --force || true
+  for _ in $(seq 60); do
+    [ "$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')" != "${pid}" ] && break
+    sleep 1
+  done
+
   waitInstanceReady v1
-  lxc exec v1 -- systemctl poweroff || true
+  lxc exec v1 -- systemctl poweroff --force || true
   for _ in $(seq 60); do
     [ "$(lxc list -f csv -c s v1)" = "STOPPED" ] && break
     sleep 1
