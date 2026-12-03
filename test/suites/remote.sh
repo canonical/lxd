@@ -199,6 +199,30 @@ test_remote_admin() {
   echo y | lxc_remote remote add foo "${LXD_ADDR}"
   lxc_remote remote remove foo
 
+  sub_test "Verify --certificate-fingerprint accepts a matching fingerprint"
+  fingerprint="$(lxc query /1.0 | jq --raw-output --exit-status '.environment.certificate_fingerprint')"
+  lxc_remote remote add foo "${LXD_ADDR}" --certificate-fingerprint="${fingerprint}"
+  lxc_remote remote list -f csv | grep '^foo,'
+  lxc_remote remote remove foo
+
+  sub_test "Verify --certificate-fingerprint rejects a mismatched (partial) fingerprint"
+  if lxc_remote remote add foo "${LXD_ADDR}" --certificate-fingerprint="${fingerprint:0:16}"; then
+    echo "ERROR: Remote added with a mismatched (partial) fingerprint" >&2
+    exit 1
+  fi
+
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" lxc_remote remote add foo "${LXD_ADDR}" --certificate-fingerprint="${fingerprint:0:16}" 2>&1)" = "Error: The provided fingerprint does not match the server certificate fingerprint" ]
+  if lxc_remote remote list -f csv | grep '^foo,'; then
+    echo "ERROR: Remote added with a mismatched (partial) fingerprint" >&2
+    exit 1
+  fi
+
+  sub_test "Verify --certificate-fingerprint cannot be used with --accept-certificate"
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" lxc_remote remote add foo "${LXD_ADDR}" --accept-certificate --certificate-fingerprint="${fingerprint}" 2>&1)" = 'Error: if any flags in the group [accept-certificate certificate-fingerprint] are set none of the others can be; [accept-certificate certificate-fingerprint] were all set' ]
+
+  sub_test "Verify --certificate-fingerprint cannot be used with a trust token"
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" lxc_remote remote add foo "${LXD_ADDR}" --certificate-fingerprint="${fingerprint}" --token "${token}" 2>&1)" = "Error: The --certificate-fingerprint flag is not supported when adding a remote using a trust token" ]
+
   # we just re-add our cert under a different name to test the cert
   # manipulation mechanism.
   gen_cert_and_key client2

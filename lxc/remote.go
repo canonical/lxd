@@ -75,13 +75,14 @@ type cmdRemoteAdd struct {
 	global *cmdGlobal
 	remote *cmdRemote
 
-	flagAcceptCert bool
-	flagPassword   string
-	flagToken      string
-	flagPublic     bool
-	flagProtocol   string
-	flagAuthType   string
-	flagProject    string
+	flagAcceptCert      bool
+	flagCertFingerprint string
+	flagPassword        string
+	flagToken           string
+	flagPublic          bool
+	flagProtocol        string
+	flagAuthType        string
+	flagProject         string
 }
 
 // Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
@@ -99,6 +100,8 @@ Basic authentication can be used when combined with the "simplestreams" protocol
 
 	cmd.RunE = c.run
 	cmd.Flags().BoolVar(&c.flagAcceptCert, "accept-certificate", false, "Accept certificate")
+	cmd.Flags().StringVar(&c.flagCertFingerprint, "certificate-fingerprint", "", cli.FormatStringFlagLabel("Accept certificate only if its fingerprint matches"))
+	cmd.MarkFlagsMutuallyExclusive("accept-certificate", "certificate-fingerprint")
 	cmd.Flags().StringVar(&c.flagPassword, "password", "", cli.FormatStringFlagLabel("Remote admin password"))
 	cmd.Flags().StringVar(&c.flagToken, "token", "", cli.FormatStringFlagLabel("Remote trust token"))
 	cmd.Flags().StringVar(&c.flagProtocol, "protocol", "", cli.FormatStringFlagLabel("Server protocol (lxd or simplestreams"))
@@ -159,6 +162,11 @@ func (c *cmdRemoteAdd) runToken(addr string, server string, token string, rawTok
 	// Certificate cannot be blindly accepted when using a trust token.
 	if c.flagAcceptCert {
 		return errors.New("The --accept-certificate flag is not supported when adding a remote using a trust token")
+	}
+
+	// The trust token already carries the server certificate fingerprint.
+	if c.flagCertFingerprint != "" {
+		return errors.New("The --certificate-fingerprint flag is not supported when adding a remote using a trust token")
 	}
 
 	err := conf.GenerateClientCertificate()
@@ -345,6 +353,11 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) error {
 		return errors.New("The --accept-certificate flag is not supported when adding a remote using a trust token")
 	}
 
+	// The trust token already carries the server certificate fingerprint.
+	if c.flagToken != "" && c.flagCertFingerprint != "" {
+		return errors.New("The --certificate-fingerprint flag is not supported when adding a remote using a trust token")
+	}
+
 	// Validate the server name.
 	if strings.Contains(server, ":") {
 		return errors.New("Remote names may not contain colons")
@@ -509,11 +522,16 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) error {
 
 	// Handle certificate prompt
 	if certificate != nil {
-		// Prompt for certificate acceptance if user did not allow us to blindly
-		// accept the remote certificate.
-		if !c.flagAcceptCert {
-			digest := shared.CertFingerprint(certificate)
+		digest := shared.CertFingerprint(certificate)
 
+		// Only accept the remote certificate if it matches the provided fingerprint.
+		// Otherwise, prompt for certificate acceptance if user did not allow us to
+		// blindly accept the remote certificate.
+		if c.flagCertFingerprint != "" {
+			if c.flagCertFingerprint != digest {
+				return errors.New("The provided fingerprint does not match the server certificate fingerprint")
+			}
+		} else if !c.flagAcceptCert {
 			fmt.Printf("Certificate fingerprint: %s\n", digest)
 			fmt.Print("ok (y/n/[fingerprint])? ")
 			for {
