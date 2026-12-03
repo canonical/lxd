@@ -2068,9 +2068,30 @@ func (s *Server) HandleFinitModuleSyscall(c Instance, siov *Iovec) int {
 		return int(-C.EPERM)
 	}
 
-	moduleFileFD, err := unix.Openat(siov.procFd, fmt.Sprintf("fd/%d", fd), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	// Pin the caller's file before checking its type. The caller can reuse its fd.
+	modulePathFD, err := unix.Openat(siov.procFd, fmt.Sprintf("fd/%d", fd), unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
-		ctx["err"] = fmt.Sprintf("Cannot open module file (unix.Openat): %v", err)
+		ctx["err"] = fmt.Sprintf("Cannot resolve module file: %v", err)
+		return int(-C.EPERM)
+	}
+
+	defer func() { _ = unix.Close(modulePathFD) }()
+
+	var stat unix.Stat_t
+	err = unix.Fstat(modulePathFD, &stat)
+	if err != nil {
+		ctx["err"] = fmt.Sprintf("Cannot stat module file: %v", err)
+		return int(-C.EPERM)
+	}
+
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		ctx["err"] = "Module file must be a regular file"
+		return int(-C.EPERM)
+	}
+
+	moduleFileFD, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", modulePathFD), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		ctx["err"] = fmt.Sprintf("Cannot reopen module file: %v", err)
 		return int(-C.EPERM)
 	}
 
