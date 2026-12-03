@@ -472,6 +472,13 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 			return response.OperationResponse(op)
 		}
 
+		if req.Target != nil {
+			resp := denyRestrictedPushModeMigration(r, s, req.Target.Operation, req.Target.Certificate, inst.Project().Config)
+			if resp != nil {
+				return resp
+			}
+		}
+
 		// We keep the req.ContainerOnly for backward compatibility.
 		instanceOnly := req.InstanceOnly || req.ContainerOnly //nolint:staticcheck,unused
 		ws, err := newMigrationSource(inst, req.Live, instanceOnly, req.AllowInconsistent, req.DiskVolumesMode, "", req.Target)

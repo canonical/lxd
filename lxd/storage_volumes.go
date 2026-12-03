@@ -2006,6 +2006,37 @@ func storageVolumePostClusteringMigrate(s *state.State, srcPool storagePools.Poo
 
 // storagePoolVolumeTypePostMigration handles volume migration type POST requests.
 func storagePoolVolumeTypePostMigration(state *state.State, r *http.Request, requestProjectName string, effectiveProjectName string, details storageVolumeDetails, req api.StorageVolumePost) response.Response {
+	if req.Target != nil {
+		// A project without features.storage.volumes shares its custom volumes with the default project, so the
+		// request project is checked as well as the effective (owner) project.
+		var requestProjectConfig, effectiveProjectConfig map[string]string
+		err := state.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+			requestProjectConfig, err = cluster.GetProjectConfig(ctx, tx.Tx(), requestProjectName)
+			if err != nil {
+				return err
+			}
+
+			if effectiveProjectName == requestProjectName {
+				effectiveProjectConfig = requestProjectConfig
+
+				return nil
+			}
+
+			effectiveProjectConfig, err = cluster.GetProjectConfig(ctx, tx.Tx(), effectiveProjectName)
+
+			return err
+		})
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		resp := denyRestrictedPushModeMigration(r, state, req.Target.Operation, req.Target.Certificate, requestProjectConfig, effectiveProjectConfig)
+		if resp != nil {
+			return resp
+		}
+	}
+
 	ws, err := newStorageMigrationSource(req.VolumeOnly, req.Target)
 	if err != nil {
 		return response.InternalError(err)
