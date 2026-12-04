@@ -1,4 +1,4 @@
-test_container_devices_nic_p2p_peer_vm() {
+test_vm_devices_nic_p2p_peer() {
   ensure_import_ubuntu_vm_image
 
   vm1="p2p-vm1$$"
@@ -54,7 +54,7 @@ test_container_devices_nic_p2p_peer_vm() {
     return 1
   }
 
-  test_container_devices_nic_p2p_peer_vm_cleanup() {
+  test_vm_devices_nic_p2p_peer_cleanup() {
     lxc stop -f "${vm1}" "${vm2}" 2>/dev/null || true
     lxc config device set "${vm1}" eth1 peer "" 2>/dev/null || true
     lxc config device set "${vm2}" eth1 peer "" 2>/dev/null || true
@@ -66,7 +66,7 @@ test_container_devices_nic_p2p_peer_vm() {
   local orig_exit_trap
   orig_exit_trap=$(trap -p EXIT | sed -E "s/^trap -- '(.*)' EXIT$/\1/")
   # shellcheck disable=SC2064 # Expand the captured harness trap now, not when signalled.
-  trap "test_container_devices_nic_p2p_peer_vm_cleanup; ${orig_exit_trap}" EXIT
+  trap "test_vm_devices_nic_p2p_peer_cleanup; ${orig_exit_trap}" EXIT
 
   startNicCount=$(find /sys/class/net | wc -l)
 
@@ -169,7 +169,73 @@ test_container_devices_nic_p2p_peer_vm() {
   lxc exec -T -n "${vm2}" -- /bin/ip addr add "${subnet1}.2/24" dev "${iface2}"
   p2p_peer_vm_connect "${vm1}" "${subnet1}.2"
 
-  test_container_devices_nic_p2p_peer_vm_cleanup
+  # Nested p2p NICs use QEMU's composable SR-IOV support. Probe the device rather
+  # than parsing a version so that backports with the feature are accepted.
+  if ! "qemu-system-$(uname -m)" -device virtio-net-pci,help 2>&1 | grep -F "sriov-pf" >/dev/null; then
+    echo "==> SKIP: nested p2p NICs require QEMU with composable SR-IOV support"
+  else
+    sub_test "Nested p2p NICs as guest SR-IOV PF/VFs"
+
+    mac3="00:16:3e:aa:bb:03"
+    mac4="00:16:3e:aa:bb:04"
+    subnet3="198.20.${ipRand}"
+
+    # Nested NICs change the guest PCI topology and must be added while stopped.
+    lxc stop -f "${vm1}" "${vm2}"
+    lxc config device add "${vm1}" eth2 nic nictype=p2p name=eth2 nested=eth1 hwaddr="${mac3}" peer="${vm2}:eth2"
+    lxc config device add "${vm2}" eth2 nic nictype=p2p name=eth2 nested=eth1 hwaddr="${mac4}" peer="${vm1}:eth2"
+
+    lxc start "${vm2}"
+    waitInstanceReady "${vm2}"
+    lxc start "${vm1}"
+    waitInstanceReady "${vm1}"
+    sleep 1
+
+    if ! p2p_peer_vm_find_ifaces; then
+      echo "peer NICs not found in the VMs after adding nested NICs"
+      false
+    fi
+
+    # Enable the VFs in both guests. The virtio-net VF is named <pf>v0.
+    for vm in "${vm1}" "${vm2}"; do
+      # shellcheck disable=SC2016 # Expanded inside the guest, not by the test shell.
+      lxc exec "${vm}" -- /bin/bash -c '
+        for dev in /sys/bus/pci/devices/*; do
+          [ -e "${dev}/sriov_totalvfs" ] || continue
+          echo 1 > "${dev}/sriov_numvfs"
+          exit 0
+        done
+        exit 1
+      '
+    done
+
+    vf1="${iface1}v0"
+    vf2="${iface2}v0"
+    for _ in $(seq 1 30); do
+      if lxc exec "${vm1}" -- /usr/bin/test -e "/sys/class/net/${vf1}" && lxc exec "${vm2}" -- /usr/bin/test -e "/sys/class/net/${vf2}"; then
+        break
+      fi
+
+      sleep 1
+    done
+
+    lxc exec "${vm1}" -- /usr/bin/test -e "/sys/class/net/${vf1}"
+    lxc exec "${vm2}" -- /usr/bin/test -e "/sys/class/net/${vf2}"
+
+    lxc exec "${vm1}" -- /bin/ip link set "${vf1}" up
+    lxc exec "${vm2}" -- /bin/ip link set "${vf2}" up
+    lxc exec "${vm1}" -- /bin/ip addr add "${subnet3}.1/24" dev "${vf1}"
+    lxc exec "${vm2}" -- /bin/ip addr add "${subnet3}.2/24" dev "${vf2}"
+    p2p_peer_vm_connect "${vm1}" "${subnet3}.2"
+
+    # Nested NICs cannot be hotplugged while the VM is running.
+    if lxc config device add "${vm1}" eth3 nic nictype=p2p nested=eth1 peer="${vm2}:eth3"; then
+      echo "nested p2p NIC was hotplugged while the VM was running"
+      false
+    fi
+  fi
+
+  test_vm_devices_nic_p2p_peer_cleanup
   # shellcheck disable=SC2064 # Restore the captured harness trap.
   trap "${orig_exit_trap}" EXIT
 
