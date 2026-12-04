@@ -20,13 +20,9 @@ test_static_analysis() {
     fi
 
     # Shell static analysis
-    if command -v shellcheck >/dev/null 2>&1; then
-      shellcheck --shell bash -e SC2086,SC2269,SC2295 test/*.sh test/includes/*.sh test/suites/*.sh test/backends/*.sh
-      # Also check the snap helpers with all three warnings enabled.
-      shellcheck --shell bash test/local-snap.sh test/includes/snap.sh test/includes/snap-helpers.sh test/includes/coverage.sh
-    else
-      echo "shellcheck not found, shell static analysis disabled"
-    fi
+    shellcheck --shell bash -e SC2086,SC2269,SC2295 test/*.sh test/includes/*.sh test/suites/*.sh test/backends/*.sh
+    # Also check the snap helpers with all three warnings enabled.
+    shellcheck --shell bash test/local-snap.sh test/includes/snap.sh test/includes/snap-helpers.sh test/includes/coverage.sh
 
     ## Functions starting by empty line
     OUT="$(grep -r "^$" -B1 . 2>/dev/null | grep -v '^\./doc/' | grep "func " | grep -v "}$" | grep -v "./lxd/sqlite/" || true)"
