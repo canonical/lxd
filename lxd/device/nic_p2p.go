@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -20,14 +21,42 @@ import (
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/revert"
+	"github.com/canonical/lxd/shared/validate"
 )
+
+// nicP2PMaxNested is the maximum number of p2p NICs that can be nested under a single parent.
+// A PCIe slot has eight functions: the parent uses function 0 and the nested NICs use functions 1-7.
+const nicP2PMaxNested = 7
 
 type nicP2P struct {
 	deviceCommon
 }
 
-// CanHotPlug returns whether the device can be managed whilst the instance is running. Returns true.
+// nicP2PNestedChildren returns the sorted names of the p2p NICs nested under the supplied device.
+func nicP2PNestedChildren(devices deviceConfig.Devices, name string) []string {
+	children := make([]string, 0)
+
+	for devName, dev := range devices {
+		if dev["type"] == "nic" && dev["nictype"] == "p2p" && dev["nested"] == name {
+			children = append(children, devName)
+		}
+	}
+
+	sort.Strings(children)
+	return children
+}
+
+// CanHotPlug returns whether the device can be managed whilst the instance is running.
+// Nested p2p NICs and parents of nested p2p NICs change the guest PCI topology and require a stop.
 func (d *nicP2P) CanHotPlug() bool {
+	if d.config["nested"] != "" {
+		return false
+	}
+
+	if d.inst != nil && len(nicP2PNestedChildren(d.inst.ExpandedDevices(), d.name)) > 0 {
+		return false
+	}
+
 	return true
 }
 
@@ -51,11 +80,24 @@ func (d *nicP2P) validateConfig(instConf instance.ConfigReader) error {
 		"ipv6.routes",
 		"boot.priority",
 		"peer",
+		"nested",
 	}
 
 	err := d.config.Validate(nicValidationRules([]string{}, optionalFields, instConf))
 	if err != nil {
 		return err
+	}
+
+	err = d.validateNestedConfig(instConf)
+	if err != nil {
+		return err
+	}
+
+	if d.inst != nil {
+		err = nicP2PValidateNestedCount(d.name, nicP2PNestedChildren(instConf.ExpandedDevices(), d.name))
+		if err != nil {
+			return err
+		}
 	}
 
 	err = d.validatePeerChange(instConf)
@@ -71,6 +113,104 @@ func (d *nicP2P) validateConfig(instConf instance.ConfigReader) error {
 	}
 
 	return nil
+}
+
+// nicP2PValidateNestedBasics validates the per-device nested NIC options.
+func nicP2PValidateNestedBasics(instType instancetype.Type, name string, config deviceConfig.Device) error {
+	nested := config["nested"]
+	if nested == "" {
+		return nil
+	}
+
+	if instType == instancetype.Container {
+		return errors.New("The nested option is only supported for virtual machines")
+	}
+
+	err := validate.IsDeviceName(nested)
+	if err != nil {
+		return fmt.Errorf("Invalid nested NIC name %q: %w", nested, err)
+	}
+
+	if nested == name {
+		return errors.New("A NIC cannot be nested under itself")
+	}
+
+	if config["peer"] == "" {
+		return errors.New("The peer option must be set for a nested p2p NIC")
+	}
+
+	if config["boot.priority"] != "" {
+		return errors.New("The boot.priority option cannot be used with the nested option")
+	}
+
+	return nil
+}
+
+// nicP2PValidateNestedParent validates the parent referenced by a nested p2p NIC.
+func nicP2PValidateNestedParent(devices deviceConfig.Devices, nested string, parentType func(deviceConfig.Device) (string, error)) error {
+	parent, ok := devices[nested]
+	if !ok {
+		return fmt.Errorf("Instance does not have a NIC called %q for nesting under", nested)
+	}
+
+	if parent["type"] != "nic" {
+		return fmt.Errorf("Nested parent device %q is not a NIC", nested)
+	}
+
+	parentNICType, err := parentType(parent)
+	if err != nil {
+		return fmt.Errorf("Failed getting nested parent NIC %q type: %w", nested, err)
+	}
+
+	if parentNICType != "p2p" {
+		return fmt.Errorf("Nested parent NIC %q must be a p2p NIC", nested)
+	}
+
+	if parent["nested"] != "" {
+		return fmt.Errorf("Nested parent NIC %q cannot itself be nested", nested)
+	}
+
+	return nil
+}
+
+// nicP2PValidateNestedCount validates the number of NICs nested under a parent.
+func nicP2PValidateNestedCount(name string, children []string) error {
+	if len(children) > nicP2PMaxNested {
+		return fmt.Errorf("NIC %q has %d nested NICs; at most %d are supported", name, len(children), nicP2PMaxNested)
+	}
+
+	return nil
+}
+
+// validateNestedConfig validates a p2p NIC that is nested under another p2p NIC.
+func (d *nicP2P) validateNestedConfig(instConf instance.ConfigReader) error {
+	err := nicP2PValidateNestedBasics(instConf.Type(), d.name, d.config)
+	if err != nil {
+		return err
+	}
+
+	// Profiles do not have the full device set, so the parent is validated when the profile is applied.
+	if d.config["nested"] == "" || d.inst == nil {
+		return nil
+	}
+
+	return nicP2PValidateNestedParent(instConf.ExpandedDevices(), d.config["nested"], func(parent deviceConfig.Device) (string, error) {
+		return nictype.NICType(d.state, instConf.Project().Name, parent)
+	})
+}
+
+// validateNestedRuntime validates the nesting relationship and child count at start time.
+func (d *nicP2P) validateNestedRuntime() error {
+	if d.inst == nil {
+		return nil
+	}
+
+	err := d.validateNestedConfig(d.inst)
+	if err != nil {
+		return err
+	}
+
+	return nicP2PValidateNestedCount(d.name, nicP2PNestedChildren(d.inst.ExpandedDevices(), d.name))
 }
 
 // validatePeerChange ensures the peer relationship is only changed while both instances are stopped.
@@ -321,6 +461,11 @@ func (d *nicP2P) checkPeerEndpoint(peer *nicP2PPeer, peerInst instance.Instance,
 
 // PreStartCheck indicates if the device is available for starting.
 func (d *nicP2P) PreStartCheck() error {
+	err := d.validateNestedRuntime()
+	if err != nil {
+		return err
+	}
+
 	if d.config["peer"] == "" {
 		return nil
 	}
@@ -345,7 +490,30 @@ func (d *nicP2P) UpdatableFields(oldDevice Type) []string {
 		return []string{}
 	}
 
+	// A nested NIC changes the guest PCI topology, so it cannot be updated in place.
+	if d.config["nested"] != "" {
+		return []string{}
+	}
+
 	return []string{"limits.ingress", "limits.egress", "limits.max", "limits.priority", "ipv4.routes", "ipv6.routes"}
+}
+
+// appendSRIOVRunConfig marks the p2p NIC as the guest SR-IOV PF or as a VF.
+func (d *nicP2P) appendSRIOVRunConfig(runConf *deviceConfig.RunConfig) {
+	if d.config["nested"] != "" {
+		runConf.NetworkInterface = append(runConf.NetworkInterface,
+			deviceConfig.RunConfigItem{Key: "sriov-role", Value: "vf"},
+			deviceConfig.RunConfigItem{Key: "sriov-pf", Value: d.config["nested"]},
+		)
+
+		return
+	}
+
+	if d.inst != nil && len(nicP2PNestedChildren(d.inst.ExpandedDevices(), d.name)) > 0 {
+		runConf.NetworkInterface = append(runConf.NetworkInterface,
+			deviceConfig.RunConfigItem{Key: "sriov-role", Value: "pf"},
+		)
+	}
 }
 
 // Start is run when the device is added to a running instance or instance is starting up.
@@ -450,6 +618,8 @@ func (d *nicP2P) Start() (*deviceConfig.RunConfig, error) {
 				{Key: "mtu", Value: strconv.FormatUint(uint64(mtu), 10)},
 			}...)
 	}
+
+	d.appendSRIOVRunConfig(&runConf)
 
 	revert.Success()
 	return &runConf, nil
@@ -594,6 +764,8 @@ func (d *nicP2P) startPeer() (*deviceConfig.RunConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	d.appendSRIOVRunConfig(&runConf)
 
 	revert.Success()
 	return &runConf, nil
