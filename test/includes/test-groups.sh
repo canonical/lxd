@@ -205,6 +205,7 @@ readonly test_group_standalone=(
     "metrics"
     "oidc"
     "pki"
+    "pki_mldsa"
     "profiles_project_default"
     "profiles_project_profiles"
     "profiles_project_images"
