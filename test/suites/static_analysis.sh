@@ -21,15 +21,8 @@ test_static_analysis() {
 
     # Shell static analysis
     if command -v shellcheck >/dev/null 2>&1; then
-      # Check snap helpers separately without the legacy suite exclusions.
-      sh_files=()
-      for f in test/*.sh test/includes/*.sh test/suites/*.sh test/backends/*.sh; do
-        case "${f}" in
-          test/local-snap.sh|test/includes/snap.sh|test/includes/snap-helpers.sh|test/includes/coverage.sh) ;;
-          *) sh_files+=("${f}") ;;
-        esac
-      done
-      shellcheck -e SC2086 -e SC2269 -e SC2295 --shell bash "${sh_files[@]}"
+      shellcheck --shell bash -e SC2086,SC2269,SC2295 test/*.sh test/includes/*.sh test/suites/*.sh test/backends/*.sh
+      # Also check the snap helpers with all three warnings enabled.
       shellcheck --shell bash test/local-snap.sh test/includes/snap.sh test/includes/snap-helpers.sh test/includes/coverage.sh
     else
       echo "shellcheck not found, shell static analysis disabled"
