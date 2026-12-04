@@ -1,7 +1,4 @@
 test_basic_usage() {
-  local lxd_backend
-  lxd_backend=$(storage_backend "$LXD_DIR")
-
   ensure_import_testimage
   ensure_has_localhost_remote "${LXD_ADDR}"
 
@@ -585,8 +582,6 @@ test_basic_usage() {
   # make sure stdin is chowned to our container root uid (Issue #590)
   [ -t 0 ] && [ -t 1 ] && lxc exec foo -- chown 1000:1000 /proc/self/fd/0
 
-  echo foo | lxc exec foo -- tee /tmp/foo
-
   # test exec with/without "--" separator
   lxc exec foo -- true
   lxc exec foo true
@@ -596,10 +591,9 @@ test_basic_usage() {
   [ "${sum}" = "$(md5sum < "${LXD_DIR}/out")" ]
   rm "${LXD_DIR}/out"
 
-  # FIXME: make this backend agnostic
-  if [ "$lxd_backend" = "dir" ]; then
-    [ "$(< "${LXD_DIR}/containers/foo/rootfs/tmp/foo")" = "foo" ]
-  fi
+  # Check piping stdin into exec
+  echo foo | lxc exec foo -- tee /tmp/foo
+  [ "$(lxc file pull foo/tmp/foo -)" = "foo" ]
 
   # cleanup
   lxc delete foo -f
