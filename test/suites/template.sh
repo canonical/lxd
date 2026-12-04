@@ -2,11 +2,6 @@ test_template() {
   local lxd_backend
   lxd_backend=$(storage_backend "$LXD_DIR")
 
-  if [ "${lxd_backend}" = "dir" ] && uname -r | grep -- -kvm$; then
-    export TEST_UNMET_REQUIREMENT="The -kvm kernel flavor does not work for this test on ${lxd_backend}"
-    return 0
-  fi
-
   echo "Import a template which only triggers on create"
   deps/import-busybox --alias template-test --template create
   lxc init template-test template

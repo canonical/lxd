@@ -4,11 +4,6 @@ test_migration() {
   # shellcheck disable=2153
   lxd_backend=$(storage_backend "$LXD_DIR")
 
-  if [ "${lxd_backend}" = "dir" ] && uname -r | grep -- -kvm$; then
-    export TEST_UNMET_REQUIREMENT="The -kvm kernel flavor does not work for this test on ${lxd_backend}"
-    return 0
-  fi
-
   ensure_import_testimage
 
   LXD2_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)

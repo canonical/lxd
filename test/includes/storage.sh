@@ -51,13 +51,7 @@ available_storage_backends() {
         backends="$backends pure"
     fi
 
-    storage_backends="btrfs zfs"
-
-    if uname -r | grep -- '-kvm$' >/dev/null; then
-        echo "The -kvm kernel flavor is missing CONFIG_DM_THIN_PROVISIONING needed for lvm thin pools, lvm backend won't be available" >&2
-    else
-        storage_backends="${storage_backends} lvm"
-    fi
+    storage_backends="btrfs zfs lvm"
 
     if [ -z "${LXD_CEPH_CLUSTER:-}" ]; then
         echo "The ceph backend won't be available because LXD_CEPH_CLUSTER is not set" >&2

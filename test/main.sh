@@ -13,6 +13,12 @@ if [ "${USER:-'root'}" != "root" ]; then
   exit 1
 fi
 
+# -kvm kernel flavor lacks modules required by several tests
+if [[ "$(uname -r)" == *-kvm ]]; then
+  echo "The -kvm kernel flavor is not supported." >&2
+  exit 1
+fi
+
 # Avoid accidental re-execution
 if [ -n "${LXD_INSPECT_INPROGRESS:-}" ]; then
     echo "Refusing to run tests from inside a LXD_INSPECT session" >&2

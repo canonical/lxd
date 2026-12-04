@@ -54,6 +54,12 @@ if [ "${EUID}" -ne 0 ]; then
     exit 1
 fi
 
+# -kvm kernel flavor lacks modules required by several tests
+if [[ "$(uname -r)" == *-kvm ]]; then
+    echo "The -kvm kernel flavor is not supported." >&2
+    exit 1
+fi
+
 lxd_snap_channel="${1:-${LXD_SNAP_CHANNEL:-latest/edge}}"
 if [ "${#}" -gt 0 ]; then
     shift
