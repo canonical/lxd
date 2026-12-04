@@ -26,11 +26,11 @@ func (e *Endpoints) NetworkPublicKey() []byte {
 
 // NetworkPrivateKey returns the private key of the TLS certificate used by the
 // network endpoint.
-func (e *Endpoints) NetworkPrivateKey() []byte {
+func (e *Endpoints) NetworkPrivateKey() ([]byte, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	return e.cert.PrivateKey()
+	return e.cert.PrivateKeyPEM()
 }
 
 // NetworkCert returns the full TLS certificate information for this endpoint.

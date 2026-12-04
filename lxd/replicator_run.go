@@ -451,7 +451,12 @@ func replicatorRunInstanceForwardDurableOperationHook(ctx context.Context, op *o
 
 	s := op.State()
 	clusterCert := s.Endpoints.NetworkCert()
-	dstClient, err := cluster.ConnectCluster(ctx, *clusterLink, cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert))
+	args, err := cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert)
+	if err != nil {
+		return err
+	}
+
+	dstClient, err := cluster.ConnectCluster(ctx, *clusterLink, args)
 	if err != nil {
 		return fmt.Errorf("Failed connecting to target cluster: %w", err)
 	}
@@ -499,7 +504,12 @@ func replicatorRunInstanceRestoreDurableOperationHook(ctx context.Context, op *o
 	s := op.State()
 
 	clusterCert := s.Endpoints.NetworkCert()
-	dstClient, err := cluster.ConnectCluster(ctx, *clusterLink, cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert))
+	args, err := cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert)
+	if err != nil {
+		return err
+	}
+
+	dstClient, err := cluster.ConnectCluster(ctx, *clusterLink, args)
 	if err != nil {
 		return fmt.Errorf("Failed connecting to target cluster: %w", err)
 	}
@@ -833,7 +843,11 @@ func prepareReplicatorRunOperationArgs(ctx context.Context, s *state.State, proj
 
 	// Mutual TLS is safe to assume here: replicatorValidateConfig rejects public cluster links, which
 	// are the only type that connects without presenting a client certificate.
-	connArgs := cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert)
+	connArgs, err := cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert)
+	if err != nil {
+		return nil, err
+	}
+
 	targetClient, err := cluster.ConnectCluster(ctx, *clusterLink, connArgs)
 	if err != nil {
 		return nil, fmt.Errorf("Failed connecting to target cluster: %w", err)

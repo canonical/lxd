@@ -269,15 +269,20 @@ func GetNextMemberClient(ctx context.Context, addresses []string, args *lxd.Conn
 }
 
 // GetClusterLinkConnectionArgs builds connection args for cluster-to-cluster communication.
-func GetClusterLinkConnectionArgs(clusterCert *shared.CertInfo, targetCert *x509.Certificate) *lxd.ConnectionArgs {
+func GetClusterLinkConnectionArgs(clusterCert *shared.CertInfo, targetCert *x509.Certificate) (*lxd.ConnectionArgs, error) {
+	privateKey, err := clusterCert.PrivateKeyPEM()
+	if err != nil {
+		return nil, err
+	}
+
 	targetCertStr := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: targetCert.Raw}))
 
 	return &lxd.ConnectionArgs{
 		TLSClientCert: string(clusterCert.PublicKey()),
-		TLSClientKey:  string(clusterCert.PrivateKey()),
+		TLSClientKey:  string(privateKey),
 		TLSServerCert: targetCertStr,
 		UserAgent:     version.UserAgent,
-	}
+	}, nil
 }
 
 // GetPublicClusterLinkConnectionArgs builds connection args for public cluster links.
@@ -463,7 +468,10 @@ func ConnectClusterLinkByName(ctx context.Context, s *state.State, name string) 
 	if clusterLink.Type == api.ClusterLinkTypePublic {
 		args = GetPublicClusterLinkConnectionArgs(targetCert)
 	} else {
-		args = GetClusterLinkConnectionArgs(s.Endpoints.NetworkCert(), targetCert)
+		args, err = GetClusterLinkConnectionArgs(s.Endpoints.NetworkCert(), targetCert)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return ConnectCluster(ctx, *clusterLink, args)
@@ -495,7 +503,10 @@ func ConnectClusterLink(ctx context.Context, s *state.State, name string) (lxd.I
 	var args *lxd.ConnectionArgs
 	if api.ClusterLinkTypePresentsClientCertificate(clusterLink.Type) {
 		clusterCert := s.Endpoints.NetworkCert()
-		args = GetClusterLinkConnectionArgs(clusterCert, targetCert)
+		args, err = GetClusterLinkConnectionArgs(clusterCert, targetCert)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		args = GetPublicClusterLinkConnectionArgs(targetCert)
 	}

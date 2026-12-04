@@ -244,9 +244,14 @@ func (c *cmdInit) askClustering(config *api.InitPreseed, server *api.Server) err
 			config.Cluster.ClusterToken = ""
 
 			// Client parameters to connect to the target cluster member.
+			privateKey, err := serverCert.PrivateKeyPEM()
+			if err != nil {
+				return err
+			}
+
 			args := &lxd.ConnectionArgs{
 				TLSClientCert: string(serverCert.PublicKey()),
-				TLSClientKey:  string(serverCert.PrivateKey()),
+				TLSClientKey:  string(privateKey),
 				TLSServerCert: string(config.Cluster.ClusterCertificate),
 				UserAgent:     version.UserAgent,
 				// Always set a proxy function to have cluster traffic bypass any configured HTTP proxy.

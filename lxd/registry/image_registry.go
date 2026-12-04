@@ -116,7 +116,10 @@ func ConnectImageRegistry(ctx context.Context, s *state.State, imageRegistry api
 			connArgs = cluster.GetPublicClusterLinkConnectionArgs(targetCert)
 		} else {
 			clusterCert := s.Endpoints.NetworkCert()
-			connArgs = cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert)
+			connArgs, err = cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		// Connect to the LXD image server using the cluster link.
