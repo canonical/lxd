@@ -1,4 +1,5 @@
-#!/bin/sh -eu
+#!/bin/bash
+set -eu
 [ -n "${GOPATH:-}" ] && export "PATH=${GOPATH}/bin:${PATH}"
 
 # Don't translate lxc output for parsing in it in tests.
@@ -32,7 +33,7 @@ import_subdir_files() {
     # shellcheck disable=SC2039,3043
     local file
     for file in "$1"/*.sh; do
-        # The snap test helpers are bash only and only meant for test/snap/
+        # These helpers are only meant for the snap tests
         case "${file}" in
             */snap.sh|*/snap-helpers.sh|*/coverage.sh) continue ;;
         esac
