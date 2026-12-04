@@ -13,7 +13,6 @@ EOF
         return
     fi
 
-    # shellcheck disable=SC2039,3043
     local port pid
 
     while true; do
@@ -32,7 +31,6 @@ EOF
 # Uses bash's own /dev/tcp redirection so no external tool (nc, etc.) is needed.
 # Usage: waitTCPPort <host> <port> [open|closed] [attempts] [interval]
 # ==> Returns 0 once the desired state is observed, 1 otherwise.
-# shellcheck disable=SC2039,SC3043,SC3025
 waitTCPPort() {
     local host="${1}"
     local port="${2}"

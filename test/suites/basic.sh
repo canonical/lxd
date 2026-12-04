@@ -1,10 +1,8 @@
 # _compression_argument_refused runs a command and checks that it fails on the given compression argument.
 _compression_argument_refused() {
-  # shellcheck disable=SC2039,SC3043
   local expected="${1}"
   shift
 
-  # shellcheck disable=SC2039,SC3043
   local output
   if output="$(DEBUG="" "$@" 2>&1)"; then
     echo "ERROR: Compression argument ${expected} was accepted by: $*" >&2
@@ -15,7 +13,6 @@ _compression_argument_refused() {
 }
 
 test_basic_usage() {
-  # shellcheck disable=SC2039,SC3043
   local lxd_backend
   lxd_backend=$(storage_backend "$LXD_DIR")
 

@@ -115,7 +115,6 @@ test_filemanip() {
   #   1. sibling: "${casefold_mnt}/home/.zshrc" (sibling in parent <target> dir)
   #   2. outside: "${TEST_DIR}/casefold-outside" (path outside <target> dir)
   #   3. intra:   "/tmp/casefold-src/cfg" (another file in the pulled tree)
-  # shellcheck disable=SC2039,3043
   local casefold_file="" casefold_dev=""
   configure_loop_device casefold_file casefold_dev
   casefold_mnt="$(mktemp -d -p "${TEST_DIR}" casefold.XXX)"
@@ -146,7 +145,6 @@ test_filemanip() {
       # xfs), "Link" is already first. On hash-ordered filesystems (ZFS microZAP,
       # ext4 htree), if "link" hashed ahead of "Link", swap which name is the symlink
       # within the same directory (preserving its hash salt).
-      # shellcheck disable=SC2039,3043
       local sub link_target payload
       for sub in sibling outside intra; do
         case "${sub}" in

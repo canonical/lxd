@@ -44,7 +44,6 @@ waitSnapdSeedInstance() (
     return 0
   fi
 
-  # shellcheck disable=SC3044 # Ignore "declare is undefined" shellcheck error.
   lxc exec "${instance}" -- sh -c "$(declare -f waitSnapdSeed); waitSnapdSeed ${channel}"
 )
 

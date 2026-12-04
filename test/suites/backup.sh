@@ -462,7 +462,6 @@ test_backup_import_with_project() {
 }
 
 test_backup_import_device_node() {
-  # shellcheck disable=SC2039,SC3043
   local lxd_backend tmpDir modes mode kind out exportFlags
 
   lxd_backend="$(storage_backend "${LXD_DIR}")"

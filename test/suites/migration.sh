@@ -1,6 +1,5 @@
 test_migration() {
   # setup a second LXD
-  # shellcheck disable=SC2039,SC3043
   local LXD2_DIR LXD2_ADDR lxd_backend
   # shellcheck disable=2153
   lxd_backend=$(storage_backend "$LXD_DIR")
@@ -26,7 +25,6 @@ test_migration() {
   if [ "${LXD_BACKEND}" = "lvm" ]; then
     # Test that non-thinpool lvm backends work fine with migration.
 
-    # shellcheck disable=SC2039,SC3043
     local storage_pool1 storage_pool2
     # shellcheck disable=2153
     storage_pool1="lxdtest-$(basename "${LXD_DIR}")-non-thinpool-lvm-migration"
@@ -52,7 +50,6 @@ test_migration() {
 }
 
 migration() {
-  # shellcheck disable=SC2039,SC3043
   local lxd2_dir lxd_backend lxd2_backend
   lxd2_dir="$1"
   lxd_backend=$(storage_backend "$LXD_DIR")
@@ -334,7 +331,6 @@ migration() {
   lxd sql global "UPDATE storage_volumes_snapshots SET name = '..' WHERE storage_volume_id = (SELECT id FROM storage_volumes WHERE name = 'badsnap')" | grep -xF "Rows affected: 1"
 
   # In pull mode the client waits on the target operation and reports its reason.
-  # shellcheck disable=SC2039,SC3043
   local out
   if out="$(lxc_remote storage volume copy l1:"$remote_pool1/badsnap" l2:"$remote_pool2/badsnap" --mode=pull 2>&1)"; then
     echo "ERROR: pull migration accepted snapshot name '..'"

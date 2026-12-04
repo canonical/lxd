@@ -307,7 +307,6 @@ _profile_update_keeps_instance_config() {
 }
 
 _custom_volume_rename_updates_users() {
-  # shellcheck disable=SC2039,SC3043
   local pool
   pool="lxdtest-$(basename "${LXD_DIR}")"
 
@@ -341,7 +340,7 @@ test_config_edit() {
 }
 
 test_config_edit_container_snapshot_pool_config() {
-    # shellcheck disable=SC2039,SC3043,SC2155
+    # shellcheck disable=SC2155
     local storage_pool="lxdtest-$(basename "${LXD_DIR}")"
 
     ensure_import_testimage

@@ -1,5 +1,4 @@
 _mac_guard_instance_pid() {
-  # shellcheck disable=SC2039,SC3043
   local instance
   instance="$1"
 
@@ -7,7 +6,6 @@ _mac_guard_instance_pid() {
 }
 
 _mac_guard_fdb_has() {
-  # shellcheck disable=SC2039,SC3043
   local bridgeName port mac
   bridgeName="$1"
   port="$2"
@@ -18,7 +16,6 @@ _mac_guard_fdb_has() {
 }
 
 _mac_guard_udp_listen() {
-  # shellcheck disable=SC2039,SC3043
   local pid bindIP port readyFile outFile
   pid="$1"
   bindIP="$2"
@@ -48,7 +45,6 @@ EOF
 }
 
 _mac_guard_assert_spoof_blocked() {
-  # shellcheck disable=SC2039,SC3043
   local bridgeName bridgeMac victim victimHost victimMac victimPid attacker attackerHost attackerMac attackerPid workDir tag port payload victimListenPid attackerListenPid
   bridgeName="$1"
   bridgeMac="$2"
@@ -175,7 +171,6 @@ EOF
 }
 
 test_container_devices_nic_bridged_mac_guard() {
-  # shellcheck disable=SC2039,SC3043
   local bridgeName victim attacker customMac workDir bridgeMac victimHost victimMac victimPid attackerHost attackerMac attackerPid
   bridgeName="lxdbmac$$"
   victim="mac-victim-$$"

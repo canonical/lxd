@@ -30,7 +30,6 @@ LXD_NETNS=""
 
 import_subdir_files() {
     test "$1"
-    # shellcheck disable=SC2039,3043
     local file
     for file in "$1"/*.sh; do
         # These helpers are only meant for the snap tests
@@ -166,7 +165,6 @@ run_test() {
   echo "==> TEST BEGIN: ${TEST_CURRENT_DESCRIPTION}"
   START_TIME=$(date +%s)
 
-  # shellcheck disable=SC2039,3043
   local skip=false
 
   # Skip test if requested.
