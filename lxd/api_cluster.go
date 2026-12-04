@@ -499,9 +499,14 @@ func clusterPutJoin(d *Daemon, r *http.Request, req api.ClusterPut) response.Res
 
 	// Client parameters to connect to the target cluster node.
 	serverCert := s.ServerCert()
+	privateKey, err := serverCert.PrivateKeyPEM()
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	args := &lxd.ConnectionArgs{
 		TLSClientCert: string(serverCert.PublicKey()),
-		TLSClientKey:  string(serverCert.PrivateKey()),
+		TLSClientKey:  string(privateKey),
 		TLSServerCert: string(req.ClusterCertificate),
 		UserAgent:     version.UserAgent,
 		// Always set a proxy function to have cluster traffic bypass any configured HTTP proxy.
@@ -1111,6 +1116,11 @@ func internalClusterPostAccept(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	privateKey, err := s.Endpoints.NetworkPrivateKey()
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	nodes, err := cluster.Accept(s, d.gateway, req.Name, req.Address, req.Schema, req.API, req.Architecture)
 	if err != nil {
 		return response.BadRequest(err)
@@ -1118,7 +1128,7 @@ func internalClusterPostAccept(d *Daemon, r *http.Request) response.Response {
 
 	accepted := internalClusterPostAcceptResponse{
 		RaftNodes:  make([]internalRaftNode, 0, len(nodes)),
-		PrivateKey: s.Endpoints.NetworkPrivateKey(),
+		PrivateKey: privateKey,
 	}
 
 	for _, node := range nodes {

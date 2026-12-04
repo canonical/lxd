@@ -21,10 +21,15 @@ import (
 
 // connect is the common part of Connect and ConnectNotification that does the actual connection to the target cluster member, with the specified user agent.
 func connect(ctx context.Context, address string, networkCert *shared.CertInfo, serverCert *shared.CertInfo, userAgent string) (lxd.InstanceServer, error) {
+	privateKey, err := serverCert.PrivateKeyPEM()
+	if err != nil {
+		return nil, err
+	}
+
 	args := &lxd.ConnectionArgs{
 		TLSServerCert: string(networkCert.PublicKey()),
 		TLSClientCert: string(serverCert.PublicKey()),
-		TLSClientKey:  string(serverCert.PrivateKey()),
+		TLSClientKey:  string(privateKey),
 		SkipGetServer: true,
 		UserAgent:     userAgent,
 	}
@@ -171,9 +176,14 @@ func SetupTrust(serverCert *shared.CertInfo, clusterPut api.ClusterPut) error {
 // error is returned. And if the existing certificate is the correct type and name then nothing more is done.
 func UpdateTrust(serverCert *shared.CertInfo, serverName string, targetAddress string, targetCert string) error {
 	// Connect to the target cluster node.
+	privateKey, err := serverCert.PrivateKeyPEM()
+	if err != nil {
+		return err
+	}
+
 	args := &lxd.ConnectionArgs{
 		TLSClientCert: string(serverCert.PublicKey()),
-		TLSClientKey:  string(serverCert.PrivateKey()),
+		TLSClientKey:  string(privateKey),
 		TLSServerCert: targetCert,
 		UserAgent:     version.UserAgent,
 	}
