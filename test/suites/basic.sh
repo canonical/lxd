@@ -320,12 +320,12 @@ test_basic_usage() {
   rm -rf "${LXD2_DIR}"
 
   # Test invalid instance names
-  ! lxc init testimage -abc || false
-  ! lxc init testimage abc- || false
-  ! lxc init testimage 1234 || false
-  ! lxc init testimage foo.bar || false
-  ! lxc init testimage a_b_c || false
-  ! lxc init testimage aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa || false
+  [ "$(! "${_LXC}" init testimage -- -abc 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "-abc": Name must not start with "-" character' ]
+  [ "$(! "${_LXC}" init testimage abc- 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "abc-": Name must not end with "-" character' ]
+  [ "$(! "${_LXC}" init testimage 1234 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "1234": Name cannot be a number' ]
+  [ "$(! "${_LXC}" init testimage foo.bar 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "foo.bar": Name can only contain alphanumeric and hyphen characters' ]
+  [ "$(! "${_LXC}" init testimage a_b_c 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "a_b_c": Name can only contain alphanumeric and hyphen characters' ]
+  [ "$(! "${_LXC}" init testimage aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": Name must be 1-63 characters long' ]
 
   # Test snapshot publish
   lxc snapshot bar
