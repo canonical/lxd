@@ -77,7 +77,7 @@ test_container_devices_nic_bridged_filtering() {
       false
     fi
   else
-    macHex=$(echo "${ctAMAC}" |sed "s/://g")
+    macHex="${ctAMAC//:/}"
     macDec=$(printf "%d" 0x"${macHex}")
     macHex=$(printf "0x%x" "${macDec}")
 
@@ -307,7 +307,7 @@ test_container_devices_nic_bridged_filtering() {
 
   # Check MAC filter is present in firewall.
   ctAHost=$(lxc config get "${ctPrefix}A" volatile.eth0.host_name)
-  macHex=$(echo "${ctAMAC}" |sed "s/://g")
+  macHex="${ctAMAC//:/}"
 
   if [ "$firewallDriver" = "xtables" ]; then
     if ! ebtables --concurrent -L --Lmac2 --Lx | grep -e "-s ! ${ctAMAC} -i ${ctAHost} -j DROP" ; then
@@ -495,7 +495,7 @@ test_container_devices_nic_bridged_filtering() {
   # Check MAC filter is present in ebtables.
   ctAHost=$(lxc config get "${ctPrefix}A" volatile.eth0.host_name)
   ctAMAC=$(lxc config get "${ctPrefix}A" volatile.eth0.hwaddr)
-  macHex=$(echo "${ctAMAC}" |sed "s/://g")
+  macHex="${ctAMAC//:/}"
 
   if [ "$firewallDriver" = "xtables" ]; then
     # Check MAC filter is present in ebtables.
@@ -528,7 +528,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    macHex=$(echo "${ctAMAC}" |sed "s/://g")
+    macHex="${ctAMAC//:/}"
     macDec=$(printf "%d" 0x"${macHex}")
     macHex=$(printf "0x%x" "${macDec}")
     ipv6Hex="0x20010db8000000000000000000000002"
@@ -617,7 +617,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    macHex=$(echo "${ctAMAC}" |sed "s/://g")
+    macHex="${ctAMAC//:/}"
     macDec=$(printf "%d" 0x"${macHex}")
     macHex=$(printf "0x%x" "${macDec}")
 
