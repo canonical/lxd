@@ -3124,7 +3124,7 @@ func (d *qemu) deviceAttachNIC(netIF []deviceConfig.RunConfigItem) error {
 		return err
 	}
 
-	monHook, err := d.addNetDevConfig(qemuBus, d.busAllocatePCIeHotplug, nil, netIF)
+	monHook, err := d.addNetDevConfig(qemuBus, d.busAllocatePCIeHotplug, nil, netIF, nil)
 	if err != nil {
 		return err
 	}
@@ -4280,23 +4280,17 @@ func (d *qemu) generateQemuConfigFile(cpuInfo *cpuTopology, maxCPUs int, mountIn
 		return "", nil, fmt.Errorf("Failed getting PCI slot limit: %w", err)
 	}
 
-	// busAllocate allocates the next slot and records it into pending volatile for PCIe devices if needed.
-	// This function should be called in the correct order to maintain a device's persistent bus order.
-	busAllocate := func(deviceName string, enableMultifunction bool) (cleanup revert.Hook, busName string, busAddress string, multifunction bool, err error) {
+	// allocateBus allocates a device function and records its persistent bus order.
+	allocateBus := func(deviceName string, group string, countSlot bool) (busName string, busAddress string, multifunction bool, err error) {
 		if bus.name != "pci" && bus.name != "pcie" {
-			return nil, "", "", false, fmt.Errorf("Bus allocation not supported for bus type %q", bus.name)
+			return "", "", false, fmt.Errorf("Bus allocation not supported for bus type %q", bus.name)
 		}
 
-		if usedSlots >= int(pciSlotCountMax) {
-			return nil, "", "", false, fmt.Errorf("PCI devices limit reached: used %d of %d slots; increase %s to allow more devices", usedSlots, pciSlotCountMax, "limits.max_bus_ports")
+		if countSlot && usedSlots >= int(pciSlotCountMax) {
+			return "", "", false, fmt.Errorf("PCI devices limit reached: used %d of %d slots; increase %s to allow more devices", usedSlots, pciSlotCountMax, "limits.max_bus_ports")
 		}
 
-		multifunctionGroup := busFunctionGroupNone
-		if enableMultifunction {
-			multifunctionGroup = "lxd_" + deviceName
-		}
-
-		busName, busAddress, multifunction = bus.allocate(multifunctionGroup)
+		busName, busAddress, multifunction = bus.allocate(group)
 		if busName != "" {
 			d.logger.Debug("Plugging device into bus", logger.Ctx{"device": deviceName, "busType": bus.name, "bus": busName})
 
@@ -4315,9 +4309,33 @@ func (d *qemu) generateQemuConfigFile(cpuInfo *cpuTopology, maxCPUs int, mountIn
 			}
 		}
 
-		usedSlots++
+		if countSlot {
+			usedSlots++
+		}
 
-		return nil, busName, busAddress, multifunction, nil
+		return busName, busAddress, multifunction, nil
+	}
+
+	// busAllocate allocates the next slot and records it into pending volatile for PCIe devices if needed.
+	// This function should be called in the correct order to maintain a device's persistent bus order.
+	busAllocate := func(deviceName string, enableMultifunction bool) (cleanup revert.Hook, busName string, busAddress string, multifunction bool, err error) {
+		group := busFunctionGroupNone
+		if enableMultifunction {
+			group = "lxd_" + deviceName
+		}
+
+		busName, busAddress, multifunction, err = allocateBus(deviceName, group, true)
+		return nil, busName, busAddress, multifunction, err
+	}
+
+	// busAllocateGroup allocates a function in a shared multi-function PCIe slot.
+	// countSlot should be true only for the first function so the slot limit counts the slot once.
+	busAllocateGroup := func(deviceName string, group string, countSlot bool) (busName string, busAddress string, multifunction bool, err error) {
+		if bus.name != "pcie" {
+			return "", "", false, errors.New("SR-IOV NICs require a PCIe machine type")
+		}
+
+		return allocateBus(deviceName, group, countSlot)
 	}
 
 	// Sort run configs by bus order (putting devices with no bus order after those with a bus order whilst
@@ -4331,6 +4349,13 @@ func (d *qemu) generateQemuConfigFile(cpuInfo *cpuTopology, maxCPUs int, mountIn
 
 		return cmp.Compare(a.BusNum, b.BusNum)
 	})
+
+	// Identify SR-IOV p2p groups. VFs must be added to QEMU before their PF, so their monitor hooks
+	// are emitted by the PF's loop iteration.
+	sriovGroups, sriovVFsHandled, err := qemuSRIOVGroups(devConfs)
+	if err != nil {
+		return "", nil, err
+	}
 
 	// Number of spare hotplug ports to allocate.
 	// Could go negative by the time its used (below) if there are gaps in the bus numbers.
@@ -4381,12 +4406,23 @@ func (d *qemu) generateQemuConfigFile(cpuInfo *cpuTopology, maxCPUs int, mountIn
 
 		// Add network device.
 		if len(runConf.NetworkInterface) > 0 {
-			monHook, err := d.addNetDevConfig(bus.name, busAllocate, bootIndexes, runConf.NetworkInterface)
-			if err != nil {
-				return "", nil, err
-			}
+			if sriovVFsHandled[runConf] {
+				// VF already added before its PF.
+			} else if group, isSRIOVPF := sriovGroups[runConf]; isSRIOVPF {
+				sriovHooks, err := d.addSRIOVNetDevConfig(bus.name, busAllocate, busAllocateGroup, bootIndexes, group)
+				if err != nil {
+					return "", nil, err
+				}
 
-			monHooks = append(monHooks, monHook)
+				monHooks = append(monHooks, sriovHooks...)
+			} else {
+				monHook, err := d.addNetDevConfig(bus.name, busAllocate, bootIndexes, runConf.NetworkInterface, nil)
+				if err != nil {
+					return "", nil, err
+				}
+
+				monHooks = append(monHooks, monHook)
+			}
 		}
 
 		// Add GPU device.
@@ -5081,8 +5117,9 @@ func (d *qemu) addDriveConfig(busAllocate busAllocator, bootIndexes map[string]i
 
 // addNetDevConfig adds the qemu config required for adding a network device.
 // The qemuDev map is expected to be preconfigured with the settings for an existing port to use for the device.
-func (d *qemu) addNetDevConfig(busName string, busAllocate busAllocator, bootIndexes map[string]int, nicConfig []deviceConfig.RunConfigItem) (monitorHook, error) {
-	var devName, nicName, devHwaddr, pciSlotName, pciIOMMUGroup, vDPADevName, vhostVDPAPath, maxVQP, mtu, name string
+// pciAlloc is optional and is used for devices whose PCIe slot/function is pre-allocated (SR-IOV PF/VFs).
+func (d *qemu) addNetDevConfig(busName string, busAllocate busAllocator, bootIndexes map[string]int, nicConfig []deviceConfig.RunConfigItem, pciAlloc *qemuNetDevBusAllocation) (monitorHook, error) {
+	var devName, nicName, devHwaddr, pciSlotName, pciIOMMUGroup, vDPADevName, vhostVDPAPath, maxVQP, mtu, name, sriovRole, sriovPF string
 	for _, nicItem := range nicConfig {
 		switch nicItem.Key {
 		case "devName":
@@ -5105,6 +5142,33 @@ func (d *qemu) addNetDevConfig(busName string, busAllocate busAllocator, bootInd
 			mtu = nicItem.Value
 		case "name":
 			name = nicItem.Value
+		case "sriov-role":
+			sriovRole = nicItem.Value
+		case "sriov-pf":
+			sriovPF = nicItem.Value
+		}
+	}
+
+	if sriovRole != "" {
+		if sriovRole != "pf" && sriovRole != "vf" {
+			return nil, fmt.Errorf("Invalid SR-IOV role %q", sriovRole)
+		}
+
+		if busName != "pcie" {
+			return nil, errors.New("Nested p2p NICs require a PCIe machine type")
+		}
+
+		if pciAlloc == nil {
+			return nil, errors.New("Nested p2p NICs cannot be hotplugged")
+		}
+
+		info := DriverStatuses()[instancetype.VM].Info
+		if _, ok := info.Features["sriov_vf"]; !ok {
+			return nil, errors.New("Nested p2p NICs require QEMU with composable SR-IOV support (QEMU 10.0 or newer)")
+		}
+
+		if sriovRole == "vf" && sriovPF == "" {
+			return nil, errors.New("Nested p2p NIC did not provide a parent")
 		}
 	}
 
@@ -5121,13 +5185,19 @@ func (d *qemu) addNetDevConfig(busName string, busAllocate busAllocator, bootInd
 
 	// PCIe and PCI require a port device name to hotplug the NIC into.
 	if slices.Contains([]string{"pcie", "pci"}, busName) {
-		// Allocate a device port.
 		var devBus, devAddr string
 		var multi bool
-		var err error
-		busCleanup, devBus, devAddr, multi, err = busAllocate(devName, false)
-		if err != nil {
-			return nil, fmt.Errorf("Failed allocating bus for NIC device %q: %w", devName, err)
+
+		if pciAlloc != nil {
+			devBus = pciAlloc.rootBus
+			devAddr = pciAlloc.address
+			multi = pciAlloc.multifunction
+		} else {
+			var err error
+			busCleanup, devBus, devAddr, multi, err = busAllocate(devName, false)
+			if err != nil {
+				return nil, fmt.Errorf("Failed allocating bus for NIC device %q: %w", devName, err)
+			}
 		}
 
 		// Populate the qemu device with port info.
@@ -5138,6 +5208,10 @@ func (d *qemu) addNetDevConfig(busName string, busAllocate busAllocator, bootInd
 
 	escapedDeviceName := filesystem.PathNameEncode(devName)
 	qemuDev["id"] = qemuDeviceIDPrefix + escapedDeviceName
+
+	if sriovPF != "" {
+		qemuDev["sriov-pf"] = qemuDeviceIDPrefix + filesystem.PathNameEncode(sriovPF)
+	}
 
 	if len(bootIndexes) > 0 {
 		bootIndex, found := bootIndexes[devName]
@@ -10027,6 +10101,12 @@ func (d *qemu) checkFeatures(hostArch int, qemuPath string) (map[string]any, err
 	// Check if vhost-net accelerator (for NIC CPU offloading) is available.
 	if shared.PathExists("/dev/vhost-net") {
 		features["vhost_net"] = struct{}{}
+	}
+
+	// Check if QEMU supports user-created SR-IOV VFs for virtio-net-pci.
+	sriovHelp, _ := exec.Command(qemuPath, "-device", "virtio-net-pci,help").CombinedOutput()
+	if strings.Contains(string(sriovHelp), "sriov-pf") {
+		features["sriov_vf"] = struct{}{}
 	}
 
 	return features, nil
