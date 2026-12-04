@@ -104,7 +104,7 @@ func GetTLSConfigMem(tlsClientCert string, tlsClientKey string, tlsClientCA stri
 	tlsConfig := InitTLSConfig()
 
 	// Client authentication
-	if tlsClientCert != "" && tlsClientKey != "" {
+	if tlsClientCert != "" || tlsClientKey != "" {
 		cert, err := tls.X509KeyPair([]byte(tlsClientCert), []byte(tlsClientKey))
 		if err != nil {
 			return nil, err

@@ -149,3 +149,10 @@ func TestPrivateKeyPEM(t *testing.T) {
 	_, err = info.PrivateKeyPEM()
 	require.Error(t, err)
 }
+
+func TestIncompleteTLSClientIdentity(t *testing.T) {
+	_, err := shared.GetTLSConfigMem("certificate", "", "", "", false)
+	require.Error(t, err)
+	_, err = shared.GetTLSConfigMem("", "key", "", "", false)
+	require.Error(t, err)
+}
