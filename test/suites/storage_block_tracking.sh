@@ -111,6 +111,68 @@ _nbd_contexts() {
   echo "${contexts}"
 }
 
+# _nbd_read_extents reads the JSON list of [offset, length] extents from the named export at NBD_URI
+# over a single NBD connection and writes them into the given output file at their offsets.
+_nbd_read_extents() {
+  local address="${NBD_URI#nbd://}"
+  python3 - "${address%:*}" "${address##*:}" "$1" "$2" "$3" << 'EOF'
+import json
+import socket
+import struct
+import sys
+
+host, port, export_name, extents_json, target_path = sys.argv[1:]
+extents = json.loads(extents_json)
+export_bytes = export_name.encode()
+
+with socket.create_connection((host, int(port))) as sock:
+    def recv_exact(n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("unexpected EOF from NBD server")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    magic, ihaveopt, srv_flags = struct.unpack("!8s8sH", recv_exact(18))
+    if magic != b"NBDMAGIC" or ihaveopt != b"IHAVEOPT":
+        raise RuntimeError("unexpected NBD server greeting")
+
+    sock.sendall(struct.pack("!I", srv_flags & 3))
+
+    opt_go = struct.pack("!8sIII", b"IHAVEOPT", 7, 4 + len(export_bytes) + 2, len(export_bytes)) + export_bytes + struct.pack("!H", 0)
+    sock.sendall(opt_go)
+
+    while True:
+        rep_magic, _, rep_type, rep_len = struct.unpack("!QIII", recv_exact(20))
+        if rep_magic != 0x3e889045565a9:
+            raise RuntimeError(f"unexpected NBD option reply magic: {rep_magic:#x}")
+        payload = recv_exact(rep_len)
+        if rep_type & (1 << 31):
+            raise RuntimeError(f"NBD_OPT_GO failed: {rep_type:#x} {payload!r}")
+        if rep_type == 1:
+            break
+
+    cookie = 0
+    with open(target_path, "r+b") as out:
+        for offset, length in extents:
+            pos = 0
+            while pos < length:
+                chunk_len = min(length - pos, 4 * 1024 * 1024)
+                cookie += 1
+                sock.sendall(struct.pack("!IHHQQI", 0x25609513, 0, 0, cookie, offset + pos, chunk_len))
+                rep_magic, err, rep_cookie = struct.unpack("!IIQ", recv_exact(16))
+                if rep_magic != 0x67446698 or rep_cookie != cookie or err != 0:
+                    raise RuntimeError(f"NBD_CMD_READ failed: magic={rep_magic:#x} err={err}")
+                out.seek(offset + pos)
+                out.write(recv_exact(chunk_len))
+                pos += chunk_len
+
+    sock.sendall(struct.pack("!IHHQQI", 0x25609513, 0, 2, 0, 0, 0))
+EOF
+}
+
 # _nbd_check_location requests the NBD export at the given API path with the given method from the
 # unix socket of LXD.
 # It checks that the Location header of the 101 Switching Protocols response is the URL of the
@@ -335,7 +397,7 @@ test_storage_block_tracking_vm() {
 
   check_dependencies nbdinfo nbdcopy qemu-img qemu-io qemu-nbd qemu-storage-daemon
 
-  local pool orig_volume_size root_dev root_size s1_uuid s1b_uuid s2_uuid s2b_uuid s3_uuid s5_uuid s1_copy s2_copy reconstructed extents offset length chunk address blk_dev blk_size blk_checksum blk_copy operation_uuid pid new_pid bitmaps_dir root_uuid blk_uuid pattern_checksum import_src snap_a snap_b bitmap_file data_uuid data_dev shared_uuid file_offset port blk_snap conflict
+  local pool orig_volume_size root_dev root_size s1_uuid s1b_uuid s2_uuid s2b_uuid s3_uuid s5_uuid s1_copy s2_copy reconstructed extents blk_dev blk_size blk_checksum blk_copy operation_uuid pid new_pid bitmaps_dir root_uuid blk_uuid pattern_checksum import_src snap_a snap_b bitmap_file data_uuid data_dev shared_uuid file_offset port blk_snap conflict
   pool="lxdtest-$(basename "${LXD_DIR}")"
   orig_volume_size="$(lxc storage get "${pool}" volume.size)"
   if [ -n "${orig_volume_size:-}" ]; then
@@ -514,21 +576,15 @@ EOF
   _nbd_wait
   [ "$(stat -c %s "${s1_copy}")" = "${root_size}" ]
 
-  # Every export serves a single client. Each extent is therefore read in a session of its own.
+  # Every export serves a single client, which reads all dirty extents in one session.
   cp "${s1_copy}" "${reconstructed}"
   _nbd_serve nbd v1/s2 --previous-snapshot-uuid "${s1_uuid}"
   extents="$(nbdinfo --json --map=qemu:dirty-bitmap:s1 "${NBD_URI}/root" | jq --exit-status --compact-output '[.[] | select(.type == 1) | [.offset, .length]]')"
   _nbd_wait
   [ "$(echo "${extents}" | jq --exit-status 'length')" -gt 0 ]
-  chunk="$(mktemp -p "${TEST_DIR}" chunk.XXX)"
-  while read -r offset length; do
-    _nbd_serve nbd v1/s2
-    address="${NBD_URI#nbd://}"
-    qemu-img convert --image-opts "driver=raw,offset=${offset},size=${length},file.driver=nbd,file.server.type=inet,file.server.host=${address%:*},file.server.port=${address##*:},file.export=root" -O raw "${chunk}"
-    _nbd_wait
-    dd if="${chunk}" of="${reconstructed}" bs=64K seek="$((offset / 65536))" conv=notrunc status=none
-  done < <(echo "${extents}" | jq --exit-status --raw-output '.[] | "\(.[0]) \(.[1])"')
-  rm -f "${chunk}"
+  _nbd_serve nbd v1/s2
+  _nbd_read_extents root "${extents}" "${reconstructed}"
+  _nbd_wait
 
   _nbd_serve nbd v1/s2
   nbdcopy --connections=1 "${NBD_URI}/root" "${s2_copy}"
