@@ -454,7 +454,6 @@ test_storage_block_tracking_vm() {
   lxc exec v1 -- systemctl poweroff --force || true
   _wait_stopped v1
   lxc start v1
-  waitInstanceReady v1
   [ ! -e "${bitmaps_dir}" ]
 
   sub_test "A snapshot with a bitmap creates the bitmap on the root disk"
@@ -820,7 +819,6 @@ EOF
   lxc exec v1 -- systemctl poweroff --force || true
   _wait_stopped v1
   lxc start v1
-  waitInstanceReady v1
   [ "$(_bitmaps v1)" = "$(printf 's3,root,YES\ns4,cbt-blk,YES\ns4,root,YES\ns5,cbt-blk,YES\ns5,root,YES')" ]
 
   sub_test "A guest poweroff after an LXD restart keeps the bitmaps"
@@ -858,7 +856,6 @@ EOF
 
   [ "${new_pid}" -gt 0 ] && [ "${new_pid}" != "${pid}" ]
   ! kill -0 "${pid}" 2>/dev/null || false
-  waitInstanceReady v1
   [ "$(_bitmaps v1)" = "$(printf 's3,root,YES\ns4,cbt-blk,YES\ns4,root,YES\ns5,cbt-blk,YES\ns5,root,YES')" ]
 
   sub_test "A stop leaves an overlay file, and the start commits it and deletes the image of its volume"
@@ -1137,7 +1134,6 @@ EOF
   [ "$(_bitmaps v1)" = "$(printf 's10,cbt-blk,YES\ns10,root,YES')" ]
   lxc delete v1/p2
   lxc start v1
-  waitInstanceReady v1
 
   sub_test "A shared volume has no bitmap and no export, and is left out of the snapshot while another instance uses it"
   # Attached to v1 alone, a shared volume is snapshotted with the instance, without a bitmap or an image.
@@ -1191,7 +1187,6 @@ EOF
   [ "$(_bitmaps v1)" = "$(printf 's10,root,YES\ns11,root,YES\ns12,root,YES')" ]
   lxc storage volume unset "${pool}" cbt-blk security.shared
   lxc start v1
-  waitInstanceReady v1
   [ ! -e "${bitmaps_dir}/${blk_uuid}.qcow2" ]
   [ "$(_bitmaps v1)" = "$(printf 's10,root,YES\ns11,root,YES\ns12,root,YES')" ]
   lxc delete v1/s12
@@ -1293,7 +1288,6 @@ EOF
   # Therefore, v2 starts without images.
   lxc copy v1 v2
   lxc start v2
-  waitInstanceReady v2
   [ ! -e "${LXD_DIR}/virtual-machines/v2/bitmaps" ]
   [ "$(_bitmaps v2 || echo fail)" = "" ]
   lxc delete -f v2
@@ -1301,7 +1295,6 @@ EOF
   # The copy and the export kept the metadata images of v1.
   lxc storage volume attach "${pool}" cbt-blk v1
   lxc start v1
-  waitInstanceReady v1
   [ "$(_bitmaps v1)" = "s13,root,YES" ]
 
   sub_test "A resize and a detach delete the bitmaps of the volume"
@@ -1332,7 +1325,6 @@ EOF
   # A volume attached again starts without bitmaps and without an image.
   lxc storage volume attach "${pool}" cbt-blk v1
   lxc start v1
-  waitInstanceReady v1
   [ ! -e "${bitmaps_dir}/${blk_uuid}.qcow2" ]
   [ "$(_bitmaps v1)" = "s15,root,YES" ]
 
@@ -1379,7 +1371,6 @@ EOF
   file_offset="$(_file_offset v3 /root/cbt-stateless.bin)"
   lxc stop --stateful v3
   lxc start v3 --stateless
-  waitInstanceReady v3
   [ "$(_bitmaps v3)" = "$(printf 's1,root,YES\ns2,root,YES')" ]
   lxc snapshot v3 s4 --bitmap
   _nbd_serve nbd v3/s4 --previous-snapshot-uuid "$(_snapshot_uuid v3/s2)"
