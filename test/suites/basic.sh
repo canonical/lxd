@@ -313,6 +313,7 @@ test_basic_usage() {
   LXD_DIR="${LXD2_DIR}" lxc exec c2 --project foo -- devlxd-client get-state
   LXD_DIR="${LXD2_DIR}" lxc rebuild testimage c2 --project bar --target-project foo --force
   ! LXD_DIR="${LXD2_DIR}" lxc exec c2 --project foo -- devlxd-client get-state || false
+  LXD_DIR="${LXD2_DIR}" lxc delete c1 c2 --project foo --force
 
   shutdown_lxd "${LXD2_DIR}"
   rm -rf "${LXD2_DIR}"
