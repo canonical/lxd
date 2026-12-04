@@ -15,9 +15,9 @@ _nbd_serve() {
   ( "${_LXC}" "$@" > "${output}" 2> "${NBD_STDERR}" || { rc=$?; cat "${NBD_STDERR}" >&2; exit "${rc}"; } ) &
   NBD_PID=$!
 
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     grep -qF "NBD listening on " "${output}" && break
-    sleep 0.5
+    sleep 0.1
   done
 
   address="$(sed -n 's/^NBD listening on //p' "${output}")"
@@ -37,10 +37,10 @@ _nbd_sessions() {
 # The flush of a root volume written in full takes a while.
 _nbd_wait_sessions() {
   local sessions
-  for _ in $(seq 240); do
+  for _ in $(seq 1200); do
     sessions="$(_nbd_sessions)"
     [ -z "$(comm -13 <(echo "${NBD_SESSIONS_BEFORE}") <(echo "${sessions}") || echo fail)" ] && return 0
-    sleep 0.5
+    sleep 0.1
   done
 
   return 1
@@ -56,9 +56,9 @@ _nbd_hold() {
   address="${NBD_URI#nbd://}"
   nc -d "${address%:*}" "${address##*:}" &
   NBD_HOLDER_PID=$!
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ -n "$(comm -13 <(echo "${before}") <(_nbd_sessions))" ] && return 0
-    sleep 0.5
+    sleep 0.1
   done
 
   return 1
@@ -186,10 +186,10 @@ _nbd_check_location() {
   curl --silent --unix-socket "${LXD_DIR}/unix.socket" --request "$1" --header "Connection: Upgrade" --header "Upgrade: nbd" --dump-header "${headers}" --output /dev/null "lxd$2" &
   curl_pid=$!
 
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     operation_uuid="$(comm -13 <(echo "${NBD_SESSIONS_BEFORE}") <(_nbd_sessions))"
     [ -n "${operation_uuid}" ] && grep -qxF $'\r' "${headers}" && break
-    sleep 0.5
+    sleep 0.1
   done
 
   [ "$(sed -n 's/^Location: \(.*\)\r$/\1/p' "${headers}")" = "/1.0/operations/${operation_uuid}" ]
@@ -252,9 +252,9 @@ _volume_snapshot_of() {
 # Therefore, the hook is known to have ended once it has set volatile.last_state.power and the
 # state is STOPPED after that.
 _wait_stopped() {
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(lxc config get "$1" volatile.last_state.power)" = "STOPPED" ] && [ "$(lxc list -f csv -c s "$1")" = "STOPPED" ] && return 0
-    sleep 1
+    sleep 0.2
   done
 
   return 1
@@ -444,9 +444,9 @@ test_storage_block_tracking_vm() {
   # answers until the new QEMU process runs.
   pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')"
   lxc exec v1 -- systemctl reboot --force || true
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')" != "${pid}" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')" != "${pid}" ]
@@ -806,9 +806,9 @@ EOF
   # images and ends it before it starts a new one.
   pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')"
   lxc exec v1 -- systemctl reboot --force || true
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')" != "${pid}" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')" != "${pid}" ]
@@ -842,16 +842,16 @@ EOF
   pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')"
   _instance_exec_after v1 5 systemctl poweroff --force
   kill -9 "$(< "${LXD_DIR}/lxd.pid")"
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(_qemu_run_state v1)" = "shutdown" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   respawn_lxd "${LXD_DIR}" true
-  for _ in $(seq 120); do
+  for _ in $(seq 600); do
     new_pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid' || echo 0)"
     [ "${new_pid}" -gt 0 ] && [ "${new_pid}" != "${pid}" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "${new_pid}" -gt 0 ] && [ "${new_pid}" != "${pid}" ]
@@ -905,15 +905,15 @@ EOF
   _instance_exec_after v1 5 dd if=/dev/urandom of="${blk_dev}" bs=64K count=1 seek=1 conv=fsync
   kill -9 "$(< "${LXD_DIR}/lxd.pid")"
   _qemu_monitor v1 '{"execute":"blockdev-del","arguments":{"node-name":"lxdimage_root"}}' '{"execute":"blockdev-del","arguments":{"node-name":"lxdimage_cbt--blk"}}' | jq --exit-status --slurp 'all(.error == null)'
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     _qemu_monitor v1 '{"execute":"query-named-block-nodes"}' | jq --exit-status '.return[]? | select(."node-name" == "lxd_cbt--blk") | ."dirty-bitmaps"[] | select(.name == "s6") | .count > 0' > /dev/null && break
-    sleep 1
+    sleep 0.2
   done
 
   respawn_lxd "${LXD_DIR}" true
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(_bitmaps v1 || true)" = "$(printf 's6,cbt-blk,YES\ns6,root,YES')" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "$(_bitmaps v1)" = "$(printf 's6,cbt-blk,YES\ns6,root,YES')" ]
@@ -956,19 +956,19 @@ EOF
   _instance_exec_after v1 5 sh -c "head -c 65536 /dev/zero | tr '\\0' '\\253' | dd of=${blk_dev} bs=64K count=1 seek=3 iflag=fullblock conv=fsync && systemctl poweroff --force"
   kill -9 "$(< "${LXD_DIR}/lxd.pid")"
   _qemu_add_overlay v1 "${bitmaps_dir}/${blk_uuid}.overlay.qcow2" cbt--blk
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(_qemu_run_state v1)" = "shutdown" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "$(_qemu_run_state v1)" = "shutdown" ]
   qemu-img map --force-share --output=json -f qcow2 "${bitmaps_dir}/${blk_uuid}.overlay.qcow2" | jq --exit-status 'any(.[]; .data and .start <= 196608 and 196608 < .start + .length)'
   qemu-io -r -U -f qcow2 -c "read -P 0xab 196608 64k" "${bitmaps_dir}/${blk_uuid}.overlay.qcow2" > /dev/null
   respawn_lxd "${LXD_DIR}" true
-  for _ in $(seq 120); do
+  for _ in $(seq 600); do
     new_pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid' || echo 0)"
     [ "${new_pid}" -gt 0 ] && [ "${new_pid}" != "${pid}" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "${new_pid}" -gt 0 ] && [ "${new_pid}" != "${pid}" ]
@@ -1447,9 +1447,9 @@ test_clustering_storage_block_tracking_vm() {
   LXD_DIR="${LXD_TWO_DIR}" lxc operation delete "${operation_uuid}"
 
   # The holder exits once the member of the instance closes the connection.
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     kill -0 "${NBD_HOLDER_PID}" 2>/dev/null || break
-    sleep 0.5
+    sleep 0.1
   done
 
   ! kill -0 "${NBD_HOLDER_PID}" 2>/dev/null || false
