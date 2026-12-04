@@ -539,3 +539,84 @@ EOF
 
   kill_lxd "${LXD5_DIR}"
 }
+
+test_pki_mldsa() {
+  local sig_algs
+  sig_algs="$(openssl list -signature-algorithms)"
+  if ! grep -Fi 'ML-DSA-65' <<< "${sig_algs}" > /dev/null || ! grep -Fi 'ML-DSA-87' <<< "${sig_algs}" > /dev/null; then
+    if (
+      # shellcheck source=/dev/null
+      . /etc/os-release
+      # XXX: Revisit this threshold once OpenSSL 3.5 is backported to Ubuntu 24.04.
+      [ "${ID}" = ubuntu ] && dpkg --compare-versions "${VERSION_ID:-0}" ge 26.04
+    ); then
+      echo "Ubuntu 26.04 and later require OpenSSL ML-DSA-65 and ML-DSA-87 support" >&2
+      return 1
+    fi
+
+    export TEST_UNMET_REQUIREMENT="OpenSSL ML-DSA-65 and ML-DSA-87 support is required"
+    return
+  fi
+
+  local dir client_dir address fingerprint new_cert
+  dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  client_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+
+  sub_test "Verify ML-DSA-65 enrollment, ML-DSA-87 rotation and daemon restart"
+
+  openssl req -x509 -newkey ML-DSA-87 -noenc -days 1 -subj /CN=mldsa-ca \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+    -keyout "${client_dir}/ca.key" -out "${dir}/server.ca"
+  spawn_lxd "${dir}" false
+  address="$(< "${dir}/lxd.addr")"
+
+  # Issue both client identities outside LXD and use the regular CLI for each handshake.
+  # Go reads the seed-only PKCS#8 encoding of ML-DSA private keys.
+  openssl req -new -newkey ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -noenc -subj /CN=client \
+    -addext extendedKeyUsage=clientAuth -keyout "${client_dir}/client.key" -out "${client_dir}/client.csr"
+  openssl x509 -req -in "${client_dir}/client.csr" -CA "${dir}/server.ca" -CAkey "${client_dir}/ca.key" \
+    -copy_extensions copy -days 1 -out "${client_dir}/client.crt"
+
+  openssl req -new -newkey ML-DSA-87 -provparam ml-dsa.output_formats=seed-only -noenc -subj /CN=next \
+    -addext extendedKeyUsage=clientAuth -keyout "${client_dir}/next.key" -out "${client_dir}/next.csr"
+  openssl x509 -req -in "${client_dir}/next.csr" -CA "${dir}/server.ca" -CAkey "${client_dir}/ca.key" \
+    -copy_extensions copy -days 1 -out "${client_dir}/next.crt"
+
+  fingerprint="$(cert_fingerprint "${client_dir}/client.crt")"
+  LXD_DIR="${dir}" lxc config trust add "${client_dir}/client.crt" --name mldsa
+  LXD_CONF="${client_dir}" lxc_remote remote add pqc "${address}" --accept-certificate
+  LXD_CONF="${client_dir}" lxc_remote query pqc:/1.0 | jq --exit-status '.auth == "trusted"'
+
+  new_cert="$(jq --exit-status -n --rawfile cert "${client_dir}/next.crt" '{certificate: $cert, name: "mldsa", type: "client"}')"
+  LXD_DIR="${dir}" lxc query --request PUT --data "${new_cert}" "/1.0/certificates/${fingerprint}"
+  LXD_CONF="${client_dir}" lxc_remote query pqc:/1.0 | jq --exit-status '.auth == "untrusted"'
+  mv "${client_dir}/next.crt" "${client_dir}/client.crt"
+  mv "${client_dir}/next.key" "${client_dir}/client.key"
+
+  shutdown_lxd "${dir}"
+  respawn_lxd "${dir}" true
+  LXD_CONF="${client_dir}" lxc_remote query pqc:/1.0 | jq --exit-status '.auth == "trusted"'
+
+  sub_test "Verify OpenSSL client authentication with an ML-DSA-87 leaf"
+
+  # OpenSSL honors Go's signature_algorithms_cert extension, so sign the ML-DSA-87 leaf with an ECDSA CA.
+  openssl req -x509 -newkey EC -pkeyopt ec_paramgen_curve:P-384 -noenc -days 1 -subj /CN=ecdsa-ca \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+    -keyout "${client_dir}/ec-ca.key" -out "${dir}/server.ca"
+  openssl req -new -newkey ML-DSA-87 -noenc -subj /CN=curl-client \
+    -addext extendedKeyUsage=clientAuth -keyout "${client_dir}/curl.key" -out "${client_dir}/curl.csr"
+  openssl x509 -req -in "${client_dir}/curl.csr" -CA "${dir}/server.ca" -CAkey "${client_dir}/ec-ca.key" \
+    -copy_extensions copy -days 1 -out "${client_dir}/curl.crt"
+
+  shutdown_lxd "${dir}"
+  respawn_lxd "${dir}" true
+  curl --silent --show-error --fail --cacert "${dir}/server.crt" \
+    --cert "${client_dir}/curl.crt" --key "${client_dir}/curl.key" "https://${address}/1.0" \
+    | jq --exit-status '.metadata.auth == "untrusted"'
+  LXD_DIR="${dir}" lxc config trust add "${client_dir}/curl.crt" --name mldsa-curl
+  curl --silent --show-error --fail --cacert "${dir}/server.crt" \
+    --cert "${client_dir}/curl.crt" --key "${client_dir}/curl.key" "https://${address}/1.0" \
+    | jq --exit-status '.metadata.auth == "trusted"'
+
+  kill_lxd "${dir}"
+}
