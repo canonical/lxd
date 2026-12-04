@@ -1,9 +1,4 @@
 test_container_devices_nic_p2p() {
-  if uname -r | grep -- -kvm$; then
-    export TEST_UNMET_REQUIREMENT="The -kvm kernel flavor is missing CONFIG_NET_SCH_HTB which is required for 'tc qdisc htb'"
-    return 0
-  fi
-
   ensure_import_testimage
 
   vethHostName="veth$$"

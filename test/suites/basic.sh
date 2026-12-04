@@ -1,7 +1,4 @@
 test_basic_usage() {
-  local lxd_backend
-  lxd_backend=$(storage_backend "$LXD_DIR")
-
   ensure_import_testimage
   ensure_has_localhost_remote "${LXD_ADDR}"
 
@@ -313,22 +310,21 @@ test_basic_usage() {
   LXD_DIR="${LXD2_DIR}" lxc launch testimage c2 --project bar --target-project foo
   LXD_DIR="${LXD2_DIR}" lxc file push --quiet "$(command -v devlxd-client)" c2/bin/ --project foo
   LXD_DIR="${LXD2_DIR}" setup_instance_gocoverage c2 foo
-  LXD_DIR="${LXD2_DIR}" lxc exec c2 --project foo -- devlxd-client get-state
-  LXD_DIR="${LXD2_DIR}" lxc stop c2 --project foo --force
-  LXD_DIR="${LXD2_DIR}" lxc rebuild testimage c2 --project bar --target-project foo
-  LXD_DIR="${LXD2_DIR}" lxc start c2 --project foo
+  LXD_DIR="${LXD2_DIR}" lxc exec c2 --project foo -- devlxd-client get-state | jq --exit-status '.auth == "untrusted"'
+  LXD_DIR="${LXD2_DIR}" lxc rebuild testimage c2 --project bar --target-project foo --force
   ! LXD_DIR="${LXD2_DIR}" lxc exec c2 --project foo -- devlxd-client get-state || false
+  LXD_DIR="${LXD2_DIR}" lxc delete c1 c2 --project foo --force
 
   shutdown_lxd "${LXD2_DIR}"
   rm -rf "${LXD2_DIR}"
 
   # Test invalid instance names
-  ! lxc init testimage -abc || false
-  ! lxc init testimage abc- || false
-  ! lxc init testimage 1234 || false
-  ! lxc init testimage foo.bar || false
-  ! lxc init testimage a_b_c || false
-  ! lxc init testimage aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa || false
+  [ "$(! "${_LXC}" init testimage -- -abc 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "-abc": Name must not start with "-" character' ]
+  [ "$(! "${_LXC}" init testimage abc- 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "abc-": Name must not end with "-" character' ]
+  [ "$(! "${_LXC}" init testimage 1234 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "1234": Name cannot be a number' ]
+  [ "$(! "${_LXC}" init testimage foo.bar 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "foo.bar": Name can only contain alphanumeric and hyphen characters' ]
+  [ "$(! "${_LXC}" init testimage a_b_c 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "a_b_c": Name can only contain alphanumeric and hyphen characters' ]
+  [ "$(! "${_LXC}" init testimage aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": Name must be 1-63 characters long' ]
 
   # Test snapshot publish
   lxc snapshot bar
@@ -337,6 +333,18 @@ test_basic_usage() {
   lxc list -c n | grep bar2
   lxc delete bar2
   lxc image delete foo
+
+  # Delete the bar container we've used for several tests
+  [ -L "${LXD_DIR}/snapshots/bar" ]
+  local snapshots_target
+  snapshots_target="$(readlink "${LXD_DIR}/snapshots/bar")"
+  [ -d "${snapshots_target}" ]
+  lxc delete bar
+
+  # lxc delete should also delete all snapshots of bar (the symlink and its target)
+  [ ! -L "${LXD_DIR}/snapshots/bar" ]
+  [ ! -e "${LXD_DIR}/snapshots/bar" ]
+  [ ! -e "${snapshots_target}" ]
 
   # Test alias support
   cp "${LXD_CONF}/config.yml" "${LXD_CONF}/config.yml.bak"
@@ -367,12 +375,6 @@ test_basic_usage() {
 
   # Restore the config to remove the aliases
   mv "${LXD_CONF}/config.yml.bak" "${LXD_CONF}/config.yml"
-
-  # Delete the bar container we've used for several tests
-  lxc delete bar
-
-  # lxc delete should also delete all snapshots of bar
-  [ ! -d "${LXD_DIR}/snapshots/bar" ]
 
   # Test randomly named container creation
   RDNAME="$(lxc init --empty --quiet | sed 's/Instance name is: //')"
@@ -585,8 +587,6 @@ test_basic_usage() {
   # make sure stdin is chowned to our container root uid (Issue #590)
   [ -t 0 ] && [ -t 1 ] && lxc exec foo -- chown 1000:1000 /proc/self/fd/0
 
-  echo foo | lxc exec foo -- tee /tmp/foo
-
   # test exec with/without "--" separator
   lxc exec foo -- true
   lxc exec foo true
@@ -596,10 +596,9 @@ test_basic_usage() {
   [ "${sum}" = "$(md5sum < "${LXD_DIR}/out")" ]
   rm "${LXD_DIR}/out"
 
-  # FIXME: make this backend agnostic
-  if [ "$lxd_backend" = "dir" ]; then
-    [ "$(< "${LXD_DIR}/containers/foo/rootfs/tmp/foo")" = "foo" ]
-  fi
+  # Check piping stdin into exec
+  echo foo | lxc exec foo -- tee /tmp/foo
+  [ "$(lxc file pull foo/tmp/foo -)" = "foo" ]
 
   # cleanup
   lxc delete foo -f
