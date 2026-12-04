@@ -15,9 +15,9 @@ _nbd_serve() {
   ( "${_LXC}" "$@" > "${output}" 2> "${NBD_STDERR}" || { rc=$?; cat "${NBD_STDERR}" >&2; exit "${rc}"; } ) &
   NBD_PID=$!
 
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     grep -qF "NBD listening on " "${output}" && break
-    sleep 0.5
+    sleep 0.1
   done
 
   address="$(sed -n 's/^NBD listening on //p' "${output}")"
@@ -37,10 +37,10 @@ _nbd_sessions() {
 # The flush of a root volume written in full takes a while.
 _nbd_wait_sessions() {
   local sessions
-  for _ in $(seq 240); do
+  for _ in $(seq 1200); do
     sessions="$(_nbd_sessions)"
     [ -z "$(comm -13 <(echo "${NBD_SESSIONS_BEFORE}") <(echo "${sessions}") || echo fail)" ] && return 0
-    sleep 0.5
+    sleep 0.1
   done
 
   return 1
@@ -56,9 +56,9 @@ _nbd_hold() {
   address="${NBD_URI#nbd://}"
   nc -d "${address%:*}" "${address##*:}" &
   NBD_HOLDER_PID=$!
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ -n "$(comm -13 <(echo "${before}") <(_nbd_sessions))" ] && return 0
-    sleep 0.5
+    sleep 0.1
   done
 
   return 1
@@ -111,6 +111,68 @@ _nbd_contexts() {
   echo "${contexts}"
 }
 
+# _nbd_read_extents reads the JSON list of [offset, length] extents from the named export at NBD_URI
+# over a single NBD connection and writes them into the given output file at their offsets.
+_nbd_read_extents() {
+  local address="${NBD_URI#nbd://}"
+  python3 - "${address%:*}" "${address##*:}" "$1" "$2" "$3" << 'EOF'
+import json
+import socket
+import struct
+import sys
+
+host, port, export_name, extents_json, target_path = sys.argv[1:]
+extents = json.loads(extents_json)
+export_bytes = export_name.encode()
+
+with socket.create_connection((host, int(port))) as sock:
+    def recv_exact(n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("unexpected EOF from NBD server")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    magic, ihaveopt, srv_flags = struct.unpack("!8s8sH", recv_exact(18))
+    if magic != b"NBDMAGIC" or ihaveopt != b"IHAVEOPT":
+        raise RuntimeError("unexpected NBD server greeting")
+
+    sock.sendall(struct.pack("!I", srv_flags & 3))
+
+    opt_go = struct.pack("!8sIII", b"IHAVEOPT", 7, 4 + len(export_bytes) + 2, len(export_bytes)) + export_bytes + struct.pack("!H", 0)
+    sock.sendall(opt_go)
+
+    while True:
+        rep_magic, _, rep_type, rep_len = struct.unpack("!QIII", recv_exact(20))
+        if rep_magic != 0x3e889045565a9:
+            raise RuntimeError(f"unexpected NBD option reply magic: {rep_magic:#x}")
+        payload = recv_exact(rep_len)
+        if rep_type & (1 << 31):
+            raise RuntimeError(f"NBD_OPT_GO failed: {rep_type:#x} {payload!r}")
+        if rep_type == 1:
+            break
+
+    cookie = 0
+    with open(target_path, "r+b") as out:
+        for offset, length in extents:
+            pos = 0
+            while pos < length:
+                chunk_len = min(length - pos, 4 * 1024 * 1024)
+                cookie += 1
+                sock.sendall(struct.pack("!IHHQQI", 0x25609513, 0, 0, cookie, offset + pos, chunk_len))
+                rep_magic, err, rep_cookie = struct.unpack("!IIQ", recv_exact(16))
+                if rep_magic != 0x67446698 or rep_cookie != cookie or err != 0:
+                    raise RuntimeError(f"NBD_CMD_READ failed: magic={rep_magic:#x} err={err}")
+                out.seek(offset + pos)
+                out.write(recv_exact(chunk_len))
+                pos += chunk_len
+
+    sock.sendall(struct.pack("!IHHQQI", 0x25609513, 0, 2, 0, 0, 0))
+EOF
+}
+
 # _nbd_check_location requests the NBD export at the given API path with the given method from the
 # unix socket of LXD.
 # It checks that the Location header of the 101 Switching Protocols response is the URL of the
@@ -124,10 +186,10 @@ _nbd_check_location() {
   curl --silent --unix-socket "${LXD_DIR}/unix.socket" --request "$1" --header "Connection: Upgrade" --header "Upgrade: nbd" --dump-header "${headers}" --output /dev/null "lxd$2" &
   curl_pid=$!
 
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     operation_uuid="$(comm -13 <(echo "${NBD_SESSIONS_BEFORE}") <(_nbd_sessions))"
     [ -n "${operation_uuid}" ] && grep -qxF $'\r' "${headers}" && break
-    sleep 0.5
+    sleep 0.1
   done
 
   [ "$(sed -n 's/^Location: \(.*\)\r$/\1/p' "${headers}")" = "/1.0/operations/${operation_uuid}" ]
@@ -190,9 +252,9 @@ _volume_snapshot_of() {
 # Therefore, the hook is known to have ended once it has set volatile.last_state.power and the
 # state is STOPPED after that.
 _wait_stopped() {
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(lxc config get "$1" volatile.last_state.power)" = "STOPPED" ] && [ "$(lxc list -f csv -c s "$1")" = "STOPPED" ] && return 0
-    sleep 1
+    sleep 0.2
   done
 
   return 1
@@ -335,7 +397,7 @@ test_storage_block_tracking_vm() {
 
   check_dependencies nbdinfo nbdcopy qemu-img qemu-io qemu-nbd qemu-storage-daemon
 
-  local pool orig_volume_size root_dev root_size s1_uuid s1b_uuid s2_uuid s2b_uuid s3_uuid s5_uuid s1_copy s2_copy reconstructed extents offset length chunk address blk_dev blk_size blk_checksum blk_copy operation_uuid pid new_pid bitmaps_dir root_uuid blk_uuid pattern_checksum import_src snap_a snap_b bitmap_file data_uuid data_dev shared_uuid file_offset port blk_snap conflict
+  local pool orig_volume_size root_dev root_size s1_uuid s1b_uuid s2_uuid s2b_uuid s3_uuid s5_uuid s1_copy s2_copy reconstructed extents blk_dev blk_size blk_checksum blk_copy operation_uuid pid new_pid bitmaps_dir root_uuid blk_uuid pattern_checksum import_src snap_a snap_b bitmap_file data_uuid data_dev shared_uuid file_offset port blk_snap conflict
   pool="lxdtest-$(basename "${LXD_DIR}")"
   orig_volume_size="$(lxc storage get "${pool}" volume.size)"
   if [ -n "${orig_volume_size:-}" ]; then
@@ -382,9 +444,9 @@ test_storage_block_tracking_vm() {
   # answers until the new QEMU process runs.
   pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')"
   lxc exec v1 -- systemctl reboot --force || true
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')" != "${pid}" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')" != "${pid}" ]
@@ -392,7 +454,6 @@ test_storage_block_tracking_vm() {
   lxc exec v1 -- systemctl poweroff --force || true
   _wait_stopped v1
   lxc start v1
-  waitInstanceReady v1
   [ ! -e "${bitmaps_dir}" ]
 
   sub_test "A snapshot with a bitmap creates the bitmap on the root disk"
@@ -514,26 +575,20 @@ EOF
   _nbd_wait
   [ "$(stat -c %s "${s1_copy}")" = "${root_size}" ]
 
-  # Every export serves a single client. Each extent is therefore read in a session of its own.
+  # Every export serves a single client, which reads all dirty extents in one session.
   cp "${s1_copy}" "${reconstructed}"
   _nbd_serve nbd v1/s2 --previous-snapshot-uuid "${s1_uuid}"
   extents="$(nbdinfo --json --map=qemu:dirty-bitmap:s1 "${NBD_URI}/root" | jq --exit-status --compact-output '[.[] | select(.type == 1) | [.offset, .length]]')"
   _nbd_wait
   [ "$(echo "${extents}" | jq --exit-status 'length')" -gt 0 ]
-  chunk="$(mktemp -p "${TEST_DIR}" chunk.XXX)"
-  while read -r offset length; do
-    _nbd_serve nbd v1/s2
-    address="${NBD_URI#nbd://}"
-    qemu-img convert --image-opts "driver=raw,offset=${offset},size=${length},file.driver=nbd,file.server.type=inet,file.server.host=${address%:*},file.server.port=${address##*:},file.export=root" -O raw "${chunk}"
-    _nbd_wait
-    dd if="${chunk}" of="${reconstructed}" bs=64K seek="$((offset / 65536))" conv=notrunc status=none
-  done < <(echo "${extents}" | jq --exit-status --raw-output '.[] | "\(.[0]) \(.[1])"')
-  rm -f "${chunk}"
+  _nbd_serve nbd v1/s2
+  _nbd_read_extents root "${extents}" "${reconstructed}"
+  _nbd_wait
 
   _nbd_serve nbd v1/s2
   nbdcopy --connections=1 "${NBD_URI}/root" "${s2_copy}"
   _nbd_wait
-  [ "$(sha256sum "${reconstructed}" | cut -d' ' -f1)" = "$(sha256sum "${s2_copy}" | cut -d' ' -f1)" ]
+  cmp -s "${reconstructed}" "${s2_copy}"
   rm -f "${reconstructed}" "${s2_copy}"
 
   sub_test "Every client opens its own session"
@@ -751,9 +806,9 @@ EOF
   # images and ends it before it starts a new one.
   pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')"
   lxc exec v1 -- systemctl reboot --force || true
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')" != "${pid}" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')" != "${pid}" ]
@@ -764,7 +819,6 @@ EOF
   lxc exec v1 -- systemctl poweroff --force || true
   _wait_stopped v1
   lxc start v1
-  waitInstanceReady v1
   [ "$(_bitmaps v1)" = "$(printf 's3,root,YES\ns4,cbt-blk,YES\ns4,root,YES\ns5,cbt-blk,YES\ns5,root,YES')" ]
 
   sub_test "A guest poweroff after an LXD restart keeps the bitmaps"
@@ -788,21 +842,20 @@ EOF
   pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid')"
   _instance_exec_after v1 5 systemctl poweroff --force
   kill -9 "$(< "${LXD_DIR}/lxd.pid")"
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(_qemu_run_state v1)" = "shutdown" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   respawn_lxd "${LXD_DIR}" true
-  for _ in $(seq 120); do
+  for _ in $(seq 600); do
     new_pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid' || echo 0)"
     [ "${new_pid}" -gt 0 ] && [ "${new_pid}" != "${pid}" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "${new_pid}" -gt 0 ] && [ "${new_pid}" != "${pid}" ]
   ! kill -0 "${pid}" 2>/dev/null || false
-  waitInstanceReady v1
   [ "$(_bitmaps v1)" = "$(printf 's3,root,YES\ns4,cbt-blk,YES\ns4,root,YES\ns5,cbt-blk,YES\ns5,root,YES')" ]
 
   sub_test "A stop leaves an overlay file, and the start commits it and deletes the image of its volume"
@@ -852,15 +905,15 @@ EOF
   _instance_exec_after v1 5 dd if=/dev/urandom of="${blk_dev}" bs=64K count=1 seek=1 conv=fsync
   kill -9 "$(< "${LXD_DIR}/lxd.pid")"
   _qemu_monitor v1 '{"execute":"blockdev-del","arguments":{"node-name":"lxdimage_root"}}' '{"execute":"blockdev-del","arguments":{"node-name":"lxdimage_cbt--blk"}}' | jq --exit-status --slurp 'all(.error == null)'
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     _qemu_monitor v1 '{"execute":"query-named-block-nodes"}' | jq --exit-status '.return[]? | select(."node-name" == "lxd_cbt--blk") | ."dirty-bitmaps"[] | select(.name == "s6") | .count > 0' > /dev/null && break
-    sleep 1
+    sleep 0.2
   done
 
   respawn_lxd "${LXD_DIR}" true
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(_bitmaps v1 || true)" = "$(printf 's6,cbt-blk,YES\ns6,root,YES')" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "$(_bitmaps v1)" = "$(printf 's6,cbt-blk,YES\ns6,root,YES')" ]
@@ -903,19 +956,19 @@ EOF
   _instance_exec_after v1 5 sh -c "head -c 65536 /dev/zero | tr '\\0' '\\253' | dd of=${blk_dev} bs=64K count=1 seek=3 iflag=fullblock conv=fsync && systemctl poweroff --force"
   kill -9 "$(< "${LXD_DIR}/lxd.pid")"
   _qemu_add_overlay v1 "${bitmaps_dir}/${blk_uuid}.overlay.qcow2" cbt--blk
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     [ "$(_qemu_run_state v1)" = "shutdown" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "$(_qemu_run_state v1)" = "shutdown" ]
   qemu-img map --force-share --output=json -f qcow2 "${bitmaps_dir}/${blk_uuid}.overlay.qcow2" | jq --exit-status 'any(.[]; .data and .start <= 196608 and 196608 < .start + .length)'
   qemu-io -r -U -f qcow2 -c "read -P 0xab 196608 64k" "${bitmaps_dir}/${blk_uuid}.overlay.qcow2" > /dev/null
   respawn_lxd "${LXD_DIR}" true
-  for _ in $(seq 120); do
+  for _ in $(seq 600); do
     new_pid="$(lxc query /1.0/instances/v1/state | jq --exit-status '.pid' || echo 0)"
     [ "${new_pid}" -gt 0 ] && [ "${new_pid}" != "${pid}" ] && break
-    sleep 1
+    sleep 0.2
   done
 
   [ "${new_pid}" -gt 0 ] && [ "${new_pid}" != "${pid}" ]
@@ -1081,7 +1134,6 @@ EOF
   [ "$(_bitmaps v1)" = "$(printf 's10,cbt-blk,YES\ns10,root,YES')" ]
   lxc delete v1/p2
   lxc start v1
-  waitInstanceReady v1
 
   sub_test "A shared volume has no bitmap and no export, and is left out of the snapshot while another instance uses it"
   # Attached to v1 alone, a shared volume is snapshotted with the instance, without a bitmap or an image.
@@ -1135,7 +1187,6 @@ EOF
   [ "$(_bitmaps v1)" = "$(printf 's10,root,YES\ns11,root,YES\ns12,root,YES')" ]
   lxc storage volume unset "${pool}" cbt-blk security.shared
   lxc start v1
-  waitInstanceReady v1
   [ ! -e "${bitmaps_dir}/${blk_uuid}.qcow2" ]
   [ "$(_bitmaps v1)" = "$(printf 's10,root,YES\ns11,root,YES\ns12,root,YES')" ]
   lxc delete v1/s12
@@ -1237,7 +1288,6 @@ EOF
   # Therefore, v2 starts without images.
   lxc copy v1 v2
   lxc start v2
-  waitInstanceReady v2
   [ ! -e "${LXD_DIR}/virtual-machines/v2/bitmaps" ]
   [ "$(_bitmaps v2 || echo fail)" = "" ]
   lxc delete -f v2
@@ -1245,7 +1295,6 @@ EOF
   # The copy and the export kept the metadata images of v1.
   lxc storage volume attach "${pool}" cbt-blk v1
   lxc start v1
-  waitInstanceReady v1
   [ "$(_bitmaps v1)" = "s13,root,YES" ]
 
   sub_test "A resize and a detach delete the bitmaps of the volume"
@@ -1276,7 +1325,6 @@ EOF
   # A volume attached again starts without bitmaps and without an image.
   lxc storage volume attach "${pool}" cbt-blk v1
   lxc start v1
-  waitInstanceReady v1
   [ ! -e "${bitmaps_dir}/${blk_uuid}.qcow2" ]
   [ "$(_bitmaps v1)" = "s15,root,YES" ]
 
@@ -1323,7 +1371,6 @@ EOF
   file_offset="$(_file_offset v3 /root/cbt-stateless.bin)"
   lxc stop --stateful v3
   lxc start v3 --stateless
-  waitInstanceReady v3
   [ "$(_bitmaps v3)" = "$(printf 's1,root,YES\ns2,root,YES')" ]
   lxc snapshot v3 s4 --bitmap
   _nbd_serve nbd v3/s4 --previous-snapshot-uuid "$(_snapshot_uuid v3/s2)"
@@ -1400,9 +1447,9 @@ test_clustering_storage_block_tracking_vm() {
   LXD_DIR="${LXD_TWO_DIR}" lxc operation delete "${operation_uuid}"
 
   # The holder exits once the member of the instance closes the connection.
-  for _ in $(seq 60); do
+  for _ in $(seq 300); do
     kill -0 "${NBD_HOLDER_PID}" 2>/dev/null || break
-    sleep 0.5
+    sleep 0.1
   done
 
   ! kill -0 "${NBD_HOLDER_PID}" 2>/dev/null || false
@@ -1424,7 +1471,7 @@ test_clustering_storage_block_tracking_vm() {
   LXD_DIR="${LXD_ONE_DIR}" _nbd_serve storage volume nbd "${pool}" cbt-blk --writable
   nbdcopy --connections=1 "${NBD_URI}" "${blk_copy}"
   LXD_DIR="${LXD_ONE_DIR}" _nbd_wait
-  [ "$(sha256sum "${blk_copy}" | cut -d' ' -f1)" = "$(sha256sum "${import_src}" | cut -d' ' -f1)" ]
+  cmp -s "${blk_copy}" "${import_src}"
   LXD_DIR="${LXD_TWO_DIR}" _nbd_check_location POST "/1.0/storage-pools/${pool}/volumes/custom/cbt-blk/nbd"
 
   LXD_DIR="${LXD_TWO_DIR}" _nbd_serve storage volume nbd "${pool}" virtual-machine/v1 --writable
