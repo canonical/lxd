@@ -169,25 +169,34 @@ func (c *CertInfo) PublicKeyX509() (*x509.Certificate, error) {
 	return x509.ParseCertificate(c.KeyPair().Certificate[0])
 }
 
-// PrivateKey is a convenience to encode the underlying private key.
+// PrivateKey encodes the underlying private key or returns nil on error.
+// Use PrivateKeyPEM to obtain the encoding error.
 func (c *CertInfo) PrivateKey() []byte {
-	ecKey, ok := c.KeyPair().PrivateKey.(*ecdsa.PrivateKey)
-	if ok {
-		data, err := x509.MarshalECPrivateKey(ecKey)
-		if err != nil {
-			return nil
-		}
+	key, _ := c.PrivateKeyPEM()
+	return key
+}
 
-		return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: data})
+// PrivateKeyPEM encodes the private key, retaining the legacy formats for RSA and ECDSA.
+func (c *CertInfo) PrivateKeyPEM() ([]byte, error) {
+	var block pem.Block
+	var err error
+	switch key := c.keypair.PrivateKey.(type) {
+	case *ecdsa.PrivateKey:
+		block.Type = "EC PRIVATE KEY"
+		block.Bytes, err = x509.MarshalECPrivateKey(key)
+	case *rsa.PrivateKey:
+		block.Type = "RSA PRIVATE KEY"
+		block.Bytes = x509.MarshalPKCS1PrivateKey(key)
+	default:
+		block.Type = "PRIVATE KEY"
+		block.Bytes, err = x509.MarshalPKCS8PrivateKey(key)
 	}
 
-	rsaKey, ok := c.KeyPair().PrivateKey.(*rsa.PrivateKey)
-	if ok {
-		data := x509.MarshalPKCS1PrivateKey(rsaKey)
-		return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: data})
+	if err != nil {
+		return nil, fmt.Errorf("Failed encoding TLS private key: %w", err)
 	}
 
-	return nil
+	return pem.EncodeToMemory(&block), nil
 }
 
 // Fingerprint returns the fingerprint of the public key.
