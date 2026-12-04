@@ -334,6 +334,12 @@ test_basic_usage() {
   lxc delete bar2
   lxc image delete foo
 
+  # Delete the bar container we've used for several tests
+  lxc delete bar
+
+  # lxc delete should also delete all snapshots of bar
+  [ ! -d "${LXD_DIR}/snapshots/bar" ]
+
   # Test alias support
   cp "${LXD_CONF}/config.yml" "${LXD_CONF}/config.yml.bak"
 
@@ -363,12 +369,6 @@ test_basic_usage() {
 
   # Restore the config to remove the aliases
   mv "${LXD_CONF}/config.yml.bak" "${LXD_CONF}/config.yml"
-
-  # Delete the bar container we've used for several tests
-  lxc delete bar
-
-  # lxc delete should also delete all snapshots of bar
-  [ ! -d "${LXD_DIR}/snapshots/bar" ]
 
   # Test randomly named container creation
   RDNAME="$(lxc init --empty --quiet | sed 's/Instance name is: //')"
