@@ -335,10 +335,16 @@ test_basic_usage() {
   lxc image delete foo
 
   # Delete the bar container we've used for several tests
+  [ -L "${LXD_DIR}/snapshots/bar" ]
+  local snapshots_target
+  snapshots_target="$(readlink "${LXD_DIR}/snapshots/bar")"
+  [ -d "${snapshots_target}" ]
   lxc delete bar
 
-  # lxc delete should also delete all snapshots of bar
-  [ ! -d "${LXD_DIR}/snapshots/bar" ]
+  # lxc delete should also delete all snapshots of bar (the symlink and its target)
+  [ ! -L "${LXD_DIR}/snapshots/bar" ]
+  [ ! -e "${LXD_DIR}/snapshots/bar" ]
+  [ ! -e "${snapshots_target}" ]
 
   # Test alias support
   cp "${LXD_CONF}/config.yml" "${LXD_CONF}/config.yml.bak"
