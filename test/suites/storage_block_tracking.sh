@@ -533,7 +533,7 @@ EOF
   _nbd_serve nbd v1/s2
   nbdcopy --connections=1 "${NBD_URI}/root" "${s2_copy}"
   _nbd_wait
-  [ "$(sha256sum "${reconstructed}" | cut -d' ' -f1)" = "$(sha256sum "${s2_copy}" | cut -d' ' -f1)" ]
+  cmp -s "${reconstructed}" "${s2_copy}"
   rm -f "${reconstructed}" "${s2_copy}"
 
   sub_test "Every client opens its own session"
@@ -1424,7 +1424,7 @@ test_clustering_storage_block_tracking_vm() {
   LXD_DIR="${LXD_ONE_DIR}" _nbd_serve storage volume nbd "${pool}" cbt-blk --writable
   nbdcopy --connections=1 "${NBD_URI}" "${blk_copy}"
   LXD_DIR="${LXD_ONE_DIR}" _nbd_wait
-  [ "$(sha256sum "${blk_copy}" | cut -d' ' -f1)" = "$(sha256sum "${import_src}" | cut -d' ' -f1)" ]
+  cmp -s "${blk_copy}" "${import_src}"
   LXD_DIR="${LXD_TWO_DIR}" _nbd_check_location POST "/1.0/storage-pools/${pool}/volumes/custom/cbt-blk/nbd"
 
   LXD_DIR="${LXD_TWO_DIR}" _nbd_serve storage volume nbd "${pool}" virtual-machine/v1 --writable
