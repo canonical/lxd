@@ -137,6 +137,7 @@ jobs:
           - ui firefox
           - vm
           - vm-migration
+          - vm-nic-p2p-nested
         exclude:
           # conversion is not worth testing on 24.04
           - os: 24.04
