@@ -382,7 +382,7 @@ parts:
       - qemu
     source: https://git.launchpad.net/ubuntu/+source/edk2
     source-depth: 1
-    source-commit: 800a42cb9d85957e62dcca20bff243afc744bed5 # import/2025.11-3ubuntu7.3
+    source-commit: b545dfdb01cf30e9b70c3bd9463fef9ecbaaf832 # import/2025.11-3ubuntu7.4
     source-type: git
     plugin: nil
     build-packages:
