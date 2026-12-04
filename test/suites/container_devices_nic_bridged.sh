@@ -1,9 +1,4 @@
 test_container_devices_nic_bridged() {
-  if uname -r | grep -- -kvm$; then
-    export TEST_UNMET_REQUIREMENT="The -kvm kernel flavor is missing CONFIG_NET_SCH_HTB which is required for 'tc qdisc htb'"
-    return 0
-  fi
-
   ensure_import_testimage
   ensure_has_localhost_remote "${LXD_ADDR}"
 
