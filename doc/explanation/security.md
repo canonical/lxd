@@ -214,6 +214,10 @@ These defaults enable hybrid post-quantum key exchange with compatible peers, in
 Classical peers can still negotiate a classical group. The negotiated group and the certificate signature algorithm are independent.
 To verify which group a connection negotiated, check the handshake details reported by the TLS client.
 
+For outbound HTTPS requests to storage appliances, drivers such as PowerFlex and PowerStore construct their own TLS client configurations and inherit the Go toolchain’s default minimum TLS version.
+OVN database connections use the external OVN client's TLS stack.
+The SSH endpoint for file access negotiates SSH key exchange independently.
+
 ## Related topics
 
 How-to guides:
