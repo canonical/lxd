@@ -1636,7 +1636,10 @@ func clusterLinkStateGet(d *Daemon, r *http.Request) response.Response {
 
 	var args *lxd.ConnectionArgs
 	if api.ClusterLinkTypePresentsClientCertificate(clusterLink.Type) {
-		args = cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert)
+		args, err = cluster.GetClusterLinkConnectionArgs(clusterCert, targetCert)
+		if err != nil {
+			return response.SmartError(err)
+		}
 	} else {
 		args = cluster.GetPublicClusterLinkConnectionArgs(targetCert)
 	}
@@ -1778,10 +1781,15 @@ func clusterLinkCreateUnidirectional(s *state.State, r *http.Request, req api.Cl
 		TrustToken: trustToken.String(),
 	}
 
+	privateKey, err := networkCert.PrivateKeyPEM()
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	args := &lxd.ConnectionArgs{
 		TLSServerCert: remotePEM,
 		TLSClientCert: string(networkCert.PublicKey()),
-		TLSClientKey:  string(networkCert.PrivateKey()),
+		TLSClientKey:  string(privateKey),
 		UserAgent:     version.UserAgent,
 	}
 
