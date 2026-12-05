@@ -990,13 +990,11 @@ test_instance_shutdown_action_vm() {
   lxc_monitor_start "${monfile}" --type=lifecycle --format=json
   local mon_pid="${LXC_MONITOR_PID}"
 
-  # waitInstanceReady only waits for the agent. Also wait for the guest to finish booting
-  # as systemd-logind must be running to act on the ACPI power button.
-  lxc exec v1 -- timeout 90 systemctl is-system-running --wait || true
+  # systemd-logind must be running to act on the ACPI power button.
+  waitInstanceBooted v1
   lxc restart v1
 
-  waitInstanceReady v1
-  lxc exec v1 -- timeout 90 systemctl is-system-running --wait || true
+  waitInstanceBooted v1
   lxc stop v1
 
   for _ in $(seq 10); do
