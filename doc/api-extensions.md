@@ -3929,3 +3929,14 @@ The host-side bridge name is derived only from a LXD-generated link ID that is s
 ## `instance_nic_p2p_peer_hotplug`
 
 Peered `p2p` NICs can be added to and removed from running containers and virtual machines. The first endpoint stays isolated until the reciprocal device is added. Removing one endpoint disconnects the link and leaves the other interface in place.
+
+(extension-instance-nic-p2p-nested)=
+## `instance_nic_p2p_nested`
+
+This adds the `nested` option to `p2p` NIC devices on virtual machines. It presents the parent `p2p` NIC to the guest as an SR-IOV physical function (PF) and each nested `p2p` NIC as one of its virtual functions (VFs), using QEMU's composable SR-IOV support for `virtio-net-pci`.
+
+The value is the name of another `p2p` NIC on the same instance. The parent NIC must not itself be nested. Every nested `p2p` NIC must also set `peer`, because it has its own peer link; a nested NIC can peer with a nested or a non-nested `p2p` NIC. The host side of each NIC remains a normal tap attached to its peer's private bridge.
+
+Up to seven nested NICs are supported per parent. Nested `p2p` NICs and parents with nested NICs cannot be hotplugged and are only supported on PCIe machine types. The guest is responsible for enabling the VFs; LXD does not write `sriov_numvfs`.
+
+Nested `p2p` NICs follow the same restricted-project rules as other `p2p` NICs: they are allowed when `peer` is set, and a parent without `peer` is refused in a `restricted.devices.nic=managed` project.
