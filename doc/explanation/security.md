@@ -209,6 +209,15 @@ For additional logging methods, consult the {ref}`Logging <howto-security-harden
 
 LXD uses cryptographic technologies to authenticate, encrypt, and decrypt communication between servers, and to verify images copied from remote servers. For details, see {ref}`authentication` and {ref}`about-images`, as well as the guides to common operations related to {ref}`lxd-server` and {ref}`images`.
 
+The remote API, cluster connections and VM agent use TLS 1.3 and inherit the Go toolchain's default key exchange groups.
+These defaults enable hybrid post-quantum key exchange with compatible peers, including X25519 with ML-KEM-768 (`X25519MLKEM768`).
+Classical peers can still negotiate a classical group. The negotiated group and the certificate signature algorithm are independent.
+To verify which group a connection negotiated, check the handshake details reported by the TLS client.
+
+For outbound HTTPS requests to storage appliances, drivers such as PowerFlex and PowerStore construct their own TLS client configurations and inherit the Go toolchain’s default minimum TLS version.
+OVN database connections use the external OVN client's TLS stack.
+The SSH endpoint for file access negotiates SSH key exchange independently.
+
 ## Related topics
 
 How-to guides:

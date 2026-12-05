@@ -356,3 +356,53 @@ EOF
 
   kill_lxd "${LXD5_DIR}"
 }
+
+test_pki_mldsa() {
+  if ! openssl list -signature-algorithms | grep -Fi 'ML-DSA-65' > /dev/null; then
+    if (
+      # shellcheck source=/dev/null
+      . /etc/os-release
+      [ "${ID}" = ubuntu ] && dpkg --compare-versions "${VERSION_ID:-0}" ge 26.04
+    ); then
+      echo "Ubuntu 26.04 and later require OpenSSL ML-DSA-65 support" >&2
+      return 1
+    fi
+
+    export TEST_UNMET_REQUIREMENT="OpenSSL ML-DSA-65 support is required"
+    return
+  fi
+
+  local dir client_dir address fingerprint new_cert
+  dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  client_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  openssl req -x509 -newkey ML-DSA-65 -noenc -days 1 -subj /CN=mldsa-ca \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+    -keyout "${client_dir}/ca.key" -out "${dir}/server.ca"
+  spawn_lxd "${dir}" false
+  address="$(< "${dir}/lxd.addr")"
+
+  # Issue both client identities outside LXD and use the regular CLI for each handshake.
+  local name
+  for name in client next; do
+    # Go reads the seed-only PKCS#8 encoding of ML-DSA private keys.
+    openssl req -new -newkey ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -noenc -subj "/CN=${name}" \
+      -addext extendedKeyUsage=clientAuth -keyout "${client_dir}/${name}.key" -out "${client_dir}/${name}.csr"
+    openssl x509 -req -in "${client_dir}/${name}.csr" -CA "${dir}/server.ca" -CAkey "${client_dir}/ca.key" \
+      -copy_extensions copy -days 1 -out "${client_dir}/${name}.crt"
+  done
+  fingerprint="$(cert_fingerprint "${client_dir}/client.crt")"
+  LXD_DIR="${dir}" lxc config trust add "${client_dir}/client.crt" --name mldsa
+  LXD_CONF="${client_dir}" lxc_remote remote add pqc "${address}" --accept-certificate
+  LXD_CONF="${client_dir}" lxc_remote query pqc:/1.0 | jq --exit-status '.auth == "trusted"'
+
+  new_cert="$(jq --exit-status -n --rawfile cert "${client_dir}/next.crt" '{certificate: $cert, name: "mldsa", type: "client"}')"
+  LXD_DIR="${dir}" lxc query --request PUT --data "${new_cert}" "/1.0/certificates/${fingerprint}"
+  LXD_CONF="${client_dir}" lxc_remote query pqc:/1.0 | jq --exit-status '.auth == "untrusted"'
+  mv "${client_dir}/next.crt" "${client_dir}/client.crt"
+  mv "${client_dir}/next.key" "${client_dir}/client.key"
+
+  shutdown_lxd "${dir}"
+  respawn_lxd "${dir}" true
+  LXD_CONF="${client_dir}" lxc_remote query pqc:/1.0 | jq --exit-status '.auth == "trusted"'
+  kill_lxd "${dir}"
+}
