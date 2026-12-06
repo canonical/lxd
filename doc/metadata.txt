@@ -1142,6 +1142,15 @@ Consult the kernel qdisc documentation before setting this value.
 
 ```
 
+```{config:option} nested device-nic-p2p-device-conf
+:managed: "no"
+:shortdesc: "Parent p2p NIC to present this NIC as an SR-IOV VF of"
+:type: "string"
+The parent p2p NIC is presented to a virtual machine as an SR-IOV physical function (PF), and this NIC is presented as one of its virtual functions (VFs).
+The `peer` option must also be set, because each nested p2p NIC has its own peer link.
+Nested p2p NICs are only supported for virtual machines.
+```
+
 ```{config:option} peer device-nic-p2p-device-conf
 :managed: "no"
 :shortdesc: "Peer instance and device to connect to"
