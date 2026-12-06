@@ -577,6 +577,7 @@ jobs:
           - ui firefox
           - vm
           - vm-migration
+          - vm-nic-p2p-nested
         exclude:
           # csi is not compatible with 22.04
           - os: 22.04
