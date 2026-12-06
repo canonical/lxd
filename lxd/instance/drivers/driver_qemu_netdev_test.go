@@ -23,7 +23,7 @@ func TestAddNetDevConfigVDPAOpenError(t *testing.T) {
 		{Key: "vhostVDPAPath", Value: vdpaPath},
 	}
 
-	monHook, err := d.addNetDevConfig("", nil, nil, nicConfig)
+	monHook, err := d.addNetDevConfig("", nil, nil, nicConfig, nil)
 	require.NoError(t, err)
 
 	// The hook fails before using the monitor, so none is needed.
