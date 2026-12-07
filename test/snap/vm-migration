@@ -28,20 +28,22 @@ echo "==> Create storage pool using driver ${poolDriver}"
 lxc storage create "${poolName}" "${poolDriver}"
 lxc profile device add default root disk path="/" pool="${poolName}"
 
-# Launch two instances for our LXD cluster and wait for them to be ready.
-lxc init "${TEST_IMG:-ubuntu-minimal-daily:24.04}" member1 --vm -c limits.memory=2GiB -c security.devlxd.images=true
-lxc init "${TEST_IMG:-ubuntu-minimal-daily:24.04}" member2 --vm -c limits.memory=2GiB -c security.devlxd.images=true
+# Launch the first cluster member, install LXD once, and copy it to member2
+# so snapd seeding and snap installation are not repeated.
+lxc launch "${TEST_IMG:-ubuntu-minimal-daily:24.04}" member1 --vm -c limits.memory=2GiB -c security.devlxd.images=true
+waitInstanceReady member1
+installLXDSnapInstance member1 "${LXD_SNAP_CHANNEL}"
+resetLXDSnapInstance member1
+lxc stop member1
+lxc copy --start member1 member2
 lxc start member1
-lxc start member2
 
 for instance in member1 member2; do
-    waitInstanceReady "${instance}"
+    waitInstanceBooted "${instance}"
     setup_instance_gocoverage "${instance}"
+    sideload_lxd_instance "${instance}"
+    lxc exec "${instance}" -- lxd waitready --timeout=300
 done
-
-# Install LXD in the first member.
-installLXDSnapInstance member1 "${LXD_SNAP_CHANNEL}"
-lxc exec member1 -- lxd waitready --timeout=300
 
 # Initialise and configure LXD in the first member.
 lxc exec member1 -- lxd init --auto
@@ -49,10 +51,6 @@ member1Address="$(lxc query /1.0/instances/member1?recursion=2 | jq -r ".state.n
 lxc exec member1 -- lxc config set core.https_address="${member1Address}:8443"
 lxc exec member1 -- lxc cluster enable member1
 joinToken="$(lxc exec member1 -- lxc cluster add member2 --quiet)"
-
-# Install LXD on the second member.
-installLXDSnapInstance member2 "${LXD_SNAP_CHANNEL}"
-lxc exec member2 -- lxd waitready --timeout=300
 
 # Create a preseed file for member2 to join member1.
 member2Address="$(lxc query /1.0/instances/member2?recursion=2 | jq -r ".state.network.enp5s0.addresses[0].address")"
