@@ -47,6 +47,15 @@ test_nesting_container() {
     lxc profile set container-nesting security.nesting=true
     lxc profile set container-nesting security.devlxd.images=true
 
+    # Prepare a base container with LXD installed once so snapd seeding and
+    # snap installation are not repeated for every storage driver.
+    lxc storage create pool-base dir
+    lxc launch "${IMAGE}" c1-base --profile default --profile container-nesting --storage pool-base
+    waitInstanceReady c1-base
+    installLXDSnapInstance c1-base "${LXD_SNAP_CHANNEL}"
+    resetLXDSnapInstance c1-base
+    lxc stop -f c1-base
+
     for poolDriver in ${poolDriverList}; do
         poolName="pool-${poolDriver}"
         instName="c1"
@@ -83,13 +92,10 @@ test_nesting_container() {
             fi
         fi
 
-        # Launch a new container and install LXD.
-        lxc launch "${IMAGE}" "${instName}" --profile default --profile container-nesting --storage "${poolName}"
-        waitInstanceReady "${instName}"
-
-        # Ensure snapd is ready.
-        # Ensure snapd is ready and install LXD in the container.
-        installLXDSnapInstance "${instName}" "${LXD_SNAP_CHANNEL}"
+        # Copy the prepared container into the test storage pool and start it.
+        lxc copy --start c1-base "${instName}" --storage "${poolName}"
+        waitInstanceBooted "${instName}"
+        lxc exec "${instName}" -- lxd waitready --timeout=300
         lxc exec "${instName}" -- lxd init --auto
 
         # Test each storage driver in nested container.
@@ -136,6 +142,8 @@ test_nesting_container() {
         lxc storage delete "${poolName}"
     done
 
+    lxc delete c1-base
+    lxc storage delete pool-base
     lxc profile delete container-nesting
 }
 
@@ -222,28 +230,49 @@ test_nesting_vm() {
     delete "${VMs}"
 
     echo "==> Test ${nestedVMs} VMs each with one nested VM"
-    init "${nestedVMs}" --vm
-    conf "${nestedVMs}" security.devlxd.images=true
-    start "${nestedVMs}"
-    wait "${nestedVMs}"
+    lxc init "${IMAGE}" t1 --vm -s default -n lxdbr0 -c security.devlxd.images=true --quiet
+    lxc start t1
+    waitInstanceReady t1
+    installLXDSnapInstance t1 "${LXD_SNAP_CHANNEL}"
+    resetLXDSnapInstance t1
+    lxc stop t1
+    for i in $(seq 2 "${nestedVMs}"); do
+        lxc copy --start t1 "t${i}"
+    done
+    lxc start t1
+    for i in $(seq "${nestedVMs}"); do
+        waitInstanceBooted "t${i}"
+        setup_instance_gocoverage "t${i}"
+        sideload_lxd_instance "t${i}"
+    done
 
-    cmd "${nestedVMs}" "$(declare -f waitSnapdSeed); waitSnapdSeed"
-    cmd "${nestedVMs}" "snap install lxd --channel ${LXD_SNAP_CHANNEL}"
+    cmd "${nestedVMs}" "lxd waitready --timeout=300"
     cmd "${nestedVMs}" "lxd init --auto"
     cmd "${nestedVMs}" "lxc profile device set default root size=3584MiB"
     cmd "${nestedVMs}" "lxc launch ${IMAGE} nested --vm -c limits.memory=512MiB --quiet"
     delete "${nestedVMs}"
 
     echo "==> Test ${nestedVMs} containers each with one nested VM"
-    init "${nestedVMs}"
-    conf "${nestedVMs}" security.devlxd.images=true
-    device_add "${nestedVMs}" kvm unix-char source=/dev/kvm
-    device_add "${nestedVMs}" vhost-net unix-char source=/dev/vhost-net
-    device_add "${nestedVMs}" vhost-vsock unix-char source=/dev/vhost-vsock
-    device_add "${nestedVMs}" vsock unix-char source=/dev/vsock
-    start "${nestedVMs}"
-    cmd "${nestedVMs}" "$(declare -f waitSnapdSeed); waitSnapdSeed"
-    cmd "${nestedVMs}" "snap install lxd --channel ${LXD_SNAP_CHANNEL}"
+    lxc init "${IMAGE}" t1 -s default -n lxdbr0 -c security.devlxd.images=true --quiet
+    device_add 1 kvm unix-char source=/dev/kvm
+    device_add 1 vhost-net unix-char source=/dev/vhost-net
+    device_add 1 vhost-vsock unix-char source=/dev/vhost-vsock
+    device_add 1 vsock unix-char source=/dev/vsock
+    lxc start t1
+    waitInstanceReady t1
+    installLXDSnapInstance t1 "${LXD_SNAP_CHANNEL}"
+    resetLXDSnapInstance t1
+    lxc stop -f t1
+    for i in $(seq 2 "${nestedVMs}"); do
+        lxc copy --start t1 "t${i}"
+    done
+    lxc start t1
+    for i in $(seq "${nestedVMs}"); do
+        waitInstanceBooted "t${i}"
+        setup_instance_gocoverage "t${i}"
+    done
+
+    cmd "${nestedVMs}" "lxd waitready --timeout=300"
     cmd "${nestedVMs}" "lxd init --auto"
     cmd "${nestedVMs}" "lxc profile device set default root size=3584MiB"
     cmd "${nestedVMs}" "lxc launch ${IMAGE} nested --vm -c limits.memory=512MiB --quiet"
