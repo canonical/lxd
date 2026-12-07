@@ -304,9 +304,11 @@ func devLxdAPI(d *Daemon, f hoistFunc) http.Handler {
 var pidMapper = ConnPidMapper{m: map[*net.UnixConn]connPeer{}}
 
 // connPeer identifies the process that opened a devLXD connection.
+// Either pidFd or startTime tells the process apart from a later one that reuses its PID.
 type connPeer struct {
-	cred  *unix.Ucred
-	pidFd *os.File // Tells the process apart from a later one that reuses its PID.
+	cred      *unix.Ucred
+	pidFd     *os.File
+	startTime uint64 // Only set on kernels without pidfds.
 }
 
 // ConnPidMapper is threadsafe cache of unix connections to process IDs. We use this in hoistReq to determine
@@ -333,20 +335,20 @@ func (m *ConnPidMapper) ConnStateHandler(conn net.Conn, state http.ConnState) {
 			return
 		}
 
-		// Without a pidfd the connection gets no identity and its requests are refused.
-		pidFd, err := peerPidFd(unixConn, cred.Pid)
-		if errors.Is(err, unix.ESRCH) {
+		// Without a way to pin the peer the connection gets no identity and its requests are refused.
+		peer, err := newConnPeer(unixConn, cred)
+		if errors.Is(err, unix.ESRCH) || errors.Is(err, os.ErrNotExist) {
 			logger.Debug("Peer of devlxd connection already exited", logger.Ctx{"pid": cred.Pid})
 			return
 		}
 
 		if err != nil {
-			logger.Warn("Failed getting pidfd for devlxd connection", logger.Ctx{"pid": cred.Pid, "err": err})
+			logger.Warn("Failed pinning peer of devlxd connection", logger.Ctx{"pid": cred.Pid, "err": err})
 			return
 		}
 
 		m.mLock.Lock()
-		m.m[unixConn] = connPeer{cred: cred, pidFd: pidFd}
+		m.m[unixConn] = peer
 		m.mLock.Unlock()
 	case http.StateActive:
 		return
@@ -369,16 +371,35 @@ func (m *ConnPidMapper) ConnStateHandler(conn net.Conn, state http.ConnState) {
 	}
 }
 
-// peerPidFd returns a pidfd for the process that opened a devLXD connection.
-func peerPidFd(conn *net.UnixConn, pid int32) (*os.File, error) {
+// newConnPeer pins the process that opened a devLXD connection.
+func newConnPeer(conn *net.UnixConn, cred *unix.Ucred) (connPeer, error) {
 	pidFd, err := ucred.GetPeerPidFd(conn)
+	if err == nil {
+		return connPeer{cred: cred, pidFd: pidFd}, nil
+	}
+
 	if !errors.Is(err, unix.ENOPROTOOPT) {
-		return pidFd, err
+		return connPeer{}, err
 	}
 
 	// Kernels older than 6.5 cannot tell, so pin the process that holds the PID now.
 	// That can only be wrong if the PID was reused before the connection was accepted.
-	return pidFdOpen(pid)
+	pidFd, err = pidFdOpen(cred.Pid)
+	if err == nil {
+		return connPeer{cred: cred, pidFd: pidFd}, nil
+	}
+
+	if !errors.Is(err, unix.ENOSYS) {
+		return connPeer{}, err
+	}
+
+	// Kernels older than 5.3 have no pidfds, so record when the process holding the PID started.
+	startTime, err := procStartTime(cred.Pid)
+	if err != nil {
+		return connPeer{}, err
+	}
+
+	return connPeer{cred: cred, startTime: startTime}, nil
 }
 
 // pidFdOpen returns a pidfd for the process that currently has the given PID.
@@ -391,6 +412,29 @@ func pidFdOpen(pid int32) (*os.File, error) {
 	return os.NewFile(uintptr(fd), "pidfd"), nil
 }
 
+// procStartTime returns the start time, in clock ticks after boot, of the process that has the given PID.
+// A process that later reuses the PID starts at a different time.
+func procStartTime(pid int32) (uint64, error) {
+	content, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, err
+	}
+
+	// The command name can contain spaces and parentheses, so the fields start after its last ")".
+	end := strings.LastIndexByte(string(content), ')')
+	if end < 0 {
+		return 0, fmt.Errorf("Failed parsing /proc/%d/stat", pid)
+	}
+
+	// starttime is field 22, and the fields after the command name start at field 3.
+	fields := strings.Fields(string(content[end+1:]))
+	if len(fields) < 20 {
+		return 0, fmt.Errorf("Failed parsing /proc/%d/stat", pid)
+	}
+
+	return strconv.ParseUint(fields[19], 10, 64)
+}
+
 // forget drops the stored peer of a connection and closes its pidfd.
 func (m *ConnPidMapper) forget(conn *net.UnixConn) {
 	m.mLock.Lock()
@@ -401,7 +445,10 @@ func (m *ConnPidMapper) forget(conn *net.UnixConn) {
 		return
 	}
 
-	_ = peer.pidFd.Close()
+	if peer.pidFd != nil {
+		_ = peer.pidFd.Close()
+	}
+
 	delete(m.m, conn)
 }
 
@@ -424,8 +471,13 @@ func (m *ConnPidMapper) PeerAlive(conn *net.UnixConn) bool {
 		return false
 	}
 
-	// The lock keeps forget from closing the pidfd while it is in use.
-	return linux.PidfdSendSignal(int(peer.pidFd.Fd()), 0, 0) == nil
+	if peer.pidFd != nil {
+		// The lock keeps forget from closing the pidfd while it is in use.
+		return linux.PidfdSendSignal(int(peer.pidFd.Fd()), 0, 0) == nil
+	}
+
+	startTime, err := procStartTime(peer.cred.Pid)
+	return err == nil && startTime == peer.startTime
 }
 
 var pidNotInContainerErr = fmt.Errorf("pid not in container?")
