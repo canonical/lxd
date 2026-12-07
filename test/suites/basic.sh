@@ -990,11 +990,13 @@ test_instance_shutdown_action_vm() {
   lxc_monitor_start "${monfile}" --type=lifecycle --format=json
   local mon_pid="${LXC_MONITOR_PID}"
 
-  # systemd-logind must be running to act on the ACPI power button.
-  waitInstanceBooted v1
+  # systemd-logind must be running to act on the ACPI power button. A full boot
+  # can take over 90s on a small VM, so only wait for logind.
+  lxc exec v1 -- timeout 120 sh -c 'until systemctl is-active --quiet systemd-logind; do sleep 1; done'
   lxc restart v1
 
-  waitInstanceBooted v1
+  waitInstanceReady v1
+  lxc exec v1 -- timeout 120 sh -c 'until systemctl is-active --quiet systemd-logind; do sleep 1; done'
   lxc stop v1
 
   for _ in $(seq 10); do
