@@ -172,8 +172,17 @@ firewallTests() {
             ipv4.nat=true \
             ipv6.nat=true
 
+        if ! lxc info socat-base >/dev/null 2>&1; then
+            lxc launch "${IMAGE}" socat-base -n lxdbr1
+            waitInstanceBooted socat-base
+            lxc exec socat-base -T -n -- apt-get update
+            lxc exec socat-base -T -n -- apt-get install --no-install-recommends --yes socat
+            lxc stop -f socat-base
+            lxc config device remove socat-base eth0
+        fi
+
         lxc launch "${IMAGE}" c1
-        lxc launch "${IMAGE}" c2 -n lxdbr1
+        lxc copy --start socat-base c2 --device eth0,network=lxdbr1
         waitInstanceBooted c1  # Allow time for DHCP/SLAAC/DAD to complete
         waitInstanceReady c2   # Static IPs can be set immediately
 
@@ -193,18 +202,14 @@ firewallTests() {
 
         # Check if multicast traffic is returned too and not mangled.
         # Launch a server in the same network that responds on datagrams under a specific multicast group with its hostname.
-        lxc launch "${IMAGE}" c3 -n lxdbr1
+        lxc copy --start socat-base c3 --device eth0,network=lxdbr1
         waitInstanceBooted c2
-        lxc exec c2 -T -n -- apt-get update
-        lxc exec c2 -T -n -- apt-get install --no-install-recommends --yes socat
         lxc exec c2 -T -n -- socat udp4-recvfrom:1234,ip-add-membership=239.0.0.1:192.0.3.254,fork "system:read -r _; hostname" &
         server_process="$!"
         waitContainerUDPPort c2 1234
 
         # Check if multicast traffic passes within the same network.
         waitInstanceBooted c3
-        lxc exec c3 -T -n -- apt-get update
-        lxc exec c3 -T -n -- apt-get install --no-install-recommends --yes socat
         [ "$(lxc exec c3 -T -- socat stdio udp4-datagram:239.0.0.1:1234 <<< "")" = "c2" ]
         kill "${server_process}"
         wait "${server_process}" || true
@@ -322,6 +327,7 @@ lxc profile device remove default eth0
 ip link delete lxdbr0unmanaged
 
 # Cleanup.
+lxc delete socat-base
 lxc profile device remove default root
 lxc network delete lxdbr0
 lxc storage delete default
