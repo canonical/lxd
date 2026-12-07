@@ -1283,6 +1283,14 @@
 						}
 					},
 					{
+						"nested": {
+							"longdesc": "The parent p2p NIC is presented to a virtual machine as an SR-IOV physical function (PF), and this NIC is presented as one of its virtual functions (VFs).\nThe `peer` option must also be set, because each nested p2p NIC has its own peer link.\nNested p2p NICs are only supported for virtual machines.",
+							"managed": "no",
+							"shortdesc": "Parent p2p NIC to present this NIC as an SR-IOV VF of",
+							"type": "string"
+						}
+					},
+					{
 						"peer": {
 							"longdesc": "Pair this NIC with a `p2p` NIC on another instance. The value is `\u003cinstance_name\u003e:\u003cdevice_name\u003e`.\nBoth devices must reference each other, and both instances must be in the same project and on the same cluster member.\nThe peers are connected by a private, host-isolated bridge that carries untagged traffic and 802.1Q VLANs.\nLXD installs a local-in drop rule on the bridge so instance traffic is not delivered to the host network stack.\nMultiple peer links can be configured between the same two instances; each device pair gets its own private bridge.\nThe host-side bridge name is derived only from a LXD-generated link ID that is shared by both devices, and each side's host port name is generated randomly by LXD, so instance configuration cannot influence host networking. LXD stores the link ID in `volatile.\u003cdevice\u003e.peer.link_id` and the port name in `volatile.\u003cdevice\u003e.host_name`. This makes the feature safe to use from restricted projects.\nThis option cannot be used with `host_name`, `mtu`, `queue.tx.length`, host routes or host-side traffic limits.",
 							"managed": "no",

@@ -1,11 +1,13 @@
 package device
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 )
 
@@ -129,4 +131,113 @@ func TestNICPeerNamesIgnoreUserNames(t *testing.T) {
 	assert.Equal(t, a.Bridge, b.Bridge)
 	assert.NotEqual(t, a.Bridge, c.Bridge)
 	assert.NotEqual(t, a.PortAlias, b.PortAlias)
+}
+
+func TestNICNestedChildren(t *testing.T) {
+	devices := deviceConfig.Devices{
+		"p2p0": deviceConfig.Device{"type": "nic", "nictype": "p2p"},
+		"p2p1": deviceConfig.Device{"type": "nic", "nictype": "p2p", "nested": "p2p0"},
+		"p2p2": deviceConfig.Device{"type": "nic", "nictype": "p2p", "nested": "p2p0"},
+		"p2p3": deviceConfig.Device{"type": "nic", "nictype": "p2p", "nested": "p2p1"},
+	}
+
+	assert.Equal(t, []string{"p2p1", "p2p2"}, nicP2PNestedChildren(devices, "p2p0"))
+	assert.Equal(t, []string{"p2p3"}, nicP2PNestedChildren(devices, "p2p1"))
+	assert.Empty(t, nicP2PNestedChildren(devices, "p2p2"))
+	assert.Empty(t, nicP2PNestedChildren(devices, "missing"))
+}
+
+func TestNICValidateNestedBasics(t *testing.T) {
+	tests := []struct {
+		name          string
+		instType      instancetype.Type
+		devName       string
+		config        deviceConfig.Device
+		expectedError string
+	}{
+		{name: "Not nested", instType: instancetype.VM, devName: "p2p1", config: deviceConfig.Device{}},
+		{name: "Valid", instType: instancetype.VM, devName: "p2p1", config: deviceConfig.Device{"nested": "p2p0", "peer": "c2:eth1"}},
+		{name: "Container", instType: instancetype.Container, devName: "p2p1", config: deviceConfig.Device{"nested": "p2p0", "peer": "c2:eth1"}, expectedError: "only supported for virtual machines"},
+		{name: "Self reference", instType: instancetype.VM, devName: "p2p1", config: deviceConfig.Device{"nested": "p2p1", "peer": "c2:eth1"}, expectedError: "nested under itself"},
+		{name: "Missing peer", instType: instancetype.VM, devName: "p2p1", config: deviceConfig.Device{"nested": "p2p0"}, expectedError: "peer option must be set"},
+		{name: "Boot priority", instType: instancetype.VM, devName: "p2p1", config: deviceConfig.Device{"nested": "p2p0", "peer": "c2:eth1", "boot.priority": "1"}, expectedError: "boot.priority"},
+		{name: "Invalid parent name", instType: instancetype.VM, devName: "p2p1", config: deviceConfig.Device{"nested": "p2p 0", "peer": "c2:eth1"}, expectedError: "Invalid nested NIC name"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := nicP2PValidateNestedBasics(tt.instType, tt.devName, tt.config)
+			if tt.expectedError != "" {
+				require.ErrorContains(t, err, tt.expectedError)
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestNICValidateNestedParent(t *testing.T) {
+	p2pParent := func() deviceConfig.Devices {
+		return deviceConfig.Devices{"p2p0": deviceConfig.Device{"type": "nic", "nictype": "p2p"}}
+	}
+
+	tests := []struct {
+		name          string
+		devices       deviceConfig.Devices
+		parentType    func(deviceConfig.Device) (string, error)
+		expectedError string
+	}{
+		{
+			name:       "Valid p2p parent",
+			devices:    p2pParent(),
+			parentType: func(deviceConfig.Device) (string, error) { return "p2p", nil },
+		},
+		{name: "Missing parent", devices: deviceConfig.Devices{}, expectedError: "does not have a NIC"},
+		{
+			name:          "Parent is not a NIC",
+			devices:       deviceConfig.Devices{"p2p0": deviceConfig.Device{"type": "disk"}},
+			expectedError: "not a NIC",
+		},
+		{
+			name:    "Parent type error",
+			devices: p2pParent(),
+			parentType: func(deviceConfig.Device) (string, error) {
+				return "", errors.New("boom")
+			},
+			expectedError: "Failed getting nested parent NIC",
+		},
+		{
+			name:          "Parent is not p2p",
+			devices:       p2pParent(),
+			parentType:    func(deviceConfig.Device) (string, error) { return "bridged", nil },
+			expectedError: "must be a p2p NIC",
+		},
+		{
+			name:          "Parent is nested",
+			devices:       deviceConfig.Devices{"p2p0": deviceConfig.Device{"type": "nic", "nictype": "p2p", "nested": "p2p"}},
+			parentType:    func(deviceConfig.Device) (string, error) { return "p2p", nil },
+			expectedError: "cannot itself be nested",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := nicP2PValidateNestedParent(tt.devices, "p2p0", tt.parentType)
+			if tt.expectedError != "" {
+				require.ErrorContains(t, err, tt.expectedError)
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestNICValidateNestedCount(t *testing.T) {
+	require.NoError(t, nicP2PValidateNestedCount("p2p0", nil))
+	require.NoError(t, nicP2PValidateNestedCount("p2p0", make([]string, nicP2PMaxNested)))
+
+	children := make([]string, nicP2PMaxNested+1)
+	require.ErrorContains(t, nicP2PValidateNestedCount("p2p0", children), "at most 7 are supported")
 }

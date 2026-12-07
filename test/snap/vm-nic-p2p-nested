@@ -1,0 +1,112 @@
+#!/bin/bash
+# shellcheck disable=SC1091 # Runtime-resolved path; intentionally not followed.
+. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../local-snap.sh" || return 1
+set -eux
+shopt -s inherit_errexit
+
+# Some nested VM boots need more than the default 90s.
+export MAX_WAIT_SECONDS=300
+
+# Install LXD
+install_lxd
+
+# Configure LXD
+lxd init --auto
+
+IMAGE="${TEST_IMG:-ubuntu-daily:26.04}"
+subnet="198.18.$((RANDOM % 200 + 1))"
+
+echo "==> Create two VMs with a peer link and a nested peer link"
+lxc init "${IMAGE}" v1 --vm -c limits.memory=2GiB
+lxc init "${IMAGE}" v2 --vm -c limits.memory=2GiB
+
+lxc config device add v1 p2p0 nic nictype=p2p name=eth1 peer=v2:p2p0
+lxc config device add v2 p2p0 nic nictype=p2p name=eth1 peer=v1:p2p0
+lxc config device add v1 p2p1 nic nictype=p2p name=eth2 nested=p2p0 peer=v2:p2p1
+lxc config device add v2 p2p1 nic nictype=p2p name=eth2 nested=p2p0 peer=v1:p2p1
+
+lxc start v1 v2
+waitInstanceBooted v1
+waitInstanceBooted v2
+
+echo "==> Nested NICs cannot be hotplugged"
+if lxc config device add v1 p2p2 nic nictype=p2p nested=p2p0 peer=v2:p2p2; then
+    echo "nested p2p NIC was hotplugged while the VM was running"
+    false
+fi
+
+echo "==> Two private peer bridges carry both links"
+bridge_count=$(find /sys/class/net -maxdepth 1 -name 'lxdp*' | wc -l)
+[ "${bridge_count}" -ge 2 ]
+
+for bridge in /sys/class/net/lxdp*; do
+    [ -d "${bridge}/brif" ]
+    [ "$(find "${bridge}/brif" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2 ]
+done
+
+echo "==> Guest sees a virtio-net SR-IOV PF with one VF"
+pf_iface() {
+    # shellcheck disable=SC2016 # Expanded inside the guest, not by the test shell.
+    lxc exec "$1" -- bash -c '
+        for iface in /sys/class/net/*; do
+            [ -e "${iface}/device/../sriov_totalvfs" ] || continue
+            echo "${iface##*/}"
+            exit 0
+        done
+        exit 1
+    '
+}
+
+enable_vfs() {
+    # shellcheck disable=SC2016 # Expanded inside the guest, not by the test shell.
+    lxc exec "$1" -- bash -c '
+        set -eu
+        for dev in /sys/bus/pci/devices/*; do
+            [ -e "${dev}/sriov_totalvfs" ] || continue
+            total=$(cat "${dev}/sriov_totalvfs")
+            [ "${total}" -eq 1 ]
+            echo 1 > "${dev}/sriov_numvfs"
+            exit 0
+        done
+        echo "No virtio-net SR-IOV PF found" >&2
+        exit 1
+    '
+}
+
+pf1=$(pf_iface v1)
+pf2=$(pf_iface v2)
+vf1="${pf1}v0"
+vf2="${pf2}v0"
+
+enable_vfs v1
+enable_vfs v2
+
+for _ in $(seq 1 30); do
+    lxc exec v1 -- test -e "/sys/class/net/${vf1}" && lxc exec v2 -- test -e "/sys/class/net/${vf2}" && break
+    sleep 1
+done
+
+lxc exec v1 -- test -e "/sys/class/net/${vf1}"
+lxc exec v2 -- test -e "/sys/class/net/${vf2}"
+
+echo "==> Configure the VFs and verify connectivity across the nested peer link"
+for instance in v1 v2; do
+    if ! lxc exec "${instance}" -- bash -c 'command -v ip >/dev/null && command -v ping >/dev/null'; then
+        echo "Guest ${instance} is missing ip or ping; use a full Ubuntu image" >&2
+        false
+    fi
+done
+
+lxc exec v1 -- ip link set "${vf1}" up
+lxc exec v2 -- ip link set "${vf2}" up
+lxc exec v1 -- ip addr add "${subnet}.1/24" dev "${vf1}"
+lxc exec v2 -- ip addr add "${subnet}.2/24" dev "${vf2}"
+
+lxc exec v1 -- ping -nc2 -W2 "${subnet}.2"
+lxc exec v2 -- ping -nc2 -W2 "${subnet}.1"
+
+echo "==> Cleanup"
+lxc delete -f v1 v2
+
+# shellcheck disable=SC2034
+FAIL=0

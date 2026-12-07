@@ -564,6 +564,15 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		//  type: string
 		//  managed: no
 		//  shortdesc: Parent NIC name to nest this NIC under
+
+		// lxdmeta:generate(entities=device-nic-p2p; group=device-conf; key=nested)
+		// The parent p2p NIC is presented to a virtual machine as an SR-IOV physical function (PF), and this NIC is presented as one of its virtual functions (VFs).
+		// The `peer` option must also be set, because each nested p2p NIC has its own peer link.
+		// Nested p2p NICs are only supported for virtual machines.
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Parent p2p NIC to present this NIC as an SR-IOV VF of
 		"nested": validate.IsAny,
 		// lxdmeta:generate(entities=device-nic-ovn; group=device-conf; key=security.acls)
 		// Specify a comma-separated list
