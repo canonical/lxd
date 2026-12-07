@@ -138,6 +138,22 @@ installLXDSnapInstance() (
   fi
 )
 
+# resetLXDSnapInstance: stop the LXD daemon inside an instance and remove its
+# generated server identity and database so copies start with unique identities.
+# Usage: resetLXDSnapInstance <instance> [project]
+resetLXDSnapInstance() (
+  { set +x; } 2>/dev/null
+  local instance="${1}"
+  local project="${2:-}"
+
+  lxc exec --project "${project}" "${instance}" -- systemctl stop snap.lxd.daemon.service snap.lxd.daemon.unix.socket
+  lxc exec --project "${project}" "${instance}" -- rm -rf \
+    /var/snap/lxd/common/lxd/database \
+    /var/snap/lxd/common/lxd/server.crt \
+    /var/snap/lxd/common/lxd/server.key \
+    /var/snap/lxd/common/lxd/server.uuid
+)
+
 # waitInstanceReady: waits for the instance to be ready (processes count > 1).
 waitInstanceReady() (
   { set +x; } 2>/dev/null
