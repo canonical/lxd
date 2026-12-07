@@ -981,6 +981,17 @@ test_loopback_ip_addresses_vm() {
   lxc delete -f lo-vm-test
 }
 
+# systemd-logind must be running for a VM to act on the ACPI power button.
+# Booting a small VM can take over 120s in CI, longer than a single lxc call may
+# run, so wait across several calls.
+_wait_logind() {
+  local name="${1}"
+  for _ in 1 2 3; do
+    lxc exec "${name}" -- timeout 100 sh -c 'until systemctl is-active --quiet systemd-logind; do sleep 1; done' && return 0
+  done
+  return 1
+}
+
 test_instance_shutdown_action_vm() {
   ensure_import_ubuntu_vm_image
 
@@ -990,13 +1001,11 @@ test_instance_shutdown_action_vm() {
   lxc_monitor_start "${monfile}" --type=lifecycle --format=json
   local mon_pid="${LXC_MONITOR_PID}"
 
-  # systemd-logind must be running to act on the ACPI power button. A full boot
-  # can take over 90s on a small VM, so only wait for logind.
-  lxc exec v1 -- timeout 120 sh -c 'until systemctl is-active --quiet systemd-logind; do sleep 1; done'
+  _wait_logind v1
   lxc restart v1
 
   waitInstanceReady v1
-  lxc exec v1 -- timeout 120 sh -c 'until systemctl is-active --quiet systemd-logind; do sleep 1; done'
+  _wait_logind v1
   lxc stop v1
 
   for _ in $(seq 10); do
