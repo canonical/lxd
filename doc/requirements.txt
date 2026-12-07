@@ -21,14 +21,14 @@ sphinx-terminal==1.1.0
 sphinx-youtube-links==0.1.0
 
 ## Other dependencies
-packaging==26.3
+packaging==26.4
 sphinxcontrib-svg2pdfconverter[CairoSVG]==2.1.0
 sphinx-last-updated-by-git==0.3.8
-sphinx-sitemap==2.9.0
+sphinx-sitemap==2.9.1
 sphinx-llm==1.1.0
 
 ## Vale dependencies 
-vale==3.28.1.0
+vale==3.29.0.0
 
 # LXD custom dependencies
 gitpython==3.2.1
