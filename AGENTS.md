@@ -108,6 +108,17 @@ sudo ./test/main.sh <suite-name>
 sudo -E ./test/snap/cgroup latest/edge
 ```
 
+## Backporting from `main`
+
+Check the affected caller at the target revision, even when the cherry-pick applies cleanly. Read the target's `go.mod`, `Makefile`, and `snap/snapcraft.yaml` for dependency versions.
+
+- **Command cancellation.** On 5.x, `shared.RunCommandContext` accepts the caller's context. When adapting `shared.RunCommand(ctx, ...)`, preserve that context so cancellation reaches the child process.
+- **Authorization scope.** In `lxd/instances_get.go`, 5.21 and later can filter individual instances. The 5.0 and 4.0 all-projects handlers filter projects. Check which object the caller is authorized to see.
+- **Filesystem confinement.** For an `os.Root` change on 4.0, check whether `shared/osroot` exists at the target revision and supports the operation. Preserve the caller's symlink behavior and keep the directory handle open through the operation.
+- **Migration protocols.** Check which messages both peers exchange under the negotiated features. For example, 4.0 supports Btrfs migration headers but lacks the refresh reply gated by `BTRFSFeatureSubvolumeUUIDs` in `lxd/storage/drivers/driver_btrfs_volumes.go`. Assess header and reply changes separately.
+- **One-time upgrade patches.** Match the stage in `lxd/patches.go` to its `patchesApply` call in `lxd/daemon.go`. The 5.0 backport that repaired mounts on running containers needed `patchPostInstancesLoaded` so the repair ran after the daemon loaded the instances.
+- **Regression test registration.** Register new shell suite functions where the target's default run will execute them. On 4.0, 5.0, and 5.21, follow the `run_test` entries in `test/main.sh`. On 6 and `main`, use `test/includes/test-groups.sh`.
+
 ## Key conventions
 
 ### Commit format
