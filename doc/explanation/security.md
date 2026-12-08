@@ -210,6 +210,15 @@ For additional logging methods, consult the {ref}`Logging <howto-security-harden
 
 LXD uses cryptographic technologies to authenticate, encrypt, and decrypt communication between servers, and to verify images copied from remote servers. For details, see {ref}`authentication` and {ref}`about-images`, as well as the guides to common operations related to {ref}`lxd-server` and {ref}`images`.
 
+The remote API, cluster connections, and VM agent use TLS 1.3 and inherit the Go toolchain's default key exchange groups.
+These defaults enable hybrid post-quantum key exchange with compatible peers, including `X25519` with `ML-KEM-768` (`X25519MLKEM768`) and `P-384` with `ML-KEM-1024` (`SecP384r1MLKEM1024`).
+Classical peers can still negotiate a classical group. The negotiated group and the certificate signature algorithm are independent.
+To verify which group a connection negotiated, check the handshake details reported by the TLS client.
+
+TLS 1.3 peers can also authenticate with `ML-DSA` certificates, such as `ML-DSA-65` and `ML-DSA-87`.
+Go currently advertises `ML-DSA` in `signature_algorithms` (for handshake signatures) while omitting it from `signature_algorithms_cert` (for certificate issuer signatures) for network compatibility.
+Go clients such as `lxc` can present `ML-DSA` client certificates signed by an `ML-DSA` CA, whereas TLS clients that enforce `signature_algorithms_cert` (such as OpenSSL) require the client certificate to be signed by a classical CA, such as ECDSA.
+
 ## Related topics
 
 How-to guides:
