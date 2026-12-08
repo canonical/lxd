@@ -1366,6 +1366,9 @@ test_image_import_device_node() {
   lxc launch testimage c-mknod -c security.privileged=true
   lxc exec c-mknod -- sh -c 'umount -l /dev && mknod /dev/devnode c 1 3 && mknod /dev/.devnode c 1 3'
   lxc exec c-mknod -- sh -c 'mkdir -p /root && mknod /root/devnode c 1 3'
+
+  # Overlay whiteouts (0:0 character devices) are allowed anywhere.
+  lxc exec c-mknod -- mknod /root/whiteout c 0 0
   lxc stop -f c-mknod
 
   # Publish uncompressed so the tarball can be unpacked and repacked in different formats.
@@ -1383,8 +1386,9 @@ test_image_import_device_node() {
   [ -c "${tmpDir}/src-all/rootfs/dev/devnode" ]
   [ -c "${tmpDir}/src-all/rootfs/dev/.devnode" ]
   [ -c "${tmpDir}/src-all/rootfs/root/devnode" ]
+  [ -c "${tmpDir}/src-all/rootfs/root/whiteout" ]
 
-  # Create a copy of the image that only contains the device node under /dev.
+  # Create a copy of the image that only contains the device node under /dev and the whiteout.
   cp -a "${tmpDir}/src-all" "${tmpDir}/src-devonly"
   rm "${tmpDir}/src-devonly/rootfs/root/devnode"
 
@@ -1404,9 +1408,10 @@ test_image_import_device_node() {
 
     lxc image delete image-mknod
 
-    sub_test "Device nodes under /dev are skipped when unpacking a ${format} image"
+    sub_test "Device nodes under /dev are skipped and whiteouts are kept when unpacking a ${format} image"
     import_device_node_image "${format}" "${tmpDir}/src-devonly" "${tmpDir}/out" image-mknod
     lxc init image-mknod c2
+    lxc query "/1.0/instances/c2/files?path=/root" | jq --exit-status 'any(. == "whiteout")'
 
     # The /dev directory must exist in the unpacked rootfs but the device nodes must not.
     lxc query "/1.0/instances/c2/files?path=/dev" > /dev/null
