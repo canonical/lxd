@@ -1297,6 +1297,11 @@ func (c *idmappedStorageCache[K]) len() int {
 	return len(c.entries)
 }
 
+func (c *idmappedStorageCache[K]) clear() {
+	clear(c.entries)
+	c.order.Init()
+}
+
 var idmappedStorageMap = newIdmappedStorageCache[unix.Fsid](idmappedStorageCacheMax)
 var idmappedStorageMapString = newIdmappedStorageCache[string](idmappedStorageCacheMax)
 var idmappedStorageMapLock sync.Mutex
@@ -1337,15 +1342,23 @@ func (d *lxc) IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
 		}
 	}
 
-	if idmap.CanIdmapMount(path, fstype) {
+	supported, probed := idmap.ProbeIdmapMount(path, fstype)
+	if supported {
 		// Use idmapped mounts.
 		mode = idmap.IdmapStorageIdmapped
 	}
 
-	if bindMount {
-		idmappedStorageMap.set(buf.Fsid, mode)
-	} else {
-		idmappedStorageMapString.set(fstype, mode)
+	// Cache the outcome whenever mount_setattr was actually tested (including
+	// IdmapStorageNone when a filesystem does not support idmapped mounts).
+	// Skip caching only when mount setup failed before mount_setattr, so an
+	// invalid source path or transient failure cannot poison the global
+	// fstype/fsid cache.
+	if probed {
+		if bindMount {
+			idmappedStorageMap.set(buf.Fsid, mode)
+		} else {
+			idmappedStorageMapString.set(fstype, mode)
+		}
 	}
 
 	return mode
