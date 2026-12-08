@@ -941,7 +941,7 @@ parts:
       - spice-server
       - python-runtime
     source: https://git.launchpad.net/ubuntu/+source/qemu
-    source-commit: bb0b78fbc9cb23b9c6dfb53b6075637b75b56794 # import/1%10.2.1+ds-1ubuntu3.3
+    source-commit: 4dfeecf7950fd5b7f8e73240e8c58dcb380a5c48 # import/1%10.2.1+ds-1ubuntu3.4
     source-depth: 1
     source-type: git
     plugin: autotools
