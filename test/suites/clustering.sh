@@ -6636,6 +6636,10 @@ test_clustering_replicator_dr() {
   # c1 is running and must be stopped: the server rejects --restore if any local instance
   # is running to prevent partial restores. c2 is empty and already stopped.
   LXD_DIR="${LXD_ONE_DIR}" lxc stop c1 --force --project replicator-project
+
+  # The current leader pushes from a restricted project. Only a push that targets the configured cluster link
+  # is allowed, so the restore must still succeed.
+  LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project restricted=true
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --restore --project replicator-project
   bulk_op="$(LXD_DIR="${LXD_ONE_DIR}" lxc query -X GET '/1.0/operations?project=replicator-project&recursion=2' | jq --exit-status '[.. | objects | select(.description == "Running replicator")] | max_by(.created_at)')"
   jq --exit-status '([., (.children? // [])[]] | length) == 5 and .status == "Success" and .child_count == 4 and (all(.children[]; .status == "Success"))' <<< "${bulk_op}"
@@ -6658,6 +6662,9 @@ test_clustering_replicator_dr() {
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --restore --project replicator-project
 
   sub_test "Resume: demote LXD_TWO, promote LXD_ONE, verify replication resumes"
+
+  # The restricted leader project was only needed for the restore pushes above.
+  LXD_DIR="${LXD_TWO_DIR}" lxc project unset replicator-project restricted
 
   # Stop instances on LXD_TWO before demoting.
   for i in c1 c2 c3; do
@@ -7048,6 +7055,11 @@ test_clustering_replicator_multi_member() {
   LXD_DIR="${LXD_ONE_DIR}" lxc list --project replicator-project -f csv -c nL | grep -xF 'c1,node1'
   LXD_DIR="${LXD_ONE_DIR}" lxc list --project replicator-project -f csv -c nL | grep -xF 'c2,node2'
 
+  # The source project is restricted. The leader tells node2 to push c2, so node2 allows the push only because the
+  # target is a configured cluster link. The replicator snapshots an instance on another member through the API, so
+  # the project must allow snapshots.
+  LXD_DIR="${LXD_ONE_DIR}" lxc project set replicator-project restricted=true restricted.snapshots=allow
+
   # Run replicator.
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --project replicator-project
 
@@ -7117,6 +7129,9 @@ test_clustering_replicator_multi_member() {
 
   # Stop all instances on the source cluster before restore.
   LXD_DIR="${LXD_ONE_DIR}" lxc stop c1 --force --project replicator-project 2>/dev/null || true
+
+  # The current leader pushes the restore from a restricted project, so the cluster link check must allow it.
+  LXD_DIR="${LXD_THREE_DIR}" lxc project set replicator-project restricted=true restricted.snapshots=allow
 
   # Run restore: pulls instances from the target (LXD_THREE) back to source (LXD_ONE).
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --restore --project replicator-project
