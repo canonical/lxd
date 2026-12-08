@@ -134,56 +134,75 @@ func useProxy(addr string, noProxy string) (bool, error) {
 		return false, nil
 	}
 
+	host = strings.ToLower(strings.TrimSpace(host))
+
 	if host == "localhost" {
 		return false, nil
 	}
 
 	ip := net.ParseIP(host)
-	if ip != nil {
-		if ip.IsLoopback() {
-			return false, nil
-		}
-	}
-
-	if noProxy == "*" {
+	if ip != nil && ip.IsLoopback() {
 		return false, nil
 	}
 
-	addr = strings.ToLower(strings.TrimSpace(addr))
-	if hasPort(addr) {
-		addr = addr[:strings.LastIndex(addr, ":")]
-	}
-
 	for p := range strings.SplitSeq(noProxy, ",") {
-		p = strings.ToLower(strings.TrimSpace(p))
-		if len(p) == 0 {
+		p = proxyEntryHost(p)
+		if p == "" {
 			continue
 		}
 
-		if hasPort(p) {
-			p = p[:strings.LastIndex(p, ":")]
-		}
-
-		if addr == p {
+		if p == "*" {
 			return false, nil
 		}
 
-		_, pnet, err := net.ParseCIDR(p)
-		if err == nil && ip != nil {
-			// IPv4/CIDR, IPv6/CIDR
-			if pnet.Contains(ip) {
+		if ip != nil {
+			if _, pnet, err := net.ParseCIDR(p); err == nil && pnet.Contains(ip) {
+				// IPv4/CIDR or IPv6/CIDR.
+				return false, nil
+			}
+
+			if pip := net.ParseIP(p); pip != nil && pip.Equal(ip) {
+				// Bare IPv4 or IPv6 literal.
 				return false, nil
 			}
 		}
-		if p[0] == '.' && (strings.HasSuffix(addr, p) || addr == p[1:]) {
+
+		if host == p {
+			return false, nil
+		}
+
+		if p[0] == '.' && (host == p[1:] || strings.HasSuffix(host, p)) {
 			// noProxy ".foo.com" matches "bar.foo.com" or "foo.com"
 			return false, nil
 		}
 
-		if p[0] != '.' && strings.HasSuffix(addr, p) && addr[len(addr)-len(p)-1] == '.' {
+		if p[0] != '.' && strings.HasSuffix(host, p) && len(host) > len(p) && host[len(host)-len(p)-1] == '.' {
 			// noProxy "foo.com" matches "bar.foo.com"
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+// proxyEntryHost normalises a single NO_PROXY entry. It lowercases and trims
+// the value, removes an optional ":port" suffix, and strips the brackets
+// around an IPv6 literal. Bare IPv6 addresses and IPv6 CIDR blocks are left
+// intact: they contain more than one colon and are not split as host:port.
+func proxyEntryHost(entry string) string {
+	entry = strings.ToLower(strings.TrimSpace(entry))
+	if entry == "" {
+		return ""
+	}
+
+	// "[2001:db8::1]:443" and "example.com:443" both split cleanly.
+	if host, _, err := net.SplitHostPort(entry); err == nil {
+		return host
+	}
+
+	// "[2001:db8::1]" (no port).
+	if strings.HasPrefix(entry, "[") && strings.HasSuffix(entry, "]") {
+		return entry[1 : len(entry)-1]
+	}
+
+	return entry
 }
