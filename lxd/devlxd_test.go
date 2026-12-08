@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -217,12 +219,35 @@ func TestConnPidMapperPeerAlive(t *testing.T) {
 				}
 
 				pidFd, err := pidFdOpen(cred.Pid)
+				if errors.Is(err, unix.ENOSYS) {
+					t.Skip("pidfd_open is unavailable")
+				}
+
 				if err != nil {
 					t.Fatal(err)
 				}
 
 				pidMapper.mLock.Lock()
 				pidMapper.m[conn] = connPeer{cred: cred, pidFd: pidFd}
+				pidMapper.mLock.Unlock()
+			},
+		},
+		{
+			// What ConnStateHandler does on kernels without pidfds.
+			name: "Start time of the peer PID",
+			register: func(t *testing.T, conn *net.UnixConn) {
+				cred, err := ucred.GetCred(conn)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				startTime, err := procStartTime(cred.Pid)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				pidMapper.mLock.Lock()
+				pidMapper.m[conn] = connPeer{cred: cred, startTime: startTime}
 				pidMapper.mLock.Unlock()
 			},
 		},
@@ -252,7 +277,12 @@ func TestConnPidMapperPeerAlive(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			defer func() { _ = peer.Process.Kill() }()
+			defer func() {
+				if peer.ProcessState == nil {
+					_ = peer.Process.Kill()
+					_ = peer.Wait()
+				}
+			}()
 
 			// Do not hang if the peer fails to connect.
 			err = listener.SetDeadline(time.Now().Add(30 * time.Second))
@@ -292,5 +322,59 @@ func TestConnPidMapperPeerAlive(t *testing.T) {
 				t.Fatal("Closed connection still has an identity")
 			}
 		})
+	}
+}
+
+// TestProcStartTime checks that the start time is read past a command name containing spaces and parentheses.
+func TestProcStartTime(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("Missing sleep binary")
+	}
+
+	// The command name of a process comes from the name of the file it executes.
+	name := ") 1 2 ("
+	link := filepath.Join(t.TempDir(), name)
+	err = os.Symlink(sleep, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peer := exec.Command(link, "30")
+	err = peer.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() {
+		_ = peer.Process.Kill()
+		_ = peer.Wait()
+	}()
+
+	comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", peer.Process.Pid))
+	if err != nil || strings.TrimSuffix(string(comm), "\n") != name {
+		t.Fatalf("Unexpected command name %q (%v)", comm, err)
+	}
+
+	selfStart, err := procStartTime(int32(os.Getpid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerStart, err := procStartTime(int32(peer.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if peerStart < selfStart {
+		t.Fatalf("Child start time %d is before the parent's %d", peerStart, selfStart)
+	}
+
+	_ = peer.Process.Kill()
+	_ = peer.Wait()
+
+	_, err = procStartTime(int32(peer.Process.Pid))
+	if err == nil {
+		t.Fatal("Expected an error for an exited process")
 	}
 }
