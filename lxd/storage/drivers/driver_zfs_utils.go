@@ -1,6 +1,7 @@
 package drivers
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -409,6 +410,179 @@ func (d *zfs) needsRecursion(dataset string) bool {
 	return len(entries) != 0
 }
 
+// poolEncrypted returns whether the pool's dataset is encrypted.
+func (d *zfs) poolEncrypted() (bool, error) {
+	if !zfsEncryption {
+		return false, nil
+	}
+
+	encryption, err := d.getDatasetProperty(d.config["zfs.pool_name"], "encryption")
+	if err != nil {
+		return false, err
+	}
+
+	return encryption != "off", nil
+}
+
+// hasEncryptedDataset returns whether the dataset or any dataset nested under it is encrypted.
+func (d *zfs) hasEncryptedDataset(dataset string) (bool, error) {
+	if !zfsEncryption {
+		return false, nil
+	}
+
+	out, err := shared.RunCommand(context.TODO(), "zfs", "get", "-H", "-r", "-o", "value", "-t", "filesystem,volume", "encryption", dataset)
+	if err != nil {
+		return false, err
+	}
+
+	for value := range strings.SplitSeq(out, "\n") {
+		value = strings.TrimSpace(value)
+		if value != "" && value != "off" {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// replicationArgs returns the "zfs send" arguments needed to send a dataset of this pool along with
+// the datasets nested under it, or none if it has no nested datasets.
+//
+// A raw stream keeps the sender's encryption: received into an encrypted pool, it either becomes a
+// separate encryption root whose key nothing loads, or stays unencrypted. A replicated stream carries
+// properties, which ZFS refuses to send from an encrypted dataset unless the stream is raw. So nested
+// datasets cannot be sent from an encrypted pool, and are sent raw from an unencrypted pool only when
+// one of them is encrypted.
+func (d *zfs) replicationArgs(dataset string) ([]string, error) {
+	// Ignore snapshots for the test.
+	dataset, _, _ = strings.Cut(dataset, "@")
+
+	if !d.needsRecursion(dataset) {
+		return nil, nil
+	}
+
+	encrypted, err := d.poolEncrypted()
+	if err != nil {
+		return nil, err
+	}
+
+	if encrypted {
+		return nil, fmt.Errorf("Cannot send nested ZFS datasets of %q from an encrypted pool", dataset)
+	}
+
+	if !zfsRaw {
+		return []string{"--replicate"}, nil
+	}
+
+	nestedEncrypted, err := d.hasEncryptedDataset(dataset)
+	if err != nil {
+		return nil, err
+	}
+
+	if nestedEncrypted {
+		return []string{"--replicate", "--raw"}, nil
+	}
+
+	return []string{"--replicate"}, nil
+}
+
+// receiveEncryptionArgs returns the "zfs receive" arguments that make received datasets inherit the
+// encryption of an encrypted pool. Without them, a replicated stream from an unencrypted dataset is
+// received unencrypted.
+func (d *zfs) receiveEncryptionArgs() ([]string, error) {
+	encrypted, err := d.poolEncrypted()
+	if err != nil {
+		return nil, err
+	}
+
+	if encrypted {
+		return []string{"-x", "encryption"}, nil
+	}
+
+	return nil, nil
+}
+
+// getSnapshotsUpTo returns the snapshots of the snapshot's dataset, oldest first, up to and including it.
+func (d *zfs) getSnapshotsUpTo(snapshot string) ([]string, error) {
+	dataset, _, _ := strings.Cut(snapshot, "@")
+
+	out, err := shared.RunCommand(context.TODO(), "zfs", "list", "-H", "-o", "name", "-t", "snapshot", "-s", "createtxg", "-d", "1", dataset)
+	if err != nil {
+		return nil, err
+	}
+
+	snapshots := []string{}
+	for name := range strings.SplitSeq(out, "\n") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+
+		snapshots = append(snapshots, name)
+		if name == snapshot {
+			return snapshots, nil
+		}
+	}
+
+	return nil, fmt.Errorf("ZFS snapshot %q not found", snapshot)
+}
+
+// sendReceive pipes "zfs send" with sendArgs into "zfs receive" with receiveArgs.
+func (d *zfs) sendReceive(sendArgs []string, receiveArgs []string) error {
+	receiver := exec.Command("zfs", receiveArgs...)
+	sender := exec.Command("zfs", sendArgs...)
+
+	// Configure the pipes.
+	receiver.Stdin, _ = sender.StdoutPipe()
+	receiver.Stdout = os.Stdout
+
+	var recvStderr bytes.Buffer
+	receiver.Stderr = &recvStderr
+
+	var sendStderr bytes.Buffer
+	sender.Stderr = &sendStderr
+
+	// Run the transfer.
+	err := receiver.Start()
+	if err != nil {
+		return fmt.Errorf("Failed starting ZFS receive: %w", err)
+	}
+
+	err = sender.Start()
+	if err != nil {
+		_ = receiver.Process.Kill()
+		return fmt.Errorf("Failed starting ZFS send: %w", err)
+	}
+
+	senderErr := make(chan error)
+	go func() {
+		err := sender.Wait()
+		if err != nil {
+			_ = receiver.Process.Kill()
+
+			// This removes any newlines in the error message.
+			msg := strings.ReplaceAll(strings.TrimSpace(sendStderr.String()), "\n", " ")
+
+			senderErr <- fmt.Errorf("Failed ZFS send: %w (%s)", err, msg)
+			return
+		}
+
+		senderErr <- nil
+	}()
+
+	err = receiver.Wait()
+	if err != nil {
+		_ = sender.Process.Kill()
+
+		// This removes any newlines in the error message.
+		msg := strings.ReplaceAll(strings.TrimSpace(recvStderr.String()), "\n", " ")
+
+		return fmt.Errorf("Failed ZFS receive: %w (%s)", err, msg)
+	}
+
+	return <-senderErr
+}
+
 func (d *zfs) sendDataset(dataset string, parent string, volSrcArgs *migration.VolumeSourceArgs, conn io.ReadWriteCloser, wrapper ioprogress.WriterWrapper) error {
 	defer func() { _ = conn.Close() }()
 
@@ -416,14 +590,12 @@ func (d *zfs) sendDataset(dataset string, parent string, volSrcArgs *migration.V
 	args := []string{"send"}
 
 	// Check if nesting is required.
-	// We only want to use recursion (and possible raw) mode if required as it can interfere with ZFS encryption.
-	if d.needsRecursion(dataset) {
-		args = append(args, "--replicate")
-
-		if zfsRaw {
-			args = append(args, "--raw")
-		}
+	replicationArgs, err := d.replicationArgs(dataset)
+	if err != nil {
+		return err
 	}
+
+	args = append(args, replicationArgs...)
 
 	if slices.Contains(volSrcArgs.MigrationType.Features, "compress") {
 		args = append(args, "-c", "-L")
@@ -469,10 +641,18 @@ func (d *zfs) sendDataset(dataset string, parent string, volSrcArgs *migration.V
 func (d *zfs) receiveDataset(vol Volume, conn io.ReadWriteCloser, writeWrapper func(io.WriteCloser) io.WriteCloser) error {
 	// Assemble zfs receive command.
 	dataset := d.dataset(vol, false)
-	cmd := exec.Command("zfs", "receive", "-x", "mountpoint", "-F", "-u", dataset)
-	if vol.ContentType() == ContentTypeBlock || d.isBlockBacked(vol) {
-		cmd = exec.Command("zfs", "receive", "-F", "-u", dataset)
+	args := []string{"receive", "-F", "-u"}
+	if vol.ContentType() != ContentTypeBlock && !d.isBlockBacked(vol) {
+		args = append(args, "-x", "mountpoint")
 	}
+
+	encryptionArgs, err := d.receiveEncryptionArgs()
+	if err != nil {
+		return err
+	}
+
+	args = append(args, encryptionArgs...)
+	cmd := exec.Command("zfs", append(args, dataset)...)
 
 	// Prepare stdin/stderr.
 	stdin, err := cmd.StdinPipe()

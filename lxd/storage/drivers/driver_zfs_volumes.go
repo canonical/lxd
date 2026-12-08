@@ -483,12 +483,18 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 
 			if hdr.Name == srcFile {
 				// Extract the backup.
-				if v.ContentType() == ContentTypeBlock || d.isBlockBacked(v) {
-					err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-F", target)
-				} else {
-					err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-x", "mountpoint", "-F", target)
+				args := []string{"receive", "-F"}
+				if v.ContentType() != ContentTypeBlock && !d.isBlockBacked(v) {
+					args = append(args, "-x", "mountpoint")
 				}
 
+				encryptionArgs, err := d.receiveEncryptionArgs()
+				if err != nil {
+					return err
+				}
+
+				args = append(args, encryptionArgs...)
+				err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", append(args, target)...)
 				if err != nil {
 					return err
 				}
@@ -765,18 +771,48 @@ func (d *zfs) CreateVolumeFromCopy(vol VolumeCopy, srcVol VolumeCopy, allowIncon
 			return fmt.Errorf("Failed parsing snapshot name from %q", srcSnapshot)
 		}
 
-		// Send/receive the snapshot.
-		var receiver *exec.Cmd
-		if vol.ContentType() == ContentTypeBlock || d.isBlockBacked(vol.Volume) {
-			receiver = exec.Command("zfs", "receive", d.dataset(vol.Volume, false))
-		} else {
-			receiver = exec.Command("zfs", "receive", "-x", "mountpoint", d.dataset(vol.Volume, false))
+		encrypted, err := d.poolEncrypted()
+		if err != nil {
+			return err
 		}
+
+		receiveArgs := []string{"receive"}
+		if vol.ContentType() != ContentTypeBlock && !d.isBlockBacked(vol.Volume) {
+			receiveArgs = append(receiveArgs, "-x", "mountpoint")
+		}
+
+		encryptionArgs, err := d.receiveEncryptionArgs()
+		if err != nil {
+			return err
+		}
+
+		receiveArgs = append(receiveArgs, encryptionArgs...)
+		receiveArgs = append(receiveArgs, d.dataset(vol.Volume, false))
+
+		// Each entry is the arguments of one "zfs send", received in order.
+		var sends [][]string
 
 		args := []string{"send"} // Use send mode when doing full copy.
 
 		// Handle transferring snapshots.
-		if len(vol.Snapshots) > 0 {
+		if len(vol.Snapshots) > 0 && encrypted {
+			// A replicated stream from an encrypted dataset must be raw, and a raw copy becomes a separate
+			// encryption root whose key is not loaded. Send the first snapshot in full, then every later
+			// snapshot up to the copy snapshot incrementally, so the copy inherits the pool's encryption.
+			if d.needsRecursion(d.dataset(srcVol.Volume, false)) {
+				return fmt.Errorf("Cannot copy nested ZFS datasets of %q with snapshots in an encrypted pool", srcVol.Name())
+			}
+
+			srcSnapshots, err := d.getSnapshotsUpTo(srcSnapshot)
+			if err != nil {
+				return err
+			}
+
+			sends = append(sends, []string{"send", srcSnapshots[0]})
+			if srcSnapshots[0] != srcSnapshot {
+				sends = append(sends, []string{"send", "-I", srcSnapshots[0], srcSnapshot})
+			}
+		} else if len(vol.Snapshots) > 0 {
 			// The `--replicate` mode will cause the destination to be based on the source's origin.
 			args = append(args, "--replicate")
 
@@ -788,13 +824,12 @@ func (d *zfs) CreateVolumeFromCopy(vol VolumeCopy, srcVol VolumeCopy, allowIncon
 			args = append(args, srcSnapshot)
 		} else {
 			// Check if nesting is required.
-			if d.needsRecursion(d.dataset(srcVol.Volume, false)) {
-				args = append(args, "--replicate")
-
-				if zfsRaw {
-					args = append(args, "--raw")
-				}
+			replicationArgs, err := d.replicationArgs(d.dataset(srcVol.Volume, false))
+			if err != nil {
+				return err
 			}
+
+			args = append(args, replicationArgs...)
 
 			if rebase {
 				var err error
@@ -829,59 +864,15 @@ func (d *zfs) CreateVolumeFromCopy(vol VolumeCopy, srcVol VolumeCopy, allowIncon
 			}
 		}
 
-		sender := exec.Command("zfs", args...)
-
-		// Configure the pipes.
-		receiver.Stdin, _ = sender.StdoutPipe()
-		receiver.Stdout = os.Stdout
-
-		var recvStderr bytes.Buffer
-		receiver.Stderr = &recvStderr
-
-		var sendStderr bytes.Buffer
-		sender.Stderr = &sendStderr
-
-		// Run the transfer.
-		err := receiver.Start()
-		if err != nil {
-			return fmt.Errorf("Failed starting ZFS receive: %w", err)
+		if sends == nil {
+			sends = append(sends, args)
 		}
 
-		err = sender.Start()
-		if err != nil {
-			_ = receiver.Process.Kill()
-			return fmt.Errorf("Failed starting ZFS send: %w", err)
-		}
-
-		senderErr := make(chan error)
-		go func() {
-			err := sender.Wait()
+		for _, sendArgs := range sends {
+			err := d.sendReceive(sendArgs, receiveArgs)
 			if err != nil {
-				_ = receiver.Process.Kill()
-
-				// This removes any newlines in the error message.
-				msg := strings.ReplaceAll(strings.TrimSpace(sendStderr.String()), "\n", " ")
-
-				senderErr <- fmt.Errorf("Failed ZFS send: %w (%s)", err, msg)
-				return
+				return err
 			}
-
-			senderErr <- nil
-		}()
-
-		err = receiver.Wait()
-		if err != nil {
-			_ = sender.Process.Kill()
-
-			// This removes any newlines in the error message.
-			msg := strings.ReplaceAll(strings.TrimSpace(recvStderr.String()), "\n", " ")
-
-			return fmt.Errorf("Failed ZFS receive: %w (%s)", err, msg)
-		}
-
-		err = <-senderErr
-		if err != nil {
-			return err
 		}
 
 		// Delete the snapshot.
@@ -1409,18 +1400,22 @@ func (d *zfs) RefreshVolume(vol VolumeCopy, srcVol VolumeCopy, refreshSnapshots 
 	transfer := func(src Volume, target Volume, origin Volume) error {
 		var sender *exec.Cmd
 
-		receiver := exec.Command("zfs", "receive", d.dataset(target, false))
+		encryptionArgs, err := d.receiveEncryptionArgs()
+		if err != nil {
+			return err
+		}
+
+		receiver := exec.Command("zfs", append(append([]string{"receive"}, encryptionArgs...), d.dataset(target, false))...)
 
 		args := []string{"send"}
 
 		// Check if nesting is required.
-		if d.needsRecursion(d.dataset(src, false)) {
-			args = append(args, "--replicate")
-
-			if zfsRaw {
-				args = append(args, "--raw")
-			}
+		replicationArgs, err := d.replicationArgs(d.dataset(src, false))
+		if err != nil {
+			return err
 		}
+
+		args = append(args, replicationArgs...)
 
 		if origin.Name() != src.Name() {
 			args = append(args, "-i", d.dataset(origin, false), d.dataset(src, false))
@@ -1441,7 +1436,7 @@ func (d *zfs) RefreshVolume(vol VolumeCopy, srcVol VolumeCopy, refreshSnapshots 
 		sender.Stderr = &sendStderr
 
 		// Run the transfer.
-		err := receiver.Start()
+		err = receiver.Start()
 		if err != nil {
 			return fmt.Errorf("Failed starting ZFS receive: %w", err)
 		}
@@ -3311,13 +3306,12 @@ func (d *zfs) BackupVolume(vol VolumeCopy, projectName string, tarWriter *instan
 		args := []string{"send"}
 
 		// Check if nesting is required.
-		if d.needsRecursion(path) {
-			args = append(args, "--replicate")
-
-			if zfsRaw {
-				args = append(args, "--raw")
-			}
+		replicationArgs, err := d.replicationArgs(path)
+		if err != nil {
+			return err
 		}
+
+		args = append(args, replicationArgs...)
 
 		if parent != "" {
 			args = append(args, "-i", parent)
