@@ -84,7 +84,7 @@ jobs:
       SUDO_PRESERVE_ENV: "CGO_CFLAGS,CGO_LDFLAGS,CGO_LDFLAGS_ALLOW,GOCOVERDIR,PKG_CONFIG_PATH,LD_LIBRARY_PATH,PATH"
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/lxd' }}
     name: Code
-    runs-on: ${{ github.repository == 'canonical/lxd-private' && 'lxd-private' || 'ubuntu-26.04' }}
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,7 +97,7 @@ jobs:
         uses: $/.github/actions/tune-disk-performance
 
       - name: Dependency Review
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         if: github.event_name == 'pull_request' && github.repository == 'canonical/lxd'
 
       # XXX: `make static-analysis` also run shellcheck but this one provides
@@ -283,7 +283,7 @@ jobs:
       SUDO_PRESERVE_ENV: "PATH,GOPATH,GOCOVERDIR,GOTRACEBACK,GITHUB_ACTIONS,GITHUB_STEP_SUMMARY,SNAP_CACHE_DIR,IMAGE_CACHE_DIR,LXD_VERBOSE,LXD_REPEAT_TESTS,LXD_BACKENDS,LXD_BACKEND,LXD_CEPH_CLUSTER,LXD_CEPH_CEPHFS,LXD_CEPH_CEPHOBJECT_RADOSGW,LXD_OVN_NB_CONNECTION,LXD_OVN_NB_CLIENT_CRT_FILE,LXD_OVN_NB_CLIENT_KEY_FILE,LXD_OVN_NB_CA_CRT_FILE,LXD_SKIP_TESTS,LXD_REQUIRED_TESTS,LXD_TMPFS"
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/lxd' }}
     name: System
-    runs-on: ${{ github.repository == 'canonical/lxd-private' && 'lxd-private' || 'ubuntu-26.04' }}
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
     needs: code-tests
     strategy:
       fail-fast: false
@@ -528,7 +528,7 @@ jobs:
       SNAP_RISK: ${{ inputs.snap-risk || 'edge' }}
       SNAP_TRACK: "latest"
     name: Snap
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && matrix.os == '26.04') && 'lxd-private' || format('ubuntu-{0}', matrix.os) }}
+    runs-on: ${{ ((github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && matrix.os == '26.04') && 'lxd-private' || format('ubuntu-{0}', matrix.os) }}
     # avoid runaway test burning 6 hours of CI
     timeout-minutes: 60
     permissions:
@@ -577,6 +577,7 @@ jobs:
           - ui firefox
           - vm
           - vm-migration
+          - vm-nic-p2p-nested
         exclude:
           # csi is not compatible with 22.04
           - os: 22.04
@@ -635,7 +636,7 @@ jobs:
 
   tics:
     name: Tiobe TICS
-    runs-on: ${{ github.repository == 'canonical/lxd-private' && 'lxd-private' || 'ubuntu-26.04' }}
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
     needs: [client, system-tests, snap-tests, ui-e2e-tests]
     if: ${{ ( github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ) && github.ref_name == 'main' && github.repository == 'canonical/lxd' }}
     steps:
@@ -713,7 +714,7 @@ jobs:
           gocov-xml < "${GOCOVERDIR}"/coverage.json > "${GOCOVERDIR}"/coverage-go.xml
 
       - name: Run TICS
-        uses: tiobe/tics-github-action@48afe561ae55edd1e1ec484505dba636e90ba0a6 # v4.1.0
+        uses: tiobe/tics-github-action@ef5606b61f5cf77831ea000680ed1dfad34ceff3 # v4.2.0
         with:
           mode: qserver
           project: LXD
@@ -733,7 +734,7 @@ jobs:
           - ubuntu-latest
           - macos-latest
           - windows-latest
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && matrix.os == 'ubuntu-latest') && 'lxd-private' || matrix.os }}
+    runs-on: ${{ ((github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && matrix.os == 'ubuntu-latest') && 'lxd-private' || matrix.os }}
     needs: code-tests
 
     steps:
@@ -856,8 +857,10 @@ jobs:
       needs.snap-tests.result == 'success' &&
       needs.client.result == 'success' &&
       (needs.ui-e2e-tests.result == 'success' || needs.ui-e2e-tests.result == 'skipped') &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'canonical/lxd')
-    runs-on: ${{ github.repository == 'canonical/lxd-private' && 'lxd-private' || 'ubuntu-26.04' }}
+      ((github.event_name == 'workflow_dispatch' && inputs.coverage && github.ref_name == 'main') ||
+       (github.event_name == 'schedule' && github.ref_name == 'main') ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'canonical/lxd'))
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
     permissions:
       contents: read
       code-quality: write
@@ -908,10 +911,11 @@ jobs:
           file: ${{env.GOCOVERDIR}}/coverage-go.xml
           language: Go
           label: code-coverage
+          fail-on-error: false
 
   ui-e2e-tests:
     name: UI e2e tests
-    runs-on: ${{ github.repository == 'canonical/lxd-private' && 'lxd-private' || 'ubuntu-26.04' }}
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
     needs: [code-tests, documentation]
     if: ${{ ( github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.event_name == 'push' ) && github.ref_name == 'main' && github.repository == 'canonical/lxd' }}
     env:
@@ -1121,7 +1125,7 @@ jobs:
 
   documentation:
     name: Documentation
-    runs-on: ${{ github.repository == 'canonical/lxd-private' && 'lxd-private' || 'ubuntu-26.04' }}
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/lxd' }}
     needs: code-tests
     steps:
@@ -1178,7 +1182,7 @@ jobs:
 
   documentation-linkcheck:
     name: Documentation link check
-    runs-on: ${{ github.repository == 'canonical/lxd-private' && 'lxd-private' || 'ubuntu-26.04' }}
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
     needs: documentation
     # Run link checker manually anywhere or on scheduled CI runs on the main repo.
     if: ${{ github.event_name == 'workflow_dispatch' || ( github.event_name == 'schedule' && github.repository == 'canonical/lxd' ) }}
@@ -1221,7 +1225,7 @@ jobs:
 
   snap:
     name: Trigger snap build
-    runs-on: ${{ github.repository == 'canonical/lxd-private' && 'lxd-private' || 'ubuntu-26.04' }}
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
     needs: [code-tests, system-tests, client, documentation]
     if: ${{ github.repository == 'canonical/lxd' && github.event_name == 'push' && github.actor != 'dependabot[bot]' }}
     env:

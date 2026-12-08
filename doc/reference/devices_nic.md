@@ -380,9 +380,26 @@ You can run the same two `lxc config device add` commands above while both insta
 
 To disconnect the link while both instances are running, remove one endpoint with `lxc config device remove c1 p2p0`. The interface on `c2` stays in place. Add `p2p0` back on `c1` to reconnect, or remove `p2p0` on `c2` to finish removing the pair.
 
-The link carries untagged traffic and tagged 802.1Q VLANs. VLAN 1 is used as the untagged (native) VLAN on the link: frames tagged with VLAN 1 are treated as untagged, so VLAN 1 cannot be used as a tagged VLAN. Use VLANs 2-4094 for tagged traffic. To use VLANs, create VLAN interfaces inside the instances in the usual way; no VLAN configuration is required on the device. The private bridge is retained while the pair exists. It is removed when the device is removed, or when the `peer` option is unset and the instance is next started or stopped.
+The link carries untagged traffic and tagged 802.1Q VLANs. VLAN 1 is used as the untagged (native) VLAN on the link: frames tagged with VLAN 1 are treated as untagged, so VLAN 1 cannot be used as a tagged VLAN. Use VLANs 2-4094 for tagged traffic. To use VLANs, create VLAN interfaces inside the instances in the usual way; no VLAN configuration is required on the device.
+
+Stopping one instance leaves the bridge and its local-in drop rule in place while the other endpoint is attached. When the last endpoint stops or is removed, LXD removes the empty bridge and its rule. The configured pair keeps its link ID across stops, so starting either instance recreates the bridge and rule.
 
 The `peer` option cannot be combined with `host_name`, `mtu`, `queue.tx.length`, `ipv4.routes`, `ipv6.routes`, or `limits.*`. The host-side interfaces are configured entirely by LXD so that instance configuration cannot influence host networking. Ephemeral instances cannot be peered. To change the `peer` value on an existing NIC, stop both instances first, or remove the NIC and add a new one with the desired peer. Deleting an instance is allowed even while another instance still references it; the surviving device's peer reference is left dangling and must be repaired before that instance can start again. If the surviving instance is still running, its interface is left in place. Renaming an instance is blocked while it is peered.
+
+##### Nested `p2p` NICs
+
+On virtual machines, a `p2p` NIC can be nested under another `p2p` NIC on the same instance. LXD presents the parent NIC to the guest as an SR-IOV physical function (PF) and each nested NIC as one of its virtual functions (VFs), using QEMU's SR-IOV support for `virtio-net-pci`.
+
+    lxc config device add c1 p2p0 nic nictype=p2p name=eth1 peer=c2:p2p0
+    lxc config device add c1 p2p1 nic nictype=p2p name=eth2 nested=p2p0 peer=c2:p2p1
+
+Each nested NIC has its own `peer` link, so its host side is a normal tap attached to that peer's private bridge. A nested NIC can peer with a nested or a non-nested `p2p` NIC. There is no `vlan` option on a nested `p2p` NIC: because every nested NIC has its own peer link, VLANs are not tunneled through the parent.
+
+The parent must be a `p2p` NIC on the same instance and must not itself be nested. Up to seven nested NICs are supported per parent. Nested NICs and parents with nested NICs must be added or removed while the virtual machine is stopped.
+
+The guest must enable the VFs itself (for example, by writing to the `sriov_numvfs` sysfs attribute of the PF). LXD does not enable them. `agent.nic_config` can rename the PF, but VFs that are enabled after the agent starts are not renamed unless the agent is restarted or the guest configures them itself.
+
+Nested `p2p` NICs require a PCIe machine type and a QEMU version with SR-IOV VF support for `virtio-net-pci` (QEMU 10.0 or newer; the LXD snap includes it). Nested `p2p` NICs are allowed in a restricted project only when they set `peer`, like any other `p2p` NIC. A parent without `peer` is refused under a `managed` NIC policy.
 
 See {ref}`instances-configure-devices` for more information.
 

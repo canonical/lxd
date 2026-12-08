@@ -16,6 +16,13 @@ const busDeviceVolatileSuffix = ".bus"    // Suffix used for volatile device bus
 // There are different implementations for pre-start QEMU config file generation and for hotplugging of devices.
 type busAllocator func(deviceName string, enableMultifunction bool) (cleanup revert.Hook, busName string, busAddress string, multi bool, err error)
 
+// qemuBusGroupKey identifies a multifunction group. SR-IOV groups are kept in a
+// separate namespace so they cannot collide with an ordinary device group.
+type qemuBusGroupKey struct {
+	name  string
+	sriov bool
+}
+
 type qemuBusEntry struct {
 	bridgeDev int // Device number on the root bridge.
 	bridgeFn  int // Function number on the root bridge.
@@ -33,7 +40,7 @@ type qemuBus struct {
 
 	rootPort *qemuBusEntry // Current root port.
 
-	entries map[string]*qemuBusEntry // Map of qemuBusEntry for a particular shared device.
+	entries map[qemuBusGroupKey]*qemuBusEntry // Map of qemuBusEntry for a particular shared device.
 }
 
 func (a *qemuBus) allocateRoot() *qemuBusEntry {
@@ -62,16 +69,21 @@ func (a *qemuBus) allocateRoot() *qemuBusEntry {
 // The multiFunctionGroup parameter allows for grouping devices together as one or more multi-function devices.
 // It automatically keeps track of the number of functions already used and will allocate new ports as needed.
 func (a *qemuBus) allocate(multiFunctionGroup string) (busName string, busAddress string, multi bool) {
-	return a.allocateInternal(multiFunctionGroup, true)
+	return a.allocateInternal(multiFunctionGroup, false, true)
+}
+
+// allocateSRIOV() works like allocate() but keeps the group in a separate namespace.
+func (a *qemuBus) allocateSRIOV(multiFunctionGroup string) (busName string, busAddress string, multi bool) {
+	return a.allocateInternal(multiFunctionGroup, true, true)
 }
 
 // allocateDirect() works like allocate() but will directly attach the device to the root PCI bridge.
 // This prevents hotplug or hotremove of the device but is sometimes required for compatibility reasons.
 func (a *qemuBus) allocateDirect() (busName string, busAddress string, multi bool) {
-	return a.allocateInternal(busFunctionGroupNone, false)
+	return a.allocateInternal(busFunctionGroupNone, false, false)
 }
 
-func (a *qemuBus) allocateInternal(multiFunctionGroup string, hotplug bool) (busName string, busAddress string, multi bool) {
+func (a *qemuBus) allocateInternal(multiFunctionGroup string, sriov bool, hotplug bool) (busName string, busAddress string, multi bool) {
 	if a.name == "ccw" {
 		return "", "", false
 	}
@@ -79,8 +91,9 @@ func (a *qemuBus) allocateInternal(multiFunctionGroup string, hotplug bool) (bus
 	// Find a device multi-function group if specified.
 	var p *qemuBusEntry
 	if multiFunctionGroup != "" {
+		key := qemuBusGroupKey{name: multiFunctionGroup, sriov: sriov}
 		var ok bool
-		p, ok = a.entries[multiFunctionGroup]
+		p, ok = a.entries[key]
 		if ok {
 			// Check if existing multi-function group is full.
 			if p.fn == 7 {
@@ -111,7 +124,7 @@ func (a *qemuBus) allocateInternal(multiFunctionGroup string, hotplug bool) (bus
 				p.bridgeFn = r.bridgeFn
 			}
 
-			a.entries[multiFunctionGroup] = p
+			a.entries[key] = p
 		}
 	} else {
 		// Create a temporary single function group.
@@ -165,7 +178,7 @@ func qemuNewBus(name string, cfg *[]cfgSection) *qemuBus {
 		portNum: 0, // No PCIe ports are used in the default config.
 		devNum:  1, // Address 0 is used by the DRAM controller.
 
-		entries: map[string]*qemuBusEntry{},
+		entries: map[qemuBusGroupKey]*qemuBusEntry{},
 	}
 
 	return a

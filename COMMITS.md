@@ -26,12 +26,24 @@ Depending on complexity, large changes should be split into smaller, logical com
 
 `Signed-off-by` is a Developer Certificate of Origin (DCO) certification — a legal assertion that you wrote or have the right to submit the code. Only a human submitter can make this certification. AI agents must not add a `Signed-off-by` line.
 
+A `pre-push` hook (`.githooks/pre-push`) rejects pushes that contain commits without a sign-off or a signature, or `fixup!`, `squash!` and `amend!` commits that were not folded into their target. Merge commits are exempt from the sign-off requirement but still need a signature. Enable it once per clone with `git config core.hooksPath .githooks`. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## Commit message
 
 - Commit message title should be a single line, usually limited to 120 chars.
 - Commit message title and body should be separated by a blank line.
 - Commit message body should usually be line-wrapped to 80 chars.
-- If the commit fixes an advisory, add the sentence "Fixes advisory: <advisory-link>" as the first paragraph of the commit message body.
-  - If the commit fixes a sub-issue in the advisory, use the sentence "Fixes issue #<x> of advisory: <advisory-link>"
-  - A commit that contains tests for the advisory fix should also carry the "Fixes advisory" paragraph.
+  - Git does not wrap for you, so set your editor's text width to 80 or wrap by hand.
+  - Leave lines that cannot be broken without losing meaning, such as URLs and pasted command output, unwrapped.
+- Markdown is allowed in the commit message body: inline code in backticks, `-` or `*` bullet lists, and fenced code blocks for commands, reproducers, log snippets, and diffs. Git shows the message unrendered, so keep it readable as plain text.
+  - Do not wrap lines inside a fenced code block, since wrapping would change the command or output. A language tag such as `bash` or `diff` on the opening fence is optional.
+- Add a `GHSA: https://github.com/canonical/lxd/security/advisories/GHSA-<id>`
+  trailer to every commit that is part of an advisory fix, including tests and
+  follow-up commits. If the commit fixes a sub-issue, append
+  ` (issue <number>[letter])` to the trailer, for example `(issue 1a)`.
+  Pull requests that are not security fixes must carry the `severity-none`
+  label instead, which exempts them from the GHSA link and trailer checks.
+  Private security fixes must carry one `severity-*` label and either an
+  `embargo-YYYY-MM-DD` label for coordinated release or `embargo-no-date` when
+  there is no embargo date. A `severity-none` pull request can omit the embargo
+  label, or carry an `embargo-YYYY-MM-DD` label to coordinate its public replay.

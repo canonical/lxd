@@ -12,7 +12,7 @@ permissions: {}
 
 jobs:
   zizmor:
-    runs-on: ${{ github.repository == 'canonical/lxd-private' && 'lxd-private' || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-latest' }}
     permissions:
       security-events: write
       contents: read # only needed for private or internal repos
@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
 
       - name: Run zizmor
-        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           # Use annotations on forks and advanced security features on the main repo.
           annotations: "${{ github.repository == 'canonical/lxd' && 'false' || 'true' }}"
