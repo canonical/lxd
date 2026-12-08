@@ -186,7 +186,7 @@ jobs:
   dispatch-stable-branches:
     if: ${{ github.event_name == 'schedule' && github.repository == 'canonical/lxd' }}
     name: Dispatch ${{ matrix.branch }}
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-slim
     permissions:
       actions: write  # to dispatch the workflow on the stable branches
     strategy:
