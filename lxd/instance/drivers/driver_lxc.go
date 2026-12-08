@@ -3,6 +3,7 @@ package drivers
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -1341,8 +1342,82 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	return cc, err
 }
 
-var idmappedStorageMap = map[unix.Fsid]idmap.IdmapStorageType{}
-var idmappedStorageMapString = map[string]idmap.IdmapStorageType{}
+const idmappedStorageCacheMax = 1024
+
+type idmappedStorageCacheEntry[K comparable] struct {
+	key  K
+	mode idmap.IdmapStorageType
+}
+
+type idmappedStorageCache[K comparable] struct {
+	maxEntries int
+	entries    map[K]*list.Element
+	order      *list.List
+}
+
+func newIdmappedStorageCache[K comparable](maxEntries int) *idmappedStorageCache[K] {
+	return &idmappedStorageCache[K]{
+		maxEntries: maxEntries,
+		entries:    make(map[K]*list.Element),
+		order:      list.New(),
+	}
+}
+
+func (c *idmappedStorageCache[K]) get(key K) (idmap.IdmapStorageType, bool) {
+	elem, ok := c.entries[key]
+	if !ok {
+		return idmap.IdmapStorageNone, false
+	}
+
+	c.order.MoveToFront(elem)
+
+	entry, ok := elem.Value.(*idmappedStorageCacheEntry[K])
+	if !ok {
+		return idmap.IdmapStorageNone, false
+	}
+
+	return entry.mode, true
+}
+
+func (c *idmappedStorageCache[K]) set(key K, mode idmap.IdmapStorageType) {
+	elem, ok := c.entries[key]
+	if ok {
+		c.order.MoveToFront(elem)
+
+		entry, ok := elem.Value.(*idmappedStorageCacheEntry[K])
+		if ok {
+			entry.mode = mode
+		}
+
+		return
+	}
+
+	if c.maxEntries <= 0 {
+		return
+	}
+
+	if len(c.entries) >= c.maxEntries {
+		oldest := c.order.Back()
+		if oldest != nil {
+			c.order.Remove(oldest)
+
+			entry, ok := oldest.Value.(*idmappedStorageCacheEntry[K])
+			if ok {
+				delete(c.entries, entry.key)
+			}
+		}
+	}
+
+	elem = c.order.PushFront(&idmappedStorageCacheEntry[K]{key: key, mode: mode})
+	c.entries[key] = elem
+}
+
+func (c *idmappedStorageCache[K]) len() int {
+	return len(c.entries)
+}
+
+var idmappedStorageMap = newIdmappedStorageCache[unix.Fsid](idmappedStorageCacheMax)
+var idmappedStorageMapString = newIdmappedStorageCache[string](idmappedStorageCacheMax)
 var idmappedStorageMapLock sync.Mutex
 
 // IdmappedStorage determines if the container can use idmapped mounts.
@@ -1368,13 +1443,13 @@ func (d *lxc) IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
 	defer idmappedStorageMapLock.Unlock()
 
 	if bindMount {
-		val, ok := idmappedStorageMap[buf.Fsid]
+		val, ok := idmappedStorageMap.get(buf.Fsid)
 		if ok {
 			// Return recorded idmapping type.
 			return val
 		}
 	} else {
-		val, ok := idmappedStorageMapString[fstype]
+		val, ok := idmappedStorageMapString.get(fstype)
 		if ok {
 			// Return recorded idmapping type.
 			return val
@@ -1387,9 +1462,9 @@ func (d *lxc) IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
 	}
 
 	if bindMount {
-		idmappedStorageMap[buf.Fsid] = mode
+		idmappedStorageMap.set(buf.Fsid, mode)
 	} else {
-		idmappedStorageMapString[fstype] = mode
+		idmappedStorageMapString.set(fstype, mode)
 	}
 
 	return mode
