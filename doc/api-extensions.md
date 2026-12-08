@@ -3940,3 +3940,10 @@ The value is the name of another `p2p` NIC on the same instance. The parent NIC 
 Up to seven nested NICs are supported per parent. Nested `p2p` NICs and parents with nested NICs cannot be hotplugged and are only supported on PCIe machine types. The guest is responsible for enabling the VFs; LXD does not write `sriov_numvfs`.
 
 Nested `p2p` NICs follow the same restricted-project rules as other `p2p` NICs: they are allowed when `peer` is set, and a parent without `peer` is refused in a `restricted.devices.nic=managed` project.
+
+(extension-storage-zfs-encryption)=
+## `storage_zfs_encryption`
+
+ZFS storage pools can be created from an existing encrypted zpool or dataset whose key is managed outside LXD, for example with `keylocation=prompt`. LXD never loads the key. While the key is not loaded, mounting the pool fails and LXD retries it, raising a "Storage pool unavailable" warning until the key is loaded.
+
+Volumes copied, refreshed, migrated or restored from an optimized backup into an encrypted pool inherit that pool's encryption. Within an encrypted pool, a copy with snapshots is sent as a chain of non-raw streams, and LXD refuses to send volumes with nested datasets from an encrypted pool.
