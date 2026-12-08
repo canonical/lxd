@@ -992,30 +992,39 @@ _wait_logind() {
   return 1
 }
 
+# Run "lxc <action> <name>" and check the instance-shutdown event's context
+# action. The monitor is started just before the action because every lxc call,
+# including "lxc monitor", is stopped after 120s.
+_check_shutdown_action() {
+  local action="${1}" name="${2}" expected="${3}"
+  local monfile="${TEST_DIR}/instance-shutdown-${action}.jsonl"
+  lxc_monitor_start "${monfile}" --type=lifecycle --format=json
+  local mon_pid="${LXC_MONITOR_PID}"
+
+  lxc "${action}" "${name}"
+
+  for _ in $(seq 10); do
+    jq --exit-status --slurp 'any(.[]; .metadata.action == "instance-shutdown")' "${monfile}" && break
+    sleep 1
+  done
+
+  kill_go_proc "${mon_pid}"
+  jq --exit-status --slurp --arg expected "${expected}" '[.[] | select(.metadata.action == "instance-shutdown") | .metadata.context.action] == [$expected]' "${monfile}"
+  rm "${monfile}"
+}
+
 test_instance_shutdown_action_vm() {
   ensure_import_ubuntu_vm_image
 
   lxc launch ubuntu-vm v1 --vm -c limits.memory=384MiB -d "${SMALL_VM_ROOT_DISK}"
   waitInstanceReady v1
-  local monfile="${TEST_DIR}/instance-shutdown-vm.jsonl"
-  lxc_monitor_start "${monfile}" --type=lifecycle --format=json
-  local mon_pid="${LXC_MONITOR_PID}"
-
   _wait_logind v1
-  lxc restart v1
+  _check_shutdown_action restart v1 reboot
 
   waitInstanceReady v1
   _wait_logind v1
-  lxc stop v1
+  _check_shutdown_action stop v1 stop
 
-  for _ in $(seq 10); do
-    jq --exit-status --slurp 'map(select(.metadata.action == "instance-shutdown")) | length == 2' "${monfile}" && break
-    sleep 1
-  done
-
-  kill_go_proc "${mon_pid}"
-  jq --exit-status --slurp '[.[] | select(.metadata.action == "instance-shutdown") | .metadata.context.action] == ["reboot", "stop"]' "${monfile}"
-  rm "${monfile}"
   lxc delete -f v1
 }
 
