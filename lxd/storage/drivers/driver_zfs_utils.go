@@ -320,6 +320,26 @@ func (d *zfs) getDatasetProperty(dataset string, key string) (string, error) {
 	return strings.TrimSpace(output), nil
 }
 
+// checkKeyLoaded returns an error if the dataset is encrypted and its key is not loaded.
+// LXD never loads encryption keys itself.
+func (d *zfs) checkKeyLoaded(dataset string) error {
+	if !zfsEncryption {
+		return nil
+	}
+
+	keyStatus, err := d.getDatasetProperty(dataset, "keystatus")
+	if err != nil {
+		return err
+	}
+
+	// The value is "-" for unencrypted datasets.
+	if keyStatus == "unavailable" {
+		return fmt.Errorf("Encryption key not loaded for ZFS dataset %q, run \"zfs load-key\" on its encryption root", dataset)
+	}
+
+	return nil
+}
+
 func (d *zfs) getDatasetProperties(dataset string, keys ...string) (map[string]string, error) {
 	output, err := shared.RunCommand(context.TODO(), "zfs", "get", "-H", "-p", "-o", "property,value", strings.Join(keys, ","), dataset)
 	if err != nil {

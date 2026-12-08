@@ -29,6 +29,7 @@ var zfsLoaded bool
 var zfsDirectIO bool
 var zfsTrim bool
 var zfsRaw bool
+var zfsEncryption bool
 var zfsDelegate bool
 
 var zfsDefaultSettings = map[string]string{
@@ -113,11 +114,12 @@ func (d *zfs) load() error {
 		return err
 	}
 
-	// If running 0.8.0 or newer, we can use direct I/O, trim and raw.
+	// If running 0.8.0 or newer, we can use direct I/O, trim, raw and encryption.
 	if ourVer.Compare(ver080) >= 0 {
 		zfsDirectIO = true
 		zfsTrim = true
 		zfsRaw = true
+		zfsEncryption = true
 	}
 
 	// Detect support for ZFS delegation.
@@ -402,6 +404,12 @@ func (d *zfs) Create() error {
 		if len(datasets) > 0 {
 			return fmt.Errorf(`Provided ZFS pool (or dataset) is not empty, run "sudo zfs list -r %s" to see existing entries`, d.config["zfs.pool_name"])
 		}
+
+		// An existing pool or dataset may be encrypted, in which case its key must be loaded.
+		err = d.checkKeyLoaded(d.config["zfs.pool_name"])
+		if err != nil {
+			return err
+		}
 	}
 
 	revert.Add(func() { _ = d.Delete(nil) })
@@ -643,6 +651,13 @@ func (d *zfs) importPool() (bool, error) {
 func (d *zfs) Mount() (bool, error) {
 	// Import the pool if not already imported.
 	imported, err := d.importPool()
+	if err != nil {
+		return false, err
+	}
+
+	// An encrypted pool stays imported with its key unavailable until whoever
+	// manages the key loads it. Fail the mount so that it gets retried.
+	err = d.checkKeyLoaded(d.config["zfs.pool_name"])
 	if err != nil {
 		return false, err
 	}
