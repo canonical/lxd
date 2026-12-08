@@ -18,6 +18,7 @@ test_storage_driver_zfs() {
   do_zfs_bucket_dataset_cleanup
   do_zfs_image_variants
   do_zfs_image_variant_blocksize
+  do_zfs_encrypted_pools
 }
 
 do_zfs_delegate() {
@@ -677,4 +678,117 @@ zfs_image_variant_tombstone_count() {
 
   out=$(zfs list -H -o name -t volume -d 1 "${parent}")
   echo "${out}" | awk -v stem="${basename}" '$0 ~ "/" stem "-[0-9a-f-]{36}$" { c++ } END { print c+0 }'
+}
+
+# zfs_assert_encrypted checks that a dataset is encrypted under the given encryption root and that its key is loaded.
+zfs_assert_encrypted() {
+  local dataset="${1}"
+  local root="${2}"
+
+  [ "$(zfs get -H -o value encryptionroot "${dataset}")" = "${root}" ]
+  [ "$(zfs get -H -o value keystatus "${dataset}")" = "available" ]
+}
+
+do_zfs_encrypted_pools() {
+  if ! zpool upgrade -v | grep -qwF encryption; then
+    echo "==> SKIP: Skipping ZFS encryption tests as installed version doesn't support it"
+    return
+  fi
+
+  ensure_import_testimage
+
+  local plain enc enc2 dir
+  plain="lxdtest-$(basename "${LXD_DIR}")"
+  enc="${plain}-enc"
+  enc2="${plain}-enc2"
+  dir="${TEST_DIR}/zfs-encrypted"
+  mkdir "${dir}"
+
+  # Create two encrypted pools with different keys, loading each key from stdin, and let LXD adopt them.
+  for pool in "${enc}" "${enc2}"; do
+    truncate -s 1G "${dir}/${pool}.img"
+    head -c 32 /dev/urandom > "${dir}/${pool}.key"
+    zpool create -m none -O compression=on -O encryption=aes-256-gcm -O keyformat=raw -O keylocation=prompt "${pool}" "${dir}/${pool}.img" < "${dir}/${pool}.key"
+    lxc storage create "${pool}" zfs source="${pool}"
+    zfs_assert_encrypted "${pool}/containers" "${pool}"
+  done
+
+  sub_test "Verify copies with snapshots within an encrypted pool inherit its encryption"
+  lxc init testimage c1 -s "${enc}"
+  lxc snapshot c1 snap0
+  lxc snapshot c1 snap1
+  lxc copy c1 c2 -s "${enc}"
+  zfs_assert_encrypted "${enc}/containers/c2" "${enc}"
+  [ "$(lxc query /1.0/instances/c2/snapshots | jq length)" = "2" ]
+  zfs list -H -o name "${enc}/containers/c2@snapshot-snap0"
+  lxc start c2
+  lxc stop -f c2
+
+  # Refresh within the pool.
+  lxc snapshot c1 snap2
+  lxc copy c1 c2 --refresh
+  zfs_assert_encrypted "${enc}/containers/c2" "${enc}"
+  [ "$(lxc query /1.0/instances/c2/snapshots | jq length)" = "3" ]
+
+  sub_test "Verify copies and refreshes between encrypted pools use the target pool's key"
+  lxc copy c1 c3 -s "${enc2}"
+  zfs_assert_encrypted "${enc2}/containers/c3" "${enc2}"
+  zfs_assert_encrypted "${enc2}/containers/c3@snapshot-snap0" "${enc2}"
+  lxc snapshot c1 snap3
+  lxc copy c1 c3 -s "${enc2}" --refresh
+  zfs_assert_encrypted "${enc2}/containers/c3" "${enc2}"
+  [ "$(lxc query /1.0/instances/c3/snapshots | jq length)" = "4" ]
+  lxc start c3
+  lxc stop -f c3
+
+  sub_test "Verify nested datasets copied into an encrypted pool are encrypted"
+  # Use a custom volume, as an instance created from an image is a clone, and a replicated stream of a
+  # clone cannot be received into another pool whether or not either pool is encrypted.
+  lxc storage volume create "${plain}" vol1
+  zfs create "${plain}/custom/default_vol1/nested"
+  lxc storage volume copy "${plain}/vol1" "${enc}/vol2"
+  zfs_assert_encrypted "${enc}/custom/default_vol2" "${enc}"
+  zfs_assert_encrypted "${enc}/custom/default_vol2/nested" "${enc}"
+
+  sub_test "Verify nested datasets cannot be sent from an encrypted pool"
+  zfs create "${enc}/containers/c1/nested"
+  ! lxc copy c1 c6 -s "${plain}" || false
+  zfs destroy "${enc}/containers/c1/nested"
+
+  sub_test "Verify a pool waits for its encryption key on startup"
+  shutdown_lxd "${LXD_DIR}"
+
+  # Import the pool again so that its key is unloaded, whether or not LXD exported it.
+  zpool export "${enc}" || true
+  zpool list "${enc2}" > /dev/null || zpool import -d "${dir}" "${enc2}"
+  zpool import -d "${dir}" "${enc}"
+  [ "$(zfs get -H -o value keystatus "${enc}")" = "unavailable" ]
+  if [ "$(zfs get -H -o value keystatus "${enc2}")" = "unavailable" ]; then
+    zfs load-key -L prompt "${enc2}" < "${dir}/${enc2}.key"
+  fi
+
+  respawn_lxd "${LXD_DIR}" true
+  lxc warning list --format json | jq --exit-status '[.[] | select(.type == "Storage pool unavailable" and .status != "resolved" and (.last_message | contains("Encryption key not loaded")))] | length == 1'
+  ! lxc start c2 || false
+
+  zfs load-key -L prompt "${enc}" < "${dir}/${enc}.key"
+  for _ in $(seq 90); do
+    if lxc start c2; then
+      break
+    fi
+
+    sleep 1
+  done
+
+  [ "$(lxc list -f csv -c s c2)" = "RUNNING" ]
+  lxc stop -f c2
+
+  # Clean up.
+  lxc delete c1 c2 c3
+  zfs destroy "${plain}/custom/default_vol1/nested"
+  lxc storage volume delete "${plain}" vol1
+  lxc storage volume delete "${enc}" vol2
+  lxc storage delete "${enc}"
+  lxc storage delete "${enc2}"
+  rm -rf "${dir}"
 }
