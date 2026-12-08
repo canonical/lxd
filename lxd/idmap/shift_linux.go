@@ -262,6 +262,9 @@ static pid_t do_clone(int (*fn)(void *), void *arg, int flags)
 	void *stack;
 	pid_t pid;
 
+	if (flags & CLONE_VM)
+		return -EINVAL;
+
 	stack = malloc(__STACK_SIZE);
 	if (!stack)
 		return -ENOMEM;
@@ -703,4 +706,8 @@ func CanIdmapMount(path string, fstype string) bool {
 	defer C.free(unsafe.Pointer(cfstype))
 
 	return bool(C.create_detached_idmapped_mount(cpath, cfstype) == 0)
+}
+
+func getUsernsFD() int {
+	return int(C.get_userns_fd())
 }
