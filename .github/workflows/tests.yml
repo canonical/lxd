@@ -811,7 +811,8 @@ jobs:
           - ubuntu-latest
           - macos-latest
           - windows-latest
-    runs-on: ${{ ((github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && matrix.os == 'ubuntu-latest') && 'lxd-private' || matrix.os }}
+    # ubuntu-slim lacks snapd (needed when go-snap-channel is set).
+    runs-on: ${{ matrix.os }}
     needs: code-tests
 
     steps:
@@ -1204,7 +1205,8 @@ jobs:
 
   documentation:
     name: Documentation
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # ubuntu-slim lacks snapd (needed when go-snap-channel is set) and is too constrained for full Sphinx/lint builds.
+    runs-on: ubuntu-26.04
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/lxd' }}
     needs: code-tests
     steps:
@@ -1261,7 +1263,8 @@ jobs:
 
   documentation-linkcheck:
     name: Documentation link check
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # ubuntu-slim lacks snapd (needed when go-snap-channel is set) and has a 15-minute job limit.
+    runs-on: ubuntu-26.04
     needs: documentation
     # Run link checker manually anywhere or on scheduled CI runs on the main repo.
     if: ${{ github.event_name == 'workflow_dispatch' || ( github.event_name == 'schedule' && github.repository == 'canonical/lxd' ) }}

@@ -58,7 +58,8 @@ jobs:
   prime-caches:
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/lxd' }}
     name: Prime caches
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # ubuntu-slim lacks snapd (needed for `snap download`) and has a 15-minute job limit.
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
