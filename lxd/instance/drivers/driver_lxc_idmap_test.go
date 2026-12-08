@@ -6,6 +6,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/idmap"
+	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/sys"
 )
 
 func TestIdmappedStorageCacheLRU(t *testing.T) {
@@ -63,5 +65,40 @@ func TestIdmappedStorageCacheLRU(t *testing.T) {
 		if !ok || got != tc.want {
 			t.Fatalf("cache.get(%v) = (%q, %v), want (%q, true)", tc.key, got, ok, tc.want)
 		}
+	}
+}
+
+func TestIdmappedStorageDoesNotCacheFailedProbe(t *testing.T) {
+	idmappedStorageMapLock.Lock()
+	idmappedStorageMapString.clear()
+	idmappedStorageMapLock.Unlock()
+
+	defer func() {
+		idmappedStorageMapLock.Lock()
+		idmappedStorageMapString.clear()
+		idmappedStorageMapLock.Unlock()
+	}()
+
+	d := &lxc{
+		common: common{
+			state: &state.State{
+				OS: &sys.OS{
+					IdmappedMounts: true,
+				},
+			},
+		},
+	}
+
+	mode := d.IdmappedStorage("/nonexistent-lxd-idmap-probe-path", "ext4")
+	if mode != idmap.IdmapStorageNone {
+		t.Fatalf("IdmappedStorage returned %q, want %q", mode, idmap.IdmapStorageNone)
+	}
+
+	idmappedStorageMapLock.Lock()
+	_, cached := idmappedStorageMapString.get("ext4")
+	idmappedStorageMapLock.Unlock()
+
+	if cached {
+		t.Fatal("failed probe poisoned idmappedStorageMapString for ext4")
 	}
 }
