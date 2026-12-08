@@ -361,14 +361,9 @@ err:
 	return -1;
 }
 
-static int create_detached_idmapped_mount(const char *path, const char *fstype)
+static int open_detached_mount(const char *path, const char *fstype)
 {
-	__do_close int fs_fd = -EBADF, mnt_fd = -EBADF, fd_userns = -EBADF;
-	struct lxc_mount_attr attr = {
-	    .attr_set		= MOUNT_ATTR_IDMAP,
-	    .propagation	= MS_SLAVE,
-
-	};
+	__do_close int fs_fd = -EBADF;
 	int ret;
 
 	if (strcmp(fstype, "") && strcmp(fstype, "none")) {
@@ -376,33 +371,20 @@ static int create_detached_idmapped_mount(const char *path, const char *fstype)
 		if (fs_fd < 0)
 			return -errno;
 
-		ret = lxd_fsconfig(fs_fd, FSCONFIG_SET_STRING, "source", path, 0);
-		if (ret < 0)
-			return -errno;
+		if (strcmp(path, "") != 0) {
+			ret = lxd_fsconfig(fs_fd, FSCONFIG_SET_STRING, "source", path, 0);
+			if (ret < 0)
+				return -errno;
+		}
 
 		ret = lxd_fsconfig(fs_fd, FSCONFIG_CMD_CREATE, NULL, NULL, 0);
 		if (ret < 0)
 			return -errno;
 
-		mnt_fd = lxd_fsmount(fs_fd, FSMOUNT_CLOEXEC, 0);
-	} else {
-		mnt_fd = lxd_open_tree(-EBADF, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+		return lxd_fsmount(fs_fd, FSMOUNT_CLOEXEC, 0);
 	}
 
-	if (mnt_fd < 0)
-		return -errno;
-
-	fd_userns = get_userns_fd();
-	if (fd_userns < 0)
-		return -EBADF;
-
-	attr.userns_fd = fd_userns;
-
-	ret = lxd_mount_setattr(mnt_fd, "", AT_EMPTY_PATH, &attr, sizeof(attr));
-	if (ret < 0)
-		return -errno;
-
-	return 0;
+	return lxd_open_tree(-EBADF, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
 }
 */
 import "C"
@@ -731,12 +713,36 @@ const (
 
 // CanIdmapMount checks if (fstype) filesystem supports idmapped mounts.
 func CanIdmapMount(path string, fstype string) bool {
+	supported, _ := ProbeIdmapMount(path, fstype)
+	return supported
+}
+
+// ProbeIdmapMount checks if the (fstype) filesystem at path supports idmapped mounts.
+// It reports whether idmapped mounts are supported and whether the mount itself was
+// created and tested (false when mount setup failed before probing idmap support).
+func ProbeIdmapMount(path string, fstype string) (supported bool, probed bool) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	cfstype := C.CString(fstype)
 	defer C.free(unsafe.Pointer(cfstype))
 
-	return bool(C.create_detached_idmapped_mount(cpath, cfstype) == 0)
+	mountFD := int(C.open_detached_mount(cpath, cfstype))
+	if mountFD < 0 {
+		return false, false
+	}
+
+	defer func() { _ = unix.Close(mountFD) }()
+
+	usernsFD := getUsernsFD()
+	if usernsFD < 0 {
+		return false, false
+	}
+
+	defer func() { _ = unix.Close(usernsFD) }()
+
+	attr := unix.MountAttr{Attr_set: unix.MOUNT_ATTR_IDMAP, Propagation: unix.MS_SLAVE, Userns_fd: uint64(usernsFD)}
+	err := unix.MountSetattr(mountFD, "", unix.AT_EMPTY_PATH, &attr)
+	return err == nil, true
 }
 
 func getUsernsFD() int {
