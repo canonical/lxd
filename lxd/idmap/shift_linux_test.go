@@ -81,3 +81,10 @@ func TestDoCloneNoStackLeak(t *testing.T) {
 			growthKB, iterations, before, after)
 	}
 }
+
+func TestProbeIdmapMountInvalidPath(t *testing.T) {
+	supported, probed := ProbeIdmapMount("/nonexistent-lxd-idmap-probe-path", "none")
+	if supported || probed {
+		t.Fatalf("ProbeIdmapMount on missing path returned supported=%v probed=%v, want false, false", supported, probed)
+	}
+}
