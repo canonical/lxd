@@ -763,10 +763,13 @@ test_backup_import_device_node() {
   done
 
   # Snapshot the volumes then remove the device nodes so that they are only present in the snapshots.
+  # Add overlay whiteouts (0:0 character devices), which are allowed, in place of the device nodes.
   lxc snapshot c1 snap0
   lxc storage volume snapshot "${pool}" vol1 snap0
   lxc start c1
   lxc exec c1 -- rm /root/devnode /mnt/devnode
+  lxc exec c1 -- mknod /root/whiteout c 0 0
+  lxc exec c1 -- mknod /mnt/whiteout c 0 0
   lxc stop -f c1
 
   for mode in "${modes[@]}"; do
@@ -815,10 +818,18 @@ test_backup_import_device_node() {
       fi
     done
 
-    sub_test "Import ${mode} backups without device nodes"
+    sub_test "Import ${mode} backups containing whiteouts but no device nodes"
     lxc import "${tmpDir}/c1-clean-${mode}.tar" c2
+    lxc query "/1.0/instances/c2/files?path=/root" | jq --exit-status 'any(. == "whiteout")'
     lxc delete c2
     lxc storage volume import "${pool}" "${tmpDir}/vol1-clean-${mode}.tar" vol2
+
+    # Check the whiteout in the imported custom volume from a temporary instance.
+    lxc init testimage c3 -d "${SMALL_ROOT_DISK}"
+    lxc storage volume attach "${pool}" vol2 c3 /mnt
+    lxc start c3
+    [ "$(lxc exec c3 -- stat -c '%F %t:%T' /mnt/whiteout)" = "character special file 0:0" ]
+    lxc delete -f c3
     lxc storage volume delete "${pool}" vol2
   done
 
