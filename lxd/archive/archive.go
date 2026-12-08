@@ -227,44 +227,6 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 
 	err = ExtractWithFds(s, command, args, allowedCmds, reader, outputDir)
 	if err != nil {
-		// We can't create char/block devices in unpriv containers so ignore related errors.
-		if s.OS.RunningInUserNS && command == "unsquashfs" {
-			runError, ok := err.(shared.RunError)
-			if !ok {
-				return err
-			}
-
-			stdErr := runError.StdErr().String()
-			if stdErr == "" {
-				return err
-			}
-
-			// Confirm that all errors are related to character or block devices.
-			found := false
-			for line := range strings.SplitSeq(stdErr, "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-
-				if !strings.Contains(line, "failed creating block device") {
-					continue
-				}
-
-				if !strings.Contains(line, "failed creating character device") {
-					continue
-				}
-
-				// We found an actual error.
-				found = true
-			}
-
-			if !found {
-				// All good, assume everything unpacked.
-				return nil
-			}
-		}
-
 		// Check if we ran out of space
 		fs := unix.Statfs_t{}
 
