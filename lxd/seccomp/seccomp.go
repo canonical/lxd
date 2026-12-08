@@ -2383,14 +2383,6 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	args.fstype = C.GoString(&mntFs[0])
 	ctx["fstype"] = args.fstype
 
-	// idmap shift
-	fullSrcPath := filepath.Join(fmt.Sprintf("/proc/%d/root/", args.pid), args.source)
-	if shared.PathExists(fullSrcPath) {
-		args.idmapType = s.MountSyscallShift(c, fullSrcPath)
-	} else {
-		args.idmapType = s.MountSyscallShift(c, args.source)
-	}
-
 	// unsigned long mountflags
 	args.flags = int(siov.req.data.args[3])
 
@@ -2493,6 +2485,16 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 			args.target,
 			fuseOpts)
 	} else {
+		args.idmapType = idmap.IdmapStorageNone
+		if args.fstype != "hugetlbfs" {
+			fullSrcPath := filepath.Join(fmt.Sprintf("/proc/%d/root/", args.pid), args.source)
+			if shared.PathExists(fullSrcPath) {
+				args.idmapType = s.MountSyscallShift(c, fullSrcPath)
+			} else {
+				args.idmapType = s.MountSyscallShift(c, args.source)
+			}
+		}
+
 		_, _, err = shared.RunCommandSplit(
 			context.TODO(),
 			nil,
