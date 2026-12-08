@@ -3,9 +3,11 @@
 package seccomp
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -16,9 +18,17 @@ import (
 	"github.com/canonical/lxd/shared/api"
 )
 
+type idmapCall struct {
+	path   string
+	fstype string
+}
+
 type mockInstance struct {
 	expandedConfig map[string]string
 	idmapSet       *idmap.IdmapSet
+	diskIdmap      *idmap.IdmapSet
+	idmapResult    idmap.IdmapStorageType
+	idmapCalls     []idmapCall
 }
 
 func (m *mockInstance) Name() string                           { return "check-unit" }
@@ -29,8 +39,13 @@ func (m *mockInstance) Architecture() int                      { return 0 }
 func (m *mockInstance) OpenRootfs() (*os.Root, error)          { return nil, nil }
 func (m *mockInstance) CGroup() (*cgroup.CGroup, error)        { return nil, nil }
 func (m *mockInstance) CurrentIdmap() (*idmap.IdmapSet, error) { return m.idmapSet, nil }
-func (m *mockInstance) DiskIdmap() (*idmap.IdmapSet, error)    { return nil, nil }
+func (m *mockInstance) DiskIdmap() (*idmap.IdmapSet, error)    { return m.diskIdmap, nil }
 func (m *mockInstance) IdmappedStorage(path string, fstype string) idmap.IdmapStorageType {
+	m.idmapCalls = append(m.idmapCalls, idmapCall{path: path, fstype: fstype})
+	if m.idmapResult != "" {
+		return m.idmapResult
+	}
+
 	return idmap.IdmapStorageNone
 }
 
@@ -651,6 +666,163 @@ func TestOpenMountSourceInDir(t *testing.T) {
 		if err == nil {
 			_ = unix.Close(fd)
 			t.Fatal("expected error escaping cwd via relative dot-dot, got valid fd")
+		}
+	})
+}
+
+func TestResolveMountSyscallShift(t *testing.T) {
+	procFd, err := unix.Open("/proc/self", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Failed opening /proc/self: %v", err)
+	}
+
+	defer func() { _ = unix.Close(procFd) }()
+
+	existingFile := filepath.Join(t.TempDir(), "devfile")
+	err = os.WriteFile(existingFile, []byte("x"), 0600)
+	if err != nil {
+		t.Fatalf("Failed creating temp file: %v", err)
+	}
+
+	shiftConfig := map[string]string{
+		"security.syscalls.intercept.mount":       "true",
+		"security.syscalls.intercept.mount.shift": "true",
+	}
+
+	var s *Server
+
+	t.Run("shift disabled skips probe", func(t *testing.T) {
+		m := &mockInstance{
+			expandedConfig: map[string]string{"security.syscalls.intercept.mount": "true"},
+			idmapResult:    idmap.IdmapStorageIdmapped,
+		}
+
+		got, err := s.resolveMountSyscallShift(m, procFd, nil, existingFile, "ext4")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got != idmap.IdmapStorageNone || len(m.idmapCalls) != 0 {
+			t.Fatalf("got=%q calls=%v, want none and 0 calls", got, m.idmapCalls)
+		}
+	})
+
+	t.Run("non-nil DiskIdmap skips probe", func(t *testing.T) {
+		m := &mockInstance{
+			expandedConfig: shiftConfig,
+			diskIdmap:      &idmap.IdmapSet{},
+			idmapResult:    idmap.IdmapStorageIdmapped,
+		}
+
+		got, err := s.resolveMountSyscallShift(m, procFd, nil, existingFile, "ext4")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got != idmap.IdmapStorageNone || len(m.idmapCalls) != 0 {
+			t.Fatalf("got=%q calls=%v, want none and 0 calls", got, m.idmapCalls)
+		}
+	})
+
+	t.Run("stale notification aborts before probe", func(t *testing.T) {
+		m := &mockInstance{
+			expandedConfig: shiftConfig,
+			idmapResult:    idmap.IdmapStorageIdmapped,
+		}
+
+		validate := func() error { return unix.ENOENT }
+		got, err := s.resolveMountSyscallShift(m, procFd, validate, existingFile, "ext4")
+		if !errors.Is(err, unix.ENOENT) {
+			t.Fatalf("expected ENOENT, got err=%v", err)
+		}
+
+		if got != idmap.IdmapStorageNone || len(m.idmapCalls) != 0 {
+			t.Fatalf("got=%q calls=%v, want none and 0 calls", got, m.idmapCalls)
+		}
+	})
+
+	t.Run("existing source probes via /proc/self/fd with actual fstype", func(t *testing.T) {
+		m := &mockInstance{
+			expandedConfig: shiftConfig,
+			idmapResult:    idmap.IdmapStorageIdmapped,
+		}
+
+		got, err := s.resolveMountSyscallShift(m, procFd, func() error { return nil }, existingFile, "ext4")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got != idmap.IdmapStorageIdmapped {
+			t.Fatalf("got=%q, want %q", got, idmap.IdmapStorageIdmapped)
+		}
+
+		if len(m.idmapCalls) != 1 {
+			t.Fatalf("expected 1 IdmappedStorage call, got %d", len(m.idmapCalls))
+		}
+
+		call := m.idmapCalls[0]
+		if !strings.HasPrefix(call.path, "/proc/self/fd/") {
+			t.Errorf("expected /proc/self/fd/<fd> path, got %q", call.path)
+		}
+
+		if call.fstype != "ext4" {
+			t.Errorf("expected fstype %q, got %q", "ext4", call.fstype)
+		}
+	})
+
+	t.Run("missing path does not fall back to host path", func(t *testing.T) {
+		m := &mockInstance{
+			expandedConfig: shiftConfig,
+			idmapResult:    idmap.IdmapStorageIdmapped,
+		}
+
+		got, err := s.resolveMountSyscallShift(m, procFd, func() error { return nil }, "/nonexistent-lxd-test-device", "ext4")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got != idmap.IdmapStorageNone || len(m.idmapCalls) != 0 {
+			t.Fatalf("got=%q calls=%v, want none and 0 calls", got, m.idmapCalls)
+		}
+	})
+
+	t.Run("nodev label probes with empty path instead of host path", func(t *testing.T) {
+		m := &mockInstance{
+			expandedConfig: shiftConfig,
+			idmapResult:    idmap.IdmapStorageIdmapped,
+		}
+
+		got, err := s.resolveMountSyscallShift(m, procFd, func() error { return nil }, "tmpfs-nonexistent-label", "tmpfs")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got != idmap.IdmapStorageIdmapped {
+			t.Fatalf("got=%q, want %q", got, idmap.IdmapStorageIdmapped)
+		}
+
+		if len(m.idmapCalls) != 1 {
+			t.Fatalf("expected 1 IdmappedStorage call, got %d", len(m.idmapCalls))
+		}
+
+		if m.idmapCalls[0].path != "" || m.idmapCalls[0].fstype != "tmpfs" {
+			t.Errorf("got call %+v, want {path:\"\" fstype:\"tmpfs\"}", m.idmapCalls[0])
+		}
+	})
+
+	t.Run("missing bind mount source does not probe", func(t *testing.T) {
+		m := &mockInstance{
+			expandedConfig: shiftConfig,
+			idmapResult:    idmap.IdmapStorageIdmapped,
+		}
+
+		got, err := s.resolveMountSyscallShift(m, procFd, func() error { return nil }, "nonexistent-bind-src", "none")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got != idmap.IdmapStorageNone || len(m.idmapCalls) != 0 {
+			t.Fatalf("got=%q calls=%v, want none and 0 calls", got, m.idmapCalls)
 		}
 	})
 }
