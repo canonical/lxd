@@ -13,9 +13,11 @@ import (
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/operationtype"
+	"github.com/canonical/lxd/lxd/device/filters"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/operations"
+	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
@@ -26,6 +28,7 @@ import (
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
 	"github.com/canonical/lxd/shared/features"
+	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
 )
@@ -321,6 +324,14 @@ func instanceSnapshotsPost(d *Daemon, r *http.Request) response.Response {
 	// This is the rule the storage layer applies, so an unset key counts as inheriting.
 	if shared.IsFalseOrEmpty(p.Config["features.storage.volumes"]) && req.DiskVolumesMode == api.DiskVolumesModeAllExclusive {
 		return response.BadRequest(errors.New("Project does not have features.storage.volumes enabled"))
+	}
+
+	// An all-exclusive snapshot creates a snapshot of the custom volumes attached to the instance.
+	if req.DiskVolumesMode == api.DiskVolumesModeAllExclusive {
+		err = instanceCheckAttachedVolumesAccess(r.Context(), s, inst, auth.EntitlementCanManageSnapshots)
+		if err != nil {
+			return response.SmartError(err)
+		}
 	}
 
 	if req.Name == "" {
@@ -842,11 +853,44 @@ func snapshotDelete(s *state.State, r *http.Request, snapInst instance.Instance)
 		diskVolumesMode = api.DiskVolumesModeRoot
 	}
 
+	parentName, snapName, _ := api.GetParentAndSnapshotName(snapInst.Name())
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	unlock := func() {}
+
+	// An all-exclusive delete deletes snapshots of the custom volumes attached to the instance. The delete loads
+	// the instance again, so the instance operation lock, which an instance update also takes, is held until
+	// the delete ends to keep the attached volumes the ones checked here.
+	if diskVolumesMode == api.DiskVolumesModeAllExclusive {
+		var err error
+		unlock, err = instanceOperationLock(s.ShutdownCtx, snapInst.Project().Name, parentName)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		reverter.Add(func() {
+			unlock()
+		})
+
+		parent, err := instance.LoadByProjectAndName(s, snapInst.Project().Name, parentName)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		err = instanceCheckAttachedVolumesAccess(r.Context(), s, parent, auth.EntitlementCanManageSnapshots)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	remove := func(ctx context.Context, op *operations.Operation) error {
+		defer unlock()
+
 		return snapInst.Delete(ctx, false, diskVolumesMode, op)
 	}
 
-	parentName, snapName, _ := api.GetParentAndSnapshotName(snapInst.Name())
 	args := operations.OperationArgs{
 		ProjectName: snapInst.Project().Name,
 		EntityURL:   api.NewURL().Path(version.APIVersion, "instances", parentName, "snapshots", snapName).Project(snapInst.Project().Name),
@@ -860,5 +904,62 @@ func snapshotDelete(s *state.State, r *http.Request, snapInst instance.Instance)
 		return response.InternalError(err)
 	}
 
+	reverter.Success()
 	return response.OperationResponse(op)
+}
+
+// instanceCheckAttachedVolumesAccess checks the given entitlement on every custom volume attached to the instance.
+// An all-exclusive snapshot, restore or snapshot delete acts on the attached volumes that no other instance
+// attaches, and an entitlement on the instance grants none on a volume. Every attached volume is checked, as
+// another instance can detach a volume between this check and the operation. ISO volumes are not checked, as
+// they have no snapshots and an all-exclusive operation leaves them out. The check is made in the request
+// handler, as the context of an operation has a [request.RequestorAuditor], which the authorizer cannot check
+// permissions for.
+func instanceCheckAttachedVolumesAccess(ctx context.Context, s *state.State, inst instance.Instance, entitlement auth.Entitlement) error {
+	devices := inst.ExpandedDevices().Filter(filters.IsCustomVolumeDisk)
+	if len(devices) == 0 {
+		return nil
+	}
+
+	instProject := inst.Project()
+	storageProjectName := project.StorageVolumeProjectFromRecord(&instProject, cluster.StoragePoolVolumeTypeCustom)
+
+	dbVolumes := make([]*db.StorageVolume, 0, len(devices))
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		for _, dev := range devices {
+			poolID, err := tx.GetStoragePoolID(ctx, dev["pool"])
+			if err != nil {
+				return err
+			}
+
+			volName, _, _ := api.GetParentAndSnapshotName(dev["source"])
+
+			dbVolume, err := tx.GetStoragePoolVolume(ctx, poolID, storageProjectName, cluster.StoragePoolVolumeTypeCustom, volName, true)
+			if err != nil {
+				return err
+			}
+
+			if dbVolume.ContentType == cluster.StoragePoolVolumeContentTypeNameISO {
+				continue
+			}
+
+			dbVolumes = append(dbVolumes, dbVolume)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	for _, dbVolume := range dbVolumes {
+		volumeURL := entity.StorageVolumeURL(dbVolume.Project, dbVolume.Location, dbVolume.Pool, dbVolume.Type, dbVolume.Name)
+
+		err = s.Authorizer.CheckPermission(ctx, volumeURL, entitlement)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
