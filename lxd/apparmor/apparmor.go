@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -27,6 +28,12 @@ const (
 )
 
 var aaPath = shared.VarPath("security", "apparmor")
+
+// wrapCommand configures cmd to enter the named profile using the daemon's aa-exec executable.
+func wrapCommand(sysOS *sys.OS, cmd *exec.Cmd, profileName string) {
+	cmd.Args = append([]string{"aa-exec", "-p", profileName, "--"}, cmd.Args...)
+	cmd.Path = sysOS.AppArmorExecPath
+}
 
 // runApparmor runs the relevant AppArmor command.
 func runApparmor(sysOS *sys.OS, command string, name string) error {
