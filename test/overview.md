@@ -13,24 +13,19 @@ Testing happens on GitHub-hosted runners that are `amd64` based runners.
 graph TD
     subgraph LXD_Core [CI Flow: canonical/lxd]
         direction TB
-        START([Trigger Event]) --> CT[code-tests: Build & Unit]
-
-        %% code-tests detail
-        CT --> CT1[golangci-lint]
-        CT --> CT2[make check-unit]
-        CT --> CT3[Build Binaries]
+        START([Trigger Event]) --> CT[Code]
 
         %% Downstream Jobs
-        CT3 --> ST[system-tests]
-        CT3 --> SNP[snap-tests]
-        CT3 --> CLI[client]
-        CT3 --> DOC[documentation]
+        CT --> ST[system-tests]
+        CT --> SNP[snap-tests]
+        CT --> CLI[client]
+        CT --> DOC[documentation]
 
         %% Doc
         DOC --> DOCLINK[documentation links]
 
         %% UI
-        CT3 & DOC --> UI[ui-e2e-tests]
+        CT & DOC --> UI[ui-e2e-tests]
 
         %% TICS
         ST & SNP & CLI & UI --> TICS[TICS: Code Quality & Coverage]
@@ -53,7 +48,7 @@ It sets `GOFLAGS=-trimpath` for lint, builds, and tests, matching the path handl
 
 * **Static Verification**: Performs immediate code quality checks via `ShellCheck` and `golangci-lint` to catch issues before resource-heavy tests begin.
 * **Dependency Management**: Consolidates the installation of system-level build dependencies and complex C-based libraries like `dqlite` and `liblxc`.
-* **Artifact Preparation**: Builds a distribution tarball and compiles the full set of LXD binaries (e.g., `lxc`, `lxd`, `lxd-agent`, `fuidshift`), which are then uploaded for use by the `system-tests` and `snap-tests` jobs.
+* The job compiles the LXD binaries from the distribution directory and uploads them for the `system-tests` and `snap-tests` jobs.
 * **Cache Priming**: Pre-downloads large external assets like test images and snap dependencies to reduce execution time in subsequent matrix jobs.
 * **Integration Logic**: Randomly determines a "fast backend" (`btrfs` or `dir`) to pass to downstream jobs, ensuring integration tests run against at least one efficient storage driver during PR validation.
 
@@ -70,8 +65,9 @@ graph TD
         direction TB
         Start(["**code-tests**"]) --> ShellCheck[Differential ShellCheck]
         ShellCheck --> InstallDeps[Install build dependencies, Go modules & dqlite/liblxc]
-        InstallDeps --> BuildProcess[Create LXD tarball & build binaries]
-        BuildProcess --> StaticAnalysis[Run golangci-lint & generic static analysis]
+        InstallDeps --> GoLint[Run golangci-lint]
+        GoLint --> BuildProcess[Prepare distribution directory & build binaries]
+        BuildProcess --> StaticAnalysis[Run make static-analysis]
         StaticAnalysis --> UnitTests[Execute unit tests]
         UnitTests --> PrimeCaches[Prime caches: External images & snaps]
         PrimeCaches --> UploadArtifacts[Upload built binaries as system-test-deps]
