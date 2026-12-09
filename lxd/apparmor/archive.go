@@ -234,9 +234,6 @@ func CompressWrapper(sysOS *sys.OS, cmd *exec.Cmd, dstPath string, extraAllowedC
 		return func() {}, nil
 	}
 
-	revert := revert.New()
-	defer revert.Fail()
-
 	if dstPath != "" {
 		fullPath, err := filepath.EvalSymlinks(dstPath)
 		if err == nil {
@@ -266,24 +263,8 @@ func CompressWrapper(sysOS *sys.OS, cmd *exec.Cmd, dstPath string, extraAllowedC
 		return nil, fmt.Errorf("Failed loading compression profile: %w", err)
 	}
 
-	cleanup := func() { _ = deleteProfile(sysOS, profileName, profileName) }
-	revert.Add(cleanup)
-
-	// Resolve aa-exec.
-	execPath, err := exec.LookPath("aa-exec")
-	if err != nil {
-		return nil, err
-	}
-
-	// Override the command.
-	newArgs := make([]string, 0, 3+len(cmd.Args))
-	newArgs = append(newArgs, "aa-exec", "-p", profileName)
-	newArgs = append(newArgs, cmd.Args...)
-	cmd.Args = newArgs
-	cmd.Path = execPath
-
-	revert.Success()
-	return cleanup, nil
+	wrapCommand(sysOS, cmd, profileName)
+	return func() { _ = deleteProfile(sysOS, profileName, profileName) }, nil
 }
 
 // compressProfileLoad loads [compressProfileTpl] with the given arguments. A name is generated at random for the profile
