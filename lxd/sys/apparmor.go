@@ -24,7 +24,7 @@ func (s *OS) initAppArmor() []cluster.Warning {
 	var dbWarnings []cluster.Warning
 
 	/* Detect AppArmor availability */
-	_, err := exec.LookPath("apparmor_parser")
+	parserPath, err := exec.LookPath("apparmor_parser")
 	execPath, execErr := exec.LookPath("aa-exec")
 	if shared.IsFalse(os.Getenv("LXD_SECURITY_APPARMOR")) {
 		logger.Warn("AppArmor support has been manually disabled")
@@ -52,7 +52,7 @@ func (s *OS) initAppArmor() []cluster.Warning {
 		})
 	} else {
 		/* Detect AppArmor version */
-		s.AppArmorVersion, err = appArmorGetVersion()
+		s.AppArmorVersion, err = appArmorGetVersion(parserPath)
 		if err != nil {
 			logger.Warn("AppArmor support has been disabled because the version could not be determined", logger.Ctx{"err": err})
 			dbWarnings = append(dbWarnings, cluster.Warning{
@@ -61,6 +61,7 @@ func (s *OS) initAppArmor() []cluster.Warning {
 			})
 		} else {
 			s.AppArmorExecPath = execPath
+			s.AppArmorParserPath = parserPath
 			logger.Info("AppArmor support is enabled", logger.Ctx{"version": s.AppArmorVersion})
 			s.AppArmorAvailable = true
 		}
@@ -72,7 +73,7 @@ func (s *OS) initAppArmor() []cluster.Warning {
 	// Detect AppArmor cache directories.
 	s.AppArmorCacheLoc = shared.VarPath("security", "apparmor", "cache")
 	if s.AppArmorAvailable {
-		s.AppArmorCacheDir, err = appArmorGetCacheDir(s.AppArmorCacheLoc)
+		s.AppArmorCacheDir, err = appArmorGetCacheDir(s.AppArmorParserPath, s.AppArmorCacheLoc)
 		if err != nil {
 			logger.Warn("AppArmor feature cache directory detection failed", logger.Ctx{"err": err})
 		} else {
@@ -140,9 +141,9 @@ func haveMacAdmin() bool {
 	return c.Get(capability.EFFECTIVE, capability.CAP_MAC_ADMIN)
 }
 
-// getVersion reads and parses the AppArmor version.
-func appArmorGetVersion() (*version.DottedVersion, error) {
-	out, err := shared.RunCommand(context.TODO(), "apparmor_parser", "--version")
+// appArmorGetVersion reads and parses the AppArmor version.
+func appArmorGetVersion(parserPath string) (*version.DottedVersion, error) {
+	out, err := shared.RunCommand(context.TODO(), parserPath, "--version")
 	if err != nil {
 		return nil, err
 	}
@@ -152,10 +153,10 @@ func appArmorGetVersion() (*version.DottedVersion, error) {
 }
 
 // appArmorGetCacheDir returns the AppArmor cache directory based on the cache location.
-func appArmorGetCacheDir(cacheLoc string) (string, error) {
+func appArmorGetCacheDir(parserPath string, cacheLoc string) (string, error) {
 	// `--print-cache-dir` (added in Apparmor v2.13) returns a subdirectory under `--cache-loc`.
 	// The subdirectory used will be influenced by the features available and enabled.
-	out, err := shared.RunCommand(context.TODO(), "apparmor_parser", "--cache-loc", cacheLoc, "--print-cache-dir")
+	out, err := shared.RunCommand(context.TODO(), parserPath, "--cache-loc", cacheLoc, "--print-cache-dir")
 	if err != nil {
 		return "", err
 	}
