@@ -25,6 +25,7 @@ func (s *OS) initAppArmor() []cluster.Warning {
 
 	/* Detect AppArmor availability */
 	_, err := exec.LookPath("apparmor_parser")
+	execPath, execErr := exec.LookPath("aa-exec")
 	if shared.IsFalse(os.Getenv("LXD_SECURITY_APPARMOR")) {
 		logger.Warn("AppArmor support has been manually disabled")
 		dbWarnings = append(dbWarnings, cluster.Warning{
@@ -43,6 +44,12 @@ func (s *OS) initAppArmor() []cluster.Warning {
 			TypeCode:    warningtype.AppArmorNotAvailable,
 			LastMessage: "Disabled because 'apparmor_parser' could not be found",
 		})
+	} else if execErr != nil {
+		logger.Warn("AppArmor support has been disabled because 'aa-exec' could not be found")
+		dbWarnings = append(dbWarnings, cluster.Warning{
+			TypeCode:    warningtype.AppArmorNotAvailable,
+			LastMessage: "Disabled because 'aa-exec' could not be found",
+		})
 	} else {
 		/* Detect AppArmor version */
 		s.AppArmorVersion, err = appArmorGetVersion()
@@ -53,6 +60,7 @@ func (s *OS) initAppArmor() []cluster.Warning {
 				LastMessage: "Disabled because the version could not be determined",
 			})
 		} else {
+			s.AppArmorExecPath = execPath
 			logger.Info("AppArmor support is enabled", logger.Ctx{"version": s.AppArmorVersion})
 			s.AppArmorAvailable = true
 		}
