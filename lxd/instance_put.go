@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/operationtype"
@@ -163,6 +164,20 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 
 		opType = operationtype.InstanceUpdate
 	} else {
+		// A project that does not own its custom volumes has none to restore, so only allow the root disk.
+		// This is the rule the storage layer applies, so an unset key counts as inheriting.
+		if shared.IsFalseOrEmpty(inst.Project().Config["features.storage.volumes"]) && configRaw.RestoreDiskVolumesMode == api.DiskVolumesModeAllExclusive {
+			return response.BadRequest(errors.New("Project does not have features.storage.volumes enabled"))
+		}
+
+		// An all-exclusive restore restores the custom volumes attached to the instance.
+		if configRaw.RestoreDiskVolumesMode == api.DiskVolumesModeAllExclusive {
+			err = instanceCheckAttachedVolumesAccess(r.Context(), s, inst, auth.EntitlementCanEdit)
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
+
 		// Snapshot Restore
 		do = func(ctx context.Context, op *operations.Operation) error {
 			defer unlock()
@@ -232,19 +247,7 @@ func instanceSnapRestore(ctx context.Context, s *state.State, projectName string
 		Profiles: snapProfileNames,
 	}
 
-	// Load the project to validate features.
-	var p *api.Project
 	err = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		project, err := cluster.GetProject(ctx, tx.Tx(), projectName)
-		if err != nil {
-			return err
-		}
-
-		p, err = project.ToAPI(ctx, tx.Tx())
-		if err != nil {
-			return err
-		}
-
 		// Check that restoring the snapshot does not violate the project's restrictions
 		// or limits. A snapshot can carry config that was permitted when it was taken but
 		// is forbidden in the instance's current project (for example low-level keys such
@@ -255,12 +258,6 @@ func instanceSnapRestore(ctx context.Context, s *state.State, projectName string
 	})
 	if err != nil {
 		return err
-	}
-
-	// A project that does not own its custom volumes has none to restore, so only allow the root disk.
-	// This is the rule the storage layer applies, so an unset key counts as inheriting.
-	if shared.IsFalseOrEmpty(p.Config["features.storage.volumes"]) && req.RestoreDiskVolumesMode == api.DiskVolumesModeAllExclusive {
-		return errors.New("Project does not have features.storage.volumes enabled")
 	}
 
 	// Generate a new `volatile.uuid.generation` to differentiate this instance restored from a snapshot from the original instance.

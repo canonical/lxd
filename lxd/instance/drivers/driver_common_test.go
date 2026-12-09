@@ -8,11 +8,13 @@ import (
 	"io"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	backupConfig "github.com/canonical/lxd/lxd/backup/config"
 	"github.com/canonical/lxd/lxd/db"
+	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/shared/api"
@@ -131,7 +133,10 @@ func TestVolumeSnapshotsOfAttachedVolumes(t *testing.T) {
 		return &db.StorageVolume{StorageVolume: api.StorageVolume{Project: projectName, Pool: poolName, Name: name}}
 	}
 
-	attachedVolumes := map[string]db.StorageVolume{"data": *volume(api.ProjectDefaultName, "pool1", "vol1")}
+	attachedVolumes := map[string]db.StorageVolume{
+		"data": *volume(api.ProjectDefaultName, "pool1", "vol1"),
+		"iso":  {StorageVolume: api.StorageVolume{Project: api.ProjectDefaultName, Pool: "pool1", Name: "iso1", ContentType: dbCluster.StoragePoolVolumeContentTypeNameISO}},
+	}
 
 	tests := []struct {
 		name         string
@@ -158,6 +163,10 @@ func TestVolumeSnapshotsOfAttachedVolumes(t *testing.T) {
 		{
 			name:        "Attached volume itself",
 			volSnapshot: volume(api.ProjectDefaultName, "pool1", "vol1"),
+		},
+		{
+			name:        "Snapshot of an attached ISO volume",
+			volSnapshot: volume(api.ProjectDefaultName, "pool1", "iso1/snap0"),
 		},
 	}
 

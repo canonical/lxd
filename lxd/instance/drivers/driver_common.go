@@ -1041,11 +1041,13 @@ func (d *common) getAttachedVolumeSnapshots(inst instance.Instance, volatileAtta
 // The "volatile.attached_volumes" of an instance snapshot made by an older LXD, or recovered from a storage pool,
 // can name a snapshot of any custom volume, and an all-exclusive delete or restore must only act on volumes the
 // instance attaches. The volume is matched rather than the device, whose name can change after the snapshot.
+// An ISO volume is never matched, as an all-exclusive snapshot leaves it out and the request handler does not
+// check entitlements on it.
 func volumeSnapshotsOfAttachedVolumes(volSnapshots []*db.StorageVolume, attachedVolumes map[string]db.StorageVolume) (attached []*db.StorageVolume, others []*db.StorageVolume) {
 	for _, volSnapshot := range volSnapshots {
 		isAttached := false
 		for _, vol := range attachedVolumes {
-			if isSnapshotOf(volSnapshot, vol) {
+			if vol.ContentType != dbCluster.StoragePoolVolumeContentTypeNameISO && isSnapshotOf(volSnapshot, vol) {
 				isAttached = true
 				break
 			}
