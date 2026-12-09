@@ -136,6 +136,8 @@ jobs:
 
       - name: Install build dependencies
         uses: $/.github/actions/install-lxd-builddeps
+        with:
+          unit-tests: ${{ github.event_name != 'workflow_dispatch' || inputs.unit-tests }}
 
       - name: Resolve NVIDIA Container Toolkit CLI version
         id: nvidia-ctk-version
@@ -287,7 +289,6 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.unit-tests }}
         run: |
           set -eux
-          sudo timeout 10m apt-get install -y xdelta3 # Required for SimpleStreams client tests.
           chmod +x ~
           echo "root:1000000:1000000000" | sudo tee /etc/subuid /etc/subgid
           make check-unit
