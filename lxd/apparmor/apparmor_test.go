@@ -4,11 +4,31 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/canonical/lxd/lxd/sys"
 )
+
+func TestWrapCommandUsesCachedExecPath(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	sysOS := &sys.OS{AppArmorExecPath: "/opt/apparmor/bin/aa-exec"}
+	cmd := exec.Command("/bin/echo", "-n", "hello")
+
+	wrapCommand(sysOS, cmd, "test-profile")
+
+	if cmd.Path != sysOS.AppArmorExecPath {
+		t.Errorf("Command path = %q, want %q", cmd.Path, sysOS.AppArmorExecPath)
+	}
+
+	want := []string{"aa-exec", "-p", "test-profile", "--", "/bin/echo", "-n", "hello"}
+	if !slices.Equal(cmd.Args, want) {
+		t.Errorf("Command arguments = %q, want %q", cmd.Args, want)
+	}
+}
 
 func TestLDLibraryPaths(t *testing.T) {
 	tests := []struct {
