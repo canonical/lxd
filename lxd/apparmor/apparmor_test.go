@@ -3,6 +3,7 @@ package apparmor
 import (
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,38 @@ func TestWrapCommandUsesCachedExecPath(t *testing.T) {
 	want := []string{"aa-exec", "-p", "test-profile", "--", "/bin/echo", "-n", "hello"}
 	if !slices.Equal(cmd.Args, want) {
 		t.Errorf("Command arguments = %q, want %q", cmd.Args, want)
+	}
+}
+
+func TestRunApparmorUsesCachedParser(t *testing.T) {
+	parser := filepath.Join(t.TempDir(), "apparmor_parser")
+	err := os.Symlink("/bin/true", parser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A different parser is available on PATH after startup.
+	binDir := t.TempDir()
+	err = os.Symlink("/bin/false", filepath.Join(binDir, "apparmor_parser"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", binDir)
+	sysOS := &sys.OS{AppArmorAvailable: true, AppArmorParserPath: parser}
+	err = runApparmor(sysOS, cmdParse, "test-profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Remove(parser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = runApparmor(sysOS, cmdParse, "test-profile")
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Missing cached parser: got %v, want %v", err, os.ErrNotExist)
 	}
 }
 
