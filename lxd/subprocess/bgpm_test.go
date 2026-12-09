@@ -17,18 +17,16 @@ import (
 )
 
 func TestSignalHandling(t *testing.T) {
-	a := []string{"testscript/signal.sh"}
-	path := filepath.Join(t.TempDir(), "output")
-	p, err := NewProcess("sh", a, path, "")
+	output, childOutput, err := os.Pipe()
+	require.NoError(t, err)
+	defer func() { _ = output.Close() }()
+	defer func() { _ = childOutput.Close() }()
 
-	if err != nil {
-		t.Error("Failed process creation: ", err)
-	}
-
+	p := NewProcessWithFds("sh", []string{"testscript/signal.sh"}, nil, childOutput, nil)
 	err = p.Start(context.Background())
-	if err != nil {
-		t.Error("Failed starting process ", err)
-	}
+	require.NoError(t, err)
+	err = childOutput.Close()
+	require.NoError(t, err)
 
 	time.Sleep(2 * time.Second)
 	err = p.Reload()
@@ -48,10 +46,6 @@ func TestSignalHandling(t *testing.T) {
 	} else if ecode != 1 {
 		t.Error("Exit code is not 1: ", ecode)
 	}
-
-	output, err := os.Open(path)
-	require.NoError(t, err)
-	defer func() { _ = output.Close() }()
 
 	lines := bufio.NewScanner(output)
 	require.True(t, lines.Scan())
