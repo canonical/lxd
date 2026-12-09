@@ -63,44 +63,47 @@ func TestStopRestart(t *testing.T) {
 	saved := filepath.Join(dir, "process.yaml")
 	a := []string{"testscript/stoprestart.sh"}
 
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
 	p, err := NewProcess("sh", a, "", "")
 	if err != nil {
-		t.Error("Failed process creation: ", err)
+		t.Fatal("Failed process creation: ", err)
 	}
 
-	err = p.Start(context.Background())
+	err = p.Start(ctx)
 	if err != nil {
-		t.Error("Failed starting process: ", err)
+		t.Fatal("Failed starting process: ", err)
 	}
 
 	err = p.Stop()
 	if err != nil {
-		t.Error("Failed stopping process: ", err)
+		t.Fatal("Failed stopping process: ", err)
 	}
 
 	err = p.Save(saved)
 	if err != nil {
-		t.Error("Failed saving process: ", err)
+		t.Fatal("Failed saving process: ", err)
 	}
 
 	p, err = ImportProcess(saved)
 	if err != nil {
-		t.Error("Failed importing process: ", err)
+		t.Fatal("Failed importing process: ", err)
 	}
 
-	err = p.Start(context.Background())
+	err = p.Start(ctx)
 	if err != nil {
-		t.Error("Failed starting process: ", err)
+		t.Fatal("Failed starting process: ", err)
 	}
 
-	err = p.Restart(context.Background())
+	err = p.Restart(ctx)
 	if err != nil {
-		t.Error("Failed restarting process: ", err)
+		t.Fatal("Failed restarting process: ", err)
 	}
 
-	exitcode, err := p.Wait(context.Background())
+	exitcode, err := p.Wait(ctx)
 	if err != nil {
-		t.Error("Could not wait for process: ", err)
+		t.Fatal("Could not wait for process: ", err)
 	} else if exitcode != 0 {
 		t.Errorf("Exit code expected to be 0 but got %d", exitcode)
 	}
