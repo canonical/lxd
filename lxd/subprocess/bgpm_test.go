@@ -60,9 +60,9 @@ func TestSignalHandling(t *testing.T) {
 // tests newprocess, start, stop, save, import, restart, wait.
 func TestStopRestart(t *testing.T) {
 	dir := t.TempDir()
+	done := filepath.Join(dir, "done")
 	saved := filepath.Join(dir, "process.yaml")
-	a := []string{"testscript/stoprestart.sh"}
-
+	a := []string{"testscript/stoprestart.sh", done}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -101,13 +101,15 @@ func TestStopRestart(t *testing.T) {
 		t.Fatal("Failed restarting process: ", err)
 	}
 
+	err = os.WriteFile(done, nil, 0600)
+	require.NoError(t, err)
+
 	exitcode, err := p.Wait(ctx)
 	if err != nil {
 		t.Fatal("Could not wait for process: ", err)
 	} else if exitcode != 0 {
 		t.Errorf("Exit code expected to be 0 but got %d", exitcode)
 	}
-
 }
 
 func TestProcessStartWaitExit(t *testing.T) {
