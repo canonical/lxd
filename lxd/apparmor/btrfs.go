@@ -71,9 +71,6 @@ func BtrfsWrapper(sysOS *sys.OS, cmd *exec.Cmd, sourcePath string, dstPath strin
 		return func() {}, nil
 	}
 
-	revert := revert.New()
-	defer revert.Fail()
-
 	// Attempt to deref all paths.
 	if sourcePath != "" {
 		fullPath, err := filepath.EvalSymlinks(sourcePath)
@@ -102,29 +99,8 @@ func BtrfsWrapper(sysOS *sys.OS, cmd *exec.Cmd, sourcePath string, dstPath strin
 		return nil, fmt.Errorf("Failed loading btrfs profile: %w", err)
 	}
 
-	revert.Add(func() { _ = deleteProfile(sysOS, profileName, profileName) })
-
-	// Resolve aa-exec.
-	execPath, err := exec.LookPath("aa-exec")
-	if err != nil {
-		return nil, err
-	}
-
-	// Override the command.
-	newArgs := make([]string, 0, 3+len(cmd.Args))
-	newArgs = append(newArgs, "aa-exec", "-p", profileName)
-	newArgs = append(newArgs, cmd.Args...)
-	cmd.Args = newArgs
-	cmd.Path = execPath
-
-	// All done, setup a cleanup function and disarm reverter.
-	cleanup := func() {
-		_ = deleteProfile(sysOS, profileName, profileName)
-	}
-
-	revert.Success()
-
-	return cleanup, nil
+	wrapCommand(sysOS, cmd, profileName)
+	return func() { _ = deleteProfile(sysOS, profileName, profileName) }, nil
 }
 
 func btrfsProfileLoad(sysOS *sys.OS, sourcePath string, dstPath string, poolMountPath string) (string, error) {
