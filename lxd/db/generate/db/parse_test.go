@@ -6,7 +6,6 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -52,8 +51,7 @@ type TeacherFilter struct {
 }
 
 func TestGetVar(t *testing.T) {
-	_, filename, _, _ := runtime.Caller(0)
-	pkg, err := lex.Parse(filepath.Dir(filename))
+	pkg, err := lex.Parse(".")
 	require.NoError(t, err)
 
 	objs := db.GetVars(pkg)
