@@ -1126,6 +1126,15 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		bInfo.Config.Instance.ExpandedDevices = make(map[string]map[string]string, 0)
 	}
 
+	// An all-exclusive delete or restore of an instance snapshot acts on the custom volume snapshots its
+	// "volatile.attached_volumes" names. The backup config is written by the caller, so the key is not imported.
+	delete(bInfo.Config.Instance.Config, "volatile.attached_volumes")
+	for _, snapshot := range bInfo.Config.Snapshots {
+		if snapshot != nil {
+			delete(snapshot.Config, "volatile.attached_volumes")
+		}
+	}
+
 	// Apply device overrides.
 	// Ensure this is performed before checking permissions.
 	// Do this before calling internalImportRootDevicePopulate (later in internalImportFromBackup) so that device overrides are taken into account.
