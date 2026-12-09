@@ -59,6 +59,8 @@ func TestSignalHandling(t *testing.T) {
 
 // tests newprocess, start, stop, save, import, restart, wait.
 func TestStopRestart(t *testing.T) {
+	dir := t.TempDir()
+	saved := filepath.Join(dir, "process.yaml")
 	a := []string{"testscript/stoprestart.sh"}
 
 	p, err := NewProcess("sh", a, "", "")
@@ -76,12 +78,12 @@ func TestStopRestart(t *testing.T) {
 		t.Error("Failed stopping process: ", err)
 	}
 
-	err = p.Save("testscript/test2.yaml")
+	err = p.Save(saved)
 	if err != nil {
 		t.Error("Failed saving process: ", err)
 	}
 
-	p, err = ImportProcess("testscript/test2.yaml")
+	p, err = ImportProcess(saved)
 	if err != nil {
 		t.Error("Failed importing process: ", err)
 	}
@@ -103,10 +105,6 @@ func TestStopRestart(t *testing.T) {
 		t.Errorf("Exit code expected to be 0 but got %d", exitcode)
 	}
 
-	err = os.Remove("testscript/test2.yaml")
-	if err != nil {
-		t.Error("Could not delete file: ", err)
-	}
 }
 
 func TestProcessStartWaitExit(t *testing.T) {
