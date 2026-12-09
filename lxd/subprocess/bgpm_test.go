@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,41 +18,43 @@ import (
 )
 
 func TestSignalHandling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Keep stdin open so the shell can block in read until a signal arrives.
+	input, keepOpen, err := os.Pipe()
+	require.NoError(t, err)
+	defer func() { _ = input.Close() }()
+	defer func() { _ = keepOpen.Close() }()
+
 	output, childOutput, err := os.Pipe()
 	require.NoError(t, err)
 	defer func() { _ = output.Close() }()
 	defer func() { _ = childOutput.Close() }()
 
-	p := NewProcessWithFds("sh", []string{"testscript/signal.sh"}, nil, childOutput, nil)
-	err = p.Start(context.Background())
+	p := NewProcessWithFds("sh", []string{"testscript/signal.sh"}, input, childOutput, nil)
+	err = p.Start(ctx)
 	require.NoError(t, err)
 	err = childOutput.Close()
 	require.NoError(t, err)
 
-	time.Sleep(2 * time.Second)
-	err = p.Reload()
-	if err != nil {
-		t.Error("Unable to Reload process: ", err)
-	}
-
-	time.Sleep(2 * time.Second)
-	err = p.Signal(10)
-	if err != nil {
-		t.Error("Unable to Signal process: ", err)
-	}
-
-	ecode, err := p.Wait(context.Background())
-	if err == nil {
-		t.Error("Did not exit with an error")
-	} else if ecode != 1 {
-		t.Error("Exit code is not 1: ", ecode)
-	}
-
 	lines := bufio.NewScanner(output)
 	require.True(t, lines.Scan())
-	require.Equal(t, "Called with signal 1", lines.Text())
+	require.Equal(t, "Ready", lines.Text())
+
+	err = p.Reload()
+	require.NoError(t, err)
 	require.True(t, lines.Scan())
-	require.Equal(t, "Called with signal 10", lines.Text())
+	require.Equal(t, "Called with SIGHUP", lines.Text())
+
+	err = p.Signal(int64(syscall.SIGUSR1))
+	require.NoError(t, err)
+	require.True(t, lines.Scan())
+	require.Equal(t, "Called with SIGUSR1", lines.Text())
+
+	code, err := p.Wait(ctx)
+	require.Error(t, err)
+	require.EqualValues(t, 1, code)
 }
 
 // tests newprocess, start, stop, save, import, restart, wait.
