@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -285,18 +286,22 @@ var topLevelImageServerResourceNameFuncs = map[string]func(server lxd.ImageServe
 }
 
 // cmpAliases returns the names of the built-in and user-defined aliases that start with toComplete, with the
-// alias expansion as description. Only the first word of multi-word aliases is returned. Names that match an
-// existing subcommand of cmd are skipped as Cobra already suggests those.
+// alias expansion as description. Only the first word of multi-word aliases is returned. Names that Cobra already
+// suggests as subcommands of cmd are skipped.
 func (g *cmdGlobal) cmpAliases(cmd *cobra.Command, toComplete string) ([]string, cobra.ShellCompDirective) {
-	aliases := map[string]string{}
-	for name, target := range defaultAliases {
-		aliases[name] = target
-	}
+	aliases := maps.Clone(defaultAliases)
 
 	// User-defined aliases take precedence over the built-in ones.
 	if g.conf != nil {
-		for name, target := range g.conf.Aliases {
-			aliases[name] = target
+		maps.Copy(aliases, g.conf.Aliases)
+	}
+
+	// Cobra suggests the names of available subcommands and of the help command, but not their command aliases
+	// nor hidden or deprecated subcommands.
+	suggested := map[string]bool{}
+	for _, subCmd := range cmd.Commands() {
+		if subCmd.IsAvailableCommand() || subCmd.Name() == "help" {
+			suggested[subCmd.Name()] = true
 		}
 	}
 
@@ -307,8 +312,7 @@ func (g *cmdGlobal) cmpAliases(cmd *cobra.Command, toComplete string) ([]string,
 			continue
 		}
 
-		subCmd, _, err := cmd.Find([]string{first})
-		if err == nil && subCmd != cmd {
+		if suggested[first] {
 			continue
 		}
 

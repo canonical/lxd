@@ -279,7 +279,9 @@ set -e
 
 func TestCmpAliases(t *testing.T) {
 	app := &cobra.Command{Use: "lxc"}
-	app.AddCommand(&cobra.Command{Use: "list", Aliases: []string{"ls"}})
+	app.AddCommand(&cobra.Command{Use: "list", Aliases: []string{"ls"}, Run: func(*cobra.Command, []string) {}})
+	app.AddCommand(&cobra.Command{Use: "manpage", Hidden: true, Run: func(*cobra.Command, []string) {}})
+	app.AddCommand(&cobra.Command{Use: "launch", Deprecated: "use create", Run: func(*cobra.Command, []string) {}})
 
 	g := cmdGlobal{cmd: app, conf: config.NewConfig("", true)}
 	g.conf.Aliases = map[string]string{
@@ -287,6 +289,8 @@ func TestCmpAliases(t *testing.T) {
 		"snap make": "snapshot create",
 		"list":      "list -c ns",
 		"ls":        "list -f csv",
+		"manpage":   "manpage --format=md",
+		"launch":    "launch --vm",
 	}
 
 	// Built-in and user-defined aliases are both offered, multi-word aliases by their first word.
@@ -294,9 +298,17 @@ func TestCmpAliases(t *testing.T) {
 	assert.Equal(t, cobra.ShellCompDirectiveNoFileComp, directive)
 	assert.Equal(t, []string{"shell\texec @ARGS@ -- su -l", "shortlist\tlist -c n", "snap"}, comps)
 
-	// Aliases named like an existing command or command alias are left for Cobra to complete.
-	comps, _ = g.cmpAliases(app, "l")
+	// Aliases named like a command that Cobra suggests are left for Cobra to complete.
+	comps, _ = g.cmpAliases(app, "li")
 	assert.Empty(t, comps)
+
+	// Cobra suggests neither command aliases nor hidden or deprecated commands, so aliases with those names are
+	// offered.
+	comps, _ = g.cmpAliases(app, "l")
+	assert.Equal(t, []string{"launch\tlaunch --vm", "ls\tlist -f csv"}, comps)
+
+	comps, _ = g.cmpAliases(app, "m")
+	assert.Equal(t, []string{"manpage\tmanpage --format=md"}, comps)
 
 	// User-defined aliases override the built-in ones.
 	g.conf.Aliases["shell"] = "exec @ARGS@ -- bash"
