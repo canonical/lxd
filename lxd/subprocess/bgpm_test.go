@@ -3,22 +3,23 @@
 package subprocess
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v2"
 )
 
 func TestSignalHandling(t *testing.T) {
 	a := []string{"testscript/signal.sh"}
-	var file *os.File
-	p, err := NewProcess("sh", a, "testscript/signal_out.txt", "")
+	path := filepath.Join(t.TempDir(), "output")
+	p, err := NewProcess("sh", a, path, "")
 
 	if err != nil {
 		t.Error("Failed process creation: ", err)
@@ -48,39 +49,15 @@ func TestSignalHandling(t *testing.T) {
 		t.Error("Exit code is not 1: ", ecode)
 	}
 
-	file, err = os.OpenFile("testscript/signal_out.txt", os.O_RDWR, 0644)
-	if err != nil {
-		t.Error("Could not open file ", err)
-	}
+	output, err := os.Open(path)
+	require.NoError(t, err)
+	defer func() { _ = output.Close() }()
 
-	defer func() { _ = file.Close() }()
-
-	var text = make([]byte, 1024)
-	for {
-		_, err = file.Read(text)
-		// Break if finally arrived at end of file
-		if err == io.EOF {
-			break
-		}
-
-		// Break if error occurred
-		if err != nil && err != io.EOF {
-			t.Error("Error in reading file ", err)
-		}
-	}
-
-	if !strings.Contains(string(text), "Called with signal 1") {
-		t.Errorf("Reload failed. File output mismatch. Got %s", string(text))
-	}
-
-	if !strings.Contains(string(text), "Called with signal 10") {
-		t.Errorf("Signal failed. File output mismatch. Got %s", string(text))
-	}
-
-	err = os.Remove("testscript/signal_out.txt")
-	if err != nil {
-		t.Error("Could not delete file ", err)
-	}
+	lines := bufio.NewScanner(output)
+	require.True(t, lines.Scan())
+	require.Equal(t, "Called with signal 1", lines.Text())
+	require.True(t, lines.Scan())
+	require.Equal(t, "Called with signal 10", lines.Text())
 }
 
 // tests newprocess, start, stop, save, import, restart, wait.
