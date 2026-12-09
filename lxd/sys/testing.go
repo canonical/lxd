@@ -3,12 +3,15 @@
 package sys
 
 import (
+	"context"
 	"os"
 	"path/filepath"
-	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/canonical/lxd/shared"
 )
 
 // NewTestOS returns a new OS instance initialized with test values.
@@ -47,8 +50,12 @@ func NewTestOS(t *testing.T) (*OS, func()) {
 //		directly. Eventually we should rework those tests to use NewTestOS
 //		instead.
 func SetupTestCerts(dir string) error {
-	_, filename, _, _ := runtime.Caller(0)
-	deps := filepath.Join(filepath.Dir(filename), "..", "..", "test", "deps")
+	root, err := shared.RunCommand(context.TODO(), "go", "list", "-m", "-f", "{{.Dir}}", "github.com/canonical/lxd")
+	if err != nil {
+		return err
+	}
+
+	deps := filepath.Join(strings.TrimSpace(root), "test", "deps")
 	for _, f := range []string{"server.crt", "server.key"} {
 		err := os.Symlink(filepath.Join(deps, f), filepath.Join(dir, f))
 		if err != nil {
