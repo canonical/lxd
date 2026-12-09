@@ -89,8 +89,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A non-shallow clone is needed for the Differential ShellCheck
-          fetch-depth: 0
+          # Public PRs need history for Differential ShellCheck. Outside PRs, dist-dir builds the docs.
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.repository == 'canonical/lxd-private' && 1 || 0 }}
           persist-credentials: false
 
       - name: Tune disk performance
