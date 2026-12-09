@@ -234,29 +234,11 @@ jobs:
           echo "GOCOVERDIR=$(pwd)" >> "${GITHUB_ENV}"
         if: env.GOCOVERAGE == 'true'
 
-      - name: Prepare dist directory
-        env:
-          CUSTOM_VERSION: "test"
-        run: |
-          set -eux
-          make dist-dir
-
-          # Move the dist directory outside the workspace.
-          mv lxd-test ../
-
       # In code-tests, this action warms the cache for the system-tests job
       - name: Build or restore dqlite/liblxc dependencies
         uses: $/.github/actions/cache-dqlite-liblxc
         with:
           export-env: true
-
-      - name: Build binaries
-        run: |
-          set -eux
-
-          # Build from unpacked dist directory.
-          cd "${GITHUB_WORKSPACE}/../lxd-test"
-          make
 
       - name: Get pinned golangci-lint version
         id: golangci-lint-version
@@ -267,6 +249,24 @@ jobs:
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: ${{ steps.golangci-lint-version.outputs.version }}
+
+      - name: Prepare dist directory
+        env:
+          CUSTOM_VERSION: "test"
+        run: |
+          set -eux
+          make dist-dir
+
+          # Move the dist directory outside the workspace.
+          mv lxd-test ../
+
+      - name: Build binaries
+        run: |
+          set -eux
+
+          # Build from unpacked dist directory.
+          cd "${GITHUB_WORKSPACE}/../lxd-test"
+          make
 
       - name: Run static analysis
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.static-analysis }}
