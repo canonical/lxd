@@ -75,15 +75,16 @@ type OS struct {
 	UnprivGID   uint32
 
 	// Apparmor features
-	AppArmorAdmin     bool
-	AppArmorAvailable bool
-	AppArmorExecPath  string // Path to aa-exec when AppArmor is available.
-	AppArmorConfined  bool
-	AppArmorStacked   bool
-	AppArmorStacking  bool
-	AppArmorFeatures  AppArmorFeaturesInfo
-	AppArmorCacheLoc  string
-	AppArmorCacheDir  string // Based on AppArmorCacheLoc, but may also point to a subdirectory influenced by features.
+	AppArmorAdmin      bool
+	AppArmorAvailable  bool
+	AppArmorExecPath   string // Path to aa-exec when AppArmor is available.
+	AppArmorParserPath string // Path to apparmor_parser when AppArmor is available.
+	AppArmorConfined   bool
+	AppArmorStacked    bool
+	AppArmorStacking   bool
+	AppArmorFeatures   AppArmorFeaturesInfo
+	AppArmorCacheLoc   string
+	AppArmorCacheDir   string // Based on AppArmorCacheLoc, but may also point to a subdirectory influenced by features.
 
 	// Cgroup features
 	CGInfo cgroup.Info
