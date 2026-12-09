@@ -49,6 +49,7 @@ graph TD
 ### Code tests
 
 The **`code-tests`** job acts as the primary build and verification stage, providing the binaries and environment state required for all downstream integration tests.
+It sets `GOFLAGS=-trimpath` for lint, builds, and tests, matching the path handling of the LXD snap binaries.
 
 * **Static Verification**: Performs immediate code quality checks via `ShellCheck` and `golangci-lint` to catch issues before resource-heavy tests begin.
 * **Dependency Management**: Consolidates the installation of system-level build dependencies and complex C-based libraries like `dqlite` and `liblxc`.

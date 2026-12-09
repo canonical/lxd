@@ -81,6 +81,7 @@ jobs:
     outputs:
       fast-backend: ${{ steps.pick-fast-backend.outputs.fast-backend }}
     env:
+      GOFLAGS: -trimpath
       SUDO_PRESERVE_ENV: "CGO_CFLAGS,CGO_LDFLAGS,CGO_LDFLAGS_ALLOW,GOCOVERDIR,PKG_CONFIG_PATH,LD_LIBRARY_PATH,PATH"
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/lxd' }}
     name: Code
