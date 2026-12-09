@@ -77,6 +77,7 @@ type OS struct {
 	// Apparmor features
 	AppArmorAdmin     bool
 	AppArmorAvailable bool
+	AppArmorExecPath  string // Path to aa-exec when AppArmor is available.
 	AppArmorConfined  bool
 	AppArmorStacked   bool
 	AppArmorStacking  bool
