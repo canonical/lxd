@@ -219,6 +219,11 @@ TLS 1.3 peers can also authenticate with `ML-DSA` certificates, such as `ML-DSA-
 Go currently advertises `ML-DSA` in `signature_algorithms` (for handshake signatures) while omitting it from `signature_algorithms_cert` (for certificate issuer signatures) for network compatibility.
 Go clients such as `lxc` can present `ML-DSA` client certificates signed by an `ML-DSA` CA, whereas TLS clients that enforce `signature_algorithms_cert` (such as OpenSSL) require the client certificate to be signed by a classical CA, such as ECDSA.
 
+Operations carried over an existing API connection inherit its transport security, while components that open separate connections negotiate their own.
+For outbound HTTPS requests to storage appliances, drivers such as PowerFlex and PowerStore construct their own TLS client configurations and inherit the Go toolchain's default minimum TLS version and key exchange groups.
+OVN database connections use the external OVN client's TLS stack.
+Instance file transfers over `/1.0/instances/{name}/sftp` upgrade an existing HTTPS or Unix socket API connection, while the local SSH SFTP listener started by `lxc file mount` negotiates SSH key exchange independently.
+
 ## Related topics
 
 How-to guides:
