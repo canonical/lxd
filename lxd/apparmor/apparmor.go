@@ -41,7 +41,7 @@ func runApparmor(sysOS *sys.OS, command string, name string) error {
 		return nil
 	}
 
-	_, err := shared.RunCommand(context.TODO(), "apparmor_parser", []string{
+	_, err := shared.RunCommand(context.TODO(), sysOS.AppArmorParserPath, []string{
 		command,
 		"--write-cache", "--cache-loc", sysOS.AppArmorCacheLoc,
 		filepath.Join(aaPath, "profiles", name),
