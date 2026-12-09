@@ -738,6 +738,10 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 		// Unset expiry date since instances don't expire.
 		args.ExpiryDate = time.Time{}
 
+		// LXD sets "volatile.attached_volumes" on instance snapshots only. An instance update keeps the key at
+		// its current value, so one stored here from the request, a snapshot or a backup could not be removed.
+		delete(args.Config, "volatile.attached_volumes")
+
 		// Generate a cloud-init instance-id if not provided.
 		//
 		// This is generated here rather than in startCommon as only new
