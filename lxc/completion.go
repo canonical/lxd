@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -282,6 +283,63 @@ var topLevelImageServerResourceNameFuncs = map[string]func(server lxd.ImageServe
 	"image_alias": func(server lxd.ImageServer) ([]string, error) {
 		return server.GetImageAliasNames()
 	},
+}
+
+// cmpAliases returns the names of the built-in and user-defined aliases that start with toComplete, with the
+// alias expansion as description. Only the first word of multi-word aliases is returned. Names that Cobra already
+// suggests as subcommands of cmd are skipped.
+func (g *cmdGlobal) cmpAliases(cmd *cobra.Command, toComplete string) ([]string, cobra.ShellCompDirective) {
+	aliases := maps.Clone(defaultAliases)
+
+	// User-defined aliases take precedence over the built-in ones.
+	if g.conf != nil {
+		maps.Copy(aliases, g.conf.Aliases)
+	}
+
+	// Cobra suggests the names of available subcommands and of the help command, but not their command aliases
+	// nor hidden or deprecated subcommands.
+	suggested := map[string]bool{}
+	for _, subCmd := range cmd.Commands() {
+		if subCmd.IsAvailableCommand() || subCmd.Name() == "help" {
+			suggested[subCmd.Name()] = true
+		}
+	}
+
+	descriptions := map[string]string{}
+	for name, target := range aliases {
+		first, _, multiWord := strings.Cut(name, " ")
+		if !strings.HasPrefix(first, toComplete) {
+			continue
+		}
+
+		if suggested[first] {
+			continue
+		}
+
+		_, found := descriptions[first]
+		if multiWord {
+			if !found {
+				descriptions[first] = ""
+			}
+
+			continue
+		}
+
+		descriptions[first] = target
+	}
+
+	results := make([]string, 0, len(descriptions))
+	for name, description := range descriptions {
+		if description == "" {
+			results = append(results, name)
+		} else {
+			results = append(results, name+"\t"+description)
+		}
+	}
+
+	slices.Sort(results)
+
+	return results, cobra.ShellCompDirectiveNoFileComp
 }
 
 // cmpTopLevelResource is used for general comparison of `<remote>:<resource>` arguments.

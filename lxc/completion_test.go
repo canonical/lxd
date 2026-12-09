@@ -10,6 +10,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/canonical/lxd/lxc/config"
 )
 
 func TestBashCompletionFallbackPreamble(t *testing.T) {
@@ -273,4 +275,43 @@ set -e
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "subshell failed: %s", string(out))
 	})
+}
+
+func TestCmpAliases(t *testing.T) {
+	app := &cobra.Command{Use: "lxc"}
+	app.AddCommand(&cobra.Command{Use: "list", Aliases: []string{"ls"}, Run: func(*cobra.Command, []string) {}})
+	app.AddCommand(&cobra.Command{Use: "manpage", Hidden: true, Run: func(*cobra.Command, []string) {}})
+	app.AddCommand(&cobra.Command{Use: "launch", Deprecated: "use create", Run: func(*cobra.Command, []string) {}})
+
+	g := cmdGlobal{cmd: app, conf: config.NewConfig("", true)}
+	g.conf.Aliases = map[string]string{
+		"shortlist": "list -c n",
+		"snap make": "snapshot create",
+		"list":      "list -c ns",
+		"ls":        "list -f csv",
+		"manpage":   "manpage --format=md",
+		"launch":    "launch --vm",
+	}
+
+	// Built-in and user-defined aliases are both offered, multi-word aliases by their first word.
+	comps, directive := g.cmpAliases(app, "s")
+	assert.Equal(t, cobra.ShellCompDirectiveNoFileComp, directive)
+	assert.Equal(t, []string{"shell\texec @ARGS@ -- su -l", "shortlist\tlist -c n", "snap"}, comps)
+
+	// Aliases named like a command that Cobra suggests are left for Cobra to complete.
+	comps, _ = g.cmpAliases(app, "li")
+	assert.Empty(t, comps)
+
+	// Cobra suggests neither command aliases nor hidden or deprecated commands, so aliases with those names are
+	// offered.
+	comps, _ = g.cmpAliases(app, "l")
+	assert.Equal(t, []string{"launch\tlaunch --vm", "ls\tlist -f csv"}, comps)
+
+	comps, _ = g.cmpAliases(app, "m")
+	assert.Equal(t, []string{"manpage\tmanpage --format=md"}, comps)
+
+	// User-defined aliases override the built-in ones.
+	g.conf.Aliases["shell"] = "exec @ARGS@ -- bash"
+	comps, _ = g.cmpAliases(app, "sh")
+	assert.Equal(t, []string{"shell\texec @ARGS@ -- bash", "shortlist\tlist -c n"}, comps)
 }
