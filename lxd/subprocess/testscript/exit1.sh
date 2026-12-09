@@ -1,6 +1,4 @@
 #!/bin/sh
-echo "hello again"
-echo "waiting now"
+echo "exiting with status 1"
 
-sleep 4
 exit 1

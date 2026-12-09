@@ -164,7 +164,7 @@ func TestProcessStartWaitExit(t *testing.T) {
 
 	defer func() { _ = file.Close() }()
 
-	exp = "hello again\nwaiting now\n"
+	exp = "exiting with status 1\n"
 	// Read file, line by line
 	text = make([]byte, len(exp))
 	for {
@@ -180,7 +180,7 @@ func TestProcessStartWaitExit(t *testing.T) {
 	}
 
 	if string(text) != exp {
-		t.Errorf("File output mismatch Expected %s got %s", "hello again\nwaiting now\n", string(text))
+		t.Errorf("File output mismatch Expected %s got %s", exp, string(text))
 	}
 
 	// Cleanup
