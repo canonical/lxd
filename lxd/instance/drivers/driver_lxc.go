@@ -5561,6 +5561,13 @@ func (d *lxc) MigrateReceive(ctx context.Context, args instance.MigrateReceiveAr
 						return err
 					}
 
+					// The source writes the snapshot config, and a custom volume snapshot received with the
+					// instance gets a new UUID, so "volatile.attached_volumes" names none of them. A cluster
+					// move keeps the custom volume snapshots the key names.
+					if args.ClusterMoveSourceName == "" {
+						delete(snapArgs.Config, "volatile.attached_volumes")
+					}
+
 					// Ensure that snapshot and parent container have the same
 					// storage pool in their local root disk device. If the root
 					// disk device for the snapshot comes from a profile on the
