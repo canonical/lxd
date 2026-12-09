@@ -56,6 +56,8 @@ LXD requires LXC 5.0.0 or higher with the following build options:
 - `apparmor` (if using LXD's AppArmor support)
 - `seccomp`
 
+To enable AppArmor support, LXD also requires both `apparmor_parser` and `aa-exec` in the daemon's `PATH` at startup.
+
 To run recent versions of various distributions, including Ubuntu, LXCFS should also be installed.
 
 (requirements-qemu)=
