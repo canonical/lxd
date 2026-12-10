@@ -1,7 +1,5 @@
 package cgroup
 
-var cgPath = "/sys/fs/cgroup"
-
 // Backend indicates whether to use v1, v2 or unavailable.
 type Backend int
 

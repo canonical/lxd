@@ -140,15 +140,12 @@ func DefaultOS() *OS {
 func (s *OS) Init() ([]cluster.Warning, error) {
 	var dbWarnings []cluster.Warning
 
-	_, err := os.Stat("/sys/fs/cgroup/cgroup.controllers")
-	if os.IsNotExist(err) {
-		return nil, fmt.Errorf("LXD requires a unified cgroup v2 hierarchy on the host")
-	}
-
+	cgInfo, err := cgroup.Init()
 	if err != nil {
 		return nil, err
 	}
 
+	s.CGInfo = cgInfo
 	err = s.initDirs()
 	if err != nil {
 		return nil, err
@@ -210,8 +207,6 @@ func (s *OS) Init() ([]cluster.Warning, error) {
 	s.RunningInUserNS = shared.RunningInUserNS()
 
 	dbWarnings = s.initAppArmor()
-	cgroup.Init()
-	s.CGInfo = cgroup.GetInfo()
 
 	// Fill in the OS release info.
 	osInfo, err := osarch.GetLSBRelease()

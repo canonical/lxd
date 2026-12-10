@@ -16,7 +16,7 @@ func (info Info) New(rw ReadWriter) (*CGroup, error) {
 
 func (cg *CGroup) get(key string) (string, error) {
 	controller, _, _ := strings.Cut(key, ".")
-	if cgControllers[controller] != V2 {
+	if !cg.info.Supports(Resource(controller)) {
 		return "", ErrControllerMissing
 	}
 
@@ -25,7 +25,7 @@ func (cg *CGroup) get(key string) (string, error) {
 
 func (cg *CGroup) set(key string, value string) error {
 	controller, _, _ := strings.Cut(key, ".")
-	if cgControllers[controller] != V2 {
+	if !cg.info.Supports(Resource(controller)) {
 		return ErrControllerMissing
 	}
 

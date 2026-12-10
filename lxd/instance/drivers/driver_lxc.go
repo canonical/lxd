@@ -1070,7 +1070,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	// Disk priority limits.
 	diskPriority := d.ExpandedConfig()["limits.disk.priority"]
 	if diskPriority != "" {
-		if !d.state.OS.CGInfo.Supports(cgroup.BlkioWeight) {
+		if !d.state.OS.CGInfo.Supports(cgroup.IO) {
 			return nil, errors.New("Cannot apply limits.disk.priority as blkio.weight cgroup controller is missing")
 		}
 
@@ -4064,7 +4064,7 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 					}
 				}
 			} else if key == "limits.disk.priority" {
-				if !d.state.OS.CGInfo.Supports(cgroup.Blkio) {
+				if !d.state.OS.CGInfo.Supports(cgroup.IO) {
 					continue
 				}
 
@@ -6250,7 +6250,7 @@ func (d *lxc) cpuState() api.InstanceStateCPU {
 		return cpu
 	}
 
-	if !d.state.OS.CGInfo.Supports(cgroup.CPUAcct) {
+	if !d.state.OS.CGInfo.Supports(cgroup.CPU) {
 		return cpu
 	}
 

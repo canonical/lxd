@@ -1,8 +1,8 @@
 package cgroup
 
 import (
-	"bufio"
-	"maps"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,124 +10,33 @@ import (
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/warningtype"
 	"github.com/canonical/lxd/shared"
-	"github.com/canonical/lxd/shared/logger"
 )
 
-var cgControllers = map[string]Backend{}
-var cgNamespace bool
+const cgPath = "/sys/fs/cgroup"
 
-// Layout determines the cgroup layout on this system.
-type Layout string
-
-const (
-	// CgroupsDisabled indicates that cgroups are not supported.
-	CgroupsDisabled Layout = "disabled"
-	// CgroupsUnified indicates that this is a pure cgroup2 layout.
-	CgroupsUnified Layout = "cgroup2"
-	// CgroupsHybrid indicates that this is a mixed cgroup1 and cgroup2 layout.
-	CgroupsHybrid Layout = "hybrid"
-	// CgroupsLegacy indicates that this is a pure cgroup1 layout.
-	CgroupsLegacy Layout = "legacy"
-)
-
-var cgLayout Layout
-
-// Info contains system cgroup information.
+// Info describes the cgroup features available to the daemon.
 type Info struct {
-	// Layout is one of CgroupsDisabled, CgroupsUnified, CgroupsHybrid, CgroupsLegacy
-	Layout Layout
-
-	// Namespacing indicates support for the cgroup namespace
 	Namespacing bool
+	resources   map[Resource]bool
 }
 
-// GetInfo returns basic system cgroup information.
-func GetInfo() Info {
-	info := Info{}
-	info.Namespacing = cgNamespace
-	info.Layout = cgLayout
-
-	return info
-}
-
-// Resource is a generic type used to abstract resource control features
-// support for the legacy and unified hierarchy.
-type Resource int
-
-const (
-	// Blkio resource control.
-	Blkio Resource = iota
-
-	// BlkioWeight resource control.
-	BlkioWeight
-
-	// CPU resource control.
-	CPU
-
-	// CPUAcct resource control.
-	CPUAcct
-
-	// CPUSet resource control.
-	CPUSet
-
-	// Devices resource control.
-	Devices
-
-	// Freezer resource control.
-	Freezer
-
-	// Hugetlb resource control.
-	Hugetlb
-
-	// Memory resource control.
-	Memory
-
-	// MemoryMaxUsage resource control.
-	MemoryMaxUsage
-
-	// MemorySwap resource control.
-	MemorySwap
-
-	// MemorySwapMaxUsage resource control.
-	MemorySwapMaxUsage
-
-	// MemorySwapUsage resource control.
-	MemorySwapUsage
-
-	// MemorySwappiness resource control.
-	MemorySwappiness
-
-	// NetPrio resource control.
-	NetPrio
-
-	// Pids resource control.
-	Pids
-)
-
-// Supports indicates whether or not a given resource is controllable.
-func (info *Info) Supports(resource Resource) bool {
-	keys, ok := resourceMap[resource]
-	if !ok {
-		return false
-	}
-
-	_, ok = supportsVersion(keys)
-
-	return ok
+// Supports reports whether the host provides the given resource.
+func (info Info) Supports(resource Resource) bool {
+	return info.resources[resource]
 }
 
 // Warnings returns a list of CGroup warnings.
 func (info *Info) Warnings() []cluster.Warning {
 	warnings := []cluster.Warning{}
 
-	if !info.Supports(Blkio) {
+	if !info.Supports(IO) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupBlkio,
 			LastMessage: "disk I/O limits will be ignored",
 		})
 	}
 
-	if !info.Supports(BlkioWeight) {
+	if !info.Supports(IO) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupBlkioWeight,
 			LastMessage: "disk priority will be ignored",
@@ -141,7 +50,7 @@ func (info *Info) Warnings() []cluster.Warning {
 		})
 	}
 
-	if !info.Supports(CPUAcct) {
+	if !info.Supports(CPU) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupCPUacctController,
 			LastMessage: "CPU accounting will not be available",
@@ -183,16 +92,6 @@ func (info *Info) Warnings() []cluster.Warning {
 		})
 	}
 
-	// Only warn about missing net_prio on cgroup v1 systems.
-	// The net_prio controller doesn't exist in cgroup v2 and LXD uses
-	// per-device limits.priority as the modern alternative.
-	if info.Layout != CgroupsUnified && !info.Supports(NetPrio) {
-		warnings = append(warnings, cluster.Warning{
-			TypeCode:    warningtype.MissingCGroupNetworkPriorityController,
-			LastMessage: "per-instance network priority will be ignored. Please use per-device limits.priority instead",
-		})
-	}
-
 	if !info.Supports(Pids) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupPidsController,
@@ -210,165 +109,52 @@ func (info *Info) Warnings() []cluster.Warning {
 	return warnings
 }
 
-// Init initializes cgroups.
-func Init() {
-	_, err := os.Stat("/proc/self/ns/cgroup")
-	if err == nil {
-		cgNamespace = true
-	}
-
-	// Go through the list of resource controllers for LXD.
-	selfCg, err := os.Open("/proc/self/cgroup")
+// Init detects the controllers available to LXD in the unified hierarchy.
+func Init() (Info, error) {
+	path, err := processPath("self")
 	if err != nil {
-		if os.IsNotExist(err) {
-			logger.Warn("System does not appear to support CGroups")
-		} else {
-			logger.Errorf("Cannot load list of cgroups: %v", err)
-		}
-
-		cgLayout = CgroupsDisabled
-		return
+		return Info{}, err
 	}
 
-	defer func() { _ = selfCg.Close() }()
-
-	hasV1 := false
-	hasV2 := false
-	hasV2Root := false
-
-	// Go through the file line by line.
-	scanSelfCg := bufio.NewScanner(selfCg)
-	for scanSelfCg.Scan() {
-		line := strings.TrimSpace(scanSelfCg.Text())
-		fields := strings.SplitN(line, ":", 3)
-
-		// Deal with the V1 controllers.
-		if fields[1] != "" {
-			controllers := strings.SplitSeq(fields[1], ",")
-			for controller := range controllers {
-				cgControllers[controller] = V1
-			}
-
-			hasV1 = true
-			continue
-		}
-
-		// Parse V2 controllers.
-		path := fields[2]
-		hybridPath := filepath.Join(cgPath, "unified", path, "cgroup.controllers")
-		dedicatedPath := ""
-
-		controllers, err := os.Open(hybridPath)
-		if err != nil {
-			if !os.IsNotExist(err) {
-				logger.Error("Cannot load cgroup.controllers")
-				return
-			}
-
-			dedicatedPath = filepath.Join(cgPath, path, "cgroup.controllers")
-			controllers, err = os.Open(dedicatedPath)
-			if err != nil && !os.IsNotExist(err) {
-				logger.Error("Cannot load cgroup.controllers")
-				return
-			}
-		}
-
-		if err == nil {
-			unifiedControllers := map[string]Backend{}
-
-			// Record the fact that V2 is present at all.
-			unifiedControllers["unified"] = V2
-
-			scanControllers := bufio.NewScanner(controllers)
-			for scanControllers.Scan() {
-				line := strings.TrimSpace(scanControllers.Text())
-				for entry := range strings.SplitSeq(line, " ") {
-					unifiedControllers[entry] = V2
-				}
-			}
-			hasV2 = true
-
-			if dedicatedPath != "" {
-				cgControllers = unifiedControllers
-				hasV2Root = true
-				break
-			} else {
-				maps.Copy(cgControllers, unifiedControllers)
-			}
-		}
-
-		_ = controllers.Close()
+	info, err := detectResources(cgPath, path)
+	if err != nil {
+		return Info{}, err
 	}
 
-	// Discard weird setups that apply CGroupV1 trees on top of a CGroupV2 root.
-	if hasV2Root && hasV1 {
-		logger.Warn("Unsupported CGroup setup detected, V1 controllers on top of V2 root")
-		hasV1 = false
+	info.Namespacing = shared.PathExists("/proc/self/ns/cgroup")
+	return info, nil
+}
+
+// A hybrid host mounts v2 below the cgroup root. An unrelated v1 controller
+// mounted elsewhere on a unified host does not affect LXD's v2 hierarchy.
+func detectResources(root string, path string) (Info, error) {
+	_, err := os.Stat(filepath.Join(root, "cgroup.controllers"))
+	if errors.Is(err, os.ErrNotExist) {
+		return Info{}, errors.New("LXD requires a unified cgroup v2 hierarchy on the host")
 	}
 
-	// Check for additional legacy cgroup features
-	val, ok := cgControllers["blkio"]
-	if ok && val == V1 {
-		if shared.PathExists("/sys/fs/cgroup/blkio/blkio.weight") {
-			cgControllers["blkio.weight"] = V1
-		} else if shared.PathExists("/sys/fs/cgroup/blkio/blkio.bfq.weight") {
-			cgControllers["blkio.weight"] = V1
+	if err != nil {
+		return Info{}, err
+	}
+
+	data, err := os.ReadFile(filepath.Join(root, path, "cgroup.controllers"))
+	if err != nil {
+		return Info{}, fmt.Errorf("Failed reading cgroup v2 controllers: %w", err)
+	}
+
+	info := Info{
+		resources: map[Resource]bool{Devices: true, Freezer: true},
+	}
+
+	for controller := range strings.FieldsSeq(string(data)) {
+		info.resources[Resource(controller)] = true
+	}
+
+	if info.Supports(Memory) {
+		for _, resource := range []Resource{MemorySwap, MemorySwapUsage} {
+			info.resources[resource] = shared.PathExists(filepath.Join(root, "init.scope", string(resource)))
 		}
 	}
 
-	val, ok = cgControllers["memory"]
-	if ok && val == V1 {
-		if shared.PathExists("/sys/fs/cgroup/memory/memory.max_usage_in_bytes") {
-			cgControllers["memory.max_usage_in_bytes"] = V1
-		}
-
-		if shared.PathExists("/sys/fs/cgroup/memory/memory.swappiness") {
-			cgControllers["memory.swappiness"] = V1
-		}
-
-		if shared.PathExists("/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes") {
-			cgControllers["memory.memsw.limit_in_bytes"] = V1
-		}
-
-		if shared.PathExists("/sys/fs/cgroup/memory/memory.memsw.usage_in_bytes") {
-			cgControllers["memory.memsw.usage_in_bytes"] = V1
-		}
-
-		if shared.PathExists("/sys/fs/cgroup/memory/memory.memsw.max_usage_in_bytes") {
-			cgControllers["memory.memsw.max_usage_in_bytes"] = V1
-		}
-	}
-
-	val, ok = cgControllers["memory"]
-	if ok && val == V2 {
-		if shared.PathExists("/sys/fs/cgroup/init.scope/memory.swap.max") {
-			cgControllers["memory.swap.max"] = V2
-		}
-
-		if shared.PathExists("/sys/fs/cgroup/init.scope/memory.swap.current") {
-			cgControllers["memory.swap.current"] = V2
-		}
-	}
-
-	if hasV1 && hasV2 {
-		cgLayout = CgroupsHybrid
-	} else if hasV1 {
-		cgLayout = CgroupsLegacy
-	} else if hasV2 {
-		cgLayout = CgroupsUnified
-	}
-
-	// "io" and "blkio" controllers are the same thing.
-	val, ok = cgControllers["io"]
-	if ok {
-		cgControllers["blkio"] = val
-	}
-
-	if cgLayout == CgroupsUnified {
-		// With Cgroup2 devices is built-in (through eBPF).
-		cgControllers["devices"] = V2
-
-		// With Cgroup2 freezer is built-in.
-		cgControllers["freezer"] = V2
-	}
+	return info, nil
 }
