@@ -165,16 +165,35 @@ instance_connectivity_checks() {
     done
 }
 
+print_cluster_list() {
+    local i
+    for i in $(seq "${SIZE}"); do
+        if timeout 10s lxc exec -T -n "m${i}" -- lxc cluster list; then
+            return 0
+        fi
+    done
+}
+
 wait_for_online_cluster() {
     sleep 5
     for i in $(seq "${SIZE}"); do
-        lxc exec "m${i}" -- lxd waitready --timeout=300
+        if ! lxc exec -T -n "m${i}" -- lxd waitready --timeout=300; then
+            echo "LXD did not become ready on m${i}" >&2
+            print_cluster_list
+            return 1
+        fi
     done
     for _ in $(seq 30); do
         ONLINE_MEMBERS="$(lxc exec m1 -- lxc cluster list | grep -cwF ONLINE || true)"
         [ "${ONLINE_MEMBERS}" = "${SIZE}" ] && break
         sleep 5
     done
+    if [ "${ONLINE_MEMBERS}" != "${SIZE}" ]; then
+        echo "Expected ${SIZE} online cluster members, found ${ONLINE_MEMBERS}" >&2
+        print_cluster_list
+        return 1
+    fi
+
     sleep 5
 }
 
