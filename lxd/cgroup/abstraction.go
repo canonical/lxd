@@ -740,145 +740,65 @@ func (cg *CGroup) GetIOStats() (map[string]*IOStats, error) {
 	// ioMap contains io stats for each device
 	ioMap := make(map[string]*IOStats)
 
-	version := cgControllers["blkio"]
-	switch version {
-	case Unavailable:
-		return nil, ErrControllerMissing
-	case V1:
-		val, err := cg.rw.Get(version, "blkio", "blkio.throttle.io_service_bytes_recursive")
-		if err != nil {
-			return nil, fmt.Errorf("Failed getting blkio.throttle.io_service_bytes_recursive: %w", err)
-		}
-
-		scanner := bufio.NewScanner(strings.NewReader(val))
-
-		for scanner.Scan() {
-			fields := strings.Fields(scanner.Text())
-
-			if len(fields) != 3 {
-				continue
-			}
-
-			// Skip loop devices (major dev ID 7) as they are irrelevant.
-			if strings.HasPrefix(fields[0], "7:") {
-				continue
-			}
-
-			if ioMap[partMap[fields[0]]] == nil {
-				ioMap[partMap[fields[0]]] = &IOStats{}
-			}
-
-			switch fields[1] {
-			case "Read":
-				ioMap[partMap[fields[0]]].ReadBytes, err = strconv.ParseUint(fields[2], 10, 64)
-			case "Write":
-				ioMap[partMap[fields[0]]].WrittenBytes, err = strconv.ParseUint(fields[2], 10, 64)
-			}
-
-			if err != nil {
-				return nil, fmt.Errorf("Failed parsing %q (%q) of blkio.throttle.io_service_bytes_recursive: %w", fields[1], fields[2], err)
-			}
-		}
-
-		val, err = cg.rw.Get(version, "blkio", "blkio.throttle.io_serviced_recursive")
-		if err != nil {
-			return nil, fmt.Errorf("Failed getting blkio.throttle.io_serviced_recursive: %w", err)
-		}
-
-		scanner = bufio.NewScanner(strings.NewReader(val))
-
-		for scanner.Scan() {
-			fields := strings.Fields(scanner.Text())
-
-			if len(fields) != 3 {
-				continue
-			}
-
-			// Skip loop devices (major dev ID 7) as they are irrelevant.
-			if strings.HasPrefix(fields[0], "7:") {
-				continue
-			}
-
-			if ioMap[partMap[fields[0]]] == nil {
-				ioMap[partMap[fields[0]]] = &IOStats{}
-			}
-
-			switch fields[1] {
-			case "Read":
-				ioMap[partMap[fields[0]]].ReadsCompleted, err = strconv.ParseUint(fields[2], 10, 64)
-			case "Write":
-				ioMap[partMap[fields[0]]].WritesCompleted, err = strconv.ParseUint(fields[2], 10, 64)
-			}
-
-			if err != nil {
-				return nil, fmt.Errorf("Failed parsing %q (%q) of blkio.throttle.io_serviced_recursive: %w", fields[1], fields[2], err)
-			}
-		}
-
-		return ioMap, nil
-	case V2:
-		val, err := cg.rw.Get(version, "io", "io.stat")
-		if err != nil {
-			return nil, fmt.Errorf("Failed getting io.stat: %w", err)
-		}
-
-		scanner := bufio.NewScanner(strings.NewReader(val))
-
-		for scanner.Scan() {
-			var devID string
-			ioStats := &IOStats{}
-
-			// An io.stat line looks like this: "major:minor rbytes=[0-9]+ wbytes=[0-9]+ rios=[0-9]+ wios=[0-9]+ dbytes=[0-9]+ dios=[0-9]+".
-			for statPart := range strings.SplitSeq(scanner.Text(), " ") {
-				// If the stat part is empty, skip it.
-				if statPart == "" {
-					continue
-				}
-
-				if strings.Contains(statPart, ":") {
-					// Store the last dev ID as this works around a kernel bug where multiple dev IDs could appear on a single line.
-					devID = statPart
-					continue
-				}
-
-				// Skip loop devices (major dev ID 7) as they are irrelevant.
-				if strings.HasPrefix(devID, "7:") {
-					continue
-				}
-
-				// Skip irrelevant stats related to direct IO (dbytes= and dios=).
-				if strings.HasPrefix(statPart, "d") {
-					continue
-				}
-
-				// Parse the stat value.
-				statName, statValueStr, found := strings.Cut(statPart, "=")
-				if !found {
-					return nil, fmt.Errorf("Failed extracting io.stat %q (from %q)", statPart, scanner.Text())
-				}
-
-				statValue, err := strconv.ParseUint(statValueStr, 10, 64)
-				if err != nil {
-					return nil, fmt.Errorf("Failed parsing io.stat %q %q (from %q): %w", statName, statValueStr, scanner.Text(), err)
-				}
-
-				switch statName {
-				case "rbytes":
-					ioStats.ReadBytes = statValue
-				case "wbytes":
-					ioStats.WrittenBytes = statValue
-				case "rios":
-					ioStats.ReadsCompleted = statValue
-				case "wios":
-					ioStats.WritesCompleted = statValue
-				}
-			}
-
-			ioMap[partMap[devID]] = ioStats
-		}
-
-		return ioMap, nil
+	val, err := cg.get("io.stat")
+	if err != nil {
+		return nil, fmt.Errorf("Failed getting io.stat: %w", err)
 	}
 
-	return nil, ErrUnknownVersion
+	scanner = bufio.NewScanner(strings.NewReader(val))
+
+	for scanner.Scan() {
+		var devID string
+		ioStats := &IOStats{}
+
+		// An io.stat line looks like this: "major:minor rbytes=[0-9]+ wbytes=[0-9]+ rios=[0-9]+ wios=[0-9]+ dbytes=[0-9]+ dios=[0-9]+".
+		for statPart := range strings.SplitSeq(scanner.Text(), " ") {
+			// If the stat part is empty, skip it.
+			if statPart == "" {
+				continue
+			}
+
+			if strings.Contains(statPart, ":") {
+				// Store the last dev ID as this works around a kernel bug where multiple dev IDs could appear on a single line.
+				devID = statPart
+				continue
+			}
+
+			// Skip loop devices (major dev ID 7) as they are irrelevant.
+			if strings.HasPrefix(devID, "7:") {
+				continue
+			}
+
+			// Skip irrelevant stats related to direct IO (dbytes= and dios=).
+			if strings.HasPrefix(statPart, "d") {
+				continue
+			}
+
+			// Parse the stat value.
+			statName, statValueStr, found := strings.Cut(statPart, "=")
+			if !found {
+				return nil, fmt.Errorf("Failed extracting io.stat %q (from %q)", statPart, scanner.Text())
+			}
+
+			statValue, err := strconv.ParseUint(statValueStr, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("Failed parsing io.stat %q %q (from %q): %w", statName, statValueStr, scanner.Text(), err)
+			}
+
+			switch statName {
+			case "rbytes":
+				ioStats.ReadBytes = statValue
+			case "wbytes":
+				ioStats.WrittenBytes = statValue
+			case "rios":
+				ioStats.ReadsCompleted = statValue
+			case "wios":
+				ioStats.WritesCompleted = statValue
+			}
+		}
+
+		ioMap[partMap[devID]] = ioStats
+	}
+
+	return ioMap, nil
 }
