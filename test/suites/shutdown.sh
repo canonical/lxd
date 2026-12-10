@@ -1,3 +1,34 @@
+test_shutdown_power_state() {
+    local LXD_DIR
+    LXD_DIR="$(mktemp -d -p "${TEST_DIR}" XXX)"
+    spawn_lxd "${LXD_DIR}" true
+    shutdown_lxd "${LXD_DIR}"
+
+    # Simulate losing quorum between a stop hook writing STOPPED and the daemon
+    # restoring RUNNING. Initial starts and writes that preserve RUNNING succeed.
+    cat > "${LXD_DIR}/database/patch.global.sql" <<'EOF'
+CREATE TRIGGER reject_running_restore BEFORE INSERT ON instances_config
+WHEN NEW.key = 'volatile.last_state.power' AND NEW.value = 'RUNNING'
+ AND EXISTS (SELECT 1 FROM instances_config WHERE instance_id = NEW.instance_id AND key = NEW.key AND value = 'STOPPED')
+BEGIN
+    SELECT RAISE(ABORT, 'simulated loss of final power-state write');
+END;
+EOF
+    respawn_lxd "${LXD_DIR}" true
+    ensure_import_testimage
+    lxc launch testimage running
+    lxc launch testimage stopped
+    lxc stop --force stopped
+
+    shutdown_lxd "${LXD_DIR}"
+    respawn_lxd "${LXD_DIR}" true
+    MAX_WAIT_SECONDS=10 waitInstanceReady running
+    [ "$(lxc config get running volatile.last_state.power)" = RUNNING ]
+    [ "$(lxc list stopped -c s -f csv)" = STOPPED ]
+
+    kill_lxd "${LXD_DIR}"
+}
+
 test_shutdown() {
     ensure_import_testimage
     lxd_backend=$(storage_backend "$LXD_DIR")

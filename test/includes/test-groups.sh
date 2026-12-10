@@ -247,6 +247,7 @@ readonly test_group_standalone=(
     "server_config"
     "server_info"
     "shutdown"
+    "shutdown_power_state"
     "sql"
     "syslog_socket"
     "template"
