@@ -2,14 +2,11 @@ test_storage_volume_snapshots() {
   ensure_import_testimage
   ensure_has_localhost_remote "${LXD_ADDR}"
 
-  local LXD_STORAGE_DIR lxd_backend
-
+  local lxd_backend
   lxd_backend=$(storage_backend "$LXD_DIR")
-  LXD_STORAGE_DIR=$(mktemp -d -p "${TEST_DIR}" XXXXXXXXX)
-  spawn_lxd "${LXD_STORAGE_DIR}" false
 
   local storage_pool storage_pool2 storage_volume
-  storage_pool="lxdtest-$(basename "${LXD_STORAGE_DIR}")-pool"
+  storage_pool="lxdtest-${LXD_DIR##*/}-snapshots"
   storage_pool2="${storage_pool}2"
   storage_volume="${storage_pool}-vol"
 
@@ -402,8 +399,4 @@ EOF
   fingerprint="$(lxc config trust list --format csv | awk -F, '/^client,foo,/ {print $4}')"
   lxc config trust remove "${fingerprint}"
   lxc remote remove "localhost"
-
-  # shellcheck disable=SC2031,2269
-  LXD_DIR="${LXD_DIR}"
-  kill_lxd "${LXD_STORAGE_DIR}"
 }
