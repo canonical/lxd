@@ -6350,14 +6350,6 @@ func (d *lxc) memoryState() api.InstanceStateMemory {
 		memory.Usage = value
 	}
 
-	// Memory peak in bytes
-	if d.state.OS.CGInfo.Supports(cgroup.MemoryMaxUsage, cg) {
-		value, err = cg.GetMemoryMaxUsage()
-		if err == nil {
-			memory.UsagePeak = value
-		}
-	}
-
 	// Memory total in bytes
 	value, err = cg.GetEffectiveMemoryLimit()
 	if err == nil {
@@ -6370,14 +6362,6 @@ func (d *lxc) memoryState() api.InstanceStateMemory {
 			value, err := cg.GetMemorySwapUsage()
 			if err == nil {
 				memory.SwapUsage = value
-			}
-		}
-
-		// Swap peak in bytes
-		if memory.UsagePeak > 0 {
-			value, err = cg.GetMemorySwapMaxUsage()
-			if err == nil {
-				memory.SwapUsagePeak = value
 			}
 		}
 	}
