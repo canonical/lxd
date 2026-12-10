@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 func TestMonitorConcurrentStateAccess(t *testing.T) {
@@ -106,5 +108,75 @@ func TestMonitorConcurrentStateAccess(t *testing.T) {
 	_, err = m.Wait()
 	if !errors.Is(err, ErrMonitorDisconnect) {
 		t.Fatalf("unexpected error:\n- want: %v\n-  got: %v", ErrMonitorDisconnect, err)
+	}
+}
+
+// A command can see a broken pipe before the event reader sees EOF.
+func TestMonitorShutdownAfterFailedPing(t *testing.T) {
+	var server errgroup.Group
+	var protocol qemuMachineProtocol
+	var conn net.Conn
+	mockMonitorServer(t, &server, &protocol, func(peer net.Conn) error {
+		conn = peer
+		return nil
+	})
+
+	err := protocol.connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = server.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = conn.Close() })
+	err = protocol.uc.CloseWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	events := make(chan qmpEvent, 1)
+	m := &Monitor{
+		qmp:          &protocol,
+		chDisconnect: make(chan struct{}),
+		eventHandler: func(name string, data map[string]any) {
+			events <- qmpEvent{Event: name, Data: data}
+		},
+	}
+
+	m.SetOnDisconnectEvent(true)
+	err = m.start()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(m.Disconnect)
+	_, err = m.Status()
+	if !errors.Is(err, ErrMonitorDisconnect) {
+		t.Fatalf("Expected a disconnected monitor, got %v", err)
+	}
+
+	// The peer can still send events, including the reason for a clean shutdown.
+	select {
+	case <-m.chDisconnect:
+		t.Fatal("Failed ping disconnected the monitor before the event stream closed")
+	default:
+	}
+
+	err = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case event := <-events:
+		if event.Event != EventVMShutdown || event.Data["reason"] != EventVMShutdownReasonDisconnect {
+			t.Fatalf("Unexpected event: %+v", event)
+		}
+
+	case <-time.After(2 * time.Second):
+		t.Fatal("Missing shutdown event after the QMP connection closed")
 	}
 }
