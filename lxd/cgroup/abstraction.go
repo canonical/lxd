@@ -622,21 +622,11 @@ func (cg *CGroup) SetCPUCfsLimit(limitPeriod int64, limitQuota int64) error {
 
 // SetHugepagesLimit applies a limit to the number of processes.
 func (cg *CGroup) SetHugepagesLimit(pageType string, limit int64) error {
-	version := cgControllers["hugetlb"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1:
-		return cg.rw.Set(version, "hugetlb", "hugetlb."+pageType+".limit_in_bytes", strconv.FormatInt(limit, 10))
-	case V2:
-		if limit == -1 {
-			return cg.rw.Set(version, "hugetlb", "hugetlb."+pageType+".max", "max")
-		}
-
-		return cg.rw.Set(version, "hugetlb", "hugetlb."+pageType+".max", strconv.FormatInt(limit, 10))
+	if limit == -1 {
+		return cg.set("hugetlb."+pageType+".max", "max")
 	}
 
-	return ErrUnknownVersion
+	return cg.set("hugetlb."+pageType+".max", strconv.FormatInt(limit, 10))
 }
 
 // GetEffectiveCpuset returns the current set of CPUs for the cgroup.
