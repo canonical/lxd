@@ -27,8 +27,7 @@ lxc launch "${IMAGE}" c1
 echo "==> Validate default values"
 [ "$(lxc exec c1 -- nproc)" = "$(nproc)" ]
 [ "$(lxc exec c1 -- grep ^MemTotal /proc/meminfo)" = "$(grep ^MemTotal /proc/meminfo)" ]
-if [ -e "/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes" ] ||
-   [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ]; then
+if [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ]; then
     [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "$(grep ^SwapTotal /proc/meminfo)" ]
 else
     [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "SwapTotal:             0 kB" ]
@@ -37,10 +36,6 @@ fi
 [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
 
 [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids.max)" = "max" ]
-
-if [ -e "/sys/fs/cgroup/memory" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/memory/memory.swappiness)" = "$(cat /sys/fs/cgroup/memory/memory.swappiness)" ]
-fi
 
 NPROC="$(nproc)"
 
@@ -91,8 +86,7 @@ echo "==> Testing memory limits"
 MEM_LIMIT_MIB=512
 lxc config set c1 limits.memory="${MEM_LIMIT_MIB}MiB"
 [ "$(lxc exec c1 -- grep ^MemTotal /proc/meminfo)" = "MemTotal:         $((MEM_LIMIT_MIB * 1024)) kB" ]
-if [ -e "/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes" ] ||
-   [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ]; then
+if [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ]; then
     [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "SwapTotal:        $((MEM_LIMIT_MIB * 1024)) kB" ]
 else
     [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "SwapTotal:             0 kB" ]
@@ -104,19 +98,7 @@ if [ -e "/sys/fs/cgroup/system.slice/memory.high" ]; then
     [ "$(lxc exec c1 -- cat /sys/fs/cgroup/memory.high)" = "max" ]
 fi
 
-if [ -e "/sys/fs/cgroup/memory" ]; then
-    lxc config set c1 limits.memory.swap=false
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/memory/memory.swappiness)" = "0" ]
-    [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "SwapTotal:             0 kB" ]
-
-    lxc config set c1 limits.memory.swap=true
-    lxc config set c1 limits.memory.swap.priority=5
-    # swappiness is 70 - 5 (priority)
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/memory/memory.swappiness)" = "65" ]
-fi
-
-if [ -e "/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes" ] ||
-   [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ]; then
+if [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ]; then
     lxc config set c1 limits.memory 128MiB
     [ "$(lxc exec c1 -- grep ^MemTotal /proc/meminfo)" = "MemTotal:         131072 kB" ]
 
