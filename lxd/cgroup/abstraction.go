@@ -83,6 +83,24 @@ func (cg *CGroup) GetEffectiveMemoryLimit() (int64, error) {
 	return memoryLimit, nil
 }
 
+// SetMemoryLimits applies the configured soft limit or the hard memory and swap limits.
+func (cg *CGroup) SetMemoryLimits(limit int64, soft bool, swap bool) error {
+	if soft {
+		return cg.SetMemorySoftLimit(limit)
+	}
+
+	err := cg.SetMemoryLimit(limit)
+	if err != nil || cgControllers["memory.swap.max"] != V2 {
+		return err
+	}
+
+	if !swap {
+		return cg.SetMemorySwapLimit(0)
+	}
+
+	return cg.SetMemorySwapLimit(limit)
+}
+
 // SetMemoryLimit sets the hard limit for memory.
 func (cg *CGroup) SetMemoryLimit(limit int64) error {
 	if limit == -1 {

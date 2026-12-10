@@ -1027,7 +1027,6 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 		memory := d.expandedConfig["limits.memory"]
 		memoryEnforce := d.expandedConfig["limits.memory.enforce"]
 		memorySwap := d.expandedConfig["limits.memory.swap"]
-		memorySwapPriority := d.expandedConfig["limits.memory.swap.priority"]
 
 		// Configure the memory limits
 		if memory != "" {
@@ -1036,64 +1035,9 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 				return nil, err
 			}
 
-			if memoryEnforce == "soft" {
-				err = cg.SetMemorySoftLimit(valueInt)
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
-					err = cg.SetMemoryLimit(valueInt)
-					if err != nil {
-						return nil, err
-					}
-
-					if shared.IsFalse(memorySwap) {
-						err = cg.SetMemorySwapLimit(0)
-						if err != nil {
-							return nil, err
-						}
-					} else {
-						err = cg.SetMemorySwapLimit(valueInt)
-						if err != nil {
-							return nil, err
-						}
-					}
-				} else {
-					err = cg.SetMemoryLimit(valueInt)
-					if err != nil {
-						return nil, err
-					}
-				}
-
-				if d.state.OS.CGInfo.Layout != cgroup.CgroupsUnified {
-					// Set soft limit to value 10% less than hard limit
-					err = cg.SetMemorySoftLimit(int64(float64(valueInt) * 0.9))
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
-
-		if d.state.OS.CGInfo.Supports(cgroup.MemorySwappiness, cg) {
-			// Configure the swappiness
-			if shared.IsFalse(memorySwap) {
-				err = cg.SetMemorySwappiness(0)
-				if err != nil {
-					return nil, err
-				}
-			} else if memorySwapPriority != "" {
-				priority, err := strconv.Atoi(memorySwapPriority)
-				if err != nil {
-					return nil, err
-				}
-
-				// Maximum priority (10) should be default swappiness (60).
-				err = cg.SetMemorySwappiness(int64(70 - priority))
-				if err != nil {
-					return nil, err
-				}
+			err = cg.SetMemoryLimits(valueInt, memoryEnforce == "soft", shared.IsTrueOrEmpty(memorySwap))
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -4153,7 +4097,7 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 				if err != nil {
 					return err
 				}
-			} else if key == "limits.memory" || strings.HasPrefix(key, "limits.memory.") {
+			} else if key == "limits.memory" || key == "limits.memory.enforce" || key == "limits.memory.swap" {
 				// Skip if no memory CGroup
 				if !d.state.OS.CGInfo.Supports(cgroup.Memory, cg) {
 					continue
@@ -4228,81 +4172,10 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 					return err
 				}
 
-				// Set the new values
-				if memoryEnforce == "soft" {
-					// Set new limit
-					err = cg.SetMemorySoftLimit(memoryInt)
-					if err != nil {
-						revertMemory()
-						return err
-					}
-				} else {
-					if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
-						err = cg.SetMemoryLimit(memoryInt)
-						if err != nil {
-							revertMemory()
-							return err
-						}
-
-						if shared.IsFalse(memorySwap) {
-							err = cg.SetMemorySwapLimit(0)
-							if err != nil {
-								revertMemory()
-								return err
-							}
-						} else {
-							err = cg.SetMemorySwapLimit(memoryInt)
-							if err != nil {
-								revertMemory()
-								return err
-							}
-						}
-					} else {
-						err = cg.SetMemoryLimit(memoryInt)
-						if err != nil {
-							revertMemory()
-							return err
-						}
-					}
-
-					if d.state.OS.CGInfo.Layout != cgroup.CgroupsUnified {
-						// Set soft limit to value 10% less than hard limit
-						err = cg.SetMemorySoftLimit(int64(float64(memoryInt) * 0.9))
-						if err != nil {
-							revertMemory()
-							return err
-						}
-					}
-				}
-
-				if !d.state.OS.CGInfo.Supports(cgroup.MemorySwappiness, cg) {
-					continue
-				}
-
-				// Configure the swappiness
-				if key == "limits.memory.swap" || key == "limits.memory.swap.priority" {
-					memorySwap := d.expandedConfig["limits.memory.swap"]
-					memorySwapPriority := d.expandedConfig["limits.memory.swap.priority"]
-					if shared.IsFalse(memorySwap) {
-						err = cg.SetMemorySwappiness(0)
-						if err != nil {
-							return err
-						}
-					} else {
-						priority := 10
-						if memorySwapPriority != "" {
-							priority, err = strconv.Atoi(memorySwapPriority)
-							if err != nil {
-								return err
-							}
-						}
-
-						// Maximum priority (10) should be default swappiness (60).
-						err = cg.SetMemorySwappiness(int64(70 - priority))
-						if err != nil {
-							return err
-						}
-					}
+				err = cg.SetMemoryLimits(memoryInt, memoryEnforce == "soft", shared.IsTrueOrEmpty(memorySwap))
+				if err != nil {
+					revertMemory()
+					return err
 				}
 			} else if key == "limits.cpu" || key == "limits.cpu.nodes" {
 				cpuLimitWasChanged = true
