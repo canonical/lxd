@@ -688,13 +688,8 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 		mounts = append(mounts, "sys:rw")
 	}
 
-	cgInfo := cgroup.GetInfo()
-	if cgInfo.Namespacing {
-		if cgInfo.Layout == cgroup.CgroupsUnified {
-			mounts = append(mounts, "cgroup:rw:force")
-		} else {
-			mounts = append(mounts, "cgroup:mixed")
-		}
+	if d.state.OS.CGInfo.Namespacing {
+		mounts = append(mounts, "cgroup:rw:force")
 	} else {
 		mounts = append(mounts, "cgroup:mixed")
 	}
