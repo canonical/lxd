@@ -459,13 +459,17 @@ test_storage_block_tracking_vm() {
   sub_test "A snapshot with a bitmap creates the bitmap on the root disk"
   lxc snapshot v1 s1 --bitmap
   [ "$(_bitmaps v1)" = "s1,root,YES" ]
-  lxc query /internal/instances/v1/bitmaps/s1 | jq --exit-status '.name == "s1" and (.volumes | length) == 1 and .volumes[0].device == "root" and .volumes[0].type == "virtual-machine" and .volumes[0].name == "v1" and .volumes[0].recording == true and .volumes[0].granularity == 65536'
-  [ "$(lxc query /internal/instances/v1/bitmaps/s1 | jq --raw-output --exit-status '.volumes[0].uuid')" = "${root_uuid}" ]
-  [ "$(lxc query /internal/instances/v1/bitmaps/s1 | jq --raw-output --exit-status '.volumes[0].pool')" = "${pool}" ]
+  local bitmap
+  bitmap="$(lxc query /internal/instances/v1/bitmaps/s1)"
+  jq --exit-status --arg uuid "${root_uuid}" --arg pool "${pool}" '
+    .name == "s1" and (.volumes | length) == 1 and
+    (.volumes[0] | .device == "root" and .type == "virtual-machine" and .name == "v1" and
+      .recording == true and .granularity == 65536 and .uuid == $uuid and .pool == $pool)
+  ' <<< "${bitmap}"
   [ "$(! "${_LXC}" query /internal/instances/v1/bitmaps/missing 2>&1 1>/dev/null || echo fail)" = "Error: Bitmap not found" ]
 
   # The UUID of the bitmap is the instance snapshot UUID of the snapshot it was created with.
-  s1_uuid="$(_bitmap_uuid v1 s1)"
+  s1_uuid="$(jq --exit-status --raw-output '.uuid' <<< "${bitmap}")"
   [ "${s1_uuid}" = "$(_snapshot_uuid v1/s1)" ]
 
   # The snapshot bitmap file is removed from the config volume once the config volume snapshot
@@ -704,9 +708,10 @@ EOF
   [ -e "${bitmaps_dir}/${blk_uuid}.qcow2" ]
   [ "$(_bitmaps v1)" = "$(printf 's3,root,YES\ns4,cbt-blk,YES\ns4,root,YES')" ]
   [ "$(_bitmaps v1/s4)" = "s3,root,NO" ]
-  [ "$(lxc query /internal/instances/v1/bitmaps/s4 | jq --exit-status '.volumes | length')" = "2" ]
-  [ "$(lxc query /internal/instances/v1/bitmaps/s4 | jq --raw-output --exit-status '.volumes[0].uuid')" = "${blk_uuid}" ]
-  lxc query /internal/instances/v1/bitmaps/s4 | jq --exit-status '.volumes[0].device == "cbt-blk" and .volumes[0].type == "custom" and .volumes[0].name == "cbt-blk"'
+  lxc query /internal/instances/v1/bitmaps/s4 | jq --exit-status --arg uuid "${blk_uuid}" '
+    (.volumes | length) == 2 and
+    (.volumes[0] | .uuid == $uuid and .device == "cbt-blk" and .type == "custom" and .name == "cbt-blk")
+  '
   snap_a="$(_volume_snapshot_of v1/s4)"
   [ -n "${snap_a}" ]
 
