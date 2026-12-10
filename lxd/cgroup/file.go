@@ -53,7 +53,7 @@ type fileReadWriter struct {
 }
 
 // Get reads a file in the process's cgroup.
-func (rw *fileReadWriter) Get(_ Backend, _ string, key string) (string, error) {
+func (rw *fileReadWriter) Get(key string) (string, error) {
 	value, err := os.ReadFile(filepath.Join(rw.path, key))
 	if err != nil {
 		return "", err
@@ -63,6 +63,6 @@ func (rw *fileReadWriter) Get(_ Backend, _ string, key string) (string, error) {
 }
 
 // Set writes a file in the process's cgroup.
-func (rw *fileReadWriter) Set(_ Backend, _ string, key string, value string) error {
+func (rw *fileReadWriter) Set(key string, value string) error {
 	return os.WriteFile(filepath.Join(rw.path, key), []byte(value), 0600)
 }

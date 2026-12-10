@@ -20,7 +20,7 @@ func (cg *CGroup) get(key string) (string, error) {
 		return "", ErrControllerMissing
 	}
 
-	return cg.rw.Get(V2, controller, key)
+	return cg.rw.Get(key)
 }
 
 func (cg *CGroup) set(key string, value string) error {
@@ -29,5 +29,5 @@ func (cg *CGroup) set(key string, value string) error {
 		return ErrControllerMissing
 	}
 
-	return cg.rw.Set(V2, controller, key, value)
+	return cg.rw.Set(key, value)
 }

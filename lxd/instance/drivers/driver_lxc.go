@@ -7166,7 +7166,7 @@ type lxcCgroupReadWriter struct {
 }
 
 // Get retrieves the value of a cgroup key.
-func (rw *lxcCgroupReadWriter) Get(_ cgroup.Backend, _ string, key string) (string, error) {
+func (rw *lxcCgroupReadWriter) Get(key string) (string, error) {
 	if !rw.running {
 		return strings.Join(rw.cc.ConfigItem("lxc.cgroup2."+key), "\n"), nil
 	}
@@ -7175,7 +7175,7 @@ func (rw *lxcCgroupReadWriter) Get(_ cgroup.Backend, _ string, key string) (stri
 }
 
 // Set writes a value to a cgroup key.
-func (rw *lxcCgroupReadWriter) Set(_ cgroup.Backend, _ string, key string, value string) error {
+func (rw *lxcCgroupReadWriter) Set(key string, value string) error {
 	if !rw.running {
 		return lxcSetConfigItem(rw.cc, "lxc.cgroup2."+key, value)
 	}

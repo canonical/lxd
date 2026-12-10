@@ -1622,12 +1622,12 @@ type cgroupWriter struct {
 }
 
 // Get returns the cgroup's controller key.
-func (w *cgroupWriter) Get(_ cgroup.Backend, _ string, key string) (string, error) {
+func (w *cgroupWriter) Get(key string) (string, error) {
 	return "", errors.New("This cgroup handler does not support reading")
 }
 
 // Set applies the cgroup's controller key value.
-func (w *cgroupWriter) Set(_ cgroup.Backend, _ string, key string, value string) error {
+func (w *cgroupWriter) Set(key string, value string) error {
 	w.runConf.CGroups = append(w.runConf.CGroups, deviceConfig.RunConfigItem{
 		Key:   key,
 		Value: value,
