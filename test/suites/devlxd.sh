@@ -550,6 +550,16 @@ EOF
   fi
 }
 
+# Size the cached VM image to fit the root disk requested by the volume tests.
+_devlxd_set_vm_image_size() {
+  case "$2" in
+    btrfs|ceph|lvm|zfs)
+      lxc storage set "$1" volume.size="${SMALLEST_VM_ROOT_DISK}"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
 # Ensure a devLXD identity can only attach custom storage volumes that it owns.
 test_devlxd_volume_management_ownership() {
   local testName="devlxd-vol-ownership"
@@ -582,10 +592,7 @@ test_devlxd_volume_management_ownership() {
     image="testimage"
     opts="--storage ${pool} --config security.devlxd.management.volumes=true"
     if [ "${instType}" = "virtual-machine" ]; then
-      # Match the cached Ceph image to the requested root disk so it can be cloned.
-      if [ "${poolDriver}" = "ceph" ]; then
-        lxc storage set "${pool}" volume.size="${SMALLEST_VM_ROOT_DISK}"
-      fi
+      _devlxd_set_vm_image_size "${pool}" "${poolDriver}"
 
       image="ubuntu-vm"
       opts="$opts --vm --config limits.memory=384MiB --device ${SMALL_VM_ROOT_DISK}"
@@ -768,10 +775,7 @@ test_devlxd_volume_management_snapshots() {
     image="testimage"
     opts="--storage ${pool} --config security.devlxd.management.volumes=true"
     if [ "${instType}" = "virtual-machine" ]; then
-      # Match the cached Ceph image to the requested root disk so it can be cloned.
-      if [ "${poolDriver}" = "ceph" ]; then
-        lxc storage set "${pool}" volume.size="${SMALLEST_VM_ROOT_DISK}"
-      fi
+      _devlxd_set_vm_image_size "${pool}" "${poolDriver}"
 
       image="ubuntu-vm"
       opts="$opts --vm --config limits.memory=384MiB --device ${SMALL_VM_ROOT_DISK}"
