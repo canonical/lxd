@@ -1,6 +1,8 @@
 package cgroup
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -32,4 +34,30 @@ func TestUnifiedPath(t *testing.T) {
 			require.Equal(t, tt.want, path)
 		})
 	}
+}
+
+// TestHierarchyRoot distinguishes the conventional hybrid layout from a unified
+// root, including when the daemon has only a subset of the host's controllers.
+func TestHierarchyRoot(t *testing.T) {
+	root := t.TempDir()
+	err := os.MkdirAll(filepath.Join(root, "unified", "daemon"), 0755)
+	require.NoError(t, err)
+
+	err = os.WriteFile(filepath.Join(root, "unified", "daemon", "cgroup.controllers"), []byte("cpu"), 0600)
+	require.NoError(t, err)
+
+	_, err = detectResources(root, "/daemon")
+	require.ErrorContains(t, err, "requires a unified cgroup v2 hierarchy")
+
+	err = os.WriteFile(filepath.Join(root, "cgroup.controllers"), []byte("cpu memory"), 0600)
+	require.NoError(t, err)
+	err = os.Mkdir(filepath.Join(root, "daemon"), 0755)
+	require.NoError(t, err)
+	err = os.WriteFile(filepath.Join(root, "daemon", "cgroup.controllers"), []byte("cpu"), 0600)
+	require.NoError(t, err)
+
+	info, err := detectResources(root, "/daemon")
+	require.NoError(t, err)
+	require.True(t, info.Supports(CPU))
+	require.False(t, info.Supports(Memory))
 }
