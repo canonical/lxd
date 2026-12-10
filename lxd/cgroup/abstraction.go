@@ -14,8 +14,8 @@ import (
 
 // CGroup represents the main cgroup abstraction.
 type CGroup struct {
-	rw             ReadWriter
-	UnifiedCapable bool
+	rw   ReadWriter
+	info Info
 }
 
 // SetMaxProcesses applies a limit to the number of processes.
@@ -90,7 +90,7 @@ func (cg *CGroup) SetMemoryLimits(limit int64, soft bool, swap bool) error {
 	}
 
 	err := cg.SetMemoryLimit(limit)
-	if err != nil || cgControllers["memory.swap.max"] != V2 {
+	if err != nil || !cg.info.Supports(MemorySwap) {
 		return err
 	}
 

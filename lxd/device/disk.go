@@ -1579,7 +1579,7 @@ func (d *disk) generateLimits(runConf *deviceConfig.RunConfig) error {
 		return err
 	}
 
-	cg, err := cgroup.New(&cgroupWriter{runConf})
+	cg, err := d.state.OS.CGInfo.New(&cgroupWriter{runConf})
 	if err != nil {
 		return err
 	}

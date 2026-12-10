@@ -1765,7 +1765,7 @@ func (s *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
 	instMetrics := Sysinfo{} // Architecture independent place to hold instance metrics.
 
 	initPID := int(siov.msg.init_pid)
-	cg, err := cgroup.NewFileReadWriter(initPID)
+	cg, err := s.s.OS.CGInfo.NewFileReadWriter(initPID)
 	if err != nil {
 		l.Warn("Failed loading cgroup", logger.Ctx{"err": err, "pid": siov.msg.init_pid})
 		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))

@@ -37,7 +37,7 @@ func unifiedPath(membership string) (string, error) {
 }
 
 // NewFileReadWriter returns a CGroup using the process's cgroup directory.
-func NewFileReadWriter(pid int) (*CGroup, error) {
+func (info Info) NewFileReadWriter(pid int) (*CGroup, error) {
 	path, err := processPath(strconv.Itoa(pid))
 	if err != nil {
 		return nil, fmt.Errorf("Failed locating cgroup for PID %d: %w", pid, err)
@@ -45,7 +45,7 @@ func NewFileReadWriter(pid int) (*CGroup, error) {
 
 	// For systemd PID 1, use the containing cgroup for instance-wide limits.
 	path, _ = strings.CutSuffix(path, "/init.scope")
-	return &CGroup{rw: &fileReadWriter{path: filepath.Join(cgPath, path)}, UnifiedCapable: true}, nil
+	return info.New(&fileReadWriter{path: filepath.Join(cgPath, path)})
 }
 
 type fileReadWriter struct {

@@ -7157,13 +7157,7 @@ func (d *lxc) cgroup(cc *liblxc.Container, running bool) (*cgroup.CGroup, error)
 	rw.cc = cc
 	rw.running = running
 
-	cg, err := cgroup.New(&rw)
-	if err != nil {
-		return nil, err
-	}
-
-	cg.UnifiedCapable = true // cgroup2: introduced in lxc 4.0.0
-	return cg, nil
+	return d.state.OS.CGInfo.New(&rw)
 }
 
 type lxcCgroupReadWriter struct {

@@ -5,16 +5,13 @@ import (
 	"strings"
 )
 
-// New setups a new CGroup abstraction using the provided read/writer.
-func New(rw ReadWriter) (*CGroup, error) {
+// New returns a cgroup backed by the given reader and writer.
+func (info Info) New(rw ReadWriter) (*CGroup, error) {
 	if rw == nil {
 		return nil, errors.New("A CGroup read/writer is required")
 	}
 
-	cg := CGroup{}
-	cg.rw = rw
-
-	return &cg, nil
+	return &CGroup{rw: rw, info: info}, nil
 }
 
 func (cg *CGroup) get(key string) (string, error) {

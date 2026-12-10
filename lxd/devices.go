@@ -390,9 +390,9 @@ func fillFixedInstances(fixedInstances map[int64][]instance.Instance, inst insta
 // getCPULists returns lists of CPUs:
 // cpus: list of CPUs which are available for instances to be automatically pinned on,
 // isolCPUs: list of CPUs listed in "isolcpus" kernel parameter (not available for automatic pinning).
-func getCPULists() (cpus []int64, isolCPUs []int64, err error) {
+func getCPULists(info cgroup.Info) (cpus []int64, isolCPUs []int64, err error) {
 	// Get effective cpus list - those are all guaranteed to be online
-	cg, err := cgroup.NewFileReadWriter(1)
+	cg, err := info.NewFileReadWriter(1)
 	if err != nil {
 		logger.Error("Cannot load cgroup writer", logger.Ctx{"err": err})
 		return nil, nil, err
@@ -525,7 +525,7 @@ func deviceTaskBalance(s *state.State) {
 		return
 	}
 
-	cpus, isolCPUs, err := getCPULists()
+	cpus, isolCPUs, err := getCPULists(s.OS.CGInfo)
 	if err != nil {
 		return
 	}
