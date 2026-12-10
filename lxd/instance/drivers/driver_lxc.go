@@ -1811,9 +1811,9 @@ func (d *lxc) startCommon(ctx context.Context, progressReporter ioprogress.Progr
 		return nil, "", nil, fmt.Errorf("Failed loading go-lxc: %w", err)
 	}
 
-	// Ensure cgroup v1 configuration is set appropriately with the image using systemd
-	if d.localConfig["image.requirements.cgroup"] == "v1" && !shared.PathExists("/sys/fs/cgroup/systemd") {
-		return nil, "", nil, errors.New("The image used by this instance requires a CGroupV1 host system")
+	// Older images can require cgroup v1 for their init system.
+	if d.localConfig["image.requirements.cgroup"] == "v1" {
+		return nil, "", nil, errors.New("This container image requires cgroup v1, but LXD requires cgroup v2")
 	}
 
 	// Load any required kernel modules
