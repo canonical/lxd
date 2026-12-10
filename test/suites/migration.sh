@@ -197,8 +197,8 @@ migration() {
   lxc storage volume set "${pool}" container/cccp user.foo=postsnap1
 
   # Check storage volume creation times are set.
-  lxc query /1.0/storage-pools/"${pool}"/volumes/container/cccp | jq --exit-status '.created_at != "0001-01-01T00:00:00Z"'
-  lxc query /1.0/storage-pools/"${pool}"/volumes/container/cccp/snapshots/snap0 | jq --exit-status '.created_at != "0001-01-01T00:00:00Z"'
+  lxc query /1.0/storage-pools/"${pool}"/volumes/container/cccp | jq --exit-status '.created_at | startswith("2")'
+  lxc query /1.0/storage-pools/"${pool}"/volumes/container/cccp/snapshots/snap0 | jq --exit-status '.created_at | startswith("2")'
 
   # Local container only copy.
   lxc copy cccp udssr --instance-only
@@ -214,7 +214,12 @@ migration() {
   [ "$(lxc storage volume get "${pool}" container/udssr user.foo)" = "postsnap1" ]
   [ "$(lxc storage volume get "${pool}" container/udssr/snap0 user.foo)" = "snap0" ]
   [ "$(lxc storage volume get "${pool}" container/udssr/snap1 user.foo)" = "snap1" ]
-  lxc delete udssr
+
+  # Local move with snapshots.
+  lxc move udssr moved --mode=pull
+  ! lxc info udssr || false
+  [ "$(lxc list -f csv -c S moved)" = "2" ]
+  lxc delete moved
 
   # Remote container only copy.
   lxc_remote copy l1:cccp l2:udssr --instance-only
@@ -226,7 +231,8 @@ migration() {
   lxc_remote copy l1:cccp l2:udssr
   [ "$(lxc_remote list -f csv -c S l2:udssr)" = "2" ]
   [ "$(lxc_remote file pull l2:udssr/blah -)" = "after" ]
-  lxc_remote storage volume show l2:"${remote_pool}" container/udssr
+  lxc_remote storage volume show l2:"${remote_pool}" container/udssr | grep '^created_at: 2'
+  [ "$(lxc_remote storage volume get --property "l1:${pool}" container/cccp/snap0 created_at)" = "$(lxc_remote storage volume get --property "l2:${remote_pool}" container/udssr/snap0 created_at)" ]
   [ "$(lxc_remote storage volume get l2:"${remote_pool}" container/udssr user.foo)" = "postsnap1" ]
   [ "$(lxc_remote storage volume get l2:"${remote_pool}" container/udssr/snap0 user.foo)" = "snap0" ]
   [ "$(lxc_remote storage volume get l2:"${remote_pool}" container/udssr/snap1 user.foo)" = "snap1" ]
@@ -247,17 +253,6 @@ migration() {
   ! lxc_remote info l1:cccp || false
   [ "$(lxc_remote list -f csv -c S l2:udssr)" = "2" ]
   lxc_remote delete l2:udssr
-
-  # Test container only copies
-  lxc init testimage cccp
-  lxc snapshot cccp
-  lxc snapshot cccp
-
-  # Local container with snapshots move.
-  lxc move cccp udssr --mode=pull
-  ! lxc info cccp || false
-  [ "$(lxc list -f csv -c S udssr)" = "2" ]
-  lxc delete udssr
 
   if [ "$lxd_backend" = "zfs" ]; then
     # Test container only copies when zfs.clone_copy is set to false.
@@ -1028,16 +1023,6 @@ migration() {
 
   lxc_remote delete l2:snap-source
   lxc_remote project delete l1:no-snapshots
-
-  # Check snapshot creation dates after migration.
-  lxc_remote init --empty l1:c1
-  lxc_remote snapshot l1:c1
-  lxc_remote storage volume show "l1:${remote_pool1}" container/c1 | grep '^created_at: 2'
-  lxc_remote storage volume show "l1:${remote_pool1}" container/c1/snap0 | grep '^created_at: 2'
-  lxc_remote copy l1:c1 l2:c1
-  lxc_remote storage volume show "l2:${remote_pool2}" container/c1 | grep '^created_at: 2'
-  [ "$(lxc_remote storage volume get --property "l1:${remote_pool1}" container/c1/snap0 created_at)" = "$(lxc_remote storage volume get --property "l2:${remote_pool2}" container/c1/snap0 created_at)" ]
-  lxc_remote delete l1:c1 l2:c1
 
   # Check migration with invalid snapshot config (disks attached with missing source pool and source path).
   lxc_remote init testimage l1:c1
