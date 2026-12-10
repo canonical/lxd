@@ -1570,7 +1570,7 @@ func (d *disk) generateLimits(runConf *deviceConfig.RunConfig) error {
 		return nil
 	}
 
-	if !d.state.OS.CGInfo.Supports(cgroup.Blkio, nil) {
+	if !d.state.OS.CGInfo.Supports(cgroup.Blkio) {
 		return errors.New("Cannot apply disk limits as blkio cgroup controller is missing")
 	}
 

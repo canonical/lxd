@@ -105,16 +105,13 @@ const (
 )
 
 // Supports indicates whether or not a given resource is controllable.
-func (info *Info) Supports(resource Resource, cgroup *CGroup) bool {
+func (info *Info) Supports(resource Resource) bool {
 	keys, ok := resourceMap[resource]
 	if !ok {
 		return false
 	}
 
-	val, ok := supportsVersion(keys)
-	if val == V2 && cgroup != nil && !cgroup.UnifiedCapable {
-		ok = false
-	}
+	_, ok = supportsVersion(keys)
 
 	return ok
 }
@@ -123,63 +120,63 @@ func (info *Info) Supports(resource Resource, cgroup *CGroup) bool {
 func (info *Info) Warnings() []cluster.Warning {
 	warnings := []cluster.Warning{}
 
-	if !info.Supports(Blkio, nil) {
+	if !info.Supports(Blkio) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupBlkio,
 			LastMessage: "disk I/O limits will be ignored",
 		})
 	}
 
-	if !info.Supports(BlkioWeight, nil) {
+	if !info.Supports(BlkioWeight) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupBlkioWeight,
 			LastMessage: "disk priority will be ignored",
 		})
 	}
 
-	if !info.Supports(CPU, nil) {
+	if !info.Supports(CPU) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupCPUController,
 			LastMessage: "CPU time limits will be ignored",
 		})
 	}
 
-	if !info.Supports(CPUAcct, nil) {
+	if !info.Supports(CPUAcct) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupCPUacctController,
 			LastMessage: "CPU accounting will not be available",
 		})
 	}
 
-	if !info.Supports(CPUSet, nil) {
+	if !info.Supports(CPUSet) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupCPUController,
 			LastMessage: "CPU pinning will be ignored",
 		})
 	}
 
-	if !info.Supports(Devices, nil) {
+	if !info.Supports(Devices) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupDevicesController,
 			LastMessage: "device access control will not work",
 		})
 	}
 
-	if !info.Supports(Freezer, nil) {
+	if !info.Supports(Freezer) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupFreezerController,
 			LastMessage: "pausing/resuming containers will not work",
 		})
 	}
 
-	if !info.Supports(Hugetlb, nil) {
+	if !info.Supports(Hugetlb) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupHugetlbController,
 			LastMessage: "hugepage limits will be ignored",
 		})
 	}
 
-	if !info.Supports(Memory, nil) {
+	if !info.Supports(Memory) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupMemoryController,
 			LastMessage: "memory limits will be ignored",
@@ -189,21 +186,21 @@ func (info *Info) Warnings() []cluster.Warning {
 	// Only warn about missing net_prio on cgroup v1 systems.
 	// The net_prio controller doesn't exist in cgroup v2 and LXD uses
 	// per-device limits.priority as the modern alternative.
-	if info.Layout != CgroupsUnified && !info.Supports(NetPrio, nil) {
+	if info.Layout != CgroupsUnified && !info.Supports(NetPrio) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupNetworkPriorityController,
 			LastMessage: "per-instance network priority will be ignored. Please use per-device limits.priority instead",
 		})
 	}
 
-	if !info.Supports(Pids, nil) {
+	if !info.Supports(Pids) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupPidsController,
 			LastMessage: "process limits will be ignored",
 		})
 	}
 
-	if !info.Supports(MemorySwap, nil) {
+	if !info.Supports(MemorySwap) {
 		warnings = append(warnings, cluster.Warning{
 			TypeCode:    warningtype.MissingCGroupMemorySwapAccounting,
 			LastMessage: "swap limits will be ignored",

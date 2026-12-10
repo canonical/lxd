@@ -1850,7 +1850,7 @@ func (s *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
 	instMetrics.Freeram = instMetrics.Totalram - uint64(memoryUsage) - instMetrics.Bufferram
 
 	// Get instance swap info.
-	if s.s.OS.CGInfo.Supports(cgroup.MemorySwapUsage, cg) {
+	if s.s.OS.CGInfo.Supports(cgroup.MemorySwapUsage) {
 		swapLimit, err := cg.GetMemorySwapLimit()
 		if err != nil {
 			l.Warn("Failed getting swap limit", logger.Ctx{"err": err})

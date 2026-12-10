@@ -521,7 +521,7 @@ func getNumaCPUs(numaNodeToCPU map[int64][]int64, cpuNodes string) ([]int64, err
 // Overall, this function ensures that the CPU resources of the host are utilized effectively amongst all the instances running on it.
 func deviceTaskBalance(s *state.State) {
 	// Don't bother running when CGroup support isn't there
-	if !s.OS.CGInfo.Supports(cgroup.CPUSet, nil) {
+	if !s.OS.CGInfo.Supports(cgroup.CPUSet) {
 		return
 	}
 
@@ -682,7 +682,7 @@ func deviceEventListener(stateFunc func() *state.State) {
 
 			s := stateFunc()
 
-			if !s.OS.CGInfo.Supports(cgroup.CPUSet, nil) {
+			if !s.OS.CGInfo.Supports(cgroup.CPUSet) {
 				continue
 			}
 
@@ -719,7 +719,7 @@ func deviceEventListener(stateFunc func() *state.State) {
 
 			s := stateFunc()
 
-			if !s.OS.CGInfo.Supports(cgroup.CPUSet, nil) {
+			if !s.OS.CGInfo.Supports(cgroup.CPUSet) {
 				continue
 			}
 
