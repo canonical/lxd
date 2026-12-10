@@ -885,15 +885,21 @@ migration() {
 
   # A refresh deletes the target snapshots the source no longer has before receiving the missing ones,
   # so a rejected refresh must leave the target's existing snapshots in place.
-  local refresh_err
   lxc_remote project set l1:no-snapshots restricted.snapshots=allow
   lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push
   lxc_remote project set l1:no-snapshots restricted.snapshots=block
   lxc_remote snapshot l2:snap-source snap1
   lxc_remote delete l2:snap-source/snap0
-  refresh_err="$(! CLIENT_DEBUG="" SHELL_TRACING="" lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push --refresh 2>&1 || echo fail)"
+  # A push can report a closed data connection on the source. Check the target's reason for this refresh.
+  local log_lines_before
+  log_lines_before=$(wc -l < "${LXD_DIR}/lxd.log")
+  if lxc_remote copy l2:snap-source l1:snap-target --target-project no-snapshots --mode=push --refresh; then
+    echo "ERROR: Refresh with a new snapshot succeeded in a project that blocks snapshots"
+    exit 1
+  fi
+
   wait_for_migration_ops l1 "Creating instance"
-  grep -F "does not allow for snapshot creation" <<< "${refresh_err}"
+  tail -n "+$((log_lines_before + 1))" "${LXD_DIR}/lxd.log" | grep -F 'Project \"no-snapshots\" does not allow for snapshot creation'
   lxc_remote config show l1:snap-target/snap0 --project no-snapshots > /dev/null
   ! lxc_remote config show l1:snap-target/snap1 --project no-snapshots || false
 
@@ -1007,6 +1013,7 @@ migration() {
   lxc_remote storage volume delete l2:volpool vol-alone/snap0
   # In push mode the client reports the source operation, which fails on its data connection before it
   # reads the target's error, so relay mode is used to read the target's error.
+  local refresh_err
   refresh_err="$(! CLIENT_DEBUG="" SHELL_TRACING="" lxc_remote storage volume copy l2:volpool/vol-alone l1:volpool/vol-alone --target-project no-snapshots --mode=relay --refresh 2>&1 || echo fail)"
   grep -F "does not allow for snapshot creation" <<< "${refresh_err}"
   lxc_remote storage volume show l1:volpool vol-alone/snap0 --project no-snapshots > /dev/null
