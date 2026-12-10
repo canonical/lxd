@@ -18,6 +18,8 @@ These requirements apply to all installations of LXD, including the snap.
 ### Kernel
 
 The minimum supported kernel version is 6.8.
+The host must boot with the unified cgroup v2 hierarchy mounted at `/sys/fs/cgroup`.
+Run `stat -fc %T /sys/fs/cgroup` on the host to verify that it reports `cgroup2fs`.
 
 LXD requires a kernel with support for:
 
@@ -30,7 +32,7 @@ The following optional features also require extra kernel options or newer versi
 
 - Namespaces (`user` and `cgroup`)
 - AppArmor (including Ubuntu patch for mount mediation), strongly recommended for production deployments (see {ref}`howto-security-harden-apparmor`)
-- Control groups (`blkio`, `cpuset`, `devices`, `memory`, `pids` and `net_prio`)
+- Resource controllers for instance limits (`cpu`, `cpuset`, `hugetlb`, `io`, `memory` and `pids`)
 - CRIU (see upstream CRIU for details)
 - SKBPRIO/QFQ qdiscs (for `limits.priority`, minimum kernel 5.17)
 - ZFS kernel module (for the {ref}`ZFS storage driver <storage-zfs>`), version 2.2 or higher
