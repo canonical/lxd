@@ -1913,8 +1913,15 @@ func (d *common) canMigrate(inst instance.Instance) (migrate bool, live bool) {
 
 // recordStoppedState clears readiness and records the power state to restore on startup.
 func (d *common) recordStoppedState() error {
+	powerState := instance.PowerStateStopped
+	if d.state.InstanceStoppingForHostShutdown != nil && d.state.InstanceStoppingForHostShutdown(d.project.Name, d.name) {
+		// Autostart uses the pre-shutdown state when boot.autostart is unset.
+		// Save RUNNING here because the cluster may lose quorum before a later write.
+		powerState = instance.PowerStateRunning
+	}
+
 	return d.VolatileSet(map[string]string{
-		"volatile.last_state.power": instance.PowerStateStopped,
+		"volatile.last_state.power": powerState,
 		"volatile.last_state.ready": "false",
 	})
 }
