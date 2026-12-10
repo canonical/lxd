@@ -527,52 +527,22 @@ func (cg *CGroup) GetMemorySwapUsage() (int64, error) {
 
 // GetBlkioWeight returns the currently allowed range of weights.
 func (cg *CGroup) GetBlkioWeight() (int64, error) {
-	version := cgControllers["blkio"]
-	switch version {
-	case Unavailable:
-		return -1, ErrControllerMissing
-	case V1:
-		val, err := cg.rw.Get(version, "blkio", "blkio.weight")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
-	case V2:
-		val, err := cg.rw.Get(version, "io", "io.weight")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
+	val, err := cg.get("io.weight")
+	if err != nil {
+		return -1, err
 	}
 
-	return -1, ErrUnknownVersion
+	n, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
+	}
+
+	return n, nil
 }
 
 // SetBlkioWeight sets the currently allowed range of weights.
 func (cg *CGroup) SetBlkioWeight(limit int64) error {
-	version := cgControllers["blkio"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1:
-		return cg.rw.Set(version, "blkio", "blkio.weight", strconv.FormatInt(limit, 10))
-	case V2:
-		return cg.rw.Set(version, "io", "io.weight", strconv.FormatInt(limit, 10))
-	}
-
-	return ErrUnknownVersion
+	return cg.set("io.weight", strconv.FormatInt(limit, 10))
 }
 
 // SetBlkioLimit sets the specified read or write limit for a device.
@@ -585,25 +555,15 @@ func (cg *CGroup) SetBlkioLimit(dev string, oType string, uType string, limit in
 		return fmt.Errorf("Invalid I/O limit type: %s", uType)
 	}
 
-	version := cgControllers["blkio"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1:
-		return cg.rw.Set(version, "blkio", "blkio.throttle."+oType+"_"+uType+"_device", dev+strconv.FormatInt(limit, 10))
-	case V2:
-		var op string
-		switch oType {
-		case "read":
-			op = "r" + uType
-		case "write":
-			op = "w" + uType
-		}
-
-		return cg.rw.Set(version, "io", "io.max", dev+" "+op+"="+strconv.FormatInt(limit, 10))
+	var op string
+	switch oType {
+	case "read":
+		op = "r" + uType
+	case "write":
+		op = "w" + uType
 	}
 
-	return ErrUnknownVersion
+	return cg.set("io.max", dev+" "+op+"="+strconv.FormatInt(limit, 10))
 }
 
 // SetCPUShare sets the weight of each group in the same hierarchy.
