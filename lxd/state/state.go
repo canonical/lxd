@@ -34,6 +34,9 @@ type State struct {
 	// Shutdown Context
 	ShutdownCtx context.Context
 
+	// InstanceStoppingForHostShutdown reports whether the daemon is stopping this instance for a host shutdown.
+	InstanceStoppingForHostShutdown func(projectName string, instanceName string) bool
+
 	// Databases
 	DB *db.DB
 

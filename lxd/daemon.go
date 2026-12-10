@@ -166,6 +166,9 @@ type Daemon struct {
 	shutdownCtx      cancel.Canceller // Cancelled when shutdown starts.
 	shutdownDoneCh   chan error       // Receives the result of the d.Stop() function and tells LXD to end.
 
+	// Running instances selected for shutdown by this daemon.
+	hostShutdownInstances sync.Map
+
 	// Device monitor for watching filesystem events
 	devmonitor fsmonitor.FSMonitor
 
@@ -802,6 +805,8 @@ func (d *Daemon) State() *state.State {
 		StorageReady:        d.waitStorageReady,
 		CoreAuthSecrets:     d.getCoreAuthSecrets,
 	}
+
+	s.InstanceStoppingForHostShutdown = d.instanceStoppingForHostShutdown
 
 	s.LeaderInfo = func() (*state.LeaderInfo, error) {
 		if !s.ServerClustered {
@@ -2363,7 +2368,7 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 					cancel() // Don't wait for operations to finish.
 				}
 
-				instancesShutdown(instOperationWaitCtx, instances)
+				d.instancesShutdown(instOperationWaitCtx, instances)
 			}
 
 			if d.db.Cluster != nil {

@@ -422,6 +422,11 @@ func isInstanceBusy(inst instance.Instance, instanceOperations map[string]map[st
 	return false
 }
 
+func (d *Daemon) instanceStoppingForHostShutdown(projectName string, instanceName string) bool {
+	_, ok := d.hostShutdownInstances.Load(project.Instance(projectName, instanceName))
+	return ok
+}
+
 // instancesShutdown orchestrates a controlled, priority-based shutdown of multiple instances while handling
 // concurrent operations, timeouts, and potential cancellation.
 //
@@ -459,7 +464,7 @@ func isInstanceBusy(inst instance.Instance, instanceOperations map[string]map[st
 // 5. Power state tracking:
 //   - Each instance shutdown preserves the last power state as "RUNNING"
 //   - Ensures instances restart when LXD daemon comes back up
-func instancesShutdown(ctx context.Context, instances []instance.Instance) {
+func (d *Daemon) instancesShutdown(ctx context.Context, instances []instance.Instance) {
 	// List all pending operations tied to instances.
 	instancesToOpsMu := sync.Mutex{}
 	instancesToOps := runningInstanceOperations()
@@ -531,6 +536,9 @@ func instancesShutdown(ctx context.Context, instances []instance.Instance) {
 					timeoutSeconds, _ = strconv.Atoi(value)
 				}
 
+				// The stop hook loads its own instance. Mark this one before signaling it
+				// so the hook can preserve its running state even if quorum is then lost.
+				d.hostShutdownInstances.Store(project.Instance(inst.Project().Name, inst.Name()), struct{}{})
 				err := inst.Shutdown(ctx, time.Second*time.Duration(timeoutSeconds))
 				if err != nil {
 					l.Warn("Failed shutting down instance, forcefully stopping", logger.Ctx{"err": err})
