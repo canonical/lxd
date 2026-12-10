@@ -813,6 +813,38 @@ migration() {
   lxc_remote storage volume delete l2:"$remote_pool2" pull-vol-source
   lxc_remote project delete l1:restricted
 
+  sub_test "Restricted TLS client cannot push a shared custom volume of the default project"
+
+  # A project without features.storage.volumes shares the custom volumes of the default project with a TLS client
+  # that is restricted to that project. The client reaches a shared volume only through its own project, and the
+  # restriction of that project applies to the push.
+  lxc_remote project create l1:restricted-shared -c features.storage.volumes=false -c restricted=true
+  lxc_remote storage volume create l1:"$remote_pool1" push-vol-shared size="${minimal_size}"
+
+  local restricted_conf
+  restricted_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  token="$(lxc config trust add --name push-restricted --quiet --restricted --projects restricted-shared)"
+  LXD_CONF="${restricted_conf}" lxc_remote remote add l1 "${LXD_ADDR}" --token "${token}"
+  token="$(LXD_DIR="${lxd2_dir}" lxc config trust add --name push-restricted --quiet)"
+  LXD_CONF="${restricted_conf}" lxc_remote remote add l2 "$(< "${lxd2_dir}/lxd.addr")" --token "${token}"
+
+  # The default project is not in the project list of the client, so a request that names it is refused.
+  push_err="$(LXD_CONF="${restricted_conf}" lxc_remote storage volume copy l1:"$remote_pool1"/push-vol-shared l2:"$remote_pool2"/push-vol-shared-dst-default --project default --mode=push 2>&1 || true)"
+  echo "${push_err}" | grep -qF "Certificate is restricted"
+  push_err="$(LXD_CONF="${restricted_conf}" lxc_remote storage volume copy l1:"$remote_pool1"/push-vol-shared l2:"$remote_pool2"/push-vol-shared-dst-restricted --project restricted-shared --target-project default --mode=push 2>&1 || true)"
+  echo "${push_err}" | grep -qF "Restricted projects are not allowed to use push mode migration"
+
+  # When the client project is not restricted, the same client can push the shared volume.
+  lxc_remote project set l1:restricted-shared restricted=false
+  LXD_CONF="${restricted_conf}" lxc_remote storage volume copy l1:"$remote_pool1"/push-vol-shared l2:"$remote_pool2"/push-vol-shared-dst --project restricted-shared --target-project default --mode=push
+  lxc_remote storage volume delete l2:"$remote_pool2" push-vol-shared-dst
+
+  lxc config trust remove "$(cert_fingerprint "${restricted_conf}/client.crt")"
+  LXD_DIR="${lxd2_dir}" lxc config trust remove "$(cert_fingerprint "${restricted_conf}/client.crt")"
+  rm -rf "${restricted_conf}"
+  lxc_remote storage volume delete l1:"$remote_pool1" push-vol-shared
+  lxc_remote project delete l1:restricted-shared
+
   sub_test "Migration request refuses a source instance name"
   # The source instance can be set for a migration only during cluster move.
   local source_err
