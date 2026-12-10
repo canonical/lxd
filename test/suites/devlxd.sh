@@ -582,6 +582,11 @@ test_devlxd_volume_management_ownership() {
     image="testimage"
     opts="--storage ${pool} --config security.devlxd.management.volumes=true"
     if [ "${instType}" = "virtual-machine" ]; then
+      # Match the cached Ceph image to the requested root disk so it can be cloned.
+      if [ "${poolDriver}" = "ceph" ]; then
+        lxc storage set "${pool}" volume.size="${SMALLEST_VM_ROOT_DISK}"
+      fi
+
       image="ubuntu-vm"
       opts="$opts --vm --config limits.memory=384MiB --device ${SMALL_VM_ROOT_DISK}"
     fi
@@ -763,8 +768,13 @@ test_devlxd_volume_management_snapshots() {
     image="testimage"
     opts="--storage ${pool} --config security.devlxd.management.volumes=true"
     if [ "${instType}" = "virtual-machine" ]; then
-        image="ubuntu-vm"
-        opts="$opts --vm --config limits.memory=384MiB --device ${SMALL_VM_ROOT_DISK}"
+      # Match the cached Ceph image to the requested root disk so it can be cloned.
+      if [ "${poolDriver}" = "ceph" ]; then
+        lxc storage set "${pool}" volume.size="${SMALLEST_VM_ROOT_DISK}"
+      fi
+
+      image="ubuntu-vm"
+      opts="$opts --vm --config limits.memory=384MiB --device ${SMALL_VM_ROOT_DISK}"
     fi
 
     # shellcheck disable=SC2086 # Variable "opts" must not be quoted, we want word splitting.
