@@ -141,14 +141,13 @@ print_log() {
 
 # wait for u1 and u2 to be booted and have them both connect to the cluster member IPs
 instance_connectivity_checks() {
-    lxc exec m1 -- sh -c "$(declare -f waitInstanceReady waitInstanceBooted); waitInstanceBooted u1; waitInstanceBooted u2"
-    lxc exec m1 -- lxc list --fast
-
-    # Debug failure to start the 2 instances
-    if [ "$(lxc exec m1 -- lxc list -f csv -c s | grep -cxF RUNNING || true)" != "2" ]; then
+    if ! lxc exec -T -n m1 -- sh -ec "$(declare -f waitInstanceReady waitInstanceBooted); waitInstanceBooted u1; waitInstanceBooted u2" ||
+        [ "$(lxc exec -T -n m1 -- lxc list -f csv -c s | grep -cxF RUNNING || true)" != "2" ]; then
+        lxc exec -T -n m1 -- lxc list || true
         for m in $(seq "${SIZE}"); do
             echo "::group::lxd logs for m${m}"
-            lxc exec "m${m}" -- journalctl --quiet --no-hostname --no-pager --boot=0 --lines=100 --unit=snap.lxd.daemon.service || true
+            lxc exec -T -n "m${m}" -- journalctl --quiet --no-hostname --no-pager --boot=0 --lines=100 --unit=snap.lxd.daemon.service || true
+            lxc exec -T -n "m${m}" -- tail -n 100 /var/snap/lxd/common/lxd/logs/lxd.log || true
             echo "::endgroup::"
         done
         exit 1
