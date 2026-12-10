@@ -29,91 +29,41 @@ func (cg *CGroup) SetMaxProcesses(limit int64) error {
 
 // GetMemorySoftLimit returns the soft limit for memory.
 func (cg *CGroup) GetMemorySoftLimit() (int64, error) {
-	version := cgControllers["memory"]
-	switch version {
-	case Unavailable:
-		return -1, ErrControllerMissing
-	case V1:
-		val, err := cg.rw.Get(version, "memory", "memory.soft_limit_in_bytes")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
-	case V2:
-		val, err := cg.rw.Get(version, "memory", "memory.high")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
+	val, err := cg.get("memory.high")
+	if err != nil {
+		return -1, err
 	}
 
-	return -1, ErrUnknownVersion
+	n, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
+	}
+
+	return n, nil
 }
 
 // SetMemorySoftLimit set the soft limit for memory.
 func (cg *CGroup) SetMemorySoftLimit(limit int64) error {
-	version := cgControllers["memory"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1:
-		return cg.rw.Set(version, "memory", "memory.soft_limit_in_bytes", strconv.FormatInt(limit, 10))
-	case V2:
-		if limit == -1 {
-			return cg.rw.Set(version, "memory", "memory.high", "max")
-		}
-
-		return cg.rw.Set(version, "memory", "memory.high", strconv.FormatInt(limit, 10))
+	if limit == -1 {
+		return cg.set("memory.high", "max")
 	}
 
-	return ErrUnknownVersion
+	return cg.set("memory.high", strconv.FormatInt(limit, 10))
 }
 
 // GetMemoryLimit return the hard limit for memory.
 func (cg *CGroup) GetMemoryLimit() (int64, error) {
-	version := cgControllers["memory"]
-	switch version {
-	case Unavailable:
-		return -1, ErrControllerMissing
-	case V1:
-		val, err := cg.rw.Get(version, "memory", "memory.limit_in_bytes")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
-	case V2:
-		val, err := cg.rw.Get(version, "memory", "memory.max")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
+	val, err := cg.get("memory.max")
+	if err != nil {
+		return -1, err
 	}
 
-	return -1, ErrUnknownVersion
+	n, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
+	}
+
+	return n, nil
 }
 
 // GetEffectiveMemoryLimit return the effective hard limit for memory.
@@ -135,21 +85,11 @@ func (cg *CGroup) GetEffectiveMemoryLimit() (int64, error) {
 
 // SetMemoryLimit sets the hard limit for memory.
 func (cg *CGroup) SetMemoryLimit(limit int64) error {
-	version := cgControllers["memory"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1:
-		return cg.rw.Set(version, "memory", "memory.limit_in_bytes", strconv.FormatInt(limit, 10))
-	case V2:
-		if limit == -1 {
-			return cg.rw.Set(version, "memory", "memory.max", "max")
-		}
-
-		return cg.rw.Set(version, "memory", "memory.max", strconv.FormatInt(limit, 10))
+	if limit == -1 {
+		return cg.set("memory.max", "max")
 	}
 
-	return ErrUnknownVersion
+	return cg.set("memory.max", strconv.FormatInt(limit, 10))
 }
 
 // GetMemoryUsage returns the current use of memory.
@@ -204,35 +144,11 @@ func (cg *CGroup) GetProcessesUsage() (int64, error) {
 
 // SetMemorySwapLimit sets the hard limit for swap.
 func (cg *CGroup) SetMemorySwapLimit(limit int64) error {
-	version := cgControllers["memory"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1:
-		if limit == -1 {
-			return cg.rw.Set(version, "memory", "memory.memsw.limit_in_bytes", "-1")
-		}
-
-		val, err := cg.rw.Get(version, "memory", "memory.limit_in_bytes")
-		if err != nil {
-			return err
-		}
-
-		valInt, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return cg.rw.Set(version, "memory", "memory.memsw.limit_in_bytes", strconv.FormatInt(limit+valInt, 10))
-	case V2:
-		if limit == -1 {
-			return cg.rw.Set(version, "memory", "memory.swap.max", "max")
-		}
-
-		return cg.rw.Set(version, "memory", "memory.swap.max", strconv.FormatInt(limit, 10))
+	if limit == -1 {
+		return cg.set("memory.swap.max", "max")
 	}
 
-	return ErrUnknownVersion
+	return cg.set("memory.swap.max", strconv.FormatInt(limit, 10))
 }
 
 // GetCPUAcctUsageAll returns the user and system CPU times of each CPU thread in ns used by processes.
@@ -433,51 +349,21 @@ func (cg *CGroup) SetMemorySwappiness(limit int64) error {
 
 // GetMemorySwapLimit returns the hard limit on swap usage.
 func (cg *CGroup) GetMemorySwapLimit() (int64, error) {
-	version := cgControllers["memory"]
-	switch version {
-	case Unavailable:
-		return -1, ErrControllerMissing
-	case V1:
-		swapVal, err := cg.rw.Get(version, "memory", "memory.memsw.limit_in_bytes")
-		if err != nil {
-			return -1, err
-		}
-
-		swapValInt, err := strconv.ParseInt(swapVal, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", swapVal, err)
-		}
-
-		memVal, err := cg.rw.Get(version, "memory", "memory.limit_in_bytes")
-		if err != nil {
-			return -1, err
-		}
-
-		memValInt, err := strconv.ParseInt(memVal, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", memVal, err)
-		}
-
-		return swapValInt - memValInt, nil
-	case V2:
-		val, err := cg.rw.Get(version, "memory", "memory.swap.max")
-		if err != nil {
-			return -1, err
-		}
-
-		if val == "max" {
-			return shared.GetMeminfo("SwapTotal")
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
+	val, err := cg.get("memory.swap.max")
+	if err != nil {
+		return -1, err
 	}
 
-	return -1, ErrUnknownVersion
+	if val == "max" {
+		return shared.GetMeminfo("SwapTotal")
+	}
+
+	n, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
+	}
+
+	return n, nil
 }
 
 // GetMemorySwapUsage return current usage of swap.
