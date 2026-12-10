@@ -264,84 +264,43 @@ EOF
   lxc exec "c1" -- test -f /mnt/snap2
   lxc storage volume detach "${storage_pool}" "vol2" "c1"
 
-  lxc delete -f "c1"
   lxc storage volume delete "${storage_pool}" "vol1"
   lxc storage volume delete "${storage_pool}" "vol2"
 
-  # Check snapshot copy (mode pull).
-  lxc launch testimage "c1"
+  # Use the same running container to check each fresh copy of snap0.
   lxc storage volume create "${storage_pool}" "vol1" size=1MiB
   lxc storage volume attach "${storage_pool}" "vol1" "c1" /mnt
   lxc exec "c1" -- touch /mnt/foo
-  lxc delete -f "c1"
+  lxc storage volume detach "${storage_pool}" "vol1" "c1"
+  ! lxc exec "c1" -- test -e /mnt/foo || false
   lxc storage volume snapshot "${storage_pool}" "vol1" "snap0"
-  lxc storage volume copy "${storage_pool}/vol1/snap0" "${storage_pool}/vol2" --mode pull
-  lxc launch testimage "c1"
-  lxc storage volume attach "${storage_pool}" "vol2" "c1" /mnt
-  lxc exec "c1" -- test -f /mnt/foo
-  lxc delete -f "c1"
-  lxc storage volume delete "${storage_pool}" "vol2"
 
-  # Check snapshot copy (mode pull, remote).
-  lxc storage volume copy "${storage_pool}/vol1/snap0" "localhost:${storage_pool}/vol2" --mode pull
-  lxc launch testimage "c1"
-  lxc storage volume attach "${storage_pool}" "vol2" "c1" /mnt
-  lxc exec "c1" -- test -f /mnt/foo
-  lxc delete -f "c1"
-  lxc storage volume delete "${storage_pool}" "vol2"
+  local mode target_remote
+  for mode in pull push relay; do
+    for target_remote in "" "localhost:"; do
+      lxc storage volume copy "${storage_pool}/vol1/snap0" "${target_remote}${storage_pool}/vol2" --mode "${mode}"
+      lxc storage volume attach "${storage_pool}" "vol2" "c1" /mnt
+      lxc exec "c1" -- test -f /mnt/foo
+      lxc storage volume detach "${storage_pool}" "vol2" "c1"
+      lxc storage volume delete "${storage_pool}" "vol2"
+    done
+  done
 
-  # Check snapshot copy (mode push).
-  lxc storage volume copy "${storage_pool}/vol1/snap0" "${storage_pool}/vol2" --mode push
-  lxc launch testimage "c1"
-  lxc storage volume attach "${storage_pool}" "vol2" "c1" /mnt
-  lxc exec "c1" -- test -f /mnt/foo
-  lxc delete -f "c1"
-  lxc storage volume delete "${storage_pool}" "vol2"
-
-  # Check snapshot copy (mode push, remote).
-  lxc storage volume copy "${storage_pool}/vol1/snap0" "localhost:${storage_pool}/vol2" --mode push
-  lxc launch testimage "c1"
-  lxc storage volume attach "${storage_pool}" "vol2" "c1" /mnt
-  lxc exec "c1" -- test -f /mnt/foo
-  lxc delete -f "c1"
-  lxc storage volume delete "${storage_pool}" "vol2"
-
-  # Check snapshot copy (mode relay).
-  lxc storage volume copy "${storage_pool}/vol1/snap0" "${storage_pool}/vol2" --mode relay
-  lxc launch testimage "c1"
-  lxc storage volume attach "${storage_pool}" "vol2" "c1" /mnt
-  lxc exec "c1" -- test -f /mnt/foo
-  lxc delete -f "c1"
-  lxc storage volume delete "${storage_pool}" "vol2"
-
-  # Check snapshot copy (mode relay, remote).
-  lxc storage volume copy "${storage_pool}/vol1/snap0" "localhost:${storage_pool}/vol2" --mode relay
-  lxc launch testimage "c1"
-  lxc storage volume attach "${storage_pool}" "vol2" "c1" /mnt
-  lxc exec "c1" -- test -f /mnt/foo
-  lxc delete -f "c1"
-  lxc storage volume delete "${storage_pool}" "vol2"
-
-  # Check snapshot copy between pools.
+  # Check snapshot copies between pools, locally and with each side addressed over HTTPS.
   lxc storage create "${storage_pool2}" dir
   lxc storage volume copy "${storage_pool}/vol1/snap0" "${storage_pool2}/vol2"
-  lxc launch testimage "c1"
   lxc storage volume attach "${storage_pool2}" "vol2" "c1" /mnt
   lxc exec "c1" -- test -f /mnt/foo
-  lxc delete -f "c1"
+  lxc storage volume detach "${storage_pool2}" "vol2" "c1"
   lxc storage volume delete "${storage_pool2}" "vol2"
-  lxc storage delete "${storage_pool2}"
 
-  # Check snapshot copy between pools (remote).
-  lxc storage create "${storage_pool2}" dir
   lxc storage volume copy "${storage_pool}/vol1/snap0" "localhost:${storage_pool2}/vol2"
-  lxc launch testimage "c1"
   lxc storage volume attach "${storage_pool2}" "vol2" "c1" /mnt
   lxc exec "c1" -- test -f /mnt/foo
-  lxc delete -f "c1"
+  lxc storage volume detach "${storage_pool2}" "vol2" "c1"
   lxc storage volume delete "${storage_pool2}" "vol2"
+
   lxc storage volume copy "localhost:${storage_pool}/vol1/snap0" "${storage_pool2}/vol2"
-  lxc launch testimage "c1"
   lxc storage volume attach "${storage_pool2}" "vol2" "c1" /mnt
   lxc exec "c1" -- test -f /mnt/foo
   lxc delete -f "c1"
