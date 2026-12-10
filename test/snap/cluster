@@ -98,6 +98,7 @@ upgrade_cluster() {
     instance_connectivity_checks
 
     echo "==> Restarting the cluster"
+    lxc exec -T -n m1 -- lxc list -c nsL,boot.autostart,volatile.last_state.power
     lxc restart --all
     wait_for_online_cluster
 
@@ -143,11 +144,15 @@ print_log() {
 instance_connectivity_checks() {
     if ! lxc exec -T -n m1 -- sh -ec "$(declare -f waitInstanceReady waitInstanceBooted); waitInstanceBooted u1; waitInstanceBooted u2" ||
         [ "$(lxc exec -T -n m1 -- lxc list -f csv -c s | grep -cxF RUNNING || true)" != "2" ]; then
-        lxc exec -T -n m1 -- lxc list || true
+        lxc exec -T -n m1 -- lxc list -c nsL,boot.autostart,volatile.last_state.power || true
         for m in $(seq "${SIZE}"); do
             echo "::group::lxd logs for m${m}"
             lxc exec -T -n "m${m}" -- journalctl --quiet --no-hostname --no-pager --boot=0 --lines=100 --unit=snap.lxd.daemon.service || true
-            lxc exec -T -n "m${m}" -- tail -n 100 /var/snap/lxd/common/lxd/logs/lxd.log || true
+            lxc exec -T -n "m${m}" -- sh -c '
+                cd /var/snap/lxd/common/lxd/logs || exit 1
+                if [ -f lxd.log.1 ]; then tail -n 100 lxd.log.1; fi
+                tail -n 100 lxd.log
+            ' || true
             echo "::endgroup::"
         done
         exit 1
