@@ -88,8 +88,33 @@ lxc config device remove v1 iso
 
 ## Containers
 
-Unlike virtual machines, container guests rely on the host's kernel for execution. Since each Linux distribution ships with a unique set of features supported by their official kernels, the possibilities are almost endless.
-As such, the following compatibility table focuses on hosts running Ubuntu LTS releases with LXD `5.21/stable` and Ubuntu releases as container guests. The main compatibility factor is the `cgroup` version required by the container and supported by the host.
+System containers share the host kernel. Their init system and any software that manages resource limits must work with the host's cgroup hierarchy.
+
+The table shows **cgroup compatibility** for this version of LXD on the Ubuntu 24.04 LTS minimum host and the Ubuntu 26.04 LTS compatibility baseline for LXD 6.10 LTS (see {ref}`ref-releases-lts-kernel-support`).
+Both hosts use unified cgroup v2 by default. A compatible entry means the guest can use that hierarchy. Individual applications and custom images can have additional requirements.
+
+Host OS (GA kernel)    | Ubuntu 16.04 LTS | Ubuntu 18.04 LTS | Ubuntu 20.04 LTS | Ubuntu 22.04 LTS | Ubuntu 24.04 LTS | Ubuntu 24.10 | Ubuntu 26.04 LTS
+:---                   | :---             | :---             | :---             | :---             | :---             | :---         | :---
+Ubuntu 24.04 LTS (6.8) | Requires v1      | Compatible       | Compatible       | Compatible       | Compatible       | Compatible   | Compatible
+Ubuntu 26.04 LTS (7.0) | Requires v1      | Compatible       | Compatible       | Compatible       | Compatible       | Compatible   | Compatible
+
+### Upgrading a host that uses cgroup v1
+
+On a default Ubuntu 24.04 host (kernel 6.8, systemd 255.4), containers that already work with cgroup v2 can continue to use it.
+Earlier LXD versions could also run Ubuntu 16.04 and CentOS 7 system containers on that host if the administrator booted it with `systemd.unified_cgroup_hierarchy=0`.
+LXD now requires unified cgroup v2 at daemon startup. On a host configured for v1 or hybrid mode, move workloads that need v1 to a VM or update their userspace before switching the host to v2 and upgrading LXD.
+For an image marked `requirements.cgroup=v1`, LXD rejects the container at startup. An unmarked legacy image can appear to be running even though PID 1 has frozen while mounting `/sys/fs/cgroup/systemd`.
+Also check applications that read or write v1 controller files even when the container's init system can boot on v2.
+Profiles using v1-specific `raw.lxc` resource limits also need v2 equivalents. The legacy `limits.memory.swap.priority` setting is accepted but has no effect on v2.
+A VM boots its own kernel and can use v1 internally.
+
+Ubuntu switched to unified v2 by default in 21.10. Ubuntu 24.10's systemd 256 first required an explicit override to boot in legacy or hybrid mode.
+Upstream systemd 258 removed both modes. Ubuntu 26.04, which ships systemd 259, therefore already requires v2.
+See the [Ubuntu 21.10 release notes](https://documentation.ubuntu.com/release-notes/21.10/#base-system), the [Ubuntu 24.10 release notes](https://documentation.ubuntu.com/release-notes/24.10/#systemd-v256-5), and the [Ubuntu 26.04 removal notice](https://documentation.ubuntu.com/release-notes/26.04/changes-since-previous-interim/#cgroup-v1-support-has-been-removed).
+
+### LXD 5.21 LTS
+
+The following table records the earlier container compatibility results for `5.21/stable`, including hosts that use the v1 fallback.
 
 Host OS   /  Guest OS             | Ubuntu 16.04 LTS | Ubuntu 18.04 LTS | Ubuntu 20.04 LTS | Ubuntu 22.04 LTS | Ubuntu 24.04 LTS | Ubuntu 24.10
 :---                              | :---             | :---             | :---             | :---             | :---             | :---
@@ -99,8 +124,8 @@ Ubuntu 22.04 LTS 5.15.0           |  🟢 [^13]        | ✅               | ✅
 Ubuntu 22.04 LTS 6.8.0 (HWE)      |  🟢 [^13]        | ✅               | ✅               | ✅               | ✅               | ✅
 Ubuntu 24.04 LTS 6.8.0            |  🟢 [^13]        | ✅               | ✅               | ✅               | ✅               | ✅
 
-[^10]: The 5.4.0 kernel is below the minimum supported version (see {ref}`requirements-kernel`)
-[^11]: Ubuntu 24.10 and later require `cgroupv2` which is not supported by Ubuntu 20.04 LTS regular kernel.
+[^10]: The 5.4.0 kernel is below the minimum supported by LXD 5.21.
+[^11]: The Ubuntu 24.10 guest requires cgroup v2. On a 20.04 host, use the HWE kernel with v2 enabled.
 [^12]: Requires enabling `cgroupv2` support by booting with `systemd.unified_cgroup_hierarchy=1`
 [^13]: Requires enabling `cgroupv1` support by booting with `systemd.unified_cgroup_hierarchy=0`
 
