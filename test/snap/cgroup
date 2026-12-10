@@ -34,11 +34,7 @@ else
     [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "SwapTotal:             0 kB" ]
 fi
 
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "1024" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
 
 if [ -e "/sys/fs/cgroup/pids" ]; then
     [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids/pids.max)" = "max" ]
@@ -86,35 +82,17 @@ sleep 2
 [ "$(lxc exec c1 -- nproc)" = "${NPROC}" ]
 
 lxc config set c1 limits.cpu.priority 5
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "1019" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "95" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "95" ]
 
 lxc config unset c1 limits.cpu.priority
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "1024" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
 
 lxc config set c1 limits.cpu.allowance 10%
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "102" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "10" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "10" ]
 
 lxc config set c1 limits.cpu.allowance 10ms/100ms
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "1024" ]
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)" = "100000" ]
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us)" = "10000" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.max)" = "10000 100000" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.max)" = "10000 100000" ]
 lxc config unset c1 limits.cpu.allowance
 
 echo "==> Testing memory limits"
