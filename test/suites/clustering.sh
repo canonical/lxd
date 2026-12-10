@@ -6811,7 +6811,7 @@ test_clustering_replicator_metrics() {
   LXD_DIR="${LXD_ONE_DIR}" lxc profile device add default root disk path="/" pool="${pool_one}" --project replicator-project
   LXD_DIR="${LXD_TWO_DIR}" lxc profile device add default root disk path="/" pool="${pool_two}" --project replicator-project
 
-  local metrics success_ts snapshot_ts previous_success_ts monfile mon_pid
+  local metrics success_ts snapshot_ts previous_success_ts monfile
 
   sub_test "Verify a replicator that has never run reports as pending"
 
@@ -6845,10 +6845,7 @@ test_clustering_replicator_metrics() {
   LXD_DIR="${LXD_ONE_DIR}" lxc launch testimage c1 --project replicator-project -d "${SMALL_ROOT_DISK}"
 
   monfile="${TEST_DIR}/replicator-events.jsonl"
-  rm -f "${monfile}"
-  LXD_DIR="${LXD_ONE_DIR}" stdbuf -oL lxc monitor --all-projects --type=lifecycle --format=json > "${monfile}" &
-  mon_pid=$!
-  sleep 0.5
+  LXD_DIR="${LXD_ONE_DIR}" lxc_monitor_start "${monfile}" --all-projects --type=lifecycle --format=json
 
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run metrics-replicator --project replicator-project
 
@@ -6856,8 +6853,6 @@ test_clustering_replicator_metrics() {
   # outcome of the run, including the recovery point it achieved.
   replicator_wait_event "${monfile}" \
     'map(select(.metadata.action == "replicator-run" and .metadata.context.status == "Completed" and .metadata.context.instances_total == 1 and .metadata.context.instances_failed == 0 and .metadata.context.effective_rpo_seconds >= 0)) | length == 1'
-
-  kill_go_proc "${mon_pid}"
 
   metrics="$(LXD_DIR="${LXD_ONE_DIR}" lxc query /1.0/metrics)"
   replicator_assert_run_status "${metrics}" replicator-project metrics-replicator Completed
@@ -6879,11 +6874,6 @@ test_clustering_replicator_metrics() {
   LXD_DIR="${LXD_TWO_DIR}" lxc delete c1 --project replicator-project
   LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project limits.instances=0
 
-  rm -f "${monfile}"
-  LXD_DIR="${LXD_ONE_DIR}" stdbuf -oL lxc monitor --all-projects --type=lifecycle --format=json > "${monfile}" &
-  mon_pid=$!
-  sleep 0.5
-
   if LXD_DIR="${LXD_ONE_DIR}" lxc replicator run metrics-replicator --project replicator-project; then
     echo "ERROR: replicator run unexpectedly succeeded with a failing instance" >&2
     exit 1
@@ -6892,7 +6882,7 @@ test_clustering_replicator_metrics() {
   replicator_wait_event "${monfile}" \
     'map(select(.metadata.action == "replicator-run" and .metadata.context.status == "Failed" and .metadata.context.instances_total == 1 and .metadata.context.instances_failed == 1)) | length == 1'
 
-  kill_go_proc "${mon_pid}"
+  kill_go_proc "${LXC_MONITOR_PID}"
 
   metrics="$(LXD_DIR="${LXD_ONE_DIR}" lxc query /1.0/metrics)"
   replicator_assert_run_status "${metrics}" replicator-project metrics-replicator Failed
