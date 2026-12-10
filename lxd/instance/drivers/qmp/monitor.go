@@ -183,7 +183,8 @@ func (m *Monitor) ping() error {
 			return nil
 		}
 
-		m.Disconnect()
+		// A write can fail before the event reader reaches EOF. Let the reader
+		// deliver the shutdown event and disconnect the monitor.
 		return ErrMonitorDisconnect
 	}
 
