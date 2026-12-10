@@ -316,6 +316,9 @@ test_container_copy_start() {
   lxc copy c1 cls:c1 --target node1
   lxc snapshot cls:c1
 
+  # Keep a source on node1 for copies requested through node2 and placed on node3.
+  LXD_DIR="${LXD_ONE_DIR}" lxc copy c1 c-redirect-source --target node1
+
   # When the server decides to use copy instead of migration, the mode is ignored.
   # This is the case when using a remote pool.
   for mode in pull push relay; do
@@ -335,26 +338,21 @@ test_container_copy_start() {
 
     LXD_DIR="${LXD_ONE_DIR}" lxc delete -f c2
 
-    # Create an instance on the first cluster member.
-    # Then test if an instance copy triggered on another cluster gets redirected to the source cluster member.
-    # In addition force the placement on a third cluster member different than the source/trigger to also cause a move of the instance.
-    LXD_DIR="${LXD_ONE_DIR}" lxc copy c1 c2 --target node1
-
     echo "==> Check the instance copy can be triggered from any other member than the source with a final placement on a different member"
-    LXD_DIR="${LXD_TWO_DIR}" lxc copy c2 c3 --target node3 --mode "${mode}" --start
+    LXD_DIR="${LXD_TWO_DIR}" lxc copy c-redirect-source c3 --target node3 --mode "${mode}" --start
 
-    echo "==> Check the instance was placed on node2"
+    echo "==> Check the instance was placed on node3"
     LXD_DIR="${LXD_ONE_DIR}" lxc info c3 | grep -xF "Location: node3"
 
     echo "==> Check the copied container is running"
     [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "RUNNING" ]
 
-    LXD_DIR="${LXD_ONE_DIR}" lxc delete -f c2 c3
+    LXD_DIR="${LXD_ONE_DIR}" lxc delete -f c3
   done
 
   # Cleanup
   lxc delete -f c1
-  lxc delete -f cls:c1
+  lxc delete -f cls:c1 cls:c-redirect-source
   lxc remote remove cls
   lxc config set core.https_address "${old_address}"
   lxc network delete foo
