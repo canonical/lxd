@@ -608,46 +608,16 @@ func (cg *CGroup) SetBlkioLimit(dev string, oType string, uType string, limit in
 
 // SetCPUShare sets the weight of each group in the same hierarchy.
 func (cg *CGroup) SetCPUShare(limit int64) error {
-	version := cgControllers["cpu"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1:
-		return cg.rw.Set(version, "cpu", "cpu.shares", strconv.FormatInt(limit, 10))
-	case V2:
-		return cg.rw.Set(version, "cpu", "cpu.weight", strconv.FormatInt(limit, 10))
-	}
-
-	return ErrUnknownVersion
+	return cg.set("cpu.weight", strconv.FormatInt(limit, 10))
 }
 
 // SetCPUCfsLimit sets the quota and duration in ms for each scheduling period.
 func (cg *CGroup) SetCPUCfsLimit(limitPeriod int64, limitQuota int64) error {
-	version := cgControllers["cpu"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1:
-		err := cg.rw.Set(version, "cpu", "cpu.cfs_quota_us", strconv.FormatInt(limitQuota, 10))
-		if err != nil {
-			return err
-		}
-
-		err = cg.rw.Set(version, "cpu", "cpu.cfs_period_us", strconv.FormatInt(limitPeriod, 10))
-		if err != nil {
-			return err
-		}
-
-		return nil
-	case V2:
-		if limitPeriod == -1 && limitQuota == -1 {
-			return cg.rw.Set(version, "cpu", "cpu.max", "max")
-		}
-
-		return cg.rw.Set(version, "cpu", "cpu.max", strconv.FormatInt(limitQuota, 10)+" "+strconv.FormatInt(limitPeriod, 10))
+	if limitPeriod == -1 && limitQuota == -1 {
+		return cg.set("cpu.max", "max")
 	}
 
-	return ErrUnknownVersion
+	return cg.set("cpu.max", strconv.FormatInt(limitQuota, 10)+" "+strconv.FormatInt(limitPeriod, 10))
 }
 
 // SetHugepagesLimit applies a limit to the number of processes.
@@ -671,43 +641,17 @@ func (cg *CGroup) SetHugepagesLimit(pageType string, limit int64) error {
 
 // GetEffectiveCpuset returns the current set of CPUs for the cgroup.
 func (cg *CGroup) GetEffectiveCpuset() (string, error) {
-	version := cgControllers["cpuset"]
-	switch version {
-	case Unavailable:
-		return "", ErrControllerMissing
-	case V1:
-		return cg.rw.Get(version, "cpuset", "cpuset.effective_cpus")
-	case V2:
-		return cg.rw.Get(version, "cpuset", "cpuset.cpus.effective")
-	}
-
-	return "", ErrUnknownVersion
+	return cg.get("cpuset.cpus.effective")
 }
 
 // GetCpuset returns the current set of CPUs for the cgroup.
 func (cg *CGroup) GetCpuset() (string, error) {
-	version := cgControllers["cpuset"]
-	switch version {
-	case Unavailable:
-		return "", ErrControllerMissing
-	case V1, V2:
-		return cg.rw.Get(version, "cpuset", "cpuset.cpus")
-	}
-
-	return "", ErrUnknownVersion
+	return cg.get("cpuset.cpus")
 }
 
 // SetCpuset set the currently allowed set of CPUs for the cgroups.
 func (cg *CGroup) SetCpuset(limit string) error {
-	version := cgControllers["cpuset"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1, V2:
-		return cg.rw.Set(version, "cpuset", "cpuset.cpus", limit)
-	}
-
-	return ErrUnknownVersion
+	return cg.set("cpuset.cpus", limit)
 }
 
 // GetMemoryStats returns memory stats.
