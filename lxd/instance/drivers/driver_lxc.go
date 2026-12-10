@@ -7181,28 +7181,18 @@ type lxcCgroupReadWriter struct {
 	running bool
 }
 
-// Get retrieves the value of a cgroup key for a specific controller and version.
-func (rw *lxcCgroupReadWriter) Get(version cgroup.Backend, _ string, key string) (string, error) {
+// Get retrieves the value of a cgroup key.
+func (rw *lxcCgroupReadWriter) Get(_ cgroup.Backend, _ string, key string) (string, error) {
 	if !rw.running {
-		lxcKey := "lxc.cgroup." + key
-
-		if version == cgroup.V2 {
-			lxcKey = "lxc.cgroup2." + key
-		}
-
-		return strings.Join(rw.cc.ConfigItem(lxcKey), "\n"), nil
+		return strings.Join(rw.cc.ConfigItem("lxc.cgroup2."+key), "\n"), nil
 	}
 
 	return strings.Join(rw.cc.CgroupItem(key), "\n"), nil
 }
 
-// Set writes a value to a cgroup key for a specific controller and version.
-func (rw *lxcCgroupReadWriter) Set(version cgroup.Backend, _ string, key string, value string) error {
+// Set writes a value to a cgroup key.
+func (rw *lxcCgroupReadWriter) Set(_ cgroup.Backend, _ string, key string, value string) error {
 	if !rw.running {
-		if version == cgroup.V1 {
-			return lxcSetConfigItem(rw.cc, "lxc.cgroup."+key, value)
-		}
-
 		return lxcSetConfigItem(rw.cc, "lxc.cgroup2."+key, value)
 	}
 
