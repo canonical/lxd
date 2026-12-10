@@ -36,11 +36,7 @@ fi
 
 [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
 
-if [ -e "/sys/fs/cgroup/pids" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids/pids.max)" = "max" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids.max)" = "max" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids.max)" = "max" ]
 
 if [ -e "/sys/fs/cgroup/memory" ]; then
     [ "$(lxc exec c1 -- cat /sys/fs/cgroup/memory/memory.swappiness)" = "$(cat /sys/fs/cgroup/memory/memory.swappiness)" ]
@@ -161,11 +157,7 @@ fi
 
 echo "==> Testing process limits"
 lxc config set c1 limits.processes=2000
-if [ -e "/sys/fs/cgroup/pids" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids/pids.max)" = "2000" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids.max)" = "2000" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids.max)" = "2000" ]
 
 lxc restart c1 --force
 waitInstanceReady c1
