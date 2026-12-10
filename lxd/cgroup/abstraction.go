@@ -112,37 +112,17 @@ func (cg *CGroup) SetMemoryLimit(limit int64) error {
 
 // GetMemoryUsage returns the current use of memory.
 func (cg *CGroup) GetMemoryUsage() (int64, error) {
-	version := cgControllers["memory"]
-	switch version {
-	case Unavailable:
-		return -1, ErrControllerMissing
-	case V1:
-		val, err := cg.rw.Get(version, "memory", "memory.usage_in_bytes")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
-	case V2:
-		val, err := cg.rw.Get(version, "memory", "memory.current")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
+	val, err := cg.get("memory.current")
+	if err != nil {
+		return -1, err
 	}
 
-	return -1, ErrUnknownVersion
+	n, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
+	}
+
+	return n, nil
 }
 
 // GetProcessesUsage returns the current number of pids.
@@ -310,47 +290,17 @@ func (cg *CGroup) GetMemorySwapLimit() (int64, error) {
 
 // GetMemorySwapUsage return current usage of swap.
 func (cg *CGroup) GetMemorySwapUsage() (int64, error) {
-	version := cgControllers["memory"]
-	switch version {
-	case Unavailable:
-		return -1, ErrControllerMissing
-	case V1:
-		swapVal, err := cg.rw.Get(version, "memory", "memory.memsw.usage_in_bytes")
-		if err != nil {
-			return -1, err
-		}
-
-		swapValInt, err := strconv.ParseInt(swapVal, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", swapVal, err)
-		}
-
-		memVal, err := cg.rw.Get(version, "memory", "memory.usage_in_bytes")
-		if err != nil {
-			return -1, err
-		}
-
-		memValInt, err := strconv.ParseInt(memVal, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", memVal, err)
-		}
-
-		return swapValInt - memValInt, nil
-	case V2:
-		val, err := cg.rw.Get(version, "memory", "memory.swap.current")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
+	val, err := cg.get("memory.swap.current")
+	if err != nil {
+		return -1, err
 	}
 
-	return -1, ErrUnknownVersion
+	n, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
+	}
+
+	return n, nil
 }
 
 // GetBlkioWeight returns the currently allowed range of weights.
@@ -434,21 +384,9 @@ func (cg *CGroup) SetCpuset(limit string) error {
 
 // GetMemoryStats returns memory stats.
 func (cg *CGroup) GetMemoryStats() (map[string]uint64, error) {
-	var (
-		err   error
-		stats string
-	)
-
 	out := make(map[string]uint64)
 
-	version := cgControllers["memory"]
-	switch version {
-	case Unavailable:
-		return nil, ErrControllerMissing
-	case V1, V2:
-		stats, err = cg.rw.Get(version, "memory", "memory.stat")
-	}
-
+	stats, err := cg.get("memory.stat")
 	if err != nil {
 		return nil, err
 	}
@@ -460,29 +398,27 @@ func (cg *CGroup) GetMemoryStats() (map[string]uint64, error) {
 		}
 
 		switch key {
-		case "total_active_anon", "active_anon":
+		case "active_anon":
 			out["active_anon"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_active_file", "active_file":
+		case "active_file":
 			out["active_file"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_inactive_anon", "inactive_anon":
+		case "inactive_anon":
 			out["inactive_anon"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_inactive_file", "inactive_file":
+		case "inactive_file":
 			out["inactive_file"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_unevictable", "unevictable":
+		case "unevictable":
 			out["unevictable"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_writeback", "file_writeback":
+		case "file_writeback":
 			out["writeback"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_dirty", "file_dirty":
+		case "file_dirty":
 			out["dirty"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_mapped_file", "file_mapped":
+		case "file_mapped":
 			out["mapped"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_rss": // v1 only
-			out["rss"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_shmem", "shmem":
+		case "shmem":
 			out["shmem"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_cache", "file":
+		case "file":
 			out["cache"], _ = strconv.ParseUint(value, 10, 64)
-		case "total_slab_reclaimable", "slab_reclaimable":
+		case "slab_reclaimable":
 			out["slab_reclaimable"], _ = strconv.ParseUint(value, 10, 64)
 		}
 	}
@@ -496,22 +432,7 @@ func (cg *CGroup) GetMemoryStats() (map[string]uint64, error) {
 
 // GetOOMKills returns the number of oom kills.
 func (cg *CGroup) GetOOMKills() (uint64, error) {
-	var (
-		err   error
-		stats string
-	)
-
-	version := cgControllers["memory"]
-
-	switch version {
-	case V1:
-		stats, err = cg.rw.Get(version, "memory", "memory.oom_control")
-	case V2:
-		stats, err = cg.rw.Get(version, "memory", "memory.events")
-	default:
-		return 0, ErrControllerMissing
-	}
-
+	stats, err := cg.get("memory.events")
 	if err != nil {
 		return 0, err
 	}
