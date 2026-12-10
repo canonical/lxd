@@ -23,6 +23,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/rsync"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
@@ -627,6 +628,20 @@ func ImageDownload(ctx context.Context, s *state.State, op *operations.Operation
 			if err != nil {
 				return nil, err
 			}
+		}
+	}
+
+	// Flush the files now that they are at their final path. The image record
+	// created below must not outlive them across a power loss.
+	err = filesystem.SyncFile(filepath.Join(destRoot.Name(), fp))
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.RootfsSize > 0 {
+		err = filesystem.SyncFile(filepath.Join(destRoot.Name(), fp+".rootfs"))
+		if err != nil {
+			return nil, err
 		}
 	}
 

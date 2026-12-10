@@ -154,6 +154,25 @@ func SyncFS(path string) error {
 	return unix.Syncfs(int(fsFile.Fd()))
 }
 
+// SyncFile flushes a file and its directory entry to disk, so that both survive a power loss.
+// Callers pass the final path, because a rename after the sync would leave the new entry unflushed.
+func SyncFile(path string) error {
+	for _, name := range []string{path, filepath.Dir(path)} {
+		f, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+
+		err = f.Sync()
+		_ = f.Close()
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // PathNameEncode encodes a path string to be used as part of a file name.
 // The encoding scheme replaces "-" with "--" and then "/" with "-".
 func PathNameEncode(text string) string {
