@@ -20,19 +20,11 @@ type CGroup struct {
 
 // SetMaxProcesses applies a limit to the number of processes.
 func (cg *CGroup) SetMaxProcesses(limit int64) error {
-	version := cgControllers["pids"]
-	switch version {
-	case Unavailable:
-		return ErrControllerMissing
-	case V1, V2:
-		if limit == -1 {
-			return cg.rw.Set(version, "pids", "pids.max", "max")
-		}
-
-		return cg.rw.Set(version, "pids", "pids.max", strconv.FormatInt(limit, 10))
+	if limit == -1 {
+		return cg.set("pids.max", "max")
 	}
 
-	return ErrUnknownVersion
+	return cg.set("pids.max", strconv.FormatInt(limit, 10))
 }
 
 // GetMemorySoftLimit returns the soft limit for memory.
@@ -197,25 +189,17 @@ func (cg *CGroup) GetMemoryUsage() (int64, error) {
 
 // GetProcessesUsage returns the current number of pids.
 func (cg *CGroup) GetProcessesUsage() (int64, error) {
-	version := cgControllers["pids"]
-	switch version {
-	case Unavailable:
-		return -1, ErrControllerMissing
-	case V1, V2:
-		val, err := cg.rw.Get(version, "pids", "pids.current")
-		if err != nil {
-			return -1, err
-		}
-
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
-		}
-
-		return n, nil
+	val, err := cg.get("pids.current")
+	if err != nil {
+		return -1, err
 	}
 
-	return -1, ErrUnknownVersion
+	n, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
+	}
+
+	return n, nil
 }
 
 // SetMemorySwapLimit sets the hard limit for swap.
