@@ -748,10 +748,7 @@ func (d *qemu) onStop(ctx context.Context, target string) error {
 	}
 
 	// Record power state.
-	err = d.VolatileSet(map[string]string{
-		"volatile.last_state.power": instance.PowerStateStopped,
-		"volatile.last_state.ready": "false",
-	})
+	err = d.recordStoppedState()
 	if err != nil {
 		// Don't return an error here as we still want to cleanup the instance even if DB not available.
 		d.logger.Error("Failed recording last power state", logger.Ctx{"err": err})

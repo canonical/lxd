@@ -1911,6 +1911,14 @@ func (d *common) canMigrate(inst instance.Instance) (migrate bool, live bool) {
 	return true, live
 }
 
+// recordStoppedState clears readiness and records the power state to restore on startup.
+func (d *common) recordStoppedState() error {
+	return d.VolatileSet(map[string]string{
+		"volatile.last_state.power": instance.PowerStateStopped,
+		"volatile.last_state.ready": "false",
+	})
+}
+
 // recordLastState records last power and used time into local config and database config.
 func (d *common) recordLastState() error {
 	var err error
