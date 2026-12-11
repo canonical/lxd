@@ -13,6 +13,7 @@ import (
 	"github.com/canonical/lxd/lxd/instancewriter"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/rsync"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -194,15 +195,24 @@ func (d *cephfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteClos
 	err = vol.MountTask(func(mountPath string, progressReporter ioprogress.ProgressReporter) error {
 		path := shared.AddSlash(mountPath)
 
+		recvFSVol := func(volName string) error {
+			var wrapper ioprogress.ReaderWrapper
+			if volTargetArgs.TrackProgress {
+				wrapper = ioprogress.NewProgressReaderWrapper(ioprogress.WithDescriptiveProgressReporter("fs", volName, progressReporter))
+			}
+
+			err := rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+			if err != nil {
+				return err
+			}
+
+			return filesystem.SanitizeReceivedVolume(mountPath, vol.Type() != VolumeTypeCustom)
+		}
+
 		// Snapshots are sent first by the sender, so create these first.
 		for _, snapName := range volTargetArgs.Snapshots {
 			// Receive the snapshot.
-			var wrapper ioprogress.ReaderWrapper
-			if volTargetArgs.TrackProgress {
-				wrapper = ioprogress.NewProgressReaderWrapper(ioprogress.WithDescriptiveProgressReporter("fs", snapName, progressReporter))
-			}
-
-			err = rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+			err = recvFSVol(snapName)
 			if err != nil {
 				return err
 			}
@@ -229,12 +239,7 @@ func (d *cephfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteClos
 		}
 
 		// Receive the main volume from sender.
-		var wrapper ioprogress.ReaderWrapper
-		if volTargetArgs.TrackProgress {
-			wrapper = ioprogress.NewProgressReaderWrapper(ioprogress.WithDescriptiveProgressReporter("fs", vol.name, progressReporter))
-		}
-
-		return rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+		return recvFSVol(vol.name)
 	}, progressReporter)
 	if err != nil {
 		return err

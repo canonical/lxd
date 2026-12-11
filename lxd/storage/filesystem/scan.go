@@ -117,3 +117,27 @@ func CheckMetadataFilesAreRegular(root string) error {
 
 	return checkMetadataFilesAreRegular(rt)
 }
+
+// SanitizeReceivedVolume restores root ownership and 0100 permissions on instance volume
+// mount paths after an rsync receive.
+func SanitizeReceivedVolume(volMountPath string, isInstance bool) error {
+	return sanitizeReceivedVolume(volMountPath, isInstance, 0, 0, 0o100)
+}
+
+func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid int, instancePerm os.FileMode) error {
+	if isInstance {
+		// Restore root ownership and restrictive mode on the instance volume directory in case the
+		// sender's "." entry altered them before snapshots or final mount permissions are applied.
+		err := os.Chown(volMountPath, uid, gid)
+		if err != nil {
+			return fmt.Errorf("Failed restoring ownership of volume mount path %q: %w", volMountPath, err)
+		}
+
+		err = os.Chmod(volMountPath, instancePerm)
+		if err != nil {
+			return fmt.Errorf("Failed restoring permissions of volume mount path %q: %w", volMountPath, err)
+		}
+	}
+
+	return nil
+}
