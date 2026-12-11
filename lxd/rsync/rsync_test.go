@@ -256,8 +256,10 @@ func TestEntryPointsScrubEnv(t *testing.T) {
 	errSkipExec := errors.New("skip external rsync execution")
 	prevWrapper := RunWrapper
 	var capturedEnvs [][]string
-	RunWrapper = func(cmd *exec.Cmd, source string, destination string, socket string) (func(), error) {
+	var capturedXattrs []bool
+	RunWrapper = func(cmd *exec.Cmd, source string, destination string, socket string, xattrs bool) (func(), error) {
 		capturedEnvs = append(capturedEnvs, slices.Clone(cmd.Env))
+		capturedXattrs = append(capturedXattrs, xattrs)
 		return nil, errSkipExec
 	}
 
@@ -268,11 +270,13 @@ func TestEntryPointsScrubEnv(t *testing.T) {
 	_, err := LocalCopy(srcDir, dstDir, "", false)
 	require.ErrorIs(t, err, errSkipExec)
 
-	err = Send("vol", srcDir+"/", nil, nil, nil, "", "/usr/bin/lxd")
+	err = Send("vol", srcDir+"/", nil, nil, []string{"xattrs"}, "", "/usr/bin/lxd")
 	require.ErrorIs(t, err, errSkipExec)
 
 	err = Recv(dstDir+"/", nil, nil, nil)
 	require.ErrorIs(t, err, errSkipExec)
+
+	assert.Equal(t, []bool{false, true, false}, capturedXattrs)
 
 	require.Len(t, capturedEnvs, 3)
 	for _, env := range capturedEnvs {
@@ -300,14 +304,17 @@ func TestRecvConfineRoot(t *testing.T) {
 	})
 
 	var capturedArgs []string
-	RunWrapper = func(cmd *exec.Cmd, source string, destination string, socket string) (func(), error) {
+	var capturedXattrs bool
+	RunWrapper = func(cmd *exec.Cmd, source string, destination string, socket string, xattrs bool) (func(), error) {
 		capturedArgs = slices.Clone(cmd.Args)
+		capturedXattrs = xattrs
 		return nil, errSkipExec
 	}
 
 	supportsConfineRoot = func() bool { return true }
 	err := Recv(dstPath, nil, nil, nil)
 	require.ErrorIs(t, err, errSkipExec)
+	assert.False(t, capturedXattrs)
 
 	confineIdx := slices.Index(capturedArgs, "--confine-root="+dstPath)
 	sepIdx := slices.Index(capturedArgs, "--")
@@ -316,7 +323,8 @@ func TestRecvConfineRoot(t *testing.T) {
 	assert.Less(t, confineIdx, sepIdx)
 
 	supportsConfineRoot = func() bool { return false }
-	err = Recv(dstPath, nil, nil, nil)
+	err = Recv(dstPath, nil, nil, []string{"xattrs"})
 	require.ErrorIs(t, err, errSkipExec)
+	assert.True(t, capturedXattrs)
 	assert.NotContains(t, capturedArgs, "--confine-root="+dstPath)
 }
