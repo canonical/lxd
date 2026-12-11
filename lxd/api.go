@@ -208,6 +208,12 @@ func setCORSHeaders(rw http.ResponseWriter, req *http.Request, config *clusterCo
 	}
 }
 
+// isBrowserClient checks if the request is coming from a browser client.
+func isBrowserClient(r *http.Request) bool {
+	// Check if the User-Agent starts with "Mozilla" which is common for browsers.
+	return strings.HasPrefix(r.Header.Get("User-Agent"), "Mozilla")
+}
+
 // Return true if this an API request coming from a cluster node that is
 // notifying us of some user-initiated API request that needs some action to be
 // taken on this node as well.
