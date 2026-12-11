@@ -897,6 +897,39 @@ EOF
   lxc stop -f c2 c3
   [ "$(lxc list -f csv -c n || echo fail)" = "" ]
 
+  sub_test "instance-shutdown lifecycle events say whether the instance restarts"
+  lxc launch testimage c1
+  local monfile="${TEST_DIR}/instance-shutdown.jsonl"
+  lxc_monitor_start "${monfile}" --type=lifecycle --format=json
+  local mon_pid="${LXC_MONITOR_PID}"
+
+  # Guest initiated reboot.
+  lxc exec c1 -- reboot -f || true
+  for _ in $(seq 30); do
+    jq --exit-status --slurp 'any(.[]; .metadata.action == "instance-restarted")' "${monfile}" && break
+    sleep 1
+  done
+
+  # Guest initiated power off.
+  lxc exec c1 -- poweroff -f || true
+  for _ in $(seq 30); do
+    [ "$(lxc list -f csv -c s c1)" = "STOPPED" ] && break
+    sleep 1
+  done
+
+  # Clean shutdown through the API.
+  lxc start c1
+  lxc stop c1
+  for _ in $(seq 10); do
+    jq --exit-status --slurp 'map(select(.metadata.action == "instance-shutdown")) | length == 3' "${monfile}" && break
+    sleep 1
+  done
+
+  kill_go_proc "${mon_pid}"
+  jq --exit-status --slurp '[.[] | select(.metadata.action == "instance-shutdown") | .metadata.context.action] == ["reboot", "stop", "stop"]' "${monfile}"
+  rm "${monfile}"
+  lxc delete c1
+
   # Cleanup
   fingerprint="$(lxc config trust ls --format csv | cut -d, -f4)"
   lxc config trust remove "${fingerprint}"
@@ -946,6 +979,53 @@ test_loopback_ip_addresses_vm() {
   lxc exec lo-vm-test -- ip -6 addr add 2001:db8::11/128 dev lo
   _loopback_ip_addresses_check lo-vm-test 192.0.2.11 2001:db8::11
   lxc delete -f lo-vm-test
+}
+
+# systemd-logind must be running for a VM to act on the ACPI power button.
+# Booting a small VM can take over 120s in CI, longer than a single lxc call may
+# run, so wait across several calls.
+_wait_logind() {
+  local name="${1}"
+  for _ in 1 2 3; do
+    lxc exec "${name}" -- timeout 100 sh -c 'until systemctl is-active --quiet systemd-logind; do sleep 1; done' && return 0
+  done
+  return 1
+}
+
+# Run "lxc <action> <name>" and check the instance-shutdown event's context
+# action. The monitor is started just before the action because every lxc call,
+# including "lxc monitor", is stopped after 120s.
+_check_shutdown_action() {
+  local action="${1}" name="${2}" expected="${3}"
+  local monfile="${TEST_DIR}/instance-shutdown-${action}.jsonl"
+  lxc_monitor_start "${monfile}" --type=lifecycle --format=json
+  local mon_pid="${LXC_MONITOR_PID}"
+
+  lxc "${action}" "${name}"
+
+  for _ in $(seq 10); do
+    jq --exit-status --slurp 'any(.[]; .metadata.action == "instance-shutdown")' "${monfile}" && break
+    sleep 1
+  done
+
+  kill_go_proc "${mon_pid}"
+  jq --exit-status --slurp --arg expected "${expected}" '[.[] | select(.metadata.action == "instance-shutdown") | .metadata.context.action] == [$expected]' "${monfile}"
+  rm "${monfile}"
+}
+
+test_instance_shutdown_action_vm() {
+  ensure_import_ubuntu_vm_image
+
+  lxc launch ubuntu-vm v1 --vm -c limits.memory=384MiB -d "${SMALL_VM_ROOT_DISK}"
+  waitInstanceReady v1
+  _wait_logind v1
+  _check_shutdown_action restart v1 reboot
+
+  waitInstanceReady v1
+  _wait_logind v1
+  _check_shutdown_action stop v1 stop
+
+  lxc delete -f v1
 }
 
 test_snap_basic_usage_vm() {
