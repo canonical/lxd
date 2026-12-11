@@ -213,6 +213,7 @@ readonly test_group_standalone=(
     "loki_security_types"
     "lxd_user"
     "metrics"
+    "migration_rsync_refresh"
     "oidc"
     "pki"
     "pki_mldsa"
