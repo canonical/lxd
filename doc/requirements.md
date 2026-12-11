@@ -25,6 +25,7 @@ The following optional features also require extra kernel options or newer versi
 * Control Groups (`blkio`, `cpuset`, `devices`, `memory`, `pids` and `net_prio`)
 * CRIU (exact details to be found with CRIU upstream)
 * SKBPRIO/QFQ qdiscs (for `limits.priority`, minimum kernel 5.17)
+* Unprivileged overlayfs whiteout creation (for preserving overlayfs whiteout files such as Docker container layers during AppArmor-confined `rsync` migration, minimum kernel 5.8)
 
 As well as any other kernel feature required by the LXC version in use.
 
