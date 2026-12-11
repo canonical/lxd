@@ -315,16 +315,36 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		return filesystem.SanitizeReceivedVolume(mountPath, vol.Type() != VolumeTypeCustom)
 	}
 
-	recvBlockVol := func(volName string, conn io.ReadWriteCloser, path string) error {
+	recvBlockVol := func(volName string, conn io.ReadWriteCloser, path string, diskIsImageFile bool) error {
 		var wrapper *ioprogress.ProgressTracker
 		if volTargetArgs.TrackProgress {
 			wrapper = migration.ProgressTracker(op, "block_progress", volName)
 		}
 
-		to, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-		if err != nil {
-			return errors.Wrapf(err, "Error opening file for writing %q", path)
+		var to *os.File
+		var err error
+
+		if !diskIsImageFile {
+			// Driver-provided device path (e.g. /dev/vg/lv), not derived from volume content.
+			to, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+			if err != nil {
+				return errors.Wrapf(err, "Error opening file for writing %q", path)
+			}
+		} else {
+			// Image file inside the volume, which may contain untrusted received content.
+			// Open confined to the volume mount path and without following symlinks.
+			root, err := osroot.OpenRoot(vol.MountPath())
+			if err != nil {
+				return errors.Wrapf(err, "Error opening file for writing %q", path)
+			}
+
+			to, err = filesystem.OpenRegularFileInRoot(root, filepath.Base(path), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW, 0644)
+			_ = root.Close()
+			if err != nil {
+				return errors.Wrapf(err, "Error opening file for writing %q", path)
+			}
 		}
+
 		defer to.Close()
 
 		// Setup progress tracker.
@@ -352,11 +372,17 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		// Setup paths to the main volume. We will receive each snapshot to these paths and then create
 		// a snapshot of the main volume for each one.
 		pathBlock := ""
+		diskIsImageFile := false
 
 		if vol.IsVMBlock() || vol.contentType == ContentTypeBlock && vol.volType == VolumeTypeCustom {
 			pathBlock, err = d.GetVolumeDiskPath(vol)
 			if err != nil {
 				return errors.Wrapf(err, "Error getting VM block volume disk path")
+			}
+
+			diskIsImageFile, err = volumeDiskIsImageFile(d, vol)
+			if err != nil {
+				return fmt.Errorf("Failed checking disk format: %w", err)
 			}
 		}
 
@@ -374,7 +400,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 			// Receive the block snapshot next (if needed).
 			if vol.IsVMBlock() || vol.contentType == ContentTypeBlock && vol.volType == VolumeTypeCustom {
-				err = recvBlockVol(snapVol.name, conn, pathBlock)
+				err = recvBlockVol(snapVol.name, conn, pathBlock, diskIsImageFile)
 				if err != nil {
 					return err
 				}
@@ -427,7 +453,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 		// Receive the block volume next (if needed).
 		if vol.IsVMBlock() || vol.contentType == ContentTypeBlock && vol.volType == VolumeTypeCustom {
-			err = recvBlockVol(vol.name, conn, pathBlock)
+			err = recvBlockVol(vol.name, conn, pathBlock, diskIsImageFile)
 			if err != nil {
 				return err
 			}
