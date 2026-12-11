@@ -30,7 +30,9 @@ func buildRsyncSendArgs(path string, rsyncCmd string, rsyncArgs string, instance
 	}
 
 	if instanceType == api.InstanceTypeContainer {
-		args = append(args, "--xattrs", "--delete", "--compress", "--compress-level=2")
+		// Exclude static /dev contents from the source rootfs: LXD populates standard
+		// /dev devices at container start and rejects untrusted device nodes on receive.
+		args = append(args, "--exclude=/rootfs/dev/*", "--xattrs", "--delete", "--compress", "--compress-level=2")
 	}
 
 	if instanceType == api.InstanceTypeVM {
