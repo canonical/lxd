@@ -1,10 +1,14 @@
 package rsync
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -51,4 +55,70 @@ func TestTransferSocket(t *testing.T) {
 	closeListener()
 	assert.Error(t, <-accepted)
 	assert.NoDirExists(t, socketDir)
+}
+
+func TestCleanEnv(t *testing.T) {
+	input := []string{
+		"PATH=/usr/bin:/bin",
+		"RSYNC_RSH=evil-rsh",
+		"RSYNC_CONNECT_PROG=nc",
+		"RSYNC_PROXY=127.0.0.1:1080",
+		"RSYNC_OLD_ARGS=1",
+		"RSYNC_MAX_ALLOC=0",
+		"LD_LIBRARY_PATH=/snap/lxd/current/lib",
+	}
+
+	got := CleanEnv(input)
+	want := []string{
+		"PATH=/usr/bin:/bin",
+		"LD_LIBRARY_PATH=/snap/lxd/current/lib",
+	}
+
+	assert.Equal(t, want, got)
+}
+
+func TestEntryPointsScrubEnv(t *testing.T) {
+	t.Setenv("RSYNC_RSH", "evil-rsh")
+	t.Setenv("RSYNC_OLD_ARGS", "1")
+
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "src")
+	dstDir := filepath.Join(tmpDir, "dst")
+	require.NoError(t, os.MkdirAll(srcDir, 0o755))
+	require.NoError(t, os.MkdirAll(dstDir, 0o755))
+
+	prevSocketDir := socketBaseDir
+	socketBaseDir = tmpDir
+	t.Cleanup(func() {
+		socketBaseDir = prevSocketDir
+	})
+
+	errSkipExec := errors.New("skip external rsync execution")
+	prevWrapper := RunWrapper
+	var capturedEnvs [][]string
+	RunWrapper = func(cmd *exec.Cmd, source string, destination string, socket string) (func(), error) {
+		capturedEnvs = append(capturedEnvs, slices.Clone(cmd.Env))
+		return nil, errSkipExec
+	}
+
+	t.Cleanup(func() {
+		RunWrapper = prevWrapper
+	})
+
+	_, err := LocalCopy(srcDir, dstDir, "", false)
+	require.ErrorIs(t, err, errSkipExec)
+
+	err = Send("vol", srcDir+"/", nil, nil, nil, "", "/usr/bin/lxd")
+	require.ErrorIs(t, err, errSkipExec)
+
+	err = Recv(dstDir+"/", nil, nil, nil)
+	require.ErrorIs(t, err, errSkipExec)
+
+	require.Len(t, capturedEnvs, 3)
+	for _, env := range capturedEnvs {
+		require.NotEmpty(t, env)
+		for _, entry := range env {
+			assert.False(t, strings.HasPrefix(entry, "RSYNC_"), "Unexpected RSYNC_ variable in env: %s", entry)
+		}
+	}
 }
