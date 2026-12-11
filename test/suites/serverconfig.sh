@@ -78,10 +78,14 @@ _server_config_access() {
   curl --silent --unix-socket "$LXD_DIR/unix.socket" "lxd/1.0" | jq --exit-status '.metadata.auth_methods == ["tls","bearer"]'
 
   # test Sec-Fetch-Site header validation.
-  # We use PATCH request here because Go's stdlib CSRF protection only examines unsafe state-changing requests (e.g. PATCH, POST, PUT, DELETE).
+  # We use PATCH request here because CSRF protection only examines unsafe state-changing requests (e.g. PATCH, POST, PUT, DELETE).
   [ "$(curl --silent --unix-socket "$LXD_DIR/unix.socket" -w "%{http_code}" -o /dev/null -X PATCH -H 'Sec-Fetch-Site: same-origin' -d '{"config": {"core.shutdown_timeout": "10"}}' "lxd/1.0")" = "200" ]
   [ "$(curl --silent --unix-socket "$LXD_DIR/unix.socket" -w "%{http_code}" -o /dev/null -X PATCH -H 'Sec-Fetch-Site: cross-site' -d '{"config": {"core.shutdown_timeout": "10"}}' "lxd/1.0")" = "403" ]
   [ "$(curl --silent --unix-socket "$LXD_DIR/unix.socket" -w "%{http_code}" -o /dev/null -X PATCH -H 'Sec-Fetch-Site: same-site' -d '{"config": {"core.shutdown_timeout": "10"}}' "lxd/1.0")" = "403" ]
+  [ "$(curl --silent --unix-socket "$LXD_DIR/unix.socket" -w "%{http_code}" -o /dev/null -X PATCH -H 'Sec-Fetch-Site: none' -d '{"config": {"core.shutdown_timeout": "10"}}' "lxd/1.0")" = "403" ]
+  [ "$(curl --silent --unix-socket "$LXD_DIR/unix.socket" -w "%{http_code}" -o /dev/null -X PATCH -H 'Origin: https://evil.example' -d '{"config": {"core.shutdown_timeout": "10"}}' "lxd/1.0")" = "403" ]
+  [ "$(curl --silent --unix-socket "$LXD_DIR/unix.socket" -w "%{http_code}" -o /dev/null -X PATCH -H 'User-Agent: Mozilla/5.0' -d '{"config": {"core.shutdown_timeout": "10"}}' "lxd/1.0")" = "403" ]
+  [ "$(curl --silent --unix-socket "$LXD_DIR/unix.socket" -w "%{http_code}" -o /dev/null -H 'Sec-Fetch-Site: none' "lxd/1.0")" = "200" ]
 
   # test content type validation.
   [ "$(curl --silent --unix-socket "$LXD_DIR/unix.socket" -w "%{http_code}" -o /dev/null -H "User-Agent: Mozilla/5.0" -H "Content-Type: application/json" "lxd/1.0")" = "200" ]
