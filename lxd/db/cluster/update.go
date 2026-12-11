@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -266,15 +267,45 @@ CREATE TABLE images_source_new (
 	// sources reuse a single registry.
 	migratedSimpleStreamsSources := make(map[string]int64)
 
-	// Track auto-created public cluster links and their registries keyed by canonical address and
-	// certificate fingerprint, so identical sources reuse a single link and registry, while sources
-	// pinning a different certificate for the same address still get their own link.
-	type lxdSourceKey struct {
-		address     string
-		fingerprint string
+	// canonicalLXDAddress canonicalizes a legacy server URL into the host:port form that public
+	// cluster links store in volatile.addresses. 8443 is the frozen historical default port.
+	canonicalLXDAddress := func(server string) string {
+		address := strings.TrimPrefix(server, "https://")
+		address = strings.TrimPrefix(address, "http://")
+		address = strings.TrimSuffix(address, "/")
+		return util.CanonicalNetworkAddress(address, 8443)
 	}
 
-	migratedLXDSources := make(map[lxdSourceKey]int64)
+	// A certificate can only be associated with a single cluster link, and the same server is
+	// commonly added as a remote under several addresses (hostname, IP, loopback). So collect every
+	// distinct address per pinned certificate fingerprint up front, and create a single public
+	// cluster link per certificate listing all of them. Sources pinning a different certificate for
+	// the same address still get their own link.
+	lxdAddresses := make(map[string][]string)
+	for _, s := range sources {
+		if s.protocol != legacyLXDProtocol || s.certificate == "" {
+			continue
+		}
+
+		cert, err := shared.ParseCert([]byte(s.certificate))
+		if err != nil {
+			continue
+		}
+
+		fingerprint := shared.CertFingerprint(cert)
+		address := canonicalLXDAddress(s.server)
+		if !slices.Contains(lxdAddresses[fingerprint], address) {
+			lxdAddresses[fingerprint] = append(lxdAddresses[fingerprint], address)
+		}
+	}
+
+	for _, addresses := range lxdAddresses {
+		slices.Sort(addresses)
+	}
+
+	// Track auto-created public cluster links and their registries keyed by certificate
+	// fingerprint, so sources pinning the same certificate reuse a single link and registry.
+	migratedLXDSources := make(map[string]int64)
 
 	migratedCount := 1
 
@@ -306,16 +337,9 @@ CREATE TABLE images_source_new (
 
 			fingerprint := shared.CertFingerprint(cert)
 
-			// Canonicalize the legacy server URL into the host:port form that public cluster
-			// links store in volatile.addresses. 8443 is the frozen historical default port.
-			address := strings.TrimPrefix(s.server, "https://")
-			address = strings.TrimPrefix(address, "http://")
-			address = strings.TrimSuffix(address, "/")
-			address = util.CanonicalNetworkAddress(address, 8443)
-
-			registryID, ok := migratedLXDSources[lxdSourceKey{address: address, fingerprint: fingerprint}]
+			registryID, ok := migratedLXDSources[fingerprint]
 			if !ok {
-				// No auto-created link exists for this address and certificate yet, so create a
+				// No auto-created link exists for this certificate yet, so create a
 				// public cluster link and a public LXD image registry referencing it, both
 				// sharing the same generated name.
 				registryName := fmt.Sprintf("auto-migrated-%03d", migratedCount)
@@ -331,7 +355,7 @@ CREATE TABLE images_source_new (
 					return fmt.Errorf("Failed loading cluster link ID: %w", err)
 				}
 
-				_, err = tx.ExecContext(ctx, "INSERT INTO cluster_links_config (cluster_link_id, key, value) VALUES (?, 'volatile.addresses', ?)", linkID, address)
+				_, err = tx.ExecContext(ctx, "INSERT INTO cluster_links_config (cluster_link_id, key, value) VALUES (?, 'volatile.addresses', ?)", linkID, strings.Join(lxdAddresses[fingerprint], ","))
 				if err != nil {
 					return fmt.Errorf(`Failed adding "volatile.addresses" key to cluster_links_config: %w`, err)
 				}
@@ -378,7 +402,7 @@ CREATE TABLE images_source_new (
 					return fmt.Errorf(`Failed adding "source_project" key to image_registries_config: %w`, err)
 				}
 
-				migratedLXDSources[lxdSourceKey{address: address, fingerprint: fingerprint}] = registryID
+				migratedLXDSources[fingerprint] = registryID
 			}
 
 			_, err = tx.ExecContext(ctx, "INSERT INTO images_source_new (id, image_id, image_registry_id, alias) VALUES (?, ?, ?, ?)", s.id, s.imageID, registryID, s.alias)

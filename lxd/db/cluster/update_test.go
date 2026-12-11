@@ -1272,3 +1272,88 @@ WHERE l.name = ?`, "auto-migrated-002").Scan(&storedCert))
 	require.Equal(t, int64(0), autoUpdateForImage("lxd-source-badcert"))
 	require.Equal(t, int64(0), autoUpdateForImage("direct-source"))
 }
+
+func TestUpdateFromV91SameCertificateMultipleAddresses(t *testing.T) {
+	// The same LXD server is commonly added as a remote under several addresses (hostname, IP,
+	// loopback), so legacy LXD sources can pin the same certificate under different addresses. A
+	// certificate can only be associated with a single cluster link, so those sources must share one
+	// auto-created link listing every address, rather than failing the whole schema update.
+	certPEM := string(shared.TestingKeyPair().PublicKey())
+
+	schema := Schema()
+	db, err := schema.ExerciseUpdate(92, func(db *sql.DB) {
+		_, err := db.Exec(fmt.Sprintf(`
+INSERT INTO projects (name, description) VALUES ('migration-test', '');
+
+INSERT INTO images (fingerprint, filename, size, architecture, upload_date, cached, auto_update, project_id)
+	VALUES ('lxd-hostname', 'img.tgz', 1, 2, '2024-01-01T00:00:00Z', 1, 1, (SELECT id FROM projects WHERE name='migration-test'));
+INSERT INTO images (fingerprint, filename, size, architecture, upload_date, cached, auto_update, project_id)
+	VALUES ('lxd-loopback', 'img.tgz', 1, 2, '2024-01-01T00:00:00Z', 1, 1, (SELECT id FROM projects WHERE name='migration-test'));
+INSERT INTO images (fingerprint, filename, size, architecture, upload_date, cached, auto_update, project_id)
+	VALUES ('lxd-ip', 'img.tgz', 1, 2, '2024-01-01T00:00:00Z', 1, 1, (SELECT id FROM projects WHERE name='migration-test'));
+INSERT INTO images (fingerprint, filename, size, architecture, upload_date, cached, auto_update, project_id)
+	VALUES ('lxd-hostname-again', 'img.tgz', 1, 2, '2024-01-01T00:00:00Z', 1, 1, (SELECT id FROM projects WHERE name='migration-test'));
+
+INSERT INTO images_source (image_id, server, protocol, certificate, alias)
+	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-hostname'), 'https://lxd.example.com:8443', 0, '%[1]s', 'a');
+INSERT INTO images_source (image_id, server, protocol, certificate, alias)
+	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-loopback'), 'https://127.0.0.1:8443/', 0, '%[1]s', 'b');
+INSERT INTO images_source (image_id, server, protocol, certificate, alias)
+	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-ip'), 'https://10.0.0.1', 0, '%[1]s', 'c');
+INSERT INTO images_source (image_id, server, protocol, certificate, alias)
+	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-hostname-again'), 'https://lxd.example.com:8443', 0, '%[1]s', 'd');
+`, certPEM))
+		require.NoError(t, err)
+	})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+
+	// A single public cluster link is created, listing every distinct canonical address, sorted.
+	var linkCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM cluster_links`).Scan(&linkCount))
+	require.Equal(t, 1, linkCount)
+
+	var addresses string
+	require.NoError(t, db.QueryRowContext(ctx, `
+SELECT c.value FROM cluster_links_config c
+JOIN cluster_links l ON l.id = c.cluster_link_id
+WHERE l.name = 'auto-migrated-001' AND c.key = 'volatile.addresses'`).Scan(&addresses))
+	require.Equal(t, "10.0.0.1:8443,127.0.0.1:8443,lxd.example.com:8443", addresses)
+
+	// The certificate is stored once and associated with that link only.
+	var certCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM certificates`).Scan(&certCount))
+	require.Equal(t, 1, certCount)
+
+	var associationCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM cluster_links_certificates`).Scan(&associationCount))
+	require.Equal(t, 1, associationCount)
+
+	var storedCert string
+	require.NoError(t, db.QueryRowContext(ctx, `
+SELECT certs.certificate FROM certificates certs
+JOIN cluster_links_certificates clc ON certs.id = clc.certificate_id
+JOIN cluster_links l ON l.id = clc.cluster_link_id
+WHERE l.name = 'auto-migrated-001'`).Scan(&storedCert))
+	require.Equal(t, certPEM, storedCert)
+
+	// Every source references the single auto-created registry backed by that link.
+	var registryCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM image_registries WHERE builtin = 0`).Scan(&registryCount))
+	require.Equal(t, 1, registryCount)
+
+	for _, fingerprint := range []string{"lxd-hostname", "lxd-loopback", "lxd-ip", "lxd-hostname-again"} {
+		var name string
+		require.NoError(t, db.QueryRowContext(ctx, `
+SELECT r.name FROM images_source s
+JOIN images i ON i.id = s.image_id
+JOIN image_registries r ON r.id = s.image_registry_id
+WHERE i.fingerprint = ?`, fingerprint).Scan(&name))
+		require.Equal(t, "auto-migrated-001", name, fingerprint)
+	}
+
+	var sourceCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM images_source`).Scan(&sourceCount))
+	require.Equal(t, 4, sourceCount)
+}
