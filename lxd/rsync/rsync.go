@@ -29,6 +29,26 @@ var Debug bool
 // It returns a cleanup function that will close the wrapper's environment, and should be called after the command has completed.
 var RunWrapper func(cmd *exec.Cmd, source string, destination string, socket string) (func(), error)
 
+// socketBaseDir is the base directory where Send creates private transfer sockets.
+var socketBaseDir = "/run"
+
+// CleanEnv returns a copy of environ with all RSYNC_* variables removed so
+// inherited settings (such as RSYNC_RSH, RSYNC_CONNECT_PROG, RSYNC_PROXY, or
+// RSYNC_OLD_ARGS) cannot alter rsync behavior.
+func CleanEnv(environ []string) []string {
+	cleaned := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "RSYNC_") {
+			continue
+		}
+
+		cleaned = append(cleaned, entry)
+	}
+
+	return cleaned
+}
+
 // rsync is a wrapper for the rsync command which will respect RunWrapper.
 func rsync(args ...string) (string, error) {
 	if len(args) < 2 {
@@ -37,6 +57,7 @@ func rsync(args ...string) (string, error) {
 
 	// Setup the command.
 	cmd := exec.Command("rsync", args...)
+	cmd.Env = CleanEnv(os.Environ())
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	var stdout bytes.Buffer
@@ -195,7 +216,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, tracker *ioprogress
 	 */
 	// Any local user can connect to an abstract socket, so use one that only root can reach.
 	// It lives in /run as socket paths are limited to 108 bytes.
-	l, closeListener, err := listenPrivate("/run")
+	l, closeListener, err := listenPrivate(socketBaseDir)
 	if err != nil {
 		return err
 	}
@@ -239,6 +260,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, tracker *ioprogress
 		rsyncCmd}...)
 
 	cmd := exec.Command("rsync", args...)
+	cmd.Env = CleanEnv(os.Environ())
 
 	// Call the wrapper if defined.
 	if RunWrapper != nil {
@@ -370,6 +392,7 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
 	args = append(args, []string{".", path}...)
 
 	cmd := exec.Command("rsync", args...)
+	cmd.Env = CleanEnv(os.Environ())
 
 	// Call the wrapper if defined.
 	if RunWrapper != nil {
