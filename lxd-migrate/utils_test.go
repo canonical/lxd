@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -237,4 +239,20 @@ func TestCheckTokenFingerprint(t *testing.T) {
 			t.Fatal("Expected a malformed token to be rejected")
 		}
 	})
+}
+
+func TestBuildRsyncSendArgs(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcRootfs := filepath.Join(tmpDir, "rootfs")
+	rsyncCmd := "sh -c \"/usr/bin/lxd-migrate netcat " + filepath.Join(tmpDir, "sock") + "\""
+
+	containerArgs := buildRsyncSendArgs(srcRootfs, rsyncCmd, "", api.InstanceTypeContainer)
+	if !slices.Contains(containerArgs, "--exclude=/rootfs/dev/*") {
+		t.Fatalf("Expected container rsync args to exclude /rootfs/dev/*, got %v", containerArgs)
+	}
+
+	vmArgs := buildRsyncSendArgs(srcRootfs, rsyncCmd, "", api.InstanceTypeVM)
+	if slices.Contains(vmArgs, "--exclude=/rootfs/dev/*") {
+		t.Fatalf("Did not expect VM rsync args to exclude /rootfs/dev/*, got %v", vmArgs)
+	}
 }
