@@ -282,6 +282,22 @@ func TestSecurityScan(t *testing.T) {
 	}
 }
 
+func TestSecurityScanAllowsWhiteouts(t *testing.T) {
+	for _, isImage := range []bool{false, true} {
+		dir := t.TempDir()
+		scanTestMkdir(t, filepath.Join(dir, "rootfs", "etc"))
+
+		// Creating a whiteout (0:0 character device) does not require CAP_MKNOD since Linux 5.8.
+		err := unix.Mknod(filepath.Join(dir, "rootfs", "etc", "removed"), unix.S_IFCHR, 0)
+		if err != nil {
+			t.Skipf("Cannot create whiteout device: %v", err)
+		}
+
+		err = SecurityScan(dir, isImage)
+		require.NoError(t, err)
+	}
+}
+
 func TestSecurityScanMissingRoot(t *testing.T) {
 	for _, isImage := range []bool{false, true} {
 		err := SecurityScan(filepath.Join(t.TempDir(), "does-not-exist"), isImage)
@@ -315,7 +331,7 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 		scanTestWriteFile(t, filepath.Join(dir, "rootfs", "config"))
 		require.NoError(t, os.Chmod(dir, 0o777))
 
-		require.NoError(t, sanitizeReceivedVolume(dir, true, uid, gid, 0o700))
+		require.NoError(t, sanitizeReceivedVolume(dir, true, uid, gid, 0o700, isMockDeviceNode))
 
 		info, err := os.Stat(dir)
 		require.NoError(t, err)
@@ -329,11 +345,40 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 		scanTestWriteFile(t, filepath.Join(dir, "config"))
 		require.NoError(t, os.Chmod(dir, 0o750))
 
-		require.NoError(t, sanitizeReceivedVolume(dir, false, uid, gid, 0o700))
+		require.NoError(t, sanitizeReceivedVolume(dir, false, uid, gid, 0o700, isMockDeviceNode))
 
 		info, err := os.Stat(dir)
 		require.NoError(t, err)
 		assert.Equal(t, os.FileMode(0o750), info.Mode().Perm())
 		assert.FileExists(t, filepath.Join(dir, "config"))
+	})
+
+	t.Run("rejects device nodes and irregular metadata after locking mount path", func(t *testing.T) {
+		dir := t.TempDir()
+		scanTestMockMknod(t, filepath.Join(dir, "rootfs", "devnode"))
+		require.NoError(t, os.Chmod(dir, 0o777))
+
+		err := sanitizeReceivedVolume(dir, true, uid, gid, 0o700, isMockDeviceNode)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "Untrusted file tree contains device node")
+
+		// Mount path permissions are restored even when the scan rejects the received tree.
+		info, statErr := os.Stat(dir)
+		require.NoError(t, statErr)
+		assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+
+		symDir := t.TempDir()
+		scanTestSymlink(t, "/etc/shadow", filepath.Join(symDir, "metadata.yaml"))
+		err = sanitizeReceivedVolume(symDir, true, uid, gid, 0o700, isMockDeviceNode)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), `Metadata file "metadata.yaml" is not a regular file`)
+	})
+
+	t.Run("rejects a non-regular VM disk", func(t *testing.T) {
+		dir := t.TempDir()
+		scanTestSymlink(t, "disk-file", filepath.Join(dir, "root.img"))
+		err := sanitizeReceivedVolume(dir, true, uid, gid, 0o700, isMockDeviceNode)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), `Metadata file "root.img" is not a regular file`)
 	})
 }

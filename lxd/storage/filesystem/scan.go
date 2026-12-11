@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -54,11 +55,24 @@ func (r *rootWrapper) ReadDir(name string) ([]fs.DirEntry, error) {
 }
 
 // isDeviceNode is extracted into a helper and passed into security scan to allow unit tests without sudo.
+// Overlay whiteout files (character devices with device number 0:0) are not considered device nodes.
 func isDeviceNode(info fs.FileInfo) bool {
-	return info.Mode()&fs.ModeDevice != 0
+	if info.Mode()&fs.ModeDevice == 0 {
+		return false
+	}
+
+	if info.Mode()&fs.ModeCharDevice != 0 {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if ok && stat.Rdev == 0 {
+			return false
+		}
+	}
+
+	return true
 }
 
 // SecurityScan walks the filesystem tree under root and returns an error if any entry is a block or character device node.
+// Overlay whiteout files (character devices with device number 0:0) are not considered device nodes.
 // Symlinks are not followed. If the filesystem is an unpacked image, metadata files are checked for regularity.
 func SecurityScan(root string, isImage bool) error {
 	return securityScan(root, isImage, isDeviceNode)
@@ -109,7 +123,7 @@ func securityScan(root string, isImage bool, isDeviceNode func(info fs.FileInfo)
 func checkMetadataFilesAreRegular(root *osroot.Root) error {
 	// Some metadata files (e.g. backup.yaml) are not present right after unpack.
 	// Therefore accept if they are missing.
-	for _, name := range []string{"metadata.yaml", "backup.yaml"} {
+	for _, name := range []string{"metadata.yaml", "backup.yaml", "root.img"} {
 		info, err := root.Lstat(name)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -141,12 +155,13 @@ func CheckMetadataFilesAreRegular(root string) error {
 }
 
 // SanitizeReceivedVolume restores root ownership and 0100 permissions on instance volume
-// mount paths and removes any volume-root LXC config file after an rsync receive.
+// mount paths, removes any volume-root LXC config file, and scans the received tree for
+// device nodes and irregular metadata files after an rsync receive.
 func SanitizeReceivedVolume(volMountPath string, isInstance bool) error {
-	return sanitizeReceivedVolume(volMountPath, isInstance, 0, 0, 0o100)
+	return sanitizeReceivedVolume(volMountPath, isInstance, 0, 0, 0o100, isDeviceNode)
 }
 
-func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid int, instancePerm os.FileMode) error {
+func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid int, instancePerm os.FileMode, isDeviceNode func(info fs.FileInfo) bool) error {
 	if isInstance {
 		// Restore root ownership and restrictive mode on the instance volume directory in case the
 		// sender's "." entry altered them before snapshots or final mount permissions are applied.
@@ -166,5 +181,5 @@ func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid i
 		}
 	}
 
-	return nil
+	return securityScan(volMountPath, isInstance, isDeviceNode)
 }
