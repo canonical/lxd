@@ -2400,6 +2400,7 @@ test_ui_initial_access_link() {
   LXD_CONF="${TEST_DIR}" gen_cert_and_key "initial-tls-user"
   curl --silent --insecure -X "POST" \
     -H "User-Agent: Mozilla" \
+    -H "Sec-Fetch-Site: same-origin" \
     -H "Cookie: token_bearer_session=${cookie}" \
     -H "Content-Type: application/json" \
     -d '{"name":"initial-tls-user", "groups":["admins"]}' \
