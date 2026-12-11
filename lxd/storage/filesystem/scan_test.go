@@ -294,6 +294,8 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 
 	t.Run("instance volume restores mount path permissions", func(t *testing.T) {
 		dir := t.TempDir()
+		scanTestWriteFile(t, filepath.Join(dir, "config"))
+		scanTestWriteFile(t, filepath.Join(dir, "rootfs", "config"))
 		require.NoError(t, os.Chmod(dir, 0o777))
 
 		require.NoError(t, sanitizeReceivedVolume(dir, true, uid, gid, 0o700))
@@ -301,10 +303,13 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 		info, err := os.Stat(dir)
 		require.NoError(t, err)
 		assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+		assert.NoFileExists(t, filepath.Join(dir, "config"))
+		assert.FileExists(t, filepath.Join(dir, "rootfs", "config"))
 	})
 
 	t.Run("custom volume preserves mount path permissions", func(t *testing.T) {
 		dir := t.TempDir()
+		scanTestWriteFile(t, filepath.Join(dir, "config"))
 		require.NoError(t, os.Chmod(dir, 0o750))
 
 		require.NoError(t, sanitizeReceivedVolume(dir, false, uid, gid, 0o700))
@@ -312,5 +317,6 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 		info, err := os.Stat(dir)
 		require.NoError(t, err)
 		assert.Equal(t, os.FileMode(0o750), info.Mode().Perm())
+		assert.FileExists(t, filepath.Join(dir, "config"))
 	})
 }

@@ -105,7 +105,7 @@ func CheckMetadataFilesAreRegular(root string) error {
 }
 
 // SanitizeReceivedVolume restores root ownership and 0100 permissions on instance volume
-// mount paths after an rsync receive.
+// mount paths and removes any volume-root LXC config file after an rsync receive.
 func SanitizeReceivedVolume(volMountPath string, isInstance bool) error {
 	return sanitizeReceivedVolume(volMountPath, isInstance, 0, 0, 0o100)
 }
@@ -122,6 +122,11 @@ func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid i
 		err = os.Chmod(volMountPath, instancePerm)
 		if err != nil {
 			return fmt.Errorf("Failed restoring permissions of volume mount path %q: %w", volMountPath, err)
+		}
+
+		err = RemoveLXCConfigFile(volMountPath)
+		if err != nil {
+			return err
 		}
 	}
 
