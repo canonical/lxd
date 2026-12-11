@@ -32,10 +32,10 @@ func (nwc *nullWriteCloser) Close() error {
 	return nil
 }
 
-// ExtractWithFds runs extractor process under specifc AppArmor profile.
-// The allowedCmds argument specify commands which are allowed to run by apparmor.
+// ExtractWithFds runs extractor process under specific AppArmor profile.
+// The allowedCmds argument specifies commands which are allowed to run by AppArmor.
 // The cmd argument is automatically added to allowedCmds slice.
-func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []string, stdin io.ReadCloser, output *os.File) error {
+func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []string, inputPath string, stdin io.ReadCloser, output *os.File) error {
 	outputPath := output.Name()
 
 	allowedCmds = append(allowedCmds, cmd)
@@ -49,17 +49,18 @@ func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []str
 		allowedCmdPaths = append(allowedCmdPaths, cmdPath)
 	}
 
-	err := apparmor.ArchiveLoad(s, outputPath, allowedCmdPaths)
+	profileName, cleanup, err := apparmor.ArchiveLoad(s.OS, inputPath, outputPath, allowedCmdPaths)
 	if err != nil {
 		return fmt.Errorf("Failed starting extract: Failed loading profile: %w", err)
 	}
 
-	defer func() { _ = apparmor.ArchiveDelete(s.OS, outputPath) }()
-	defer func() { _ = apparmor.ArchiveUnload(s.OS, outputPath) }()
+	defer cleanup()
 
 	var buffer bytes.Buffer
 	p := subprocess.NewProcessWithFds(cmd, args, stdin, output, &nullWriteCloser{&buffer})
-	p.SetApparmor(apparmor.ArchiveProfileName(outputPath))
+	if profileName != "" {
+		p.SetApparmor(profileName)
+	}
 
 	err = p.Start(context.TODO())
 	if err != nil {
@@ -85,7 +86,7 @@ func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []str
 // The unpacker arguments are those returned by DetectCompressionFile().
 // The returned cancelFunc should be called when finished with reader to clean up any resources used.
 // This can be done before reading to the end of the tarball if desired.
-func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, unpacker []string, outputPath string) (*tar.Reader, context.CancelFunc, error) {
+func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, unpacker []string, _ string) (*tar.Reader, context.CancelFunc, error) {
 	ctx, cancelFunc := context.WithCancel(ctx)
 
 	_, err := r.Seek(0, io.SeekStart)
@@ -101,16 +102,21 @@ func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, u
 			return nil, cancelFunc, fmt.Errorf("Failed starting unpack: Failed finding executable: %w", err)
 		}
 
-		err = apparmor.ArchiveLoad(s, outputPath, []string{cmdPath})
+		// The unpacker reads from an io.NopCloser pipe and writes to pipeWriter, so it needs no host path rules.
+		profileName, cleanupProfile, err := apparmor.ArchiveLoad(s.OS, "", "", []string{cmdPath})
 		if err != nil {
 			return nil, cancelFunc, fmt.Errorf("Failed starting unpack: Failed loading profile: %w", err)
 		}
 
 		pipeReader, pipeWriter := io.Pipe()
 		p := subprocess.NewProcessWithFds(unpacker[0], unpacker[1:], io.NopCloser(r), pipeWriter, nil)
-		p.SetApparmor(apparmor.ArchiveProfileName(outputPath))
+		if profileName != "" {
+			p.SetApparmor(profileName)
+		}
+
 		err = p.Start(ctx)
 		if err != nil {
+			cleanupProfile()
 			return nil, cancelFunc, fmt.Errorf("Failed starting unpack: Failed running: %s: %w", unpacker[0], err)
 		}
 
@@ -122,8 +128,7 @@ func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, u
 			ctxCancelFunc()
 			_ = pipeWriter.Close()
 			_, _ = p.Wait(ctx)
-			_ = apparmor.ArchiveUnload(s.OS, outputPath)
-			_ = apparmor.ArchiveDelete(s.OS, outputPath)
+			cleanupProfile()
 		}
 
 		tr = tar.NewReader(pipeReader)
@@ -225,7 +230,7 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 
 	defer func() { _ = outputDir.Close() }()
 
-	err = ExtractWithFds(s, command, args, allowedCmds, reader, outputDir)
+	err = ExtractWithFds(s, command, args, allowedCmds, file, reader, outputDir)
 	if err != nil {
 		// Check if we ran out of space
 		fs := unix.Statfs_t{}
