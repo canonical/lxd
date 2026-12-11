@@ -747,6 +747,7 @@ func instancePostMigration(ctx context.Context, s *state.State, inst instance.In
 		applyTemplateTrigger:     false, // Don't apply templates when moving.
 		allowInconsistent:        req.AllowInconsistent,
 		overrideSnapshotProfiles: req.OverrideSnapshotProfiles,
+		move:                     true,
 	}, op)
 	if err != nil {
 		return err
