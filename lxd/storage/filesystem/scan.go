@@ -119,12 +119,13 @@ func CheckMetadataFilesAreRegular(root string) error {
 }
 
 // SanitizeReceivedVolume restores root ownership and 0100 permissions on instance volume
-// mount paths and removes any volume-root LXC config file after an rsync receive.
+// mount paths, removes any volume-root LXC config file, and scans the received tree for
+// device nodes and irregular metadata files after an rsync receive.
 func SanitizeReceivedVolume(volMountPath string, isInstance bool) error {
-	return sanitizeReceivedVolume(volMountPath, isInstance, 0, 0, 0o100)
+	return sanitizeReceivedVolume(volMountPath, isInstance, 0, 0, 0o100, isDeviceNode)
 }
 
-func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid int, instancePerm os.FileMode) error {
+func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid int, instancePerm os.FileMode, isDeviceNode func(info fs.FileInfo) bool) error {
 	if isInstance {
 		// Restore root ownership and restrictive mode on the instance volume directory in case the
 		// sender's "." entry altered them before snapshots or final mount permissions are applied.
@@ -144,5 +145,5 @@ func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid i
 		}
 	}
 
-	return nil
+	return securityScan(volMountPath, isInstance, isDeviceNode)
 }
