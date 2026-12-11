@@ -2274,7 +2274,12 @@ func (b *lxdBackend) recvFS(path string, volName string, conn io.ReadWriteCloser
 		wrapper = migration.ProgressTracker(op, "fs_progress", "Transferring instance")
 	}
 
-	return rsync.Recv(shared.AddSlash(path), conn, wrapper, args.MigrationType.Features)
+	err := rsync.Recv(shared.AddSlash(path), conn, wrapper, args.MigrationType.Features)
+	if err != nil {
+		return err
+	}
+
+	return filesystem.SanitizeReceivedVolume(path, true)
 }
 
 // CreateInstanceFromImage creates a new volume for an instance populated with the image requested.
