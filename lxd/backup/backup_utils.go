@@ -14,7 +14,7 @@ import (
 )
 
 // TarReader rewinds backup file handle r and returns new tar reader and process cleanup function.
-func TarReader(s *state.State, r io.ReadSeeker, outputPath string) (*tar.Reader, context.CancelFunc, error) {
+func TarReader(s *state.State, r io.ReadSeeker) (*tar.Reader, context.CancelFunc, error) {
 	_, err := r.Seek(0, io.SeekStart)
 	if err != nil {
 		return nil, nil, err
@@ -29,7 +29,7 @@ func TarReader(s *state.State, r io.ReadSeeker, outputPath string) (*tar.Reader,
 		return nil, nil, errors.New("Unsupported backup compression")
 	}
 
-	tr, cancelFunc, err := archive.CompressedTarReader(s, context.Background(), r, unpacker, outputPath)
+	tr, cancelFunc, err := archive.CompressedTarReader(s, context.Background(), r, unpacker, "")
 	if err != nil {
 		return nil, nil, err
 	}

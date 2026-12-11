@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
@@ -32,40 +33,46 @@ func (nwc *nullWriteCloser) Close() error {
 	return nil
 }
 
-// ExtractWithFds runs extractor process under specific AppArmor profile.
-// The allowedCmds argument specifies commands which are allowed to run by AppArmor.
-// The cmd argument is automatically added to allowedCmds slice.
-func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []string, inputPath string, stdin io.ReadCloser, output *os.File) error {
-	outputPath := output.Name()
-
-	allowedCmds = append(allowedCmds, cmd)
-	allowedCmdPaths := []string{}
-	for _, c := range allowedCmds {
-		cmdPath, err := exec.LookPath(c)
+// archiveProcess prepares a helper and returns the cleanup for its temporary profile.
+func archiveProcess(s *state.State, cmd string, args []string, allowedCmds []string, inputPath string, outputPath string, stdin io.ReadCloser, stdout io.WriteCloser, stderr io.WriteCloser) (*subprocess.Process, func(), error) {
+	var cmdPaths []string
+	for _, name := range append(allowedCmds, cmd) {
+		path, err := exec.LookPath(name)
 		if err != nil {
-			return fmt.Errorf("Failed starting extract: Failed finding executable: %w", err)
+			return nil, nil, err
 		}
 
-		allowedCmdPaths = append(allowedCmdPaths, cmdPath)
+		cmdPaths = append(cmdPaths, path)
 	}
 
-	profileName, cleanup, err := apparmor.ArchiveLoad(s.OS, inputPath, outputPath, allowedCmdPaths)
+	name, cleanup, err := apparmor.ArchiveLoad(s.OS, inputPath, outputPath, cmdPaths)
 	if err != nil {
-		return fmt.Errorf("Failed starting extract: Failed loading profile: %w", err)
+		return nil, nil, err
+	}
+
+	if name != "" {
+		args = append([]string{"-p", name, "--", cmd}, args...)
+		cmd = s.OS.AppArmorExecPath
+	}
+
+	p := subprocess.NewProcessWithFds(cmd, args, stdin, stdout, stderr)
+	p.SetEnv(shared.CleanTarEnv(os.Environ()))
+	return p, cleanup, nil
+}
+
+// ExtractWithFds runs an archive helper with access to its input and output.
+func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []string, inputPath string, stdin io.ReadCloser, output *os.File) error {
+	var buffer bytes.Buffer
+	p, cleanup, err := archiveProcess(s, cmd, args, allowedCmds, inputPath, output.Name(), stdin, output, &nullWriteCloser{&buffer})
+	if err != nil {
+		return fmt.Errorf("Failed preparing archive helper: %w", err)
 	}
 
 	defer cleanup()
 
-	var buffer bytes.Buffer
-	p := subprocess.NewProcessWithFds(cmd, args, stdin, output, &nullWriteCloser{&buffer})
-	p.SetEnv(shared.CleanTarEnv(os.Environ()))
-	if profileName != "" {
-		p.SetApparmor(profileName)
-	}
-
 	err = p.Start(context.TODO())
 	if err != nil {
-		return fmt.Errorf("Failed starting extract: Failed running: tar: %w", err)
+		return fmt.Errorf("Failed starting extract: Failed running %s: %w", cmd, err)
 	}
 
 	_, err = p.Wait(context.Background())
@@ -83,62 +90,53 @@ func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []str
 	return nil
 }
 
-// CompressedTarReader returns a tar reader from the supplied (optionally compressed) tarball stream.
-// The unpacker arguments are those returned by DetectCompressionFile().
-// The returned cancelFunc should be called when finished with reader to clean up any resources used.
-// This can be done before reading to the end of the tarball if desired.
-func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, unpacker []string, _ string) (*tar.Reader, context.CancelFunc, error) {
-	ctx, cancelFunc := context.WithCancel(ctx)
-
+// CompressedTarReader rewinds r and returns a tar reader and its cleanup function.
+// A non-empty inputPath is passed to unpackers that require a named input file.
+func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, unpacker []string, inputPath string) (*tar.Reader, context.CancelFunc, error) {
 	_, err := r.Seek(0, io.SeekStart)
 	if err != nil {
-		return nil, cancelFunc, err
+		return nil, nil, err
 	}
 
-	var tr *tar.Reader
-
-	if len(unpacker) > 0 {
-		cmdPath, err := exec.LookPath(unpacker[0])
-		if err != nil {
-			return nil, cancelFunc, fmt.Errorf("Failed starting unpack: Failed finding executable: %w", err)
-		}
-
-		// The unpacker reads from an io.NopCloser pipe and writes to pipeWriter, so it needs no host path rules.
-		profileName, cleanupProfile, err := apparmor.ArchiveLoad(s.OS, "", "", []string{cmdPath})
-		if err != nil {
-			return nil, cancelFunc, fmt.Errorf("Failed starting unpack: Failed loading profile: %w", err)
-		}
-
-		pipeReader, pipeWriter := io.Pipe()
-		p := subprocess.NewProcessWithFds(unpacker[0], unpacker[1:], io.NopCloser(r), pipeWriter, nil)
-		p.SetEnv(shared.CleanTarEnv(os.Environ()))
-		if profileName != "" {
-			p.SetApparmor(profileName)
-		}
-
-		err = p.Start(ctx)
-		if err != nil {
-			cleanupProfile()
-			return nil, cancelFunc, fmt.Errorf("Failed starting unpack: Failed running: %s: %w", unpacker[0], err)
-		}
-
-		ctxCancelFunc := cancelFunc
-
-		// Now that unpacker process has started, wrap context cancel function with one that waits for
-		// the unpacker process to complete.
-		cancelFunc = func() {
-			ctxCancelFunc()
-			_ = pipeWriter.Close()
-			_, _ = p.Wait(ctx)
-			cleanupProfile()
-		}
-
-		tr = tar.NewReader(pipeReader)
-	} else {
-		tr = tar.NewReader(r)
+	if len(unpacker) == 0 {
+		return tar.NewReader(r), func() {}, nil
 	}
 
-	return tr, cancelFunc, nil
+	stdin := io.NopCloser(r)
+	args := unpacker[1:]
+	if inputPath != "" {
+		args = append(args, inputPath)
+		stdin = nil
+	}
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	defer func() { _ = writer.Close() }()
+
+	p, cleanup, err := archiveProcess(s, unpacker[0], args, nil, inputPath, "", stdin, writer, nil)
+	if err != nil {
+		_ = reader.Close()
+		return nil, nil, err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	err = p.Start(ctx)
+	if err != nil {
+		cancel()
+		_ = reader.Close()
+		cleanup()
+		return nil, nil, fmt.Errorf("Failed starting %s: %w", unpacker[0], err)
+	}
+
+	return tar.NewReader(reader), sync.OnceFunc(func() {
+		cancel()
+		_ = reader.Close()
+		_, _ = p.Wait(context.Background())
+		cleanup()
+	}), nil
 }
 
 // CommonTarExtractArgs returns the base GNU tar arguments shared across image,

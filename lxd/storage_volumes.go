@@ -3071,7 +3071,7 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	}
 
 	logger.Debug("Reading backup file info")
-	bInfo, err := backup.GetInfo(s, backupFile, backupFile.Name())
+	bInfo, err := backup.GetInfo(s, backupFile)
 	if err != nil {
 		return response.BadRequest(err)
 	}

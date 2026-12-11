@@ -719,11 +719,11 @@ func (d *btrfs) resolveSubvolumeDest(volRoot string, subVolPath string) (dest st
 
 // loadOptimizedBackupHeader extracts optimized backup header from a given ReadSeeker.
 // Snapshot names in the header are validated against expectedSnapshots.
-func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, mountPath string, expectedSnapshots []string) (*BTRFSMetaDataHeader, error) {
+func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, expectedSnapshots []string) (*BTRFSMetaDataHeader, error) {
 	header := BTRFSMetaDataHeader{}
 
 	// Extract.
-	tr, cancelFunc, err := backup.TarReader(d.state, r, mountPath)
+	tr, cancelFunc, err := backup.TarReader(d.state, r)
 	if err != nil {
 		return nil, err
 	}

@@ -224,7 +224,11 @@ test_image_import_dir() {
     tar -C unpacked -xf "${LXD_TEST_IMAGE}"
     local fingerprint
     fingerprint="$(lxc image import unpacked | awk '{print $NF;}')"
-    rm -rf unpacked
+    # Unified SquashFS metadata inspection requires a named input for sqfs2tar.
+    mksquashfs unpacked image-import-dir.squashfs -noappend -quiet
+    lxc image import image-import-dir.squashfs --alias image-import-dir-squashfs
+    lxc image delete image-import-dir-squashfs
+    rm -rf unpacked image-import-dir.squashfs
 
     lxc image export "${fingerprint}"
     lxc image delete "${fingerprint}"
