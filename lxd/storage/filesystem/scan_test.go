@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -302,4 +303,31 @@ func TestSecurityScanDeviceNode(t *testing.T) {
 	err = SecurityScan(dir, false)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `Untrusted file tree contains device node "rootfs/dev/null"`)
+}
+
+func TestSanitizeReceivedVolume(t *testing.T) {
+	uid := os.Getuid()
+	gid := os.Getgid()
+
+	t.Run("instance volume restores mount path permissions", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Chmod(dir, 0o777))
+
+		require.NoError(t, sanitizeReceivedVolume(dir, true, uid, gid, 0o700))
+
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	})
+
+	t.Run("custom volume preserves mount path permissions", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Chmod(dir, 0o750))
+
+		require.NoError(t, sanitizeReceivedVolume(dir, false, uid, gid, 0o700))
+
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o750), info.Mode().Perm())
+	})
 }
