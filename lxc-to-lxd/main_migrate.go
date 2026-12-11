@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -64,6 +65,11 @@ func (c *cmdMigrate) RunE(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(os.Stderr, "You must either pass container names or --all")
 		os.Exit(1)
 	}
+
+	if !c.flagDryRun && os.Geteuid() != 0 {
+		return errors.New("This tool must be run as root")
+	}
+
 	// Connect to LXD
 	d, err := lxd.ConnectLXDUnix("", nil)
 	if err != nil {
@@ -423,6 +429,16 @@ func convertContainer(d lxd.ContainerServer, container *liblxc.Container, storag
 			return err
 		}
 
+		success := false
+		defer func() {
+			if !success {
+				deleteOp, deleteErr := d.DeleteContainer(container.Name())
+				if deleteErr == nil {
+					_ = deleteOp.Wait()
+				}
+			}
+		}()
+
 		progress := utils.ProgressRenderer{Format: "Transferring container: %s"}
 		_, err = op.AddHandler(progress.UpdateOp)
 		if err != nil {
@@ -438,6 +454,7 @@ func convertContainer(d lxd.ContainerServer, container *liblxc.Container, storag
 		}
 
 		progress.Done(fmt.Sprintf("Container '%s' successfully created", container.Name()))
+		success = true
 	}
 
 	return nil

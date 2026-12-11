@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -32,6 +33,10 @@ func (c *cmdNetcat) Run(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		cmd.Help()
 		return nil
+	}
+
+	if os.Geteuid() != 0 {
+		return errors.New("This must be run as root")
 	}
 
 	// Handle mandatory arguments
