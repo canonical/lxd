@@ -607,7 +607,8 @@ func (d *dir) RestoreVolume(vol Volume, snapVol Volume, progressReporter ioprogr
 
 	// Restore filesystem volume.
 	if vol.contentType != ContentTypeBlock || vol.volType != VolumeTypeCustom {
-		var rsyncArgs []string
+		// Restore file contents even when size and timestamps match the snapshot.
+		rsyncArgs := []string{"--checksum"}
 
 		if vol.IsVMBlock() {
 			rsyncArgs = append(rsyncArgs, "--exclude", genericVolumeDiskFile)
