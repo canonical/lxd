@@ -317,7 +317,8 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		revert.Add(func() { _ = d.DeleteVolume(vol.Volume, progressReporter) })
 	}
 
-	recvFSVol := func(volName string, conn io.ReadWriteCloser, path string) error {
+	recvFSVol := func(volName string, conn io.ReadWriteCloser, mountPath string) error {
+		path := shared.AddSlash(mountPath)
 		var wrapper ioprogress.ReaderWrapper
 		if volTargetArgs.TrackProgress {
 			wrapper = ioprogress.NewProgressReaderWrapper(ioprogress.WithDescriptiveProgressReporter("fs", volName, progressReporter))
@@ -326,7 +327,12 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		d.Logger().Debug("Receiving filesystem volume started", logger.Ctx{"volName": volName, "path": path, "features": volTargetArgs.MigrationType.Features})
 		defer d.Logger().Debug("Receiving filesystem volume stopped", logger.Ctx{"volName": volName, "path": path})
 
-		return rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+		err := rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+		if err != nil {
+			return err
+		}
+
+		return filesystem.SanitizeReceivedVolume(mountPath, vol.Type() != VolumeTypeCustom)
 	}
 
 	recvBlockVol := func(volName string, conn io.ReadWriteCloser, path string) error {
@@ -360,7 +366,6 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 		// Setup paths to the main volume. We will receive each snapshot to these paths and then create
 		// a snapshot of the main volume for each one.
-		path := shared.AddSlash(mountPath)
 		pathBlock := ""
 
 		if vol.IsVMBlock() || (IsContentBlock(vol.contentType) && vol.volType == VolumeTypeCustom) {
@@ -388,7 +393,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 			}
 
 			if snapVol.contentType != ContentTypeBlock || snapVol.volType != VolumeTypeCustom { // Receive the filesystem snapshot first (as it is sent first).
-				err = recvFSVol(snapVol.name, conn, path)
+				err = recvFSVol(snapVol.name, conn, mountPath)
 				if err != nil {
 					return err
 				}
@@ -425,7 +430,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 		if !IsContentBlock(vol.contentType) || vol.volType != VolumeTypeCustom {
 			// Receive main volume.
-			err = recvFSVol(vol.name, conn, path)
+			err = recvFSVol(vol.name, conn, mountPath)
 			if err != nil {
 				return err
 			}
@@ -433,8 +438,8 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 		// Receive the final main volume sync if needed.
 		if volTargetArgs.Live && (!IsContentBlock(vol.contentType) || vol.volType != VolumeTypeCustom) {
-			d.Logger().Debug("Starting main volume final sync", logger.Ctx{"volName": vol.name, "path": path})
-			err = recvFSVol(vol.name, conn, path)
+			d.Logger().Debug("Starting main volume final sync", logger.Ctx{"volName": vol.name, "path": shared.AddSlash(mountPath)})
+			err = recvFSVol(vol.name, conn, mountPath)
 			if err != nil {
 				return err
 			}
