@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/canonical/lxd/lxd/ucred"
@@ -45,6 +46,22 @@ func CleanEnv(environ []string) []string {
 
 	return cleaned
 }
+
+func hasConfineRootFlag(helpOutput string) bool {
+	return strings.Contains(helpOutput, "--confine-root")
+}
+
+// supportsConfineRoot reports whether the local rsync binary supports --confine-root.
+var supportsConfineRoot = sync.OnceValue(func() bool {
+	cmd := exec.Command("rsync", "--help")
+	cmd.Env = CleanEnv(os.Environ())
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+
+	return hasConfineRootFlag(string(out))
+})
 
 // rsync is a wrapper for the rsync command which will respect RunWrapper.
 func rsync(args ...string) (string, error) {
@@ -383,6 +400,10 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
 
 	if len(features) > 0 {
 		args = append(args, rsyncFeatureArgs(features)...)
+	}
+
+	if supportsConfineRoot() {
+		args = append(args, "--confine-root="+path)
 	}
 
 	args = append(args, []string{".", path}...)
