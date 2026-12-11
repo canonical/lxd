@@ -343,15 +343,31 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		return filesystem.SanitizeReceivedVolume(mountPath, vol.Type() != VolumeTypeCustom)
 	}
 
-	recvBlockVol := func(volName string, conn io.ReadWriteCloser, path string) error {
+	recvBlockVol := func(volName string, conn io.ReadWriteCloser, path string, diskIsImageFile bool) error {
 		var wrapper *ioprogress.ProgressTracker
 		if volTargetArgs.TrackProgress {
 			wrapper = migration.ProgressTracker(op, "block_progress", volName)
 		}
 
-		to, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-		if err != nil {
-			return fmt.Errorf("Error opening file for writing %q: %w", path, err)
+		var to *os.File
+		var err error
+
+		if !diskIsImageFile {
+			to, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+			if err != nil {
+				return fmt.Errorf("Error opening file for writing %q: %w", path, err)
+			}
+		} else {
+			root, err := os.OpenRoot(vol.MountPath())
+			if err != nil {
+				return fmt.Errorf("Error opening file for writing %q: %w", path, err)
+			}
+
+			to, err = filesystem.OpenRegularFileInRoot(root, filepath.Base(path), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW, 0644)
+			_ = root.Close()
+			if err != nil {
+				return fmt.Errorf("Error opening file for writing %q: %w", path, err)
+			}
 		}
 
 		defer func() { _ = to.Close() }()
@@ -383,11 +399,17 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		// Setup paths to the main volume. We will receive each snapshot to these paths and then create
 		// a snapshot of the main volume for each one.
 		pathBlock := ""
+		diskIsImageFile := false
 
 		if vol.IsVMBlock() || (IsContentBlock(vol.contentType) && vol.volType == VolumeTypeCustom) {
 			pathBlock, err = d.GetVolumeDiskPath(vol.Volume)
 			if err != nil {
 				return fmt.Errorf("Error getting VM block volume disk path: %w", err)
+			}
+
+			diskIsImageFile, err = volumeDiskIsImageFile(d, vol.Volume)
+			if err != nil {
+				return fmt.Errorf("Failed checking disk format: %w", err)
 			}
 		}
 
@@ -417,7 +439,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 			// Receive the block snapshot next (if needed).
 			if vol.IsVMBlock() || (vol.contentType == ContentTypeBlock && vol.volType == VolumeTypeCustom) {
-				err = recvBlockVol(snapVol.name, conn, pathBlock)
+				err = recvBlockVol(snapVol.name, conn, pathBlock, diskIsImageFile)
 				if err != nil {
 					return err
 				}
@@ -470,7 +492,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 		// Receive the block volume next (if needed).
 		if vol.IsVMBlock() || (IsContentBlock(vol.contentType) && vol.volType == VolumeTypeCustom) {
-			err = recvBlockVol(vol.name, conn, pathBlock)
+			err = recvBlockVol(vol.name, conn, pathBlock, diskIsImageFile)
 			if err != nil {
 				return err
 			}
