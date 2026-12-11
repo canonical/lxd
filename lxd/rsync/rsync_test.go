@@ -282,3 +282,41 @@ func TestEntryPointsScrubEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestHasConfineRootFlag(t *testing.T) {
+	assert.True(t, hasConfineRootFlag("     --confine-root=DIR      confine daemon/server operations to DIR\n"))
+	assert.False(t, hasConfineRootFlag("     --safe-links            ignore symlinks that point outside the tree\n"))
+}
+
+func TestRecvConfineRoot(t *testing.T) {
+	dstPath := filepath.Join(t.TempDir(), "dst") + "/"
+	errSkipExec := errors.New("skip external rsync execution")
+
+	prevSupports := supportsConfineRoot
+	prevWrapper := RunWrapper
+	t.Cleanup(func() {
+		supportsConfineRoot = prevSupports
+		RunWrapper = prevWrapper
+	})
+
+	var capturedArgs []string
+	RunWrapper = func(cmd *exec.Cmd, source string, destination string, socket string) (func(), error) {
+		capturedArgs = slices.Clone(cmd.Args)
+		return nil, errSkipExec
+	}
+
+	supportsConfineRoot = func() bool { return true }
+	err := Recv(dstPath, nil, nil, nil)
+	require.ErrorIs(t, err, errSkipExec)
+
+	confineIdx := slices.Index(capturedArgs, "--confine-root="+dstPath)
+	sepIdx := slices.Index(capturedArgs, "--")
+	require.NotEqual(t, -1, confineIdx)
+	require.NotEqual(t, -1, sepIdx)
+	assert.Less(t, confineIdx, sepIdx)
+
+	supportsConfineRoot = func() bool { return false }
+	err = Recv(dstPath, nil, nil, nil)
+	require.ErrorIs(t, err, errSkipExec)
+	assert.NotContains(t, capturedArgs, "--confine-root="+dstPath)
+}
