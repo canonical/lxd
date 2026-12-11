@@ -14,8 +14,10 @@ func TestTarExtractArgs(t *testing.T) {
 	for _, want := range []string{
 		"--restrict",
 		"--force-local",
+		"--no-selinux",
 		"--numeric-owner",
 		"--xattrs-include=*",
+		"--xattrs-exclude=security.selinux",
 		"-C",
 		dstDir,
 		"-xf",

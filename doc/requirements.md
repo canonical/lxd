@@ -104,7 +104,7 @@ LXD might require the following packages at runtime:
 - `iproute2`
 - `nftables` (or `iptables`)
 - `rsync`
-- `squashfs-tools`
+- `squashfs-tools` with support for the `unsquashfs -xattrs-exclude` option
 - `squashfs-tools-ng`
 - `tar`
 - `xz-utils`

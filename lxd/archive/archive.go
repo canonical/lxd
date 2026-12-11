@@ -147,8 +147,10 @@ func CommonTarExtractArgs(targetDir string) []string {
 	return []string{
 		"--restrict",
 		"--force-local",
+		"--no-selinux",
 		"--numeric-owner",
 		"--xattrs-include=*",
+		"--xattrs-exclude=security.selinux",
 		"-C", targetDir,
 	}
 }
@@ -226,7 +228,7 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 		// unsquashfs does not support reading from stdin,
 		// so ProgressTracker is not possible.
 		command = "unsquashfs"
-		args = append(args, "-f", "-d", path, "-n")
+		args = append(args, "-f", "-d", path, "-n", "-xattrs-exclude", `^security\.selinux$`)
 
 		// Exclude /dev. The arguments below cover both split and unified images,
 		// including dotfiles (unsquashfs globbing uses FNM_PERIOD).
