@@ -12,12 +12,13 @@ LXD requires a kernel with support for:
  * Namespaces (pid, net, uts, ipc and mount)
  * Seccomp
 
-The following optional features also require extra kernel options:
+The following optional features also require extra kernel options or newer versions:
 
  * Namespaces (user and cgroup)
  * AppArmor (including Ubuntu patch for mount mediation)
  * Control Groups (blkio, cpuset, devices, memory, pids and net\_prio)
  * CRIU (exact details to be found with CRIU upstream)
+ * Unprivileged overlayfs whiteout creation (for preserving overlayfs whiteout files such as Docker container layers during AppArmor-confined `rsync` migration, minimum kernel 5.8)
 
 As well as any other kernel feature required by the LXC version in use.
 

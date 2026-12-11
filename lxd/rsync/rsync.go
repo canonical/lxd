@@ -26,9 +26,10 @@ import (
 var Debug bool
 
 // RunWrapper is an optional function that's used to wrap rsync, useful for confinement like AppArmor.
-// The socket is the one rsync connects to when sending, if any.
+// The socket is the one rsync connects to when sending, if any, and xattrs reports whether extended
+// attributes are being transferred.
 // It returns a cleanup function that will close the wrapper's environment, and should be called after the command has completed.
-var RunWrapper func(cmd *exec.Cmd, source string, destination string, socket string) (func(), error)
+var RunWrapper func(cmd *exec.Cmd, source string, destination string, socket string, xattrs bool) (func(), error)
 
 // socketBaseDir is the base directory where Send creates private transfer sockets.
 var socketBaseDir = "/run"
@@ -95,7 +96,7 @@ func rsync(args ...string) (string, error) {
 		source := args[len(args)-2]
 		destination := args[len(args)-1]
 
-		cleanup, err := RunWrapper(cmd, source, destination, "")
+		cleanup, err := RunWrapper(cmd, source, destination, "", shared.StringInSlice("--xattrs", args))
 		if err != nil {
 			return "", err
 		}
@@ -291,7 +292,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, tracker *ioprogress
 
 	// Call the wrapper if defined.
 	if RunWrapper != nil {
-		cleanup, err := RunWrapper(cmd, path, "", socketPath)
+		cleanup, err := RunWrapper(cmd, path, "", socketPath, shared.StringInSlice("--xattrs", args))
 		if err != nil {
 			return err
 		}
@@ -427,7 +428,7 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
 
 	// Call the wrapper if defined.
 	if RunWrapper != nil {
-		cleanup, err := RunWrapper(cmd, "", path, "")
+		cleanup, err := RunWrapper(cmd, "", path, "", shared.StringInSlice("--xattrs", args))
 		if err != nil {
 			return err
 		}
