@@ -237,9 +237,9 @@ func CopyFile(source string, dest string, bwlimit string, xattrs bool, rsyncArgs
 	return runRsync(strings.TrimSuffix(source, "/"), dest, bwlimit, xattrs, rsyncArgs...)
 }
 
-// listenPrivate listens on a unix socket in a new directory of dir that only its owner can enter.
+// ListenPrivate listens on a unix socket in a new directory of dir that only its owner can enter.
 // The returned function closes the listener and removes the directory.
-func listenPrivate(dir string) (*net.UnixListener, func(), error) {
+func ListenPrivate(dir string) (*net.UnixListener, func(), error) {
 	// MkdirTemp creates the directory with mode 0700.
 	socketDir, err := os.MkdirTemp(dir, "lxd_rsync_")
 	if err != nil {
@@ -261,8 +261,8 @@ func listenPrivate(dir string) (*net.UnixListener, func(), error) {
 	return l, closeListener, nil
 }
 
-// acceptRoot returns the first connection to l made by a root process.
-func acceptRoot(l *net.UnixListener) (net.Conn, error) {
+// AcceptRoot returns the first connection to l made by a root process.
+func AcceptRoot(l *net.UnixListener) (net.Conn, error) {
 	for {
 		conn, err := l.AcceptUnix()
 		if err != nil {
@@ -313,7 +313,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, wrapper ioprogress.
 	 */
 	// Any local user can connect to an abstract socket, so use one that only root can reach.
 	// It lives in /run as socket paths are limited to 108 bytes.
-	l, closeListener, err := listenPrivate(socketBaseDir)
+	l, closeListener, err := ListenPrivate(socketBaseDir)
 	if err != nil {
 		return err
 	}
@@ -389,7 +389,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, wrapper ioprogress.
 	chConn := make(chan *net.Conn, 1)
 
 	go func() {
-		ncConn, err := acceptRoot(l)
+		ncConn, err := AcceptRoot(l)
 		if err != nil {
 			chConn <- nil
 			return

@@ -10,16 +10,58 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"time"
 
-	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
-	"github.com/canonical/lxd/lxd/linux"
 	"github.com/canonical/lxd/lxd/migration"
+	"github.com/canonical/lxd/lxd/rsync"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/ws"
 )
+
+func buildRsyncSendArgs(path string, rsyncCmd string, rsyncArgs string, instanceType api.InstanceType) ([]string, error) {
+	args := []string{
+		"-ar",
+		"--devices",
+		"--numeric-ids",
+		"--partial",
+		"--sparse",
+		"--ignore-missing-args",
+		"--filter=-x security.selinux",
+	}
+
+	if instanceType == api.InstanceTypeContainer {
+		args = append(args, "--xattrs", "--delete", "--compress", "--compress-level=2")
+	}
+
+	if instanceType == api.InstanceTypeVM {
+		args = append(args, "--exclude", "root.img")
+	}
+
+	if rsyncArgs != "" {
+		extraArgs := strings.Fields(rsyncArgs)
+
+		// Reject an explicit end-of-options marker ("--"): it would stop rsync from
+		// parsing the "-e" remote shell option appended below, breaking the transfer.
+		if slices.Contains(extraArgs, "--") {
+			return nil, errors.New("Rsync arguments cannot contain an end-of-options marker (--)")
+		}
+
+		args = append(args, extraArgs...)
+	}
+
+	// The remote shell command (-e) must be passed as an option, so it has to
+	// come before the end of options marker ("--") below.
+	args = append(args, "-e", rsyncCmd)
+
+	// Add an end of options marker ("--") so that the source path is never
+	// interpreted as an rsync option, even if it begins with a "-".
+	args = append(args, "--", path, "localhost:/tmp/foo")
+
+	return args, nil
+}
 
 // Send an rsync stream of a path over a websocket.
 func rsyncSend(ctx context.Context, conn *websocket.Conn, path string, rsyncArgs string, instanceType api.InstanceType) error {
@@ -55,15 +97,15 @@ func rsyncSend(ctx context.Context, conn *websocket.Conn, path string, rsyncArgs
 
 // Spawn the rsync process.
 func rsyncSendSetup(ctx context.Context, path string, rsyncArgs string, instanceType api.InstanceType) (*exec.Cmd, net.Conn, io.ReadCloser, error) {
-	auds := "@lxd-convert/" + uuid.New().String()
-	if len(auds) > linux.ABSTRACT_UNIX_SOCK_LEN-1 {
-		auds = auds[:linux.ABSTRACT_UNIX_SOCK_LEN-1]
-	}
-
-	l, err := net.Listen("unix", auds)
+	// Any local user can connect to an abstract socket, so use one in /run that only root can reach.
+	l, closeListener, err := rsync.ListenPrivate("/run")
 	if err != nil {
 		return nil, nil, nil, err
 	}
+
+	defer closeListener()
+
+	socketPath := l.Addr().String()
 
 	execPath, err := os.Readlink("/proc/self/exe")
 	if err != nil {
@@ -77,47 +119,15 @@ func rsyncSendSetup(ctx context.Context, path string, rsyncArgs string, instance
 	// Place cobra's end-of-flags marker ("--") before the positional argument so
 	// that the arguments rsync appends (the remote host and rsync's own --server
 	// options) are not parsed as flags by "lxd-convert netcat".
-	rsyncCmd := fmt.Sprintf("%s netcat -- %s", execPath, auds)
+	rsyncCmd := fmt.Sprintf("%s netcat -- %s", execPath, socketPath)
 
-	args := []string{
-		"-ar",
-		"--devices",
-		"--numeric-ids",
-		"--partial",
-		"--sparse",
-		"--ignore-missing-args",
-		"--filter=-x security.selinux",
+	args, err := buildRsyncSendArgs(path, rsyncCmd, rsyncArgs, instanceType)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-
-	if instanceType == api.InstanceTypeContainer {
-		args = append(args, "--xattrs", "--delete", "--compress", "--compress-level=2")
-	}
-
-	if instanceType == api.InstanceTypeVM {
-		args = append(args, "--exclude", "root.img")
-	}
-
-	if rsyncArgs != "" {
-		extraArgs := strings.Fields(rsyncArgs)
-
-		// Reject an explicit end-of-options marker ("--"): it would stop rsync from
-		// parsing the "-e" remote shell option appended below, breaking the transfer.
-		if slices.Contains(extraArgs, "--") {
-			return nil, nil, nil, errors.New("Rsync arguments cannot contain an end-of-options marker (--)")
-		}
-
-		args = append(args, extraArgs...)
-	}
-
-	// The remote shell command (-e) must be passed as an option, so it has to
-	// come before the end of options marker ("--") below.
-	args = append(args, "-e", rsyncCmd)
-
-	// Add an end of options marker ("--") so that the source path is never
-	// interpreted as an rsync option, even if it begins with a "-".
-	args = append(args, "--", path, "localhost:/tmp/foo")
 
 	cmd := exec.CommandContext(ctx, "rsync", args...)
+	cmd.Env = rsync.CleanEnv(os.Environ())
 	cmd.Stdout = os.Stderr
 
 	stderr, err := cmd.StderrPipe()
@@ -130,16 +140,34 @@ func rsyncSendSetup(ctx context.Context, path string, rsyncArgs string, instance
 		return nil, nil, nil, err
 	}
 
-	conn, err := l.Accept()
-	if err != nil {
+	chConn := make(chan net.Conn, 1)
+	chErr := make(chan error, 1)
+	go func() {
+		conn, acceptErr := rsync.AcceptRoot(l)
+		if acceptErr != nil {
+			chErr <- acceptErr
+			return
+		}
+
+		chConn <- conn
+	}()
+
+	select {
+	case conn := <-chConn:
+		return cmd, conn, stderr, nil
+	case acceptErr := <-chErr:
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return nil, nil, nil, err
+		return nil, nil, nil, acceptErr
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, nil, nil, errors.New("Timed out waiting for rsync socket connection")
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, nil, nil, ctx.Err()
 	}
-
-	_ = l.Close()
-
-	return cmd, conn, stderr, nil
 }
 
 func sendBlockVol(ctx context.Context, conn io.WriteCloser, path string) error {

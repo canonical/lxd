@@ -17,7 +17,7 @@ import (
 
 // Test that the transfer socket's directory is private and that only root's connections are accepted.
 func TestTransferSocket(t *testing.T) {
-	l, closeListener, err := listenPrivate(t.TempDir())
+	l, closeListener, err := ListenPrivate(t.TempDir())
 	require.NoError(t, err)
 
 	defer closeListener()
@@ -34,7 +34,7 @@ func TestTransferSocket(t *testing.T) {
 
 	accepted := make(chan error, 1)
 	go func() {
-		conn, err := acceptRoot(l)
+		conn, err := AcceptRoot(l)
 		if err == nil {
 			_ = conn.Close()
 		}
