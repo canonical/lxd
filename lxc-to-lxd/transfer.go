@@ -57,6 +57,9 @@ func buildRsyncSendArgs(path string, rsyncCmd string, rsyncArgs string) []string
 		"--numeric-ids",
 		"--partial",
 		"--sparse",
+		// Exclude static /dev contents from the source rootfs: LXD populates standard
+		// /dev devices at container start and rejects untrusted device nodes on receive.
+		"--exclude=/rootfs/dev/*",
 		"--xattrs",
 		"--delete",
 		"--compress",
