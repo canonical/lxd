@@ -41,7 +41,7 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   @{PROC}/@{pid}/cpuset r,
   {{ .rootPath }}/{etc,lib,usr/lib}/os-release r,
 
-  {{ .logPath }}/*/netcat.log rw,
+  "{{ .logPath }}/*/netcat.log" rw,
 
   {{ .rootPath }}/run/{resolvconf,NetworkManager,systemd/resolve,connman,netconfig}/resolv.conf r,
   {{ .rootPath }}/run/systemd/resolve/stub-resolv.conf r,
@@ -178,6 +178,10 @@ func rsyncProfile(sysOS *sys.OS, name string, sourcePath string, dstPath string,
 	}
 
 	logPath := shared.LogPath("")
+	fullLogPath, err := filepath.EvalSymlinks(logPath)
+	if err == nil {
+		logPath = fullLogPath
+	}
 
 	// Fully deref the executable path.
 	execPath := sysOS.ExecPath
@@ -186,7 +190,7 @@ func rsyncProfile(sysOS *sys.OS, name string, sourcePath string, dstPath string,
 		execPath = fullPath
 	}
 
-	for _, p := range []string{execPath, sourcePath, dstPath, socketPath} {
+	for _, p := range []string{execPath, sourcePath, dstPath, socketPath, logPath} {
 		err = validateRulePath(p)
 		if err != nil {
 			return "", err
@@ -202,7 +206,7 @@ func rsyncProfile(sysOS *sys.OS, name string, sourcePath string, dstPath string,
 		"socketPath":  rulePathEscaper.Replace(socketPath),
 		"snap":        shared.InSnap(),
 		"rootPath":    rootPath,
-		"logPath":     logPath,
+		"logPath":     rulePathEscaper.Replace(logPath),
 		"libraryPath": escapeRulePaths(profileLibraryPaths(execPath)),
 	})
 	if err != nil {
