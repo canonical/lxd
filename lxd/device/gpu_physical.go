@@ -318,6 +318,19 @@ func (d *gpuPhysical) startVM() (*deviceConfig.RunConfig, error) {
 	saveData["last_state.pci.slot.name"] = pciDev.SlotName
 	saveData["last_state.pci.driver"] = pciDev.Driver
 
+	// Binding to vfio-pci would take the GPU away from any other instance using it.
+	slots, err := pciFunctionSlots(pciSysDevicesPath, pciDev.SlotName)
+	if err != nil {
+		return nil, err
+	}
+
+	unlock, err := d.claimPCIDevice(slots...)
+	if err != nil {
+		return nil, err
+	}
+
+	defer unlock()
+
 	err = d.pciDeviceDriverOverrideIOMMU(pciDev, "vfio-pci", false)
 	if err != nil {
 		return nil, fmt.Errorf("Failed overriding IOMMU group driver: %w", err)
