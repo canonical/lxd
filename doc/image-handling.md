@@ -89,7 +89,7 @@ The following requirements are supported:
 Key                                         | Type      | Default      | Description
 :--                                         | :---      | :------      | :----------
 `requirements.secureboot`                   | string    | -            | If set to `false`, indicates that the image cannot boot under secure boot.
-`requirements.cgroup`                       | string    | -            | If set to `v1`, indicates that the image requires the host to run cgroup v1.
+`requirements.cgroup`                       | string    | -            | A value of `v1` identifies a legacy image that cannot start as a container on a cgroup v2 host.
 `requirements.nesting`                      | bool      | -            | If set to `true`, indicates that the image cannot work without nesting enabled.
 
 ## Related topics

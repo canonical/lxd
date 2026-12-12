@@ -688,13 +688,8 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 		mounts = append(mounts, "sys:rw")
 	}
 
-	cgInfo := cgroup.GetInfo()
-	if cgInfo.Namespacing {
-		if cgInfo.Layout == cgroup.CgroupsUnified {
-			mounts = append(mounts, "cgroup:rw:force")
-		} else {
-			mounts = append(mounts, "cgroup:mixed")
-		}
+	if d.state.OS.CGInfo.Namespacing {
+		mounts = append(mounts, "cgroup:rw:force")
 	} else {
 		mounts = append(mounts, "cgroup:mixed")
 	}
@@ -779,13 +774,8 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	}
 
 	// Configure devices cgroup
-	if d.IsPrivileged() && !d.state.OS.RunningInUserNS && d.state.OS.CGInfo.Supports(cgroup.Devices, cg) {
-		if d.state.OS.CGInfo.Layout == cgroup.CgroupsUnified {
-			err = lxcSetConfigItem(cc, "lxc.cgroup2.devices.deny", "a")
-		} else {
-			err = lxcSetConfigItem(cc, "lxc.cgroup.devices.deny", "a")
-		}
-
+	if d.IsPrivileged() && !d.state.OS.RunningInUserNS && d.state.OS.CGInfo.Supports(cgroup.Devices) {
+		err = lxcSetConfigItem(cc, "lxc.cgroup2.devices.deny", "a")
 		if err != nil {
 			return nil, err
 		}
@@ -811,12 +801,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 		}
 
 		for _, dev := range devices {
-			if d.state.OS.CGInfo.Layout == cgroup.CgroupsUnified {
-				err = lxcSetConfigItem(cc, "lxc.cgroup2.devices.allow", dev)
-			} else {
-				err = lxcSetConfigItem(cc, "lxc.cgroup.devices.allow", dev)
-			}
-
+			err = lxcSetConfigItem(cc, "lxc.cgroup2.devices.allow", dev)
 			if err != nil {
 				return nil, err
 			}
@@ -1038,11 +1023,10 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	}
 
 	// Memory limits
-	if d.state.OS.CGInfo.Supports(cgroup.Memory, cg) {
+	if d.state.OS.CGInfo.Supports(cgroup.Memory) {
 		memory := d.expandedConfig["limits.memory"]
 		memoryEnforce := d.expandedConfig["limits.memory.enforce"]
 		memorySwap := d.expandedConfig["limits.memory.swap"]
-		memorySwapPriority := d.expandedConfig["limits.memory.swap.priority"]
 
 		// Configure the memory limits
 		if memory != "" {
@@ -1051,64 +1035,9 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 				return nil, err
 			}
 
-			if memoryEnforce == "soft" {
-				err = cg.SetMemorySoftLimit(valueInt)
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
-					err = cg.SetMemoryLimit(valueInt)
-					if err != nil {
-						return nil, err
-					}
-
-					if shared.IsFalse(memorySwap) {
-						err = cg.SetMemorySwapLimit(0)
-						if err != nil {
-							return nil, err
-						}
-					} else {
-						err = cg.SetMemorySwapLimit(valueInt)
-						if err != nil {
-							return nil, err
-						}
-					}
-				} else {
-					err = cg.SetMemoryLimit(valueInt)
-					if err != nil {
-						return nil, err
-					}
-				}
-
-				if d.state.OS.CGInfo.Layout != cgroup.CgroupsUnified {
-					// Set soft limit to value 10% less than hard limit
-					err = cg.SetMemorySoftLimit(int64(float64(valueInt) * 0.9))
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
-
-		if d.state.OS.CGInfo.Supports(cgroup.MemorySwappiness, cg) {
-			// Configure the swappiness
-			if shared.IsFalse(memorySwap) {
-				err = cg.SetMemorySwappiness(0)
-				if err != nil {
-					return nil, err
-				}
-			} else if memorySwapPriority != "" {
-				priority, err := strconv.Atoi(memorySwapPriority)
-				if err != nil {
-					return nil, err
-				}
-
-				// Maximum priority (10) should be default swappiness (60).
-				err = cg.SetMemorySwappiness(int64(70 - priority))
-				if err != nil {
-					return nil, err
-				}
+			err = cg.SetMemoryLimits(valueInt, memoryEnforce == "soft", shared.IsTrueOrEmpty(memorySwap))
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -1117,7 +1046,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	cpuPriority := d.expandedConfig["limits.cpu.priority"]
 	cpuAllowance := d.expandedConfig["limits.cpu.allowance"]
 
-	if (cpuPriority != "" || cpuAllowance != "") && d.state.OS.CGInfo.Supports(cgroup.CPU, cg) {
+	if (cpuPriority != "" || cpuAllowance != "") && d.state.OS.CGInfo.Supports(cgroup.CPU) {
 		cpuShares, cpuCfsQuota, cpuCfsPeriod, err := cgroup.ParseCPU(cpuAllowance, cpuPriority)
 		if err != nil {
 			return nil, err
@@ -1141,7 +1070,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	// Disk priority limits.
 	diskPriority := d.ExpandedConfig()["limits.disk.priority"]
 	if diskPriority != "" {
-		if !d.state.OS.CGInfo.Supports(cgroup.BlkioWeight, nil) {
+		if !d.state.OS.CGInfo.Supports(cgroup.IO) {
 			return nil, errors.New("Cannot apply limits.disk.priority as blkio.weight cgroup controller is missing")
 		}
 
@@ -1164,7 +1093,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	}
 
 	// Processes
-	if d.state.OS.CGInfo.Supports(cgroup.Pids, cg) {
+	if d.state.OS.CGInfo.Supports(cgroup.Pids) {
 		processes := d.expandedConfig["limits.processes"]
 		if processes != "" {
 			valueInt, err := strconv.ParseInt(processes, 10, 64)
@@ -1180,7 +1109,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	}
 
 	// Hugepages
-	if d.state.OS.CGInfo.Supports(cgroup.Hugetlb, cg) {
+	if d.state.OS.CGInfo.Supports(cgroup.Hugetlb) {
 		for i, key := range instancetype.HugePageSizeKeys {
 			value := d.expandedConfig[key]
 			if value != "" {
@@ -1390,19 +1319,9 @@ func (d *lxc) deviceStaticShiftMounts(mounts []deviceConfig.MountEntryItem) erro
 
 // deviceAddCgroupRules live adds cgroup rules to a container.
 func (d *lxc) deviceAddCgroupRules(cgroups []deviceConfig.RunConfigItem) error {
-	cc, err := d.initLXC(false)
-	if err != nil {
-		return err
-	}
-
-	cg, err := d.cgroup(cc, true)
-	if err != nil {
-		return err
-	}
-
 	for _, rule := range cgroups {
 		// Only apply devices cgroup rules if container is running privileged and host has devices cgroup controller.
-		if strings.HasPrefix(rule.Key, "devices.") && (!d.isCurrentlyPrivileged() || d.state.OS.RunningInUserNS || !d.state.OS.CGInfo.Supports(cgroup.Devices, cg)) {
+		if strings.HasPrefix(rule.Key, "devices.") && (!d.isCurrentlyPrivileged() || d.state.OS.RunningInUserNS || !d.state.OS.CGInfo.Supports(cgroup.Devices)) {
 			continue
 		}
 
@@ -1836,9 +1755,9 @@ func (d *lxc) startCommon(ctx context.Context, progressReporter ioprogress.Progr
 		return nil, "", nil, fmt.Errorf("Failed loading go-lxc: %w", err)
 	}
 
-	// Ensure cgroup v1 configuration is set appropriately with the image using systemd
-	if d.localConfig["image.requirements.cgroup"] == "v1" && !shared.PathExists("/sys/fs/cgroup/systemd") {
-		return nil, "", nil, errors.New("The image used by this instance requires a CGroupV1 host system")
+	// Older images can require cgroup v1 for their init system.
+	if d.localConfig["image.requirements.cgroup"] == "v1" {
+		return nil, "", nil, errors.New("This container image requires cgroup v1, but LXD requires cgroup v2")
 	}
 
 	// Load any required kernel modules
@@ -2046,12 +1965,7 @@ func (d *lxc) startCommon(ctx context.Context, progressReporter ioprogress.Progr
 					continue
 				}
 
-				if d.state.OS.CGInfo.Layout == cgroup.CgroupsUnified {
-					err = lxcSetConfigItem(cc, "lxc.cgroup2."+rule.Key, rule.Value)
-				} else {
-					err = lxcSetConfigItem(cc, "lxc.cgroup."+rule.Key, rule.Value)
-				}
-
+				err = lxcSetConfigItem(cc, "lxc.cgroup2."+rule.Key, rule.Value)
 				if err != nil {
 					return nil, "", nil, fmt.Errorf("Failed setting up device cgroup %q: %w", dev.Name(), err)
 				}
@@ -2608,10 +2522,10 @@ func (d *lxc) Stop(ctx context.Context, stateful bool) error {
 	}
 
 	// Fork-bomb mitigation, prevent forking from this point on
-	if d.state.OS.CGInfo.Supports(cgroup.Pids, cg) {
+	if d.state.OS.CGInfo.Supports(cgroup.Pids) {
 		// Attempt to disable forking new processes
 		_ = cg.SetMaxProcesses(0)
-	} else if d.state.OS.CGInfo.Supports(cgroup.Freezer, cg) {
+	} else if d.state.OS.CGInfo.Supports(cgroup.Freezer) {
 		// Attempt to freeze the container
 		freezer := make(chan bool, 1)
 		go func() {
@@ -3080,13 +2994,8 @@ func (d *lxc) Freeze(ctx context.Context) error {
 		return err
 	}
 
-	cg, err := d.cgroup(cc, true)
-	if err != nil {
-		return err
-	}
-
 	// Check if the CGroup is available
-	if !d.state.OS.CGInfo.Supports(cgroup.Freezer, cg) {
+	if !d.state.OS.CGInfo.Supports(cgroup.Freezer) {
 		d.logger.Info("Cannot freeze container (lack of kernel support)", ctxMap)
 		return nil
 	}
@@ -3131,13 +3040,8 @@ func (d *lxc) Unfreeze(ctx context.Context) error {
 		return err
 	}
 
-	cg, err := d.cgroup(cc, true)
-	if err != nil {
-		return err
-	}
-
 	// Check if the CGroup is available
-	if !d.state.OS.CGInfo.Supports(cgroup.Freezer, cg) {
+	if !d.state.OS.CGInfo.Supports(cgroup.Freezer) {
 		d.logger.Info("Cannot unfreeze container (lack of kernel support)", ctxMap)
 		return nil
 	}
@@ -4160,7 +4064,7 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 					}
 				}
 			} else if key == "limits.disk.priority" {
-				if !d.state.OS.CGInfo.Supports(cgroup.Blkio, cg) {
+				if !d.state.OS.CGInfo.Supports(cgroup.IO) {
 					continue
 				}
 
@@ -4183,9 +4087,9 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 				if err != nil {
 					return err
 				}
-			} else if key == "limits.memory" || strings.HasPrefix(key, "limits.memory.") {
+			} else if key == "limits.memory" || key == "limits.memory.enforce" || key == "limits.memory.swap" {
 				// Skip if no memory CGroup
-				if !d.state.OS.CGInfo.Supports(cgroup.Memory, cg) {
+				if !d.state.OS.CGInfo.Supports(cgroup.Memory) {
 					continue
 				}
 
@@ -4207,7 +4111,7 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 
 				// Store the old values for revert
 				oldMemswLimit := int64(-1)
-				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
+				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap) {
 					oldMemswLimit, err = cg.GetMemorySwapLimit()
 					if err != nil {
 						oldMemswLimit = -1
@@ -4238,7 +4142,7 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 				}
 
 				// Reset everything
-				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
+				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap) {
 					err = cg.SetMemorySwapLimit(-1)
 					if err != nil {
 						revertMemory()
@@ -4258,87 +4162,16 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 					return err
 				}
 
-				// Set the new values
-				if memoryEnforce == "soft" {
-					// Set new limit
-					err = cg.SetMemorySoftLimit(memoryInt)
-					if err != nil {
-						revertMemory()
-						return err
-					}
-				} else {
-					if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
-						err = cg.SetMemoryLimit(memoryInt)
-						if err != nil {
-							revertMemory()
-							return err
-						}
-
-						if shared.IsFalse(memorySwap) {
-							err = cg.SetMemorySwapLimit(0)
-							if err != nil {
-								revertMemory()
-								return err
-							}
-						} else {
-							err = cg.SetMemorySwapLimit(memoryInt)
-							if err != nil {
-								revertMemory()
-								return err
-							}
-						}
-					} else {
-						err = cg.SetMemoryLimit(memoryInt)
-						if err != nil {
-							revertMemory()
-							return err
-						}
-					}
-
-					if d.state.OS.CGInfo.Layout != cgroup.CgroupsUnified {
-						// Set soft limit to value 10% less than hard limit
-						err = cg.SetMemorySoftLimit(int64(float64(memoryInt) * 0.9))
-						if err != nil {
-							revertMemory()
-							return err
-						}
-					}
-				}
-
-				if !d.state.OS.CGInfo.Supports(cgroup.MemorySwappiness, cg) {
-					continue
-				}
-
-				// Configure the swappiness
-				if key == "limits.memory.swap" || key == "limits.memory.swap.priority" {
-					memorySwap := d.expandedConfig["limits.memory.swap"]
-					memorySwapPriority := d.expandedConfig["limits.memory.swap.priority"]
-					if shared.IsFalse(memorySwap) {
-						err = cg.SetMemorySwappiness(0)
-						if err != nil {
-							return err
-						}
-					} else {
-						priority := 10
-						if memorySwapPriority != "" {
-							priority, err = strconv.Atoi(memorySwapPriority)
-							if err != nil {
-								return err
-							}
-						}
-
-						// Maximum priority (10) should be default swappiness (60).
-						err = cg.SetMemorySwappiness(int64(70 - priority))
-						if err != nil {
-							return err
-						}
-					}
+				err = cg.SetMemoryLimits(memoryInt, memoryEnforce == "soft", shared.IsTrueOrEmpty(memorySwap))
+				if err != nil {
+					revertMemory()
+					return err
 				}
 			} else if key == "limits.cpu" || key == "limits.cpu.nodes" {
 				cpuLimitWasChanged = true
 			} else if key == "limits.cpu.priority" || key == "limits.cpu.allowance" {
 				// Skip if no cpu CGroup
-				if !d.state.OS.CGInfo.Supports(cgroup.CPU, cg) {
+				if !d.state.OS.CGInfo.Supports(cgroup.CPU) {
 					continue
 				}
 
@@ -4358,7 +4191,7 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 					return err
 				}
 			} else if key == "limits.processes" {
-				if !d.state.OS.CGInfo.Supports(cgroup.Pids, cg) {
+				if !d.state.OS.CGInfo.Supports(cgroup.Pids) {
 					continue
 				}
 
@@ -4379,7 +4212,7 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 					}
 				}
 			} else if strings.HasPrefix(key, "limits.hugepages.") {
-				if !d.state.OS.CGInfo.Supports(cgroup.Hugetlb, cg) {
+				if !d.state.OS.CGInfo.Supports(cgroup.Hugetlb) {
 					continue
 				}
 
@@ -6417,7 +6250,7 @@ func (d *lxc) cpuState() api.InstanceStateCPU {
 		return cpu
 	}
 
-	if !d.state.OS.CGInfo.Supports(cgroup.CPUAcct, cg) {
+	if !d.state.OS.CGInfo.Supports(cgroup.CPU) {
 		return cpu
 	}
 
@@ -6497,7 +6330,7 @@ func (d *lxc) memoryState() api.InstanceStateMemory {
 		return memory
 	}
 
-	if !d.state.OS.CGInfo.Supports(cgroup.Memory, cg) {
+	if !d.state.OS.CGInfo.Supports(cgroup.Memory) {
 		return memory
 	}
 
@@ -6507,34 +6340,18 @@ func (d *lxc) memoryState() api.InstanceStateMemory {
 		memory.Usage = value
 	}
 
-	// Memory peak in bytes
-	if d.state.OS.CGInfo.Supports(cgroup.MemoryMaxUsage, cg) {
-		value, err = cg.GetMemoryMaxUsage()
-		if err == nil {
-			memory.UsagePeak = value
-		}
-	}
-
 	// Memory total in bytes
 	value, err = cg.GetEffectiveMemoryLimit()
 	if err == nil {
 		memory.Total = value
 	}
 
-	if d.state.OS.CGInfo.Supports(cgroup.MemorySwapUsage, cg) {
+	if d.state.OS.CGInfo.Supports(cgroup.MemorySwapUsage) {
 		// Swap in bytes
 		if memory.Usage > 0 {
 			value, err := cg.GetMemorySwapUsage()
 			if err == nil {
 				memory.SwapUsage = value
-			}
-		}
-
-		// Swap peak in bytes
-		if memory.UsagePeak > 0 {
-			value, err = cg.GetMemorySwapMaxUsage()
-			if err == nil {
-				memory.SwapUsagePeak = value
 			}
 		}
 	}
@@ -6627,7 +6444,7 @@ func (d *lxc) processesState(pid int) (int64, error) {
 		return 0, err
 	}
 
-	if d.state.OS.CGInfo.Supports(cgroup.Pids, cg) {
+	if d.state.OS.CGInfo.Supports(cgroup.Pids) {
 		value, err := cg.GetProcessesUsage()
 		if err != nil {
 			return -1, err
@@ -7340,13 +7157,7 @@ func (d *lxc) cgroup(cc *liblxc.Container, running bool) (*cgroup.CGroup, error)
 	rw.cc = cc
 	rw.running = running
 
-	cg, err := cgroup.New(&rw)
-	if err != nil {
-		return nil, err
-	}
-
-	cg.UnifiedCapable = true // cgroup2: introduced in lxc 4.0.0
-	return cg, nil
+	return d.state.OS.CGInfo.New(&rw)
 }
 
 type lxcCgroupReadWriter struct {
@@ -7354,28 +7165,18 @@ type lxcCgroupReadWriter struct {
 	running bool
 }
 
-// Get retrieves the value of a cgroup key for a specific controller and version.
-func (rw *lxcCgroupReadWriter) Get(version cgroup.Backend, _ string, key string) (string, error) {
+// Get retrieves the value of a cgroup key.
+func (rw *lxcCgroupReadWriter) Get(key string) (string, error) {
 	if !rw.running {
-		lxcKey := "lxc.cgroup." + key
-
-		if version == cgroup.V2 {
-			lxcKey = "lxc.cgroup2." + key
-		}
-
-		return strings.Join(rw.cc.ConfigItem(lxcKey), "\n"), nil
+		return strings.Join(rw.cc.ConfigItem("lxc.cgroup2."+key), "\n"), nil
 	}
 
 	return strings.Join(rw.cc.CgroupItem(key), "\n"), nil
 }
 
-// Set writes a value to a cgroup key for a specific controller and version.
-func (rw *lxcCgroupReadWriter) Set(version cgroup.Backend, _ string, key string, value string) error {
+// Set writes a value to a cgroup key.
+func (rw *lxcCgroupReadWriter) Set(key string, value string) error {
 	if !rw.running {
-		if version == cgroup.V1 {
-			return lxcSetConfigItem(rw.cc, "lxc.cgroup."+key, value)
-		}
-
 		return lxcSetConfigItem(rw.cc, "lxc.cgroup2."+key, value)
 	}
 
@@ -7520,7 +7321,7 @@ func (d *lxc) Metrics(hostInterfaces []net.Interface) (*metrics.MetricSet, error
 	out.AddSamples(metrics.MemoryOOMKillsTotal, metrics.Sample{Value: float64(oomKills)})
 
 	// Handle swap.
-	if d.state.OS.CGInfo.Supports(cgroup.MemorySwapUsage, cg) {
+	if d.state.OS.CGInfo.Supports(cgroup.MemorySwapUsage) {
 		swapUsage, err := cg.GetMemorySwapUsage()
 		if err != nil {
 			d.logger.Warn("Failed getting swap usage", logger.Ctx{"err": err})

@@ -2,16 +2,32 @@ package cgroup
 
 import (
 	"errors"
+	"strings"
 )
 
-// New setups a new CGroup abstraction using the provided read/writer.
-func New(rw ReadWriter) (*CGroup, error) {
+// New returns a cgroup backed by the given reader and writer.
+func (info Info) New(rw ReadWriter) (*CGroup, error) {
 	if rw == nil {
 		return nil, errors.New("A CGroup read/writer is required")
 	}
 
-	cg := CGroup{}
-	cg.rw = rw
+	return &CGroup{rw: rw, info: info}, nil
+}
 
-	return &cg, nil
+func (cg *CGroup) get(key string) (string, error) {
+	controller, _, _ := strings.Cut(key, ".")
+	if !cg.info.Supports(Resource(controller)) {
+		return "", ErrControllerMissing
+	}
+
+	return cg.rw.Get(key)
+}
+
+func (cg *CGroup) set(key string, value string) error {
+	controller, _, _ := strings.Cut(key, ".")
+	if !cg.info.Supports(Resource(controller)) {
+		return ErrControllerMissing
+	}
+
+	return cg.rw.Set(key, value)
 }

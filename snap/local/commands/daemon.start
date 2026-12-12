@@ -9,6 +9,11 @@ if [ -d /sys/kernel/security/apparmor ]; then
   fi
 fi
 
+if [ ! -e /sys/fs/cgroup/cgroup.controllers ]; then
+    echo "LXD requires a unified cgroup v2 hierarchy on the host" >&2
+    exit 1
+fi
+
 get_fuse_soname_version() {
   ldd "${1}" | sed -n "/libfuse3\?\.so/ s/.*libfuse3\?\.so\.\([^ ]\+\) .*/\1/p"
 }
@@ -457,31 +462,9 @@ logrotate -f "${SNAP}/etc/logrotate.conf" -s "/etc/logrotate.status" || true
 
 # Escape resource limits
 echo "==> Escaping the systemd cgroups"
-if [ -e "/sys/fs/cgroup/cgroup.procs" ]; then
-    echo "====> Detected cgroup V2"
-
-    # Try to escape to the root (V2 hosts)
-    if ! echo "$$" > "/sys/fs/cgroup/cgroup.procs" 2>/dev/null; then
-        # Create a .lxc cgroup if missing
-        if [ ! -d "/sys/fs/cgroup/.lxc" ]; then
-            mkdir /sys/fs/cgroup/.lxc
-        fi
-
-        # Use .lxc as the cgroup
-        echo "$$" > "/sys/fs/cgroup/.lxc/cgroup.procs"
-    fi
-else
-    echo "====> Detected cgroup V1"
-    for ctr in /sys/fs/cgroup/*; do
-        [ -e "${ctr}/cgroup.procs" ] || continue
-        echo "$$" > "${ctr}/cgroup.procs"
-    done
-
-    # Fix common cgroup issues
-    if [ -e /sys/fs/cgroup/cpuset/cgroup.clone_children ]; then
-        # Attempt to enable clone_children behavior (ignore failures)
-        echo 1 > /sys/fs/cgroup/cpuset/cgroup.clone_children 2>/dev/null || true
-    fi
+if ! echo "$$" > /sys/fs/cgroup/cgroup.procs 2>/dev/null; then
+    mkdir -p /sys/fs/cgroup/.lxc
+    echo "$$" > /sys/fs/cgroup/.lxc/cgroup.procs
 fi
 
 manage_apparmor_restrictions() {

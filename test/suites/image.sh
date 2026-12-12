@@ -219,6 +219,24 @@ test_image_architectures() {
   done
 }
 
+test_image_cgroup_v1() {
+  local output
+
+  ensure_import_testimage
+  lxc image set-property testimage requirements.cgroup v1
+  lxc init testimage legacy-cgroup
+  lxc image unset-property testimage requirements.cgroup
+
+  sub_test "Reject a container created from an image requiring cgroup v1"
+  if output=$(lxc start legacy-cgroup 2>&1); then
+    echo "Unexpectedly started a container requiring cgroup v1"
+    return 1
+  fi
+
+  echo "${output}" | grep -F "This container image requires cgroup v1"
+  lxc delete legacy-cgroup
+}
+
 test_image_import_dir() {
     mkdir -p unpacked
     tar -C unpacked -xf "${LXD_TEST_IMAGE}"

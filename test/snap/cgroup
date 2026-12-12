@@ -17,11 +17,6 @@ lxd init --auto
 
 IMAGE="${TEST_IMG:-ubuntu-minimal-daily:24.04}"
 
-LXCFS_SUPPORTS_SWAP_ACCOUNTING=0
-if journalctl --quiet --no-hostname --no-pager --boot=0 --unit=snap.lxd.daemon.service --grep "Kernel supports swap accounting"; then
-    LXCFS_SUPPORTS_SWAP_ACCOUNTING=1
-fi
-
 # Test
 set -x
 
@@ -32,32 +27,15 @@ lxc launch "${IMAGE}" c1
 echo "==> Validate default values"
 [ "$(lxc exec c1 -- nproc)" = "$(nproc)" ]
 [ "$(lxc exec c1 -- grep ^MemTotal /proc/meminfo)" = "$(grep ^MemTotal /proc/meminfo)" ]
-if [ -e "/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes" ] ||
-   { [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ] && [ "${LXCFS_SUPPORTS_SWAP_ACCOUNTING}" -eq 1 ]; }; then
+if [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ]; then
     [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "$(grep ^SwapTotal /proc/meminfo)" ]
 else
     [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "SwapTotal:             0 kB" ]
 fi
 
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "1024" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
 
-if [ -e "/sys/fs/cgroup/pids" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids/pids.max)" = "max" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids.max)" = "max" ]
-fi
-
-if [ -e "/sys/fs/cgroup/memory" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/memory/memory.swappiness)" = "$(cat /sys/fs/cgroup/memory/memory.swappiness)" ]
-fi
-
-if [ -e "/sys/fs/cgroup/net_prio" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/net_prio/net_prio.ifpriomap)" = "$(cat /sys/fs/cgroup/net_prio/net_prio.ifpriomap)" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids.max)" = "max" ]
 
 NPROC="$(nproc)"
 
@@ -91,43 +69,24 @@ sleep 2
 [ "$(lxc exec c1 -- nproc)" = "${NPROC}" ]
 
 lxc config set c1 limits.cpu.priority 5
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "1019" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "95" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "95" ]
 
 lxc config unset c1 limits.cpu.priority
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "1024" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
 
 lxc config set c1 limits.cpu.allowance 10%
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "102" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "10" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "10" ]
 
 lxc config set c1 limits.cpu.allowance 10ms/100ms
-if [ -e "/sys/fs/cgroup/cpu" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.shares)" = "1024" ]
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)" = "100000" ]
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us)" = "10000" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.max)" = "10000 100000" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.weight)" = "100" ]
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/cpu.max)" = "10000 100000" ]
 lxc config unset c1 limits.cpu.allowance
 
 echo "==> Testing memory limits"
 MEM_LIMIT_MIB=512
 lxc config set c1 limits.memory="${MEM_LIMIT_MIB}MiB"
 [ "$(lxc exec c1 -- grep ^MemTotal /proc/meminfo)" = "MemTotal:         $((MEM_LIMIT_MIB * 1024)) kB" ]
-if [ -e "/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes" ] ||
-   { [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ] && [ "${LXCFS_SUPPORTS_SWAP_ACCOUNTING}" -eq 1 ]; }; then
+if [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ]; then
     [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "SwapTotal:        $((MEM_LIMIT_MIB * 1024)) kB" ]
 else
     [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "SwapTotal:             0 kB" ]
@@ -139,19 +98,7 @@ if [ -e "/sys/fs/cgroup/system.slice/memory.high" ]; then
     [ "$(lxc exec c1 -- cat /sys/fs/cgroup/memory.high)" = "max" ]
 fi
 
-if [ -e "/sys/fs/cgroup/memory" ]; then
-    lxc config set c1 limits.memory.swap=false
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/memory/memory.swappiness)" = "0" ]
-    [ "$(lxc exec c1 -- grep ^SwapTotal /proc/meminfo)" = "SwapTotal:             0 kB" ]
-
-    lxc config set c1 limits.memory.swap=true
-    lxc config set c1 limits.memory.swap.priority=5
-    # swappiness is 70 - 5 (priority)
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/memory/memory.swappiness)" = "65" ]
-fi
-
-if [ -e "/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes" ] ||
-   { [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ] && [ "${LXCFS_SUPPORTS_SWAP_ACCOUNTING}" -eq 1 ]; }; then
+if [ -e "/sys/fs/cgroup/system.slice/memory.swap.max" ]; then
     lxc config set c1 limits.memory 128MiB
     [ "$(lxc exec c1 -- grep ^MemTotal /proc/meminfo)" = "MemTotal:         131072 kB" ]
 
@@ -188,11 +135,7 @@ fi
 
 echo "==> Testing process limits"
 lxc config set c1 limits.processes=2000
-if [ -e "/sys/fs/cgroup/pids" ]; then
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids/pids.max)" = "2000" ]
-else
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids.max)" = "2000" ]
-fi
+[ "$(lxc exec c1 -- cat /sys/fs/cgroup/pids.max)" = "2000" ]
 
 lxc restart c1 --force
 waitInstanceReady c1
@@ -239,26 +182,13 @@ echo "==> Testing disk limits"
 if [ -e /sys/fs/cgroup/init.scope/io.weight ]; then
     lxc config set c1 limits.disk.priority=5
     [ "$(lxc exec c1 -- cat /sys/fs/cgroup/io.weight)" = "default 500" ]
-elif [ -e /sys/fs/cgroup/blkio/blkio.weight ]; then
-    lxc config set c1 limits.disk.priority=5
-    [ "$(lxc exec c1 -- cat /sys/fs/cgroup/blkio/blkio.weight)" = "500" ]
 fi
 
 lxc config device override c1 root limits.read=10iops limits.write=20iops
-if [ -e /sys/fs/cgroup/init.scope/io.max ]; then
-    lxc exec c1 -- grep -wF "riops=10 wiops=20" /sys/fs/cgroup/io.max
-else
-    lxc exec c1 -- grep -w "10$" /sys/fs/cgroup/blkio/blkio.throttle.read_iops_device
-    lxc exec c1 -- grep -w "20$" /sys/fs/cgroup/blkio/blkio.throttle.write_iops_device
-fi
+lxc exec c1 -- grep -wF "riops=10 wiops=20" /sys/fs/cgroup/io.max
 
 lxc config device set c1 root limits.read=10MB limits.write=20MB
-if [ -e /sys/fs/cgroup/init.scope/io.max ]; then
-    lxc exec c1 -- grep -wF "rbps=10000000 wbps=20000000" /sys/fs/cgroup/io.max
-else
-    lxc exec c1 -- grep -w "10000000$" /sys/fs/cgroup/blkio/blkio.throttle.read_bps_device
-    lxc exec c1 -- grep -w "20000000$" /sys/fs/cgroup/blkio/blkio.throttle.write_bps_device
-fi
+lxc exec c1 -- grep -wF "rbps=10000000 wbps=20000000" /sys/fs/cgroup/io.max
 
 lxc config device set c1 root limits.read= limits.write=
 
