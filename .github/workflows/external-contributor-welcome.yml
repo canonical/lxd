@@ -1,0 +1,59 @@
+name: External contributor welcome
+
+on:
+  # dangerous-triggers does not apply: no PR code is checked out or executed. Write permission
+  # is needed to comment on fork PRs.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types:
+      - opened
+
+permissions: {}
+
+jobs:
+  welcome:
+    if: ${{ github.repository_owner == 'canonical' && github.event.pull_request.user.type != 'Bot' }}
+    permissions:
+      pull-requests: write
+    name: Welcome external contributor
+    runs-on: ubuntu-slim
+    steps:
+      - name: Comment on PR from external contributor
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPO: ${{ github.repository }}
+          ASSOCIATION: ${{ github.event.pull_request.author_association }}
+        run: |
+          set -euo pipefail
+
+          # Users with write access or higher are treated as LXD team members.
+          permission="$(gh api "repos/${REPO}/collaborators/${AUTHOR}/permission" --jq '.permission' || echo none)"
+          case "${permission}" in
+            admin|maintain|write)
+              echo "${AUTHOR} has ${permission} access; skipping."
+              exit 0
+              ;;
+          esac
+
+          reminders='- Commits in PRs must be signed off, cryptographically signed, and structured according to the [LXD contributing guidelines](https://canonical.com/lxd/docs/latest/contributing/).
+          - When contributing code, the [LXD documentation](https://canonical.com/lxd/docs/latest/) must be checked, and relevant documentation added or updated according to the [contributing guidelines](https://canonical.com/lxd/docs/latest/contributing/#contribute-to-the-documentation).'
+
+          case "${ASSOCIATION}" in
+            FIRST_TIME_CONTRIBUTOR|FIRST_TIMER) first=true ;;
+            *) first=false ;;
+          esac
+
+          if [ "${first}" = "true" ]; then
+            body="Thank you for your contribution. A member of the LXD team will take a preliminary look, trigger additional CI checks, and then begin a review of your submission.
+
+          A few additional reminders:
+
+          ${reminders}"
+          else
+            body="Thank you for your contribution. As a reminder:
+
+          ${reminders}"
+          fi
+
+          gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body "${body}"
