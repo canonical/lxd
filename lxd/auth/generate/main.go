@@ -1,6 +1,9 @@
 // This program reads an OpenFGA model in DSL format and generates a go file containing a type definition for
 // `Entitlement`, an Entitlement each relation in the model that can has a `group#member` as a directly related user
-// type, and a map of entity type to list of entitlements that can be granted for that entity type.
+// type, a map of entity type to list of entitlements that can be granted for that entity type, and a map of entity type
+// to list of entitlements that are only inherited for that entity type. Inherited entitlements can be checked using
+// the authorizer but cannot be granted directly. These are relations in the model that have no comment and no directly
+// related user types (e.g. `define can_view: can_view from instance`).
 //
 // This program expects to be run in the parent directory (lxd/auth).
 package main
@@ -24,6 +27,7 @@ import (
 
 var typeRegexp = regexp.MustCompile(`^type (\w+)$`)
 var relationRegexp = regexp.MustCompile(`^\s+define\s+(\w+):\s+.+$`)
+var directRelationRegexp = regexp.MustCompile(`^\s+define\s+\w+:\s+\[`)
 var commentRegexp = regexp.MustCompile(`^\s*#\s*(.*)$`)
 
 type entitlement struct {
@@ -84,7 +88,7 @@ func main() {
 
 			defer f.Close()
 
-			entityToEntitlements, _, err := scanOpenFGAModel(f)
+			entityToEntitlements, _, _, err := scanOpenFGAModel(f)
 			if err != nil {
 				return err
 			}
@@ -133,7 +137,7 @@ func main() {
 
 		defer f.Close()
 
-		entityToEntitlements, allEntitlements, err := scanOpenFGAModel(f)
+		entityToEntitlements, entityToInheritedEntitlements, allEntitlements, err := scanOpenFGAModel(f)
 		if err != nil {
 			return err
 		}
@@ -150,7 +154,7 @@ func main() {
 
 		defer outfile.Close()
 
-		err = writeOutput(outfile, entityToEntitlements, allEntitlements)
+		err = writeOutput(outfile, entityToEntitlements, entityToInheritedEntitlements, allEntitlements)
 		if err != nil {
 			return err
 		}
@@ -169,7 +173,7 @@ func main() {
 }
 
 // writeOutput writes generated golang code to the given io.Writer.
-func writeOutput(w io.Writer, entityToEntitlements map[entity.Type][]entitlement, allEntitlements []entitlement) error {
+func writeOutput(w io.Writer, entityToEntitlements map[entity.Type][]entitlement, entityToInheritedEntitlements map[entity.Type][]entitlement, allEntitlements []entitlement) error {
 	var builder strings.Builder
 
 	// Comment that the file is generated.
@@ -189,23 +193,14 @@ func writeOutput(w io.Writer, entityToEntitlements map[entity.Type][]entitlement
 	builder.WriteString("const (\n")
 	for i, entitlement := range allEntitlements {
 		// For each entitlement, get the entity types that it can be applied to (for use in comment).
-		var entityTypes []string
-		for entityType, entitlements := range entityToEntitlements {
-			for _, e := range entitlements {
-				if entitlement.Relation == e.Relation {
-					entityTypes = append(entityTypes, string(entityType))
-					break
-				}
-			}
+		entityTypes := entityTypesWithRelation(entityToEntitlements, entitlement.Relation)
+		if len(entityTypes) > 0 {
+			fmt.Fprintf(&builder, "\t// Entitlement%s is the \"%s\" entitlement. It applies to the following entities: %s.\n", snakeToPascal(entitlement.Relation), entitlement.Relation, strings.Join(entityTypes, ", "))
+		} else {
+			// The entitlement cannot be granted directly against any entity type, it is only inherited.
+			entityTypes = entityTypesWithRelation(entityToInheritedEntitlements, entitlement.Relation)
+			fmt.Fprintf(&builder, "\t// Entitlement%s is the \"%s\" entitlement. It is inherited by the following entities: %s.\n", snakeToPascal(entitlement.Relation), entitlement.Relation, strings.Join(entityTypes, ", "))
 		}
-
-		for i := range entityTypes {
-			entityTypes[i] = "entity.Type" + snakeToPascal(entityTypes[i])
-		}
-
-		sort.Strings(entityTypes)
-
-		fmt.Fprintf(&builder, "\t// Entitlement%s is the \"%s\" entitlement. It applies to the following entities: %s.\n", snakeToPascal(entitlement.Relation), entitlement.Relation, strings.Join(entityTypes, ", "))
 
 		if i == len(allEntitlements)-1 {
 			fmt.Fprintf(&builder, "\tEntitlement%s Entitlement = \"%s\"\n", snakeToPascal(entitlement.Relation), entitlement.Relation)
@@ -216,22 +211,29 @@ func writeOutput(w io.Writer, entityToEntitlements map[entity.Type][]entitlement
 
 	builder.WriteString(")\n\n")
 
-	// To ensure the entity to entitlement map is always in the same order, get a list of entity types and sort it alphabetically.
-	entityTypes := make([]string, 0, len(entityToEntitlements))
-	for entityType := range entityToEntitlements {
-		entityTypes = append(entityTypes, string(entityType))
-	}
-
-	sort.Strings(entityTypes)
-
 	// Map of entity.Type to slice of entitlements.
+	builder.WriteString("// EntityTypeToEntitlements is a map of entity type to the entitlements that can be granted against entities of that type.\n")
 	builder.WriteString("var EntityTypeToEntitlements = map[entity.Type][]Entitlement{\n")
-	for _, entityType := range entityTypes {
-		entitlements := entityToEntitlements[entity.Type(entityType)]
-		fmt.Fprintf(&builder, "\tentity.Type%s: {\n", snakeToPascal(entityType))
-		for _, entitlement := range entitlements {
+	for _, entityType := range sortedEntityTypes(entityToEntitlements) {
+		fmt.Fprintf(&builder, "\tentity.Type%s: {\n", snakeToPascal(string(entityType)))
+		for _, entitlement := range entityToEntitlements[entityType] {
 			// Here we can add the comment from the OpenFGA model.
 			fmt.Fprintf(&builder, "\t\t// %s\n", entitlement.Description)
+			fmt.Fprintf(&builder, "\t\tEntitlement%s,\n", snakeToPascal(entitlement.Relation))
+		}
+
+		builder.WriteString("\t},\n")
+	}
+
+	builder.WriteString("}\n\n")
+
+	// Map of entity.Type to slice of inherited entitlements.
+	builder.WriteString("// EntityTypeToInheritedEntitlements is a map of entity type to the entitlements that can be checked against entities\n")
+	builder.WriteString("// of that type, but that cannot be granted directly. These entitlements are inherited from other entities.\n")
+	builder.WriteString("var EntityTypeToInheritedEntitlements = map[entity.Type][]Entitlement{\n")
+	for _, entityType := range sortedEntityTypes(entityToInheritedEntitlements) {
+		fmt.Fprintf(&builder, "\tentity.Type%s: {\n", snakeToPascal(string(entityType)))
+		for _, entitlement := range entityToInheritedEntitlements[entityType] {
 			fmt.Fprintf(&builder, "\t\tEntitlement%s,\n", snakeToPascal(entitlement.Relation))
 		}
 
@@ -254,18 +256,61 @@ func writeOutput(w io.Writer, entityToEntitlements map[entity.Type][]entitlement
 	return nil
 }
 
+// sortedEntityTypes returns the keys of the given map sorted alphabetically so that generated output is deterministic.
+func sortedEntityTypes(entityToEntitlements map[entity.Type][]entitlement) []entity.Type {
+	entityTypes := make([]entity.Type, 0, len(entityToEntitlements))
+	for entityType := range entityToEntitlements {
+		entityTypes = append(entityTypes, entityType)
+	}
+
+	sort.Slice(entityTypes, func(i, j int) bool { return entityTypes[i] < entityTypes[j] })
+
+	return entityTypes
+}
+
+// entityTypesWithRelation returns a sorted list of Go entity type identifiers (e.g. `entity.TypeInstance`) that have
+// the given relation in the given map.
+func entityTypesWithRelation(entityToEntitlements map[entity.Type][]entitlement, relation string) []string {
+	var entityTypes []string
+	for entityType, entitlements := range entityToEntitlements {
+		for _, e := range entitlements {
+			if e.Relation == relation {
+				entityTypes = append(entityTypes, "entity.Type"+snakeToPascal(string(entityType)))
+				break
+			}
+		}
+	}
+
+	sort.Strings(entityTypes)
+
+	return entityTypes
+}
+
+// addToAllEntitlements appends the entitlement to the slice if an entitlement with the same relation is not already present.
+func addToAllEntitlements(allEntitlements []entitlement, e entitlement) []entitlement {
+	for _, existing := range allEntitlements {
+		if existing.Relation == e.Relation {
+			return allEntitlements
+		}
+	}
+
+	return append(allEntitlements, e)
+}
+
 // scanOpenFGAModel scans each line of the OpenFGA model DSL and uses regular expressions to extract types and
 // relations on those types that can be considered entitlements (e.g. those that can be granted to a member of a group).
+// It also extracts relations that are only inherited. These are relations that have no comment and no directly related
+// user types. They can be checked by the authorizer but cannot be granted.
 // We are using regular expressions for this instead of parsing the model so that we can also extract comments.
 // Comments are not included when parsing the model with the `openfga/language` package.
-func scanOpenFGAModel(r io.Reader) (map[entity.Type][]entitlement, []entitlement, error) {
+func scanOpenFGAModel(r io.Reader) (entityToEntitlements map[entity.Type][]entitlement, entityToInheritedEntitlements map[entity.Type][]entitlement, allEntitlements []entitlement, err error) {
 	scanner := bufio.NewScanner(r)
 
 	// A map of entity types to the entitlements that can be applied to them.
-	entityToEntitlements := map[entity.Type][]entitlement{}
+	entityToEntitlements = map[entity.Type][]entitlement{}
 
-	// A list of all entitlements.
-	var allEntitlements []entitlement
+	// A map of entity types to the entitlements that are only inherited by them.
+	entityToInheritedEntitlements = map[entity.Type][]entitlement{}
 
 	// The current entity type.
 	var curType entity.Type
@@ -295,7 +340,7 @@ scan:
 		submatch = relationRegexp.FindStringSubmatch(line)
 		if len(submatch) == 2 && strings.Contains(line, "group#member") {
 			if curComment == nil {
-				return nil, nil, fmt.Errorf("Entitlement %q does not have a comment", submatch[1])
+				return nil, nil, nil, fmt.Errorf("Entitlement %q does not have a comment", submatch[1])
 			}
 
 			entitlement := entitlement{
@@ -304,19 +349,21 @@ scan:
 			}
 
 			entityToEntitlements[curType] = append(entityToEntitlements[curType], entitlement)
+			allEntitlements = addToAllEntitlements(allEntitlements, entitlement)
+			curComment = nil
+			continue scan
+		}
 
-			var found bool
-			for _, e := range allEntitlements {
-				if submatch[1] == e.Relation {
-					found = true
-					break
-				}
-			}
+		// Check if this is a relation that is only inherited (no comment and no directly related user types).
+		if len(submatch) == 2 && curComment == nil && !directRelationRegexp.MatchString(line) {
+			entitlement := entitlement{Relation: submatch[1]}
+			entityToInheritedEntitlements[curType] = append(entityToInheritedEntitlements[curType], entitlement)
+			allEntitlements = addToAllEntitlements(allEntitlements, entitlement)
+			continue scan
+		}
 
-			if !found {
-				allEntitlements = append(allEntitlements, entitlement)
-			}
-
+		// Any other relation (e.g. `define project: [project]`) discards collected comments.
+		if len(submatch) == 2 {
 			curComment = nil
 			continue scan
 		}
@@ -328,10 +375,10 @@ scan:
 		}
 	}
 
-	err := scanner.Err()
+	err = scanner.Err()
 	if err != nil {
-		return nil, nil, fmt.Errorf("Failed scanning OpenFGA model: %w", err)
+		return nil, nil, nil, fmt.Errorf("Failed scanning OpenFGA model: %w", err)
 	}
 
-	return entityToEntitlements, allEntitlements, nil
+	return entityToEntitlements, entityToInheritedEntitlements, allEntitlements, nil
 }
