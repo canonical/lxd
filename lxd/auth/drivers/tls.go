@@ -44,6 +44,33 @@ var onCreateEntities = map[auth.Entitlement]entity.Type{
 	auth.EntitlementCanCreateStorageBuckets: entity.TypeStorageBucket,
 }
 
+// derivedEntitlements is a map of entity.Type to the entitlements that can be checked against it, for entity types
+// whose permissions derive from a parent entity (see the OpenFGA model). No entitlement can be granted directly against
+// these entity types, so they are absent from [auth.EntityTypeToEntitlements] and [auth.ValidateEntitlement] rejects
+// them. The TLS driver only checks access to the project of the entity, which is the project of its parent, so checking
+// these entity types is equivalent to checking their parent.
+var derivedEntitlements = map[entity.Type][]auth.Entitlement{
+	entity.TypeInstanceSnapshot:      {auth.EntitlementCanView, auth.EntitlementCanEdit, auth.EntitlementCanDelete},
+	entity.TypeInstanceBackup:        {auth.EntitlementCanView, auth.EntitlementCanEdit, auth.EntitlementCanDelete},
+	entity.TypeStorageVolumeSnapshot: {auth.EntitlementCanView, auth.EntitlementCanEdit, auth.EntitlementCanDelete},
+	entity.TypeStorageVolumeBackup:   {auth.EntitlementCanView, auth.EntitlementCanEdit, auth.EntitlementCanDelete},
+}
+
+// validateEntitlement returns an error if the given entitlement cannot be checked against the given entity type.
+// Unlike [auth.ValidateEntitlement], it accepts entity types whose permissions derive from a parent entity.
+func validateEntitlement(entityType entity.Type, entitlement auth.Entitlement) error {
+	entitlements, ok := derivedEntitlements[entityType]
+	if !ok {
+		return auth.ValidateEntitlement(entityType, entitlement)
+	}
+
+	if !slices.Contains(entitlements, entitlement) {
+		return fmt.Errorf("Entitlement %q not valid for entity type %q", entitlement, entityType)
+	}
+
+	return nil
+}
+
 const (
 	// DriverTLS is used at start up to allow communication between cluster members and initialise the cluster database.
 	DriverTLS string = "tls"
@@ -73,7 +100,7 @@ func (t *tls) CheckPermission(ctx context.Context, entityURL *api.URL, entitleme
 		return fmt.Errorf("Failed parsing entity URL: %w", err)
 	}
 
-	err = auth.ValidateEntitlement(entityType, entitlement)
+	err = validateEntitlement(entityType, entitlement)
 	if err != nil {
 		return fmt.Errorf("Cannot check permissions for entity type %q and entitlement %q: %w", entityType, entitlement, err)
 	}
@@ -139,7 +166,7 @@ func (t *tls) CheckPermission(ctx context.Context, entityURL *api.URL, entitleme
 
 // GetPermissionChecker returns a function that can be used to check whether a user has the required entitlement on an authorization object.
 func (t *tls) GetPermissionChecker(ctx context.Context, entitlement auth.Entitlement, entityType entity.Type) (auth.PermissionChecker, error) {
-	err := auth.ValidateEntitlement(entityType, entitlement)
+	err := validateEntitlement(entityType, entitlement)
 	if err != nil {
 		return nil, fmt.Errorf("Cannot get a permission checker for entity type %q and entitlement %q: %w", entityType, entitlement, err)
 	}
