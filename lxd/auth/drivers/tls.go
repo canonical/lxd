@@ -73,7 +73,7 @@ func (t *tls) CheckPermission(ctx context.Context, entityURL *api.URL, entitleme
 		return fmt.Errorf("Failed parsing entity URL: %w", err)
 	}
 
-	err = auth.ValidateEntitlement(entityType, entitlement)
+	err = auth.ValidateEntitlementIsCheckable(entityType, entitlement)
 	if err != nil {
 		return fmt.Errorf("Cannot check permissions for entity type %q and entitlement %q: %w", entityType, entitlement, err)
 	}
@@ -139,7 +139,7 @@ func (t *tls) CheckPermission(ctx context.Context, entityURL *api.URL, entitleme
 
 // GetPermissionChecker returns a function that can be used to check whether a user has the required entitlement on an authorization object.
 func (t *tls) GetPermissionChecker(ctx context.Context, entitlement auth.Entitlement, entityType entity.Type) (auth.PermissionChecker, error) {
-	err := auth.ValidateEntitlement(entityType, entitlement)
+	err := auth.ValidateEntitlementIsCheckable(entityType, entitlement)
 	if err != nil {
 		return nil, fmt.Errorf("Cannot get a permission checker for entity type %q and entitlement %q: %w", entityType, entitlement, err)
 	}
