@@ -3,6 +3,7 @@ package drivers
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"testing"
@@ -237,8 +238,17 @@ func (s *tlsSuite) TestTLSAuthorizer() {
 		},
 	}
 
+	// Entity types whose permissions derive from a parent entity (e.g. snapshots and backups) are not in
+	// auth.EntityTypeToEntitlements, but the TLS driver must still be able to check them.
+	entityTypeEntitlements := maps.Clone(auth.EntityTypeToEntitlements)
+	for entityType, entitlements := range derivedEntitlements {
+		_, ok := entityTypeEntitlements[entityType]
+		s.Require().Falsef(ok, "Entity type %q has grantable entitlements and must not be in derivedEntitlements", entityType)
+		entityTypeEntitlements[entityType] = entitlements
+	}
+
 	// Create cases for all remaining entity types.
-	for entityType, entitlements := range auth.EntityTypeToEntitlements {
+	for entityType, entitlements := range entityTypeEntitlements {
 		var entityURL *api.URL
 		var pathArgs []string
 		var err error
