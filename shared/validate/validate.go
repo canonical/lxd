@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os/exec"
@@ -119,6 +120,11 @@ func ParseUint32Range(value string) (start uint32, rangeSize uint32, err error) 
 
 		if startNum >= endNum {
 			return 0, 0, fmt.Errorf("Start number %d must be lower than end number %d", startNum, endNum)
+		}
+
+		// The inclusive range size (endNum - startNum + 1) overflows uint32 when the difference equals math.MaxUint32.
+		if endNum-startNum == math.MaxUint32 {
+			return 0, 0, fmt.Errorf("Range %q overflows uint32", value)
 		}
 
 		rangeSize += uint32(endNum) - uint32(startNum)
