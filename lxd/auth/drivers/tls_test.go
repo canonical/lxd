@@ -238,7 +238,7 @@ func (s *tlsSuite) TestTLSAuthorizer() {
 	}
 
 	// Create cases for all remaining entity types.
-	for entityType, entitlements := range auth.EntityTypeToEntitlements {
+	for entityType, entitlements := range auth.CheckableEntitlements() {
 		var entityURL *api.URL
 		var pathArgs []string
 		var err error
