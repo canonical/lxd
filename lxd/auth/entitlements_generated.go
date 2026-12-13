@@ -338,6 +338,7 @@ const (
 	EntitlementCanExec Entitlement = "can_exec"
 )
 
+// EntityTypeToEntitlements is a map of entity type to the entitlements that can be granted against entities of that type.
 var EntityTypeToEntitlements = map[entity.Type][]Entitlement{
 	entity.TypeCertificate: {
 		// Grants permission to view the certificate.
@@ -720,5 +721,30 @@ var EntityTypeToEntitlements = map[entity.Type][]Entitlement{
 		EntitlementCanManageBackups,
 		// Grants permission to connect to the storage volume over NBD.
 		EntitlementCanConnectNBD,
+	},
+}
+
+// EntityTypeToInheritedEntitlements is a map of entity type to the entitlements that can be checked against entities
+// of that type, but that cannot be granted directly. These entitlements are inherited from other entities.
+var EntityTypeToInheritedEntitlements = map[entity.Type][]Entitlement{
+	entity.TypeInstanceBackup: {
+		EntitlementCanView,
+		EntitlementCanEdit,
+		EntitlementCanDelete,
+	},
+	entity.TypeInstanceSnapshot: {
+		EntitlementCanView,
+		EntitlementCanEdit,
+		EntitlementCanDelete,
+	},
+	entity.TypeStorageVolumeBackup: {
+		EntitlementCanView,
+		EntitlementCanEdit,
+		EntitlementCanDelete,
+	},
+	entity.TypeStorageVolumeSnapshot: {
+		EntitlementCanView,
+		EntitlementCanEdit,
+		EntitlementCanDelete,
 	},
 }
