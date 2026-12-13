@@ -330,3 +330,22 @@ func TestCheckRestrictionsOnVolatileConfigRemoval(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, stripConfig, "volatile.eth1.peer.link_id")
 }
+
+func TestCheckRestrictionsOnVolatileConfigUnrestrictedProject(t *testing.T) {
+	config := map[string]string{"volatile.eth0.devlxd.owner": "x"}
+
+	// Projects that are not restricted may set any volatile key.
+	for _, projectConfig := range []map[string]string{
+		{},
+		{"restricted": "false"},
+	} {
+		proj := api.Project{Name: "p", Config: projectConfig}
+		err := checkRestrictionsOnVolatileConfig(proj, instancetype.Container, "c1", config, map[string]string{}, false, false)
+		require.NoError(t, err)
+	}
+
+	// A restricted project still refuses it.
+	proj := api.Project{Name: "p", Config: map[string]string{"restricted": "true"}}
+	err := checkRestrictionsOnVolatileConfig(proj, instancetype.Container, "c1", config, map[string]string{}, false, false)
+	require.ErrorContains(t, err, "is forbidden")
+}
