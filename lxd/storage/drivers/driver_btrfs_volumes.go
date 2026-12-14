@@ -9,6 +9,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/revert"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/instancewriter"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -510,6 +512,20 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 		})
 	}
 
+	type btrfsCopyOp struct {
+		vol        Volume
+		src        string
+		volRoot    string
+		subVolPath string
+	}
+
+	// copyOps represents copy operations which need to take place once *all* subvolumes have been
+	// received. We don't use a map as the order should be kept.
+	copyOps := []btrfsCopyOp{}
+
+	// receivedPaths records every received subvolume, so that any not moved to their destination can be deleted.
+	var receivedPaths []string
+
 	// receiveVolume receives all subvolumes in a LXD volume from the source.
 	receiveVolume := func(v Volume, receivePath string) error {
 		_, snapName, _ := shared.InstanceGetParentAndSnapshotName(v.name)
@@ -519,29 +535,29 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 				continue // Skip any subvolumes that dont belong to our volume (empty for main).
 			}
 
+			// Receive each subvolume into its own empty directory, as all of them are kept until scanned.
+			subVolReceivePath := filepath.Join(receivePath, strconv.Itoa(len(receivedPaths)))
+			err := os.Mkdir(subVolReceivePath, 0100)
+			if err != nil {
+				return errors.Wrapf(err, "Failed to create %q", subVolReceivePath)
+			}
+
 			subVolTargetPath := filepath.Join(v.MountPath(), subVol.Path)
-			d.logger.Debug("Receiving volume", log.Ctx{"name": v.name, "receivePath": receivePath, "path": subVolTargetPath})
-			subVolRecvPath, err := d.receiveSubVolume(conn, receivePath)
+			d.logger.Debug("Receiving volume", log.Ctx{"name": v.name, "receivePath": subVolReceivePath, "path": subVolTargetPath})
+			subVolRecvPath, err := d.receiveSubVolume(conn, subVolReceivePath)
 			if err != nil {
 				return err
 			}
 
-			// Move the received subvolume to its final location beneath the volume root, refusing
-			// any symlink in the received stream that would redirect it outside the volume.
-			dest, closer, err := d.resolveSubvolumeDest(v.MountPath(), subVol.Path)
-			if err != nil {
-				return err
-			}
+			receivedPaths = append(receivedPaths, subVolRecvPath)
 
-			// Clear the target for the subvol to use.
-			os.Remove(dest)
-
-			// And move it to the target path.
-			err = os.Rename(subVolRecvPath, dest)
-			closer()
-			if err != nil {
-				return errors.Wrapf(err, "Failed to rename '%s' to '%s'", subVolRecvPath, subVolTargetPath)
-			}
+			// Record the copy operations we need to do after having received all subvolumes.
+			copyOps = append(copyOps, btrfsCopyOp{
+				vol:        v,
+				src:        subVolRecvPath,
+				volRoot:    v.MountPath(),
+				subVolPath: subVol.Path,
+			})
 		}
 
 		return nil
@@ -555,7 +571,17 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 	if err != nil {
 		return errors.Wrapf(err, "Failed to create temporary directory under %q", instancesPath)
 	}
-	defer os.RemoveAll(tmpVolumesMountPoint)
+
+	defer func() {
+		// Delete the received subvolumes that were not moved, as the temporary directory cannot be removed while they exist.
+		for _, path := range receivedPaths {
+			if shared.PathExists(path) {
+				_ = d.deleteSubvolume(path, true)
+			}
+		}
+
+		_ = os.RemoveAll(tmpVolumesMountPoint)
+	}()
 
 	err = os.Chmod(tmpVolumesMountPoint, 0100)
 	if err != nil {
@@ -585,6 +611,75 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 	err = receiveVolume(vol, tmpVolumesMountPoint)
 	if err != nil {
 		return err
+	}
+
+	// Scan the received subvolumes regardless of volume type before they are moved into place, so that no
+	// untrusted content becomes usable if the scan fails. For VMs this is the config volume. Each nested
+	// subvolume is received separately, so scanning all of them covers the whole volume. The received
+	// subvolumes stay in the temporary directory, which only root can access, until they are moved.
+	for _, copyOp := range copyOps {
+		if copyOp.subVolPath == string(filepath.Separator) {
+			err = securityScanVolume(d, copyOp.vol, copyOp.src)
+		} else {
+			// Volume metadata files are only located in the root subvolume. Nested subvolumes of instance
+			// volumes must be in the root filesystem, as they are not checked as part of the metadata area.
+			_, inRootfs := instanceRootfsSubvolumePath(copyOp.subVolPath)
+			if copyOp.vol.volType.IsInstance() && !inRootfs {
+				err = fmt.Errorf("Nested subvolume %q is outside the instance root filesystem", copyOp.subVolPath)
+			} else {
+				err = filesystem.SecurityScan(copyOp.src, false)
+			}
+		}
+
+		if err != nil {
+			if copyOp.vol.IsSnapshot() {
+				_, snapName, _ := shared.InstanceGetParentAndSnapshotName(copyOp.vol.name)
+				return fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+			}
+
+			return err
+		}
+	}
+
+	// Delete the received volume and snapshots if a later step fails, as the caller does not always do so.
+	// The volume is deleted after its snapshots as the revert functions run in reverse order. Each is registered
+	// before or as soon as it is installed, as a later step can fail partway through installing the subvolumes.
+	revert.Add(revertNewVolume(d, vol, op))
+
+	installedSnapshots := map[string]bool{}
+
+	// Move the received subvolumes to their final destination.
+	for _, copyOp := range copyOps {
+		// Move the received subvolume to its final location beneath the volume root, refusing any
+		// symlink in the received stream that would redirect it outside the volume. Nested subvolumes of
+		// instance volumes are resolved within the root filesystem, so that a symlink in it cannot place
+		// them in the metadata area.
+		destRoot, destPath := copyOp.volRoot, copyOp.subVolPath
+		if copyOp.vol.volType.IsInstance() && copyOp.subVolPath != string(filepath.Separator) {
+			destRoot = filepath.Join(copyOp.volRoot, "rootfs")
+			destPath, _ = instanceRootfsSubvolumePath(copyOp.subVolPath)
+		}
+
+		dest, closer, err := d.resolveSubvolumeDest(destRoot, destPath)
+		if err != nil {
+			return err
+		}
+
+		// Clear the target for the subvol to use.
+		os.Remove(dest)
+
+		// And move it to the target path.
+		err = os.Rename(copyOp.src, dest)
+		closer()
+		if err != nil {
+			return errors.Wrapf(err, "Failed to rename '%s' to '%s'", copyOp.src, filepath.Join(copyOp.volRoot, copyOp.subVolPath))
+		}
+
+		if copyOp.vol.IsSnapshot() && !installedSnapshots[copyOp.vol.name] {
+			installedSnapshots[copyOp.vol.name] = true
+			snapVol := copyOp.vol
+			revert.Add(func() { _ = d.DeleteVolumeSnapshot(snapVol, op) })
+		}
 	}
 
 	// Restore readonly property on subvolumes that need it.
