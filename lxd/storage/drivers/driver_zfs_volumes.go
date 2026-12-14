@@ -1051,6 +1051,10 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 		}
 	}
 
+	// Record whether the target volume exists before the migration, as the refresh flag is cleared below when
+	// the existing volume is replaced by a full stream.
+	existingVolume := volTargetArgs.Refresh
+
 	// If we're refreshing, send back all snapshots of the target.
 	if volTargetArgs.Refresh && slices.Contains(volTargetArgs.MigrationType.Features, migration.ZFSFeatureMigrationHeader) {
 		snapshots, err := vol.Volume.Snapshots(progressReporter)
@@ -1177,20 +1181,22 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 		}
 	}
 
-	return d.createVolumeFromMigrationOptimized(vol.Volume, conn, volTargetArgs, volumeOnly, preFiller, progressReporter)
+	return d.createVolumeFromMigrationOptimized(vol.Volume, conn, volTargetArgs, volumeOnly, existingVolume, preFiller, progressReporter)
 }
 
-func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, volumeOnly bool, preFiller *VolumeFiller, progressReporter ioprogress.ProgressReporter) error {
+// createVolumeFromMigrationOptimized receives vol using ZFS send/receive. If existingVolume is true, the target
+// volume existed before the migration (refresh) and is kept on failure, so that it matches its database record.
+func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, volumeOnly bool, existingVolume bool, preFiller *VolumeFiller, progressReporter ioprogress.ProgressReporter) (err error) {
 	if vol.IsVMBlock() {
 		fsVol := vol.NewVMBlockFilesystemVolume()
-		err := d.createVolumeFromMigrationOptimized(fsVol, conn, volTargetArgs, volumeOnly, preFiller, progressReporter)
+		err := d.createVolumeFromMigrationOptimized(fsVol, conn, volTargetArgs, volumeOnly, existingVolume, preFiller, progressReporter)
 		if err != nil {
 			return err
 		}
 	}
 
 	var snapshots []Volume
-	var err error
+	var rollback func() error
 
 	// Rollback to the latest identical snapshot if performing a refresh.
 	if volTargetArgs.Refresh {
@@ -1205,7 +1211,22 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 			if err != nil {
 				return err
 			}
+
+			rollback = func() error {
+				return d.restoreVolume(vol, lastIdenticalSnapshot, true, progressReporter)
+			}
 		}
+	}
+
+	// The existing volume is kept on failure. As a failure (e.g. a failed security scan) can occur after untrusted
+	// content has been received into it, roll it back to the latest identical snapshot, or else remove that content.
+	// This runs after the reverts below, which delete the received snapshots.
+	if existingVolume && vol.contentType == ContentTypeFS {
+		defer func() {
+			if err != nil {
+				err = cleanFailedRefreshVolume(d, vol, err, rollback, progressReporter)
+			}
+		}()
 	}
 
 	revert := revert.New()
@@ -1240,7 +1261,7 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 		}
 	}
 
-	if !volTargetArgs.Refresh {
+	if !existingVolume {
 		revert.Add(func() {
 			_ = d.DeleteVolume(vol, progressReporter)
 		})
@@ -1344,6 +1365,31 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 			if err != nil {
 				return err
 			}
+		}
+
+		// Scan the received filesystem volume and its snapshots (including VM config volumes).
+		// This happens after the filesystem UUID is regenerated so that block backed volumes can be mounted.
+		scan := func(v Volume) func(mountPath string, _ ioprogress.ProgressReporter) error {
+			return func(mountPath string, _ ioprogress.ProgressReporter) error {
+				return securityScanVolume(d, v, mountPath)
+			}
+		}
+
+		for _, snapName := range volTargetArgs.Snapshots {
+			snapVol, err := vol.NewSnapshot(snapName)
+			if err != nil {
+				return err
+			}
+
+			err = snapVol.MountTask(scan(snapVol), progressReporter)
+			if err != nil {
+				return fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+			}
+		}
+
+		err = vol.MountTask(scan(vol), progressReporter)
+		if err != nil {
+			return err
 		}
 	}
 
