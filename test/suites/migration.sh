@@ -129,6 +129,23 @@ test_migration_rsync_refresh() {
 
   rmdir "${srcRoot}/metadata.yaml"
   mv "${TEST_DIR}/rsync-metadata.yaml" "${srcRoot}/metadata.yaml"
+
+  # Disallowed entries elsewhere in the metadata area must also trigger rollback before the recovery snapshot is removed.
+  mkdir -p "${dstRoot}/templates" "${srcRoot}/templates"
+  echo before-tpl > "${dstRoot}/templates/keep.tpl"
+  ln -s /etc/shadow "${srcRoot}/templates/evil.tpl"
+  if out="$(lxc copy rsync-source rsync-target --refresh -s rsync-target 2>&1)"; then
+    echo "Refresh with disallowed instance metadata succeeded" >&2
+    return 1
+  fi
+
+  echo "${out}" | grep -F 'Instance metadata contained disallowed entries'
+  [ "$(cat "${dstRoot}/rootfs/marker")" = before ]
+  [ "$(cat "${dstRoot}/templates/keep.tpl")" = before-tpl ]
+  [ ! -L "${dstRoot}/templates/evil.tpl" ]
+  [ ! -e "${LXD_DIR}/storage-pools/rsync-target/containers-snapshots/rsync-target" ]
+
+  rm "${srcRoot}/templates/evil.tpl"
   lxc copy rsync-source rsync-target --refresh -s rsync-target
   [ "$(cat "${dstRoot}/rootfs/marker")" = after ]
   [ "$(cat "${LXD_DIR}/storage-pools/rsync-target/containers-snapshots/rsync-target/first/rootfs/marker")" = from-snapshot ]
