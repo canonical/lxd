@@ -62,12 +62,6 @@ runs:
 
           sudo "${GITHUB_ACTION_PATH}/setup-microceph.sh" configure-microceph "${disks[@]}" "${INPUTS_OSD_COUNT}"
 
-    - name: Install ceph-common package
-      shell: bash
-      run: |
-          set -eux
-          sudo "${GITHUB_ACTION_PATH}/setup-microceph.sh" install-ceph-common
-
     - name: Wait for MicroCeph to be ready
       shell: bash
       run: |
