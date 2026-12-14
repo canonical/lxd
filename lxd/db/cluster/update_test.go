@@ -1293,6 +1293,12 @@ INSERT INTO images (fingerprint, filename, size, architecture, upload_date, cach
 	VALUES ('lxd-ip', 'img.tgz', 1, 2, '2024-01-01T00:00:00Z', 1, 1, (SELECT id FROM projects WHERE name='migration-test'));
 INSERT INTO images (fingerprint, filename, size, architecture, upload_date, cached, auto_update, project_id)
 	VALUES ('lxd-hostname-again', 'img.tgz', 1, 2, '2024-01-01T00:00:00Z', 1, 1, (SELECT id FROM projects WHERE name='migration-test'));
+INSERT INTO images (fingerprint, filename, size, architecture, upload_date, cached, auto_update, project_id)
+	VALUES ('lxd-ipv6', 'img.tgz', 1, 2, '2024-01-01T00:00:00Z', 1, 1, (SELECT id FROM projects WHERE name='migration-test'));
+INSERT INTO images (fingerprint, filename, size, architecture, upload_date, cached, auto_update, project_id)
+	VALUES ('lxd-ipv6-port', 'img.tgz', 1, 2, '2024-01-01T00:00:00Z', 1, 1, (SELECT id FROM projects WHERE name='migration-test'));
+INSERT INTO images (fingerprint, filename, size, architecture, upload_date, cached, auto_update, project_id)
+	VALUES ('lxd-http', 'img.tgz', 1, 2, '2024-01-01T00:00:00Z', 1, 1, (SELECT id FROM projects WHERE name='migration-test'));
 
 INSERT INTO images_source (image_id, server, protocol, certificate, alias)
 	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-hostname'), 'https://lxd.example.com:8443', 0, '%[1]s', 'a');
@@ -1302,6 +1308,12 @@ INSERT INTO images_source (image_id, server, protocol, certificate, alias)
 	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-ip'), 'https://10.0.0.1', 0, '%[1]s', 'c');
 INSERT INTO images_source (image_id, server, protocol, certificate, alias)
 	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-hostname-again'), 'https://lxd.example.com:8443', 0, '%[1]s', 'd');
+INSERT INTO images_source (image_id, server, protocol, certificate, alias)
+	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-ipv6'), 'https://[fd00::1]', 0, '%[1]s', 'e');
+INSERT INTO images_source (image_id, server, protocol, certificate, alias)
+	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-ipv6-port'), 'https://[fd00::2]:8443/', 0, '%[1]s', 'f');
+INSERT INTO images_source (image_id, server, protocol, certificate, alias)
+	VALUES ((SELECT id FROM images WHERE fingerprint='lxd-http'), 'http://plain.example.com:8443', 0, '%[1]s', 'g');
 `, certPEM))
 		require.NoError(t, err)
 	})
@@ -1319,7 +1331,7 @@ INSERT INTO images_source (image_id, server, protocol, certificate, alias)
 SELECT c.value FROM cluster_links_config c
 JOIN cluster_links l ON l.id = c.cluster_link_id
 WHERE l.name = 'auto-migrated-001' AND c.key = 'volatile.addresses'`).Scan(&addresses))
-	require.Equal(t, "10.0.0.1:8443,127.0.0.1:8443,lxd.example.com:8443", addresses)
+	require.Equal(t, "10.0.0.1:8443,127.0.0.1:8443,[fd00::1]:8443,[fd00::2]:8443,lxd.example.com:8443", addresses)
 
 	// The certificate is stored once and associated with that link only.
 	var certCount int
@@ -1343,7 +1355,7 @@ WHERE l.name = 'auto-migrated-001'`).Scan(&storedCert))
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM image_registries WHERE builtin = 0`).Scan(&registryCount))
 	require.Equal(t, 1, registryCount)
 
-	for _, fingerprint := range []string{"lxd-hostname", "lxd-loopback", "lxd-ip", "lxd-hostname-again"} {
+	for _, fingerprint := range []string{"lxd-hostname", "lxd-loopback", "lxd-ip", "lxd-hostname-again", "lxd-ipv6", "lxd-ipv6-port"} {
 		var name string
 		require.NoError(t, db.QueryRowContext(ctx, `
 SELECT r.name FROM images_source s
@@ -1355,5 +1367,10 @@ WHERE i.fingerprint = ?`, fingerprint).Scan(&name))
 
 	var sourceCount int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM images_source`).Scan(&sourceCount))
-	require.Equal(t, 4, sourceCount)
+	require.Equal(t, 6, sourceCount)
+
+	// The non-HTTPS source cannot be migrated, so it is dropped and its auto-update disabled.
+	var autoUpdate int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT auto_update FROM images WHERE fingerprint = 'lxd-http'`).Scan(&autoUpdate))
+	require.Equal(t, int64(0), autoUpdate)
 }

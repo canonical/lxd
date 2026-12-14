@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -243,7 +244,8 @@ CREATE TABLE images_source_new (
 	// links created here. The legacy images_source table already pins the remote server certificate
 	// in its certificate column, so everything a public cluster link needs (a canonical address and
 	// a pinned server certificate) can be synthesized offline. Sources with an empty or unparsable
-	// certificate cannot be pinned and are dropped instead. Deprecated "direct" sources are dropped
+	// certificate, or a server URL that is not a valid HTTPS URL, cannot be migrated and are dropped
+	// instead. Deprecated "direct" sources are dropped
 	// as well: the cached image is kept, but it loses its source record. As there is no source left
 	// to refresh from in those cases, auto-update is switched off for the affected images so the
 	// updater does not log an error for them on every cycle.
@@ -268,12 +270,43 @@ CREATE TABLE images_source_new (
 	migratedSimpleStreamsSources := make(map[string]int64)
 
 	// canonicalLXDAddress canonicalizes a legacy server URL into the host:port form that public
-	// cluster links store in volatile.addresses. 8443 is the frozen historical default port.
-	canonicalLXDAddress := func(server string) string {
-		address := strings.TrimPrefix(server, "https://")
-		address = strings.TrimPrefix(address, "http://")
-		address = strings.TrimSuffix(address, "/")
-		return util.CanonicalNetworkAddress(address, 8443)
+	// cluster links store in volatile.addresses. 8443 is the frozen historical default port, and
+	// CanonicalNetworkAddress also handles bare and bracketed IPv6 hosts.
+	canonicalLXDAddress := func(server string) (string, error) {
+		u, err := url.Parse(server)
+		if err != nil {
+			return "", fmt.Errorf("Bad image source URL %q: %w", server, err)
+		}
+
+		if u.Scheme != "https" {
+			return "", fmt.Errorf("Image source URL %q is not HTTPS", server)
+		}
+
+		if u.Host == "" {
+			return "", fmt.Errorf("Image source URL %q has no host", server)
+		}
+
+		return util.CanonicalNetworkAddress(u.Host, 8443), nil
+	}
+
+	// lxdSourceTarget returns the pinned certificate fingerprint and canonical address of a legacy
+	// LXD source, or false if the source has no usable certificate or server URL.
+	lxdSourceTarget := func(s imageSource) (fingerprint string, address string, ok bool) {
+		if s.certificate == "" {
+			return "", "", false
+		}
+
+		cert, err := shared.ParseCert([]byte(s.certificate))
+		if err != nil {
+			return "", "", false
+		}
+
+		address, err = canonicalLXDAddress(s.server)
+		if err != nil {
+			return "", "", false
+		}
+
+		return shared.CertFingerprint(cert), address, true
 	}
 
 	// A certificate can only be associated with a single cluster link, and the same server is
@@ -283,17 +316,15 @@ CREATE TABLE images_source_new (
 	// the same address still get their own link.
 	lxdAddresses := make(map[string][]string)
 	for _, s := range sources {
-		if s.protocol != legacyLXDProtocol || s.certificate == "" {
+		if s.protocol != legacyLXDProtocol {
 			continue
 		}
 
-		cert, err := shared.ParseCert([]byte(s.certificate))
-		if err != nil {
+		fingerprint, address, ok := lxdSourceTarget(s)
+		if !ok {
 			continue
 		}
 
-		fingerprint := shared.CertFingerprint(cert)
-		address := canonicalLXDAddress(s.server)
 		if !slices.Contains(lxdAddresses[fingerprint], address) {
 			lxdAddresses[fingerprint] = append(lxdAddresses[fingerprint], address)
 		}
@@ -323,10 +354,10 @@ CREATE TABLE images_source_new (
 
 	for _, s := range sources {
 		if s.protocol == legacyLXDProtocol {
-			cert, err := shared.ParseCert([]byte(s.certificate))
-			if s.certificate == "" || err != nil {
-				// Without a valid pinned server certificate there is nothing a public cluster
-				// link can be created from, so the source is dropped.
+			fingerprint, _, ok := lxdSourceTarget(s)
+			if !ok {
+				// Without a valid pinned server certificate and HTTPS server URL there is
+				// nothing a public cluster link can be created from, so the source is dropped.
 				err := dropSource(s.imageID)
 				if err != nil {
 					return err
@@ -334,8 +365,6 @@ CREATE TABLE images_source_new (
 
 				continue
 			}
-
-			fingerprint := shared.CertFingerprint(cert)
 
 			registryID, ok := migratedLXDSources[fingerprint]
 			if !ok {
