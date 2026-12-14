@@ -696,6 +696,7 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 	defer revert.Fail()
 
 	type btrfsCopyOp struct {
+		vol          Volume
 		src          string
 		volRoot      string
 		subVolPath   string
@@ -705,6 +706,9 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 	// copyOps represents copy operations which need to take place once *all* subvolumes have been
 	// received. We don't use a map as the order should be kept.
 	copyOps := []btrfsCopyOp{}
+
+	// receivedPaths records every received subvolume, so that any not moved to their destination can be deleted.
+	var receivedPaths []string
 
 	// receiveVolume receives all subvolumes in a LXD volume from the source.
 	receiveVolume := func(v Volume, receivePath string) error {
@@ -736,6 +740,8 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 				return err
 			}
 
+			receivedPaths = append(receivedPaths, subVolRecvPath)
+
 			receivedVol := Volume{
 				pool:            d.name,
 				mountCustomPath: subVolRecvPath,
@@ -748,6 +754,7 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 
 			// Record the copy operations we need to do after having received all subvolumes.
 			copyOps = append(copyOps, btrfsCopyOp{
+				vol:          v,
 				src:          subVolRecvPath,
 				volRoot:      v.MountPath(),
 				subVolPath:   subVol.Path,
@@ -767,7 +774,16 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		return fmt.Errorf("Failed to create temporary directory under %q: %w", instancesPath, err)
 	}
 
-	defer func() { _ = os.RemoveAll(tmpVolumesMountPoint) }()
+	defer func() {
+		// Delete the received subvolumes that were not moved, as the temporary directory cannot be removed while they exist.
+		for _, path := range receivedPaths {
+			if shared.PathExists(path) {
+				_ = d.deleteSubvolume(path, true)
+			}
+		}
+
+		_ = os.RemoveAll(tmpVolumesMountPoint)
+	}()
 
 	err = os.Chmod(tmpVolumesMountPoint, 0100)
 	if err != nil {
@@ -800,6 +816,34 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		return err
 	}
 
+	// Scan the received subvolumes regardless of volume type before they replace any existing content, so that the
+	// target is left untouched if the scan fails. For VMs this is the config volume, and for custom block volumes
+	// it is the subvolume containing the disk image. Each nested subvolume is received separately, so scanning all
+	// of them covers the whole volume. The received subvolumes are read-only so their content cannot change.
+	for _, op := range copyOps {
+		if op.subVolPath == string(filepath.Separator) {
+			err = securityScanVolume(d, op.vol, op.src)
+		} else {
+			// Volume metadata files are only located in the root subvolume. Nested subvolumes of instance
+			// volumes must be in the root filesystem, as they are not checked as part of the metadata area.
+			_, inRootfs := instanceRootfsSubvolumePath(op.subVolPath)
+			if op.vol.volType.IsInstance() && !inRootfs {
+				err = fmt.Errorf("Nested subvolume %q is outside the instance root filesystem", op.subVolPath)
+			} else {
+				err = filesystem.SecurityScan(op.src, false)
+			}
+		}
+
+		if err != nil {
+			if op.vol.IsSnapshot() {
+				_, snapName, _ := api.GetParentAndSnapshotName(op.vol.name)
+				return fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+			}
+
+			return err
+		}
+	}
+
 	if volTargetArgs.Refresh {
 		// Delete main volume after receiving it.
 		err = d.deleteSubvolume(vol.MountPath(), true)
@@ -807,6 +851,18 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 			return err
 		}
 	}
+
+	// Delete the received volume and snapshots if a later step fails, as the caller does not always do so.
+	// The volume is deleted after its snapshots as the revert functions run in reverse order. Each is registered
+	// before or as soon as it is installed, as a later step can fail partway through installing the subvolumes.
+	if !volTargetArgs.Refresh {
+		revert.Add(func() { _ = d.DeleteVolume(vol, op) })
+	}
+
+	installedSnapshots := map[string]bool{}
+
+	// The loop variable below shadows op.
+	volOp := op
 
 	// Make all received subvolumes read-write and move them to their final destination
 	for _, op := range copyOps {
@@ -816,8 +872,16 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		}
 
 		// Move the received subvolume to its final location beneath the volume root, refusing any
-		// symlink in the received stream that would redirect it outside the volume.
-		dest, closeDest, err := d.resolveSubvolumeDest(op.volRoot, op.subVolPath)
+		// symlink in the received stream that would redirect it outside the volume. Nested subvolumes of
+		// instance volumes are resolved within the root filesystem, so that a symlink in it cannot place
+		// them in the metadata area.
+		destRoot, destPath := op.volRoot, op.subVolPath
+		if op.vol.volType.IsInstance() && op.subVolPath != string(filepath.Separator) {
+			destRoot = filepath.Join(op.volRoot, "rootfs")
+			destPath, _ = instanceRootfsSubvolumePath(op.subVolPath)
+		}
+
+		dest, closeDest, err := d.resolveSubvolumeDest(destRoot, destPath)
 		if err != nil {
 			return err
 		}
@@ -829,6 +893,12 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		if err != nil {
 			closeDest()
 			return err
+		}
+
+		if op.vol.IsSnapshot() && !installedSnapshots[op.vol.name] {
+			installedSnapshots[op.vol.name] = true
+			snapVol := op.vol
+			revert.Add(func() { _ = d.DeleteVolumeSnapshot(snapVol, volOp) })
 		}
 
 		// This sets the "Received UUID" field on the subvolume.
