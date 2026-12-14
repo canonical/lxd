@@ -499,3 +499,99 @@ func TestSanitizeReceivedCRIUDir(t *testing.T) {
 		}
 	})
 }
+
+func TestRemoveDeviceNodes(t *testing.T) {
+	tests := []struct {
+		name        string
+		setup       func(t *testing.T, dir string)
+		wantRemoved []string
+		wantKept    []string
+	}{
+		{
+			name:     "No device nodes",
+			setup:    func(t *testing.T, dir string) { scanTestWriteFile(t, filepath.Join(dir, "rootfs", "etc", "hostname")) },
+			wantKept: []string{"rootfs/etc/hostname"},
+		},
+		{
+			name: "Nested device nodes are removed",
+			setup: func(t *testing.T, dir string) {
+				scanTestWriteFile(t, filepath.Join(dir, "rootfs", "etc", "hostname"))
+				scanTestMockMknod(t, filepath.Join(dir, "null"))
+				scanTestMockMknod(t, filepath.Join(dir, "rootfs", "dev", "loop0"))
+			},
+			wantRemoved: []string{"null", "rootfs/dev/loop0"},
+			wantKept:    []string{"rootfs/etc/hostname", "rootfs/dev"},
+		},
+		{
+			name: "Symlinked directory is not followed",
+			setup: func(t *testing.T, dir string) {
+				outside := t.TempDir()
+				scanTestMockMknod(t, filepath.Join(outside, "null"))
+				scanTestSymlink(t, outside, filepath.Join(dir, "rootfs", "dev"))
+			},
+			wantKept: []string{"rootfs/dev"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tt.setup(t, dir)
+
+			removed, err := removeDeviceNodes(dir, isMockDeviceNode)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tt.wantRemoved, removed)
+
+			for _, path := range tt.wantRemoved {
+				_, err := os.Lstat(filepath.Join(dir, path))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+
+			for _, path := range tt.wantKept {
+				_, err := os.Lstat(filepath.Join(dir, path))
+				require.NoError(t, err)
+			}
+
+			err = securityScan(dir, false, isMockDeviceNode)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestRemoveDeviceNodesContinuesPastErrors(t *testing.T) {
+	dir := t.TempDir()
+
+	// A non-empty directory with mock device node permissions cannot be removed (and cannot be read unless root).
+	stuck := filepath.Join(dir, "a-stuck")
+	scanTestWriteFile(t, filepath.Join(stuck, "file"))
+	err := os.Chmod(stuck, 0600)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chmod(stuck, 0755) })
+
+	scanTestMockMknod(t, filepath.Join(dir, "z-null"))
+
+	removed, err := removeDeviceNodes(dir, isMockDeviceNode)
+	require.ErrorContains(t, err, `"a-stuck"`)
+	require.Equal(t, []string{"z-null"}, removed)
+
+	_, err = os.Lstat(filepath.Join(dir, "z-null"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestRemoveDeviceNodesKeepsWhiteouts(t *testing.T) {
+	dir := t.TempDir()
+	whiteout := filepath.Join(dir, "removed")
+
+	// Creating a whiteout (0:0 character device) does not require CAP_MKNOD since Linux 5.8.
+	err := unix.Mknod(whiteout, unix.S_IFCHR, 0)
+	if err != nil {
+		t.Skipf("Cannot create whiteout device: %v", err)
+	}
+
+	removed, err := RemoveDeviceNodes(dir)
+	require.NoError(t, err)
+	require.Empty(t, removed)
+
+	_, err = os.Lstat(whiteout)
+	require.NoError(t, err)
+}
