@@ -421,16 +421,15 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 
 	// Scan the received volume and its snapshots regardless of volume type.
 	// For VMs this is the config volume, and for custom block volumes it is the subvolume containing the disk image.
-	isImage := vol.volType != VolumeTypeCustom
 	for _, snapName := range srcBackup.Snapshots {
 		snapVol, _ := vol.NewSnapshot(snapName)
-		err = filesystem.SecurityScan(snapVol.MountPath(), isImage)
+		err = securityScanVolume(d, snapVol, snapVol.MountPath())
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
 		}
 	}
 
-	err = filesystem.SecurityScan(vol.MountPath(), isImage)
+	err = securityScanVolume(d, vol.Volume, vol.MountPath())
 	if err != nil {
 		return nil, nil, err
 	}
