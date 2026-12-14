@@ -508,6 +508,12 @@ func (d *ceph) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vo
 		}
 	}
 
+	revert := revert.New()
+	defer revert.Fail()
+
+	// Delete the volume on failure if the migration created it, as the custom volume migration caller does not.
+	revert.Add(revertNewVolume(d, vol, op))
+
 	recvName := d.getRBDVolumeName(vol, "", false, true)
 
 	if !d.HasVolume(vol) {
@@ -595,6 +601,34 @@ func (d *ceph) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vo
 		return err
 	}
 
+	// Scan the received filesystem volume and its snapshots (including VM config volumes).
+	// This happens after the filesystem UUID is regenerated so that the volume can be mounted.
+	if vol.contentType == ContentTypeFS {
+		scan := func(v Volume) func(mountPath string, _ *operations.Operation) error {
+			return func(mountPath string, _ *operations.Operation) error {
+				return securityScanVolume(d, v, mountPath)
+			}
+		}
+
+		for _, snapName := range volTargetArgs.Snapshots {
+			snapVol, err := vol.NewSnapshot(snapName)
+			if err != nil {
+				return err
+			}
+
+			err = snapVol.MountTask(scan(snapVol), op)
+			if err != nil {
+				return fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+			}
+		}
+
+		err = vol.MountTask(scan(vol), op)
+		if err != nil {
+			return err
+		}
+	}
+
+	revert.Success()
 	return nil
 }
 
