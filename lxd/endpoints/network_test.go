@@ -55,7 +55,7 @@ func TestEndpoints_NetworkSocketBasedActivation(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = file.Close() }()
 
-	setupSocketBasedActivation(endpoints, file)
+	setupSocketBasedActivation(t, endpoints, file)
 
 	require.NoError(t, endpoints.Up(config))
 
