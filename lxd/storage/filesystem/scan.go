@@ -3,6 +3,7 @@
 package filesystem
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -84,6 +85,58 @@ func securityScan(root string, isImage bool, isDeviceNode func(info fs.FileInfo)
 
 		return nil
 	})
+}
+
+// RemoveDeviceNodes walks the filesystem tree under root and removes any block or character device nodes.
+// Overlay whiteout files (character devices with device number 0:0) are not removed.
+// Symlinks are not followed. Errors scanning or removing an entry do not stop the removal of the others, and are
+// returned together. Returns the paths (relative to root) of the removed device nodes.
+func RemoveDeviceNodes(root string) ([]string, error) {
+	return removeDeviceNodes(root, isDeviceNode)
+}
+
+func removeDeviceNodes(root string, isDeviceNode func(info fs.FileInfo) bool) ([]string, error) {
+	rt, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+
+	defer rt.Close()
+
+	var errs []error
+	var deviceNodes []string
+	_ = fs.WalkDir(&rootWrapper{root: rt}, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed scanning %q: %w", path, err))
+			return nil
+		}
+
+		info, err := d.Info()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed getting file info for %q: %w", path, err))
+			return nil
+		}
+
+		if isDeviceNode(info) {
+			deviceNodes = append(deviceNodes, path)
+		}
+
+		return nil
+	})
+
+	// Remove after walking so that the tree is not modified during the walk.
+	removed := make([]string, 0, len(deviceNodes))
+	for _, path := range deviceNodes {
+		err := rt.Remove(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("Failed removing device node %q: %w", path, err))
+			continue
+		}
+
+		removed = append(removed, path)
+	}
+
+	return removed, errors.Join(errs...)
 }
 
 // checkMetadataFilesAreRegular verifies that the metadata files inside root are regular files and not symlinks.
