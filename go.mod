@@ -1,6 +1,6 @@
 module github.com/canonical/lxd
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/Rican7/retry v0.3.1
