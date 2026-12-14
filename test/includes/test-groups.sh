@@ -298,6 +298,7 @@ readonly test_group_standalone_storage=(
     "idmap"
     "live_migration"
     "migration"
+    "migration_device_node"
     "init_auto"
     "init_dump"
     "init_interactive"
