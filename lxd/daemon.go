@@ -84,8 +84,30 @@ import (
 	"github.com/canonical/lxd/shared/version"
 )
 
-// secFetchSiteForbidden defines client Sec-Fetch-Site header values that will be forbidden access.
-var secFetchSiteForbidden = []string{"cross-site", "same-site"}
+var crossOriginProtection = http.NewCrossOriginProtection()
+
+// checkCrossOriginRequest rejects cross-origin unsafe HTTP requests.
+// In addition to Go's http.CrossOriginProtection checks (Sec-Fetch-Site and Origin),
+// it rejects Sec-Fetch-Site: none on unsafe methods and browser requests that omit
+// both Sec-Fetch-Site and Origin, because legitimate browser API calls from LXD-UI
+// always send Sec-Fetch-Site: same-origin and/or a matching Origin header.
+func checkCrossOriginRequest(r *http.Request) error {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return nil
+	}
+
+	secFetchSite := r.Header.Get("Sec-Fetch-Site")
+	if secFetchSite != "" && secFetchSite != "same-origin" {
+		return errors.New("Forbidden Sec-Fetch-Site header value")
+	}
+
+	if secFetchSite == "" && r.Header.Get("Origin") == "" && isBrowserClient(r) {
+		return errors.New("Forbidden Sec-Fetch-Site header value")
+	}
+
+	return crossOriginProtection.Check(r)
+}
 
 // A Daemon can respond to requests from a shared client.
 type Daemon struct {
@@ -1000,9 +1022,8 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 				return response.NotImplemented(nil)
 			}
 
-			// Protect against CSRF when using LXD-UI with browser that supports Fetch metadata.
-			// Deny Sec-Fetch-Site when set to cross-site or same-site.
-			if slices.Contains(secFetchSiteForbidden, r.Header.Get("Sec-Fetch-Site")) {
+			// Protect against CSRF for unsafe browser requests using Fetch metadata and Origin checks.
+			if checkCrossOriginRequest(r) != nil {
 				return response.ErrorResponse(http.StatusForbidden, "Forbidden Sec-Fetch-Site header value")
 			}
 
