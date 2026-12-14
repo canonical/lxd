@@ -1019,16 +1019,13 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 	// This must be called while the volume is mounted, as some drivers (e.g. ZFS) only expose the
 	// volume's disk device while it is active.
 	unpackVolume := func(r io.ReadSeeker, tarArgs []string, unpacker []string, srcPrefix string, mountPath string) error {
-		var diskIsImageFile, allowUntrustedContent bool
+		var diskIsImageFile bool
 		if vol.contentType == ContentTypeBlock {
 			var err error
 			diskIsImageFile, err = volumeDiskIsImageFile(d, vol.Volume)
 			if err != nil {
 				return fmt.Errorf("Failed checking disk format: %w", err)
 			}
-
-			// Trust content if it is a custom volume that is never mounted.
-			allowUntrustedContent = vol.IsCustomBlock() && !diskIsImageFile
 		}
 
 		err := extractVolume(r, tarArgs, unpacker, srcPrefix, mountPath, diskIsImageFile)
@@ -1036,12 +1033,8 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 			return err
 		}
 
-		if allowUntrustedContent {
-			return nil
-		}
-
 		// Perform security scan on unpacked content.
-		return filesystem.SecurityScan(mountPath, vol.Type() != VolumeTypeCustom)
+		return securityScanVolume(d, vol.Volume, mountPath)
 	}
 
 	revert := revert.New()
@@ -1192,6 +1185,45 @@ func volumeDiskIsImageFile(d Driver, vol Volume) (bool, error) {
 	}
 
 	return filepath.Dir(diskPath) == vol.MountPath(), nil
+}
+
+// securityScanVolume runs [filesystem.SecurityScan] on the untrusted content of vol mounted at mountPath.
+// For instance volumes and custom block volumes the metadata files (including the disk image file) are also
+// checked for regularity, and for instance volumes the metadata area is checked with
+// [filesystem.CheckInstanceMetadata] without removing anything, so that the content is never modified.
+// Custom block volumes whose disk is not an image file in the mount path are skipped, as their content is
+// never mounted on the host.
+func securityScanVolume(d Driver, vol Volume, mountPath string) error {
+	if vol.IsCustomBlock() {
+		diskIsImageFile, err := volumeDiskIsImageFile(d, vol)
+		if err != nil {
+			return fmt.Errorf("Failed checking disk format: %w", err)
+		}
+
+		if !diskIsImageFile {
+			return nil
+		}
+	}
+
+	err := filesystem.SecurityScan(mountPath, vol.volType != VolumeTypeCustom || vol.IsCustomBlock())
+	if err != nil {
+		return err
+	}
+
+	if !vol.volType.IsInstance() {
+		return nil
+	}
+
+	disallowed, err := filesystem.CheckInstanceMetadata(mountPath, vol.volType == VolumeTypeVM, false)
+	if err != nil {
+		return fmt.Errorf("Failed checking instance metadata: %w", err)
+	}
+
+	if len(disallowed) > 0 {
+		return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
+	}
+
+	return nil
 }
 
 // genericVFSCopyVolume copies a volume and its snapshots using a non-optimized method.
