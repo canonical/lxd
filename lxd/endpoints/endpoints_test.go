@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"testing"
 
@@ -45,11 +44,6 @@ func newEndpoints(t *testing.T) (*endpoints.Endpoints, *endpoints.Config, func()
 
 	cleanup := func() {
 		assert.NoError(t, endpoints.Down())
-
-		// We need to kick the garbage collector because otherwise FDs
-		// will be left open and confuse the http.GetListeners() code
-		// that detects socket activation.
-		runtime.GC()
 
 		if shared.PathExists(dir) {
 			require.NoError(t, os.RemoveAll(dir))

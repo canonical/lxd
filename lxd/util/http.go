@@ -343,6 +343,7 @@ func ListenAddresses(configListenAddress string) ([]string, error) {
 }
 
 // GetListeners returns the socket-activated network listeners, if any.
+// It closes each inherited descriptor after attempting to create a listener from it.
 //
 // The 'start' parameter must be SystemdListenFDsStart, except in unit tests,
 // see the docstring of SystemdListenFDsStart below.
@@ -373,6 +374,7 @@ func GetListeners(start int) []net.Listener {
 
 		file := os.NewFile(uintptr(i), "inherited-fd"+strconv.Itoa(i))
 		listener, err := net.FileListener(file)
+		_ = file.Close() // FileListener duplicates the descriptor on success.
 		if err != nil {
 			continue
 		}
