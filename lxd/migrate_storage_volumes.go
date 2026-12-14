@@ -371,7 +371,8 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 		select {
 		case err = <-restore:
 			if err != nil {
-				disconnector()
+				// Tell the source why the transfer failed so that it can report it in push mode.
+				controller(err)
 				return err
 			}
 
