@@ -1217,6 +1217,86 @@ func securityScanVolume(d Driver, vol Volume, mountPath string) error {
 	return nil
 }
 
+// cleanFailedRefreshVolume handles untrusted content that may have been received into the existing filesystem
+// volume vol before a refresh failed, as the volume is kept on failure. If rollback is not nil, it is called to
+// return the volume to the snapshot that the refresh started from. Otherwise, or if that fails, device nodes and
+// disallowed entries in the metadata area of instance volumes are removed. If they cannot all be removed, the
+// volume is deleted so that its untrusted content cannot be used. Returns recvErr, wrapped with any cleanup error.
+func cleanFailedRefreshVolume(d Driver, vol Volume, recvErr error, rollback func() error, progressReporter ioprogress.ProgressReporter) error {
+	removeContent := func() error {
+		return removeUntrustedContent(d, vol, progressReporter)
+	}
+
+	deleteVolume := func() error {
+		return d.DeleteVolume(vol, progressReporter)
+	}
+
+	return cleanFailedRefresh(d.Logger(), vol.name, recvErr, rollback, removeContent, deleteVolume)
+}
+
+// cleanFailedRefresh runs rollback (if not nil), falling back to removeContent and then to deleteVolume.
+func cleanFailedRefresh(l logger.Logger, volName string, recvErr error, rollback func() error, removeContent func() error, deleteVolume func() error) error {
+	if rollback != nil {
+		err := rollback()
+		if err == nil {
+			return recvErr
+		}
+
+		l.Warn("Failed rolling back received volume, removing untrusted content instead", logger.Ctx{"volName": volName, "err": err})
+	}
+
+	err := removeContent()
+	if err == nil {
+		return recvErr
+	}
+
+	deleteErr := deleteVolume()
+	if deleteErr != nil {
+		return fmt.Errorf("%w (failed removing untrusted content from received volume: %w; failed deleting received volume: %w)", recvErr, err, deleteErr)
+	}
+
+	return fmt.Errorf("%w (deleted received volume as its untrusted content could not be removed: %w)", recvErr, err)
+}
+
+// removeUntrustedContent removes device nodes from the filesystem volume vol, as well as disallowed entries in the
+// metadata area of instance volumes. The volume is mounted for the duration of the removal.
+func removeUntrustedContent(d Driver, vol Volume, progressReporter ioprogress.ProgressReporter) error {
+	exists, err := d.HasVolume(vol)
+	if err != nil {
+		return fmt.Errorf("Failed checking if received volume exists: %w", err)
+	}
+
+	if !exists {
+		return nil
+	}
+
+	return vol.MountTask(func(mountPath string, _ ioprogress.ProgressReporter) error {
+		removed, err := filesystem.RemoveDeviceNodes(mountPath)
+		if len(removed) > 0 {
+			d.Logger().Warn("Removed device nodes from received volume", logger.Ctx{"volName": vol.name, "paths": removed})
+		}
+
+		if err != nil {
+			return fmt.Errorf("Failed removing device nodes: %w", err)
+		}
+
+		if !vol.volType.IsInstance() {
+			return nil
+		}
+
+		removed, err = filesystem.CheckInstanceMetadata(mountPath, vol.volType == VolumeTypeVM, true)
+		if len(removed) > 0 {
+			d.Logger().Warn("Removed disallowed instance metadata entries from received volume", logger.Ctx{"volName": vol.name, "paths": removed})
+		}
+
+		if err != nil {
+			return fmt.Errorf("Failed removing disallowed instance metadata entries: %w", err)
+		}
+
+		return nil
+	}, progressReporter)
+}
+
 // genericVFSCopyVolume copies a volume and its snapshots using a non-optimized method.
 // initVolume is run against the main volume (not the snapshots) and is often used for quota initialization.
 func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, error), vol VolumeCopy, srcVol VolumeCopy, refreshSnapshots []string, refresh bool, allowInconsistent bool, progressReporter ioprogress.ProgressReporter) (revert.Hook, error) {
