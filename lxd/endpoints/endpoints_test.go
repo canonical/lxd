@@ -9,12 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/endpoints"
 	"github.com/canonical/lxd/lxd/util"
@@ -44,11 +44,6 @@ func newEndpoints(t *testing.T) (*endpoints.Endpoints, *endpoints.Config, func()
 
 	cleanup := func() {
 		assert.NoError(t, endpoints.Down())
-
-		// We need to kick the garbage collector because otherwise FDs
-		// will be left open and confuse the http.GetListeners() code
-		// that detects socket activation.
-		runtime.GC()
 
 		if shared.PathExists(dir) {
 			require.NoError(t, os.RemoveAll(dir))
@@ -89,12 +84,15 @@ func newServer() *http.Server {
 	return &http.Server{Handler: mux, ErrorLog: log.New(io.Discard, "", 0)}
 }
 
-// Set the environment-variable for socket-based activation using the given
-// file.
-func setupSocketBasedActivation(endpoints *endpoints.Endpoints, file *os.File) {
-	_ = os.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
-	_ = os.Setenv("LISTEN_FDS", "1")
-	endpoints.SystemdListenFDsStart(int(file.Fd()))
+// Pass a dedicated descriptor to GetListeners, as systemd does on activation.
+func setupSocketBasedActivation(t *testing.T, endpoints *endpoints.Endpoints, file *os.File) {
+	t.Helper()
+	t.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
+	t.Setenv("LISTEN_FDS", "1")
+
+	fd, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	require.NoError(t, err)
+	endpoints.SystemdListenFDsStart(fd)
 }
 
 // Assert that there are no socket-based activation variables in the

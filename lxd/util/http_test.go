@@ -2,10 +2,56 @@ package util
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
+
+func TestGetListenersClosesInheritedFDs(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+
+	socket, err := listener.File()
+	require.NoError(t, err)
+	defer func() { _ = socket.Close() }()
+
+	regularFile, err := os.CreateTemp(t.TempDir(), "regular")
+	require.NoError(t, err)
+	defer func() { _ = regularFile.Close() }()
+
+	for _, tc := range []struct {
+		name      string
+		file      *os.File
+		listeners int
+	}{
+		{"listener", socket, 1},
+		{"regular file", regularFile, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
+			t.Setenv("LISTEN_FDS", "1")
+
+			fd, err := unix.FcntlInt(tc.file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+			require.NoError(t, err)
+
+			listeners := GetListeners(fd)
+			for _, listener := range listeners {
+				defer func() { _ = listener.Close() }()
+			}
+
+			require.Len(t, listeners, tc.listeners)
+			_, err = unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+			require.ErrorIs(t, err, unix.EBADF)
+		})
+	}
+}
 
 func TestIsRecursionRequest(t *testing.T) {
 	tests := []struct {
