@@ -527,7 +527,7 @@ func (d *ceph) CreateVolumeFromCopy(vol VolumeCopy, srcVol VolumeCopy, allowInco
 // CreateVolumeFromMigration creates a volume being sent via a migration.
 // It returns the cleanup hooks required to revert any changes made during the migration.
 // Only the RBD and RBD_AND_RSYNC migration types are covered by this function.
-func (d *ceph) createVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) (revert.Hook, error) {
+func (d *ceph) createVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) (_ revert.Hook, err error) {
 	// Fallback to the generic migration for the VM's filesystem volume using rsync.
 	// This is the case if both sides have agreed on using RBD_AND_RSYNC.
 	if volTargetArgs.MigrationType.FSType == migration.MigrationFSType_RBD_AND_RSYNC && vol.contentType == ContentTypeFS {
@@ -603,16 +603,41 @@ func (d *ceph) createVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser
 		}
 	}
 
-	err := vol.EnsureMountPath()
+	err = vol.EnsureMountPath()
 	if err != nil {
 		return nil, err
+	}
+
+	// When refreshing, the volume is kept on failure. As a failure (e.g. a failed security scan) can occur after
+	// untrusted content has been received into it, roll it back to the last common snapshot, or else remove that
+	// content. This runs after the reverts below, which delete the received snapshots.
+	if volTargetArgs.Refresh && vol.contentType == ContentTypeFS {
+		var rollback func() error
+		if lastCommonSnapshotName != "" {
+			rollback = func() error {
+				return d.restoreVolume(vol.Volume, vol.Snapshots[lastCommonSnapshotIndex], op)
+			}
+		}
+
+		defer func() {
+			if err != nil {
+				err = cleanFailedRefreshVolume(d, vol.Volume, err, rollback, op)
+			}
+		}()
 	}
 
 	revert := revert.New()
 	defer revert.Fail()
 
+	// Delete the volume created above on failure, as the custom volume migration caller does not do so.
+	// It is deleted after any received snapshots as the revert functions run in reverse order.
+	if lastCommonSnapshotName == "" && !volTargetArgs.Refresh {
+		revert.Add(func() { _ = d.DeleteVolume(vol.Volume, op) })
+	}
+
 	targetVolumeName := d.getRBDVolumeName(vol.Volume, "", false, true)
 
+	var receivedSnapshots []Volume
 	if len(volTargetArgs.Snapshots) > 0 {
 		lastCommonSnapshotFound := false
 
@@ -652,6 +677,8 @@ func (d *ceph) createVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser
 			// Ensure to cleanup the snapshot on the target volume in case of error.
 			// When retrying the migration there shouldn't be any left over snapshot from before.
 			revert.Add(func() { _, _ = d.deleteVolumeSnapshot(vol.Volume, "snapshot_"+targetSnapshotName) })
+
+			receivedSnapshots = append(receivedSnapshots, snapVol)
 		}
 	}
 
@@ -677,6 +704,28 @@ func (d *ceph) createVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser
 	err = d.receiveVolume(targetVolumeName, conn, wrapper)
 	if err != nil {
 		return nil, err
+	}
+
+	// Scan the received filesystem volume and its snapshots (including VM config volumes).
+	if vol.contentType == ContentTypeFS {
+		scan := func(v Volume) func(mountPath string, _ *operations.Operation) error {
+			return func(mountPath string, _ *operations.Operation) error {
+				return securityScanVolume(d, v, mountPath)
+			}
+		}
+
+		for _, snapVol := range receivedSnapshots {
+			err = snapVol.MountTask(scan(snapVol), op)
+			if err != nil {
+				_, snapName, _ := api.GetParentAndSnapshotName(snapVol.name)
+				return nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+			}
+		}
+
+		err = vol.MountTask(scan(vol.Volume), op)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	cleanup := revert.Clone().Fail
