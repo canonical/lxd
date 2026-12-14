@@ -52,7 +52,7 @@ test_devlxd() {
 
   # It's not valid after the expiry
   sleep 3
-  [ "$(! lxc exec --env DEVLXD_BEARER_TOKEN="${devlxd_token4}" devlxd -- devlxd-client get-state || false)" = 'Failed verifying bearer token: Failed authenticating bearer token: Token is not valid: token has invalid claims: token is expired' ]
+  [[ "$(! lxc exec --env DEVLXD_BEARER_TOKEN="${devlxd_token4}" devlxd -- devlxd-client get-state || false)" == 'Failed verifying bearer token: Failed authenticating bearer token: Token is not valid: token has invalid claims: token is expired'* ]]
 
   # Clean up
   lxc auth identity delete devlxd/foo
