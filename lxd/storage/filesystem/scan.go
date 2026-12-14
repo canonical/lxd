@@ -1,3 +1,5 @@
+//go:build !agent
+
 package filesystem
 
 import (
@@ -6,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/canonical/lxd/lxd/instance/drivers/edk2"
 )
 
 // rootWrapper wraps an [os.Root] to implement [fs.FS] for use in [fs.WalkDir] in [SecurityScan].
@@ -118,14 +122,88 @@ func CheckMetadataFilesAreRegular(root string) error {
 	return checkMetadataFilesAreRegular(rt)
 }
 
-// SanitizeReceivedVolume restores root ownership and 0100 permissions on instance volume
-// mount paths, removes any volume-root LXC config file, and scans the received tree for
-// device nodes and irregular metadata files after an rsync receive.
-func SanitizeReceivedVolume(volMountPath string, isInstance bool) error {
-	return sanitizeReceivedVolume(volMountPath, isInstance, 0, 0, 0o100, isDeviceNode)
+// CheckInstanceMetadata inspects the instance's metadata area (everything outside the guest rootfs) for
+// entries other than directories, single-link regular files or (for VMs) a qemu.nvram symlink to a
+// known EDK2 firmware vars file. When remove is true, disallowed entries are unlinked so they are
+// neutralized even if the caller cannot cleanly revert. Relative paths of disallowed entries are
+// returned.
+func CheckInstanceMetadata(instPath string, isVM bool, remove bool) ([]string, error) {
+	rootfsPath := filepath.Join(instPath, "rootfs")
+
+	var disallowed []string
+
+	err := filepath.WalkDir(instPath, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+
+		// Do not descend into the guest's own root filesystem.
+		if path == rootfsPath && info.IsDir() {
+			return filepath.SkipDir
+		}
+
+		// Keep directories.
+		if info.IsDir() {
+			return nil
+		}
+
+		// Keep regular files only if they have no extra hard links (fail closed if Stat_t is unavailable).
+		if info.Mode().IsRegular() {
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if ok && stat.Nlink <= 1 {
+				return nil
+			}
+		}
+
+		relPath, err := filepath.Rel(instPath, path)
+		if err != nil {
+			return err
+		}
+
+		// Keep the NVRAM symlink LXD maintains for VMs, provided it targets a known firmware vars file.
+		if isVM && info.Mode()&fs.ModeSymlink != 0 && relPath == "qemu.nvram" {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+
+			if edk2.IsFirmwareVarsCandidate(target) {
+				return nil
+			}
+		}
+
+		if remove {
+			err = os.Remove(path)
+			if err != nil {
+				return err
+			}
+		}
+
+		disallowed = append(disallowed, relPath)
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return disallowed, nil
 }
 
-func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid int, instancePerm os.FileMode, isDeviceNode func(info fs.FileInfo) bool) error {
+// SanitizeReceivedVolume restores root ownership and 0100 permissions on instance volume
+// mount paths, removes any volume-root LXC config file, scans the received tree for
+// device nodes and irregular metadata files, and strips disallowed instance metadata entries
+// after an rsync receive.
+func SanitizeReceivedVolume(volMountPath string, isInstance bool, isVM bool) error {
+	return sanitizeReceivedVolume(volMountPath, isInstance, isVM, 0, 0, 0o100, isDeviceNode)
+}
+
+func sanitizeReceivedVolume(volMountPath string, isInstance bool, isVM bool, uid int, gid int, instancePerm os.FileMode, isDeviceNode func(info fs.FileInfo) bool) error {
 	if isInstance {
 		// Restore root ownership and restrictive mode on the instance volume directory in case the
 		// sender's "." entry altered them before snapshots or final mount permissions are applied.
@@ -145,5 +223,21 @@ func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid i
 		}
 	}
 
-	return securityScan(volMountPath, isInstance, isDeviceNode)
+	err := securityScan(volMountPath, isInstance, isDeviceNode)
+	if err != nil {
+		return err
+	}
+
+	if isInstance {
+		disallowed, err := CheckInstanceMetadata(volMountPath, isVM, true)
+		if err != nil {
+			return err
+		}
+
+		if len(disallowed) > 0 {
+			return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
+		}
+	}
+
+	return nil
 }

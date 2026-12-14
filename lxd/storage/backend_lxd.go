@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,7 +35,6 @@ import (
 	"github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/device/filters"
 	"github.com/canonical/lxd/lxd/instance"
-	"github.com/canonical/lxd/lxd/instance/drivers/edk2"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/instancewriter"
@@ -780,82 +778,9 @@ func (b *lxdBackend) ApplyPatch(name string) error {
 	return nil
 }
 
-// checkMetadata inspects the instance's metadata area (everything outside the guest rootfs) for
-// entries other than directories, single-link regular files or (for VMs) a qemu.nvram symlink to a
-// known EDK2 firmware vars file. When remove is true, disallowed entries are unlinked so they are
-// neutralized even if the caller cannot cleanly revert. Relative paths of disallowed entries are
-// returned.
-func checkMetadata(instPath string, isVM bool, remove bool) ([]string, error) {
-	rootfsPath := filepath.Join(instPath, "rootfs")
-
-	var disallowed []string
-
-	err := filepath.WalkDir(instPath, func(path string, _ fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-
-		// Do not descend into the guest's own root filesystem.
-		if path == rootfsPath && info.IsDir() {
-			return filepath.SkipDir
-		}
-
-		// Keep directories.
-		if info.IsDir() {
-			return nil
-		}
-
-		// Keep regular files only if they have no extra hard links (fail closed if Stat_t is unavailable).
-		if info.Mode().IsRegular() {
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if ok && stat.Nlink <= 1 {
-				return nil
-			}
-		}
-
-		relPath, err := filepath.Rel(instPath, path)
-		if err != nil {
-			return err
-		}
-
-		// Keep the NVRAM symlink LXD maintains for VMs, provided it targets a known firmware vars file.
-		if isVM && info.Mode()&fs.ModeSymlink != 0 && relPath == "qemu.nvram" {
-			target, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-
-			if edk2.IsFirmwareVarsCandidate(target) {
-				return nil
-			}
-		}
-
-		if remove {
-			err = os.Remove(path)
-			if err != nil {
-				return err
-			}
-		}
-
-		disallowed = append(disallowed, relPath)
-
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return disallowed, nil
-}
-
 // stripImageMetadata strips disallowed entries from an unpacked image directory and errors if any were found.
 func stripImageMetadata(path string) error {
-	disallowed, err := checkMetadata(path, false, true)
+	disallowed, err := filesystem.CheckInstanceMetadata(path, false, true)
 	if err != nil {
 		return err
 	}
@@ -882,7 +807,7 @@ func (b *lxdBackend) stripVolumeMetadata(vol drivers.Volume, progressReporter io
 	remove := !vol.IsSnapshot()
 
 	return vol.MountTask(func(mountPath string, _ ioprogress.ProgressReporter) error {
-		disallowed, err := checkMetadata(mountPath, isVM, remove)
+		disallowed, err := filesystem.CheckInstanceMetadata(mountPath, isVM, remove)
 		if err != nil {
 			return err
 		}
@@ -2577,7 +2502,7 @@ func (b *lxdBackend) recvFS(path string, volName string, conn io.ReadWriteCloser
 		return err
 	}
 
-	return filesystem.SanitizeReceivedVolume(path, true)
+	return filesystem.SanitizeReceivedVolume(path, true, false)
 }
 
 // CreateInstanceFromImage creates a new volume for an instance populated with the image requested.

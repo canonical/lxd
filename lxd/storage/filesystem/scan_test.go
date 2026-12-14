@@ -1,3 +1,5 @@
+//go:build !agent
+
 package filesystem
 
 import (
@@ -314,7 +316,7 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 		scanTestWriteFile(t, filepath.Join(dir, "rootfs", "config"))
 		require.NoError(t, os.Chmod(dir, 0o777))
 
-		require.NoError(t, sanitizeReceivedVolume(dir, true, uid, gid, 0o700, isMockDeviceNode))
+		require.NoError(t, sanitizeReceivedVolume(dir, true, false, uid, gid, 0o700, isMockDeviceNode))
 
 		info, err := os.Stat(dir)
 		require.NoError(t, err)
@@ -326,9 +328,10 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 	t.Run("custom volume preserves mount path permissions", func(t *testing.T) {
 		dir := t.TempDir()
 		scanTestWriteFile(t, filepath.Join(dir, "config"))
+		scanTestSymlink(t, "/etc/shadow", filepath.Join(dir, "templates", "shadow.tpl"))
 		require.NoError(t, os.Chmod(dir, 0o750))
 
-		require.NoError(t, sanitizeReceivedVolume(dir, false, uid, gid, 0o700, isMockDeviceNode))
+		require.NoError(t, sanitizeReceivedVolume(dir, false, false, uid, gid, 0o700, isMockDeviceNode))
 
 		info, err := os.Stat(dir)
 		require.NoError(t, err)
@@ -341,7 +344,7 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 		scanTestMockMknod(t, filepath.Join(dir, "rootfs", "devnode"))
 		require.NoError(t, os.Chmod(dir, 0o777))
 
-		err := sanitizeReceivedVolume(dir, true, uid, gid, 0o700, isMockDeviceNode)
+		err := sanitizeReceivedVolume(dir, true, false, uid, gid, 0o700, isMockDeviceNode)
 		require.ErrorContains(t, err, "Untrusted file tree contains device node")
 
 		// Mount path permissions are restored even when the scan rejects the received tree.
@@ -351,7 +354,32 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 
 		symDir := t.TempDir()
 		scanTestSymlink(t, "/etc/shadow", filepath.Join(symDir, "root.img"))
-		err = sanitizeReceivedVolume(symDir, true, uid, gid, 0o700, isMockDeviceNode)
+		err = sanitizeReceivedVolume(symDir, true, false, uid, gid, 0o700, isMockDeviceNode)
 		require.ErrorContains(t, err, `Metadata file "root.img" is not a regular file`)
+	})
+
+	t.Run("rejects disallowed instance metadata while allowing VM NVRAM symlink", func(t *testing.T) {
+		tplDir := t.TempDir()
+		scanTestSymlink(t, "/etc/shadow", filepath.Join(tplDir, "templates", "shadow.tpl"))
+		err := sanitizeReceivedVolume(tplDir, true, false, uid, gid, 0o700, isMockDeviceNode)
+		require.ErrorContains(t, err, "Instance metadata contained disallowed entries")
+		_, statErr := os.Lstat(filepath.Join(tplDir, "templates", "shadow.tpl"))
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+
+		hardlinkDir := t.TempDir()
+		scanTestWriteFile(t, filepath.Join(hardlinkDir, "rootfs", "guestfile"))
+		require.NoError(t, os.Link(filepath.Join(hardlinkDir, "rootfs", "guestfile"), filepath.Join(hardlinkDir, "metadata.yaml")))
+		err = sanitizeReceivedVolume(hardlinkDir, true, false, uid, gid, 0o700, isMockDeviceNode)
+		require.ErrorContains(t, err, "Instance metadata contained disallowed entries")
+		_, statErr = os.Lstat(filepath.Join(hardlinkDir, "metadata.yaml"))
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+
+		vmDir := t.TempDir()
+		scanTestWriteFile(t, filepath.Join(vmDir, "OVMF_VARS.fd"))
+		scanTestSymlink(t, "OVMF_VARS.fd", filepath.Join(vmDir, "qemu.nvram"))
+		require.NoError(t, sanitizeReceivedVolume(vmDir, true, true, uid, gid, 0o700, isMockDeviceNode))
+
+		err = sanitizeReceivedVolume(vmDir, true, false, uid, gid, 0o700, isMockDeviceNode)
+		require.ErrorContains(t, err, "Instance metadata contained disallowed entries")
 	})
 }

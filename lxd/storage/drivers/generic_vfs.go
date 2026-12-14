@@ -381,7 +381,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 			return err
 		}
 
-		return filesystem.SanitizeReceivedVolume(mountPath, vol.Type() != VolumeTypeCustom)
+		return filesystem.SanitizeReceivedVolume(mountPath, vol.Type().IsInstance(), vol.Type() == VolumeTypeVM)
 	}
 
 	recvBlockVol := func(volName string, conn io.ReadWriteCloser, path string, diskIsImageFile bool) error {
