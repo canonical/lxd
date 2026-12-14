@@ -1,6 +1,6 @@
 module github.com/canonical/lxd/tools
 
-go 1.27.4
+go 1.27.5
 
 tool (
 	fillmore-labs.com/errortype
