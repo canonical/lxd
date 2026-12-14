@@ -21,7 +21,6 @@ import (
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/revert"
-	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/instancewriter"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -353,16 +352,15 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 
 	// Scan the received volume and its snapshots regardless of volume type.
 	// For VMs this is the config volume, and for custom block volumes it is the subvolume containing the disk image.
-	isImage := vol.volType != VolumeTypeCustom
 	for _, snapName := range srcBackup.Snapshots {
 		snapVol, _ := vol.NewSnapshot(snapName)
-		err = filesystem.SecurityScan(snapVol.MountPath(), isImage)
+		err = securityScanVolume(d, snapVol, snapVol.MountPath())
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
 		}
 	}
 
-	err = filesystem.SecurityScan(vol.MountPath(), isImage)
+	err = securityScanVolume(d, vol, vol.MountPath())
 	if err != nil {
 		return nil, nil, err
 	}
