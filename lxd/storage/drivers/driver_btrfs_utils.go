@@ -676,6 +676,22 @@ func (d *btrfs) resolveSubvolumeDest(volRoot string, subVolPath string) (dest st
 	return dest, closer, nil
 }
 
+// instanceRootfsSubvolumePath returns the path of the nested subvolume at subVolPath within an instance volume
+// relative to the instance root filesystem, or false if the subvolume is not within it.
+func instanceRootfsSubvolumePath(subVolPath string) (string, bool) {
+	cleanPath := filepath.Clean(subVolPath)
+	if cleanPath == "/rootfs" {
+		return string(filepath.Separator), true
+	}
+
+	rel, ok := strings.CutPrefix(cleanPath, "/rootfs/")
+	if !ok {
+		return "", false
+	}
+
+	return string(filepath.Separator) + rel, true
+}
+
 // loadOptimizedBackupHeader extracts optimized backup header from a given ReadSeeker.
 // Snapshot names in the header are validated against expectedSnapshots.
 func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, expectedSnapshots []string) (*BTRFSMetaDataHeader, error) {

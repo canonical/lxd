@@ -269,3 +269,26 @@ func Test_btrfs_resolveSubvolumeDest(t *testing.T) {
 		require.Equal(t, volRoot, dest)
 	})
 }
+
+func Test_instanceRootfsSubvolumePath(t *testing.T) {
+	tests := []struct {
+		subVolPath   string
+		wantPath     string
+		wantInRootfs bool
+	}{
+		{subVolPath: "/rootfs", wantPath: "/", wantInRootfs: true},
+		{subVolPath: "/rootfs/var/lib/machines", wantPath: "/var/lib/machines", wantInRootfs: true},
+		{subVolPath: "/templates/sub"},
+		{subVolPath: "/rootfsx/sub"},
+		{subVolPath: "/rootfs/../templates/sub"},
+		{subVolPath: "/"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.subVolPath, func(t *testing.T) {
+			path, inRootfs := instanceRootfsSubvolumePath(tt.subVolPath)
+			require.Equal(t, tt.wantInRootfs, inRootfs)
+			require.Equal(t, tt.wantPath, path)
+		})
+	}
+}
