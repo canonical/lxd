@@ -3672,8 +3672,8 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 			// we do not want to modify a snapshot in case it is corrupted for some reason, so at mount time
 			// we take another snapshot of the snapshot, regenerate the temporary snapshot's UUID and then
 			// mount that.
-			regenerateFSUUID := regenerateFilesystemUUIDNeeded(snapVol.ConfigBlockFilesystem())
-			if regenerateFSUUID {
+			useClone := regenerateFilesystemUUIDNeeded(snapVol.ConfigBlockFilesystem())
+			if useClone {
 				// Instantiate a new volume to be the temporary writable snapshot.
 				tmpVolName := snapVol.name + tmpVolSuffix
 				tmpVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, tmpVolName, snapVol.config, snapVol.poolConfig)
@@ -3695,7 +3695,7 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 				mountVol = tmpVol
 			}
 
-			volPath, err := d.waitForVolumeDiskPath(dataset, false)
+			volPath, err := d.waitForVolumeDiskPath(dataset, useClone)
 			if err != nil {
 				return nil, err
 			}
@@ -3703,7 +3703,7 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 			tmpVolFsType := mountVol.ConfigBlockFilesystem()
 			mountOptions = addNoRecoveryMountOption(mountOptions, tmpVolFsType)
 
-			if regenerateFSUUID {
+			if useClone {
 				// When mounting XFS filesystems temporarily we can use the nouuid option rather than fully
 				// regenerating the filesystem UUID.
 				if tmpVolFsType == "xfs" {
