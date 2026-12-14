@@ -119,7 +119,7 @@ For instructions on installing these dependencies on Ubuntu, see {ref}`installin
 (requirements-go)=
 ### Go
 
-LXD requires Go 1.27.4 or higher and is only tested with the Golang compiler.
+LXD requires Go 1.27.5 or higher and is only tested with the Golang compiler.
 
 We recommend having at least 2 GiB of RAM to allow the build to complete.
 
