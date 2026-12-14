@@ -2347,9 +2347,12 @@ func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, pr
 	return nil
 }
 
-// tryGetVolumeDiskPathFromDataset attempts to find the path of the block device for the given dataset.
-// It keeps retrying every half a second until the context is canceled or expires.
-func (d *zfs) tryGetVolumeDiskPathFromDataset(ctx context.Context, dataset string) (string, error) {
+// waitForVolumeDiskPath waits up to 30 seconds for the dataset's block device.
+func (d *zfs) waitForVolumeDiskPath(dataset string) (string, error) {
+	// Volume lookups are also needed during instance stop after d.state.ShutdownCtx is canceled.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
 	for {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("Failed locating zvol for %q: %w", dataset, ctx.Err())
@@ -2456,13 +2459,7 @@ func (d *zfs) getVolumeDiskPathFromDataset(dataset string) (string, error) {
 
 // GetVolumeDiskPath returns the location of a root disk block device.
 func (d *zfs) GetVolumeDiskPath(vol Volume) (string, error) {
-	// Wait up to 30 seconds for the device to appear.
-	// Don't use d.state.ShutdownCtx here as this is used during instance stop during LXD shutdown after it is
-	// canceled.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	return d.tryGetVolumeDiskPathFromDataset(ctx, d.dataset(vol, false))
+	return d.waitForVolumeDiskPath(d.dataset(vol, false))
 }
 
 // ListVolumes returns a list of LXD volumes in storage pool.
@@ -3664,9 +3661,7 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 				mountVol = tmpVol
 			}
 
-			ctx, cancel := context.WithTimeout(context.TODO(), time.Second*30)
-			defer cancel()
-			volPath, err := d.tryGetVolumeDiskPathFromDataset(ctx, dataset)
+			volPath, err := d.waitForVolumeDiskPath(dataset)
 			if err != nil {
 				return nil, err
 			}
