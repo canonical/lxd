@@ -74,6 +74,7 @@ get_upgrade_chain() {
 
 upgrade_cluster() {
     local dst_channel="$1"
+    local i
 
     echo "==> Upgrading the cluster to ${dst_channel}"
     for i in $(seq "${SIZE}"); do
@@ -94,6 +95,14 @@ upgrade_cluster() {
     lxc exec m1 -- lxc info
     lxc exec m1 -- lxc cluster list
 
+    if [ "${LXD_SNAP_SIDELOAD:-0}" = "1" ] && [ "${dst_channel}" = "${LXD_SNAP_CHANNEL}" ]; then
+        echo "==> Sideloading the test binaries on the upgraded cluster members"
+        for i in $(seq "${SIZE}"); do
+            sideload_lxd_instance "m${i}"
+        done
+        wait_for_online_cluster
+    fi
+
     echo "==> Verify that instances are still functional after upgrade to ${dst_channel}"
     instance_connectivity_checks
 
@@ -104,6 +113,13 @@ upgrade_cluster() {
 
     echo "==> Verify that instances are still functional after cluster reboot"
     instance_connectivity_checks
+
+    if [ "${LXD_SNAP_SIDELOAD:-0}" = "1" ] && [ "${dst_channel}" = "${LXD_SNAP_CHANNEL}" ] && [ "${dst_channel}" != "${UPGRADE_CHAIN[-1]}" ]; then
+        # The debug binaries live in SNAP_COMMON and would override the next track's binaries after refresh.
+        for i in $(seq "${SIZE}"); do
+            lxc exec -T -n "m${i}" -- rm -f /var/snap/lxd/common/{lxd,lxc,lxd-user}.debug
+        done
+    fi
 }
 
 # Install LXD
