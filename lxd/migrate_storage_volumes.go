@@ -467,7 +467,8 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 		select {
 		case err = <-restore:
 			if err != nil {
-				c.disconnect()
+				// Tell the source why the transfer failed so that it can report it in push mode.
+				c.sendControl(err)
 				return err
 			}
 
