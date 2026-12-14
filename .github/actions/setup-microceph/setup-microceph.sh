@@ -124,7 +124,6 @@ configure_microceph() {
     microceph disk add --wipe "${disk}"
   fi
 
-  rm -f /snap/bin/rbd
   rm -rf /etc/ceph
   ln -s /var/snap/microceph/current/conf /etc/ceph
 
@@ -133,14 +132,6 @@ configure_microceph() {
   microceph.ceph osd pool create cephfs_data 32
   microceph.ceph fs new cephfs cephfs_meta cephfs_data
   microceph.ceph fs ls
-}
-
-# install_ceph_common: install ceph-common package for ceph CLI tools
-install_ceph_common() {
-  timeout 10m apt-get update
-  timeout 20m apt-get install --no-install-recommends -y ceph-common
-  # reclaim some space
-  apt-get clean
 }
 
 # wait_for_microceph: wait until MicroCeph is ready
@@ -194,7 +185,6 @@ setup_microceph() {
 
   install_microceph "${channel}"
   configure_microceph "${disk}" "${osd_count}"
-  install_ceph_common
   wait_for_microceph
 }
 
@@ -210,9 +200,6 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     configure-microceph)
       shift
       configure_microceph "$@"
-      ;;
-    install-ceph-common)
-      install_ceph_common
       ;;
     wait-for-microceph)
       wait_for_microceph
