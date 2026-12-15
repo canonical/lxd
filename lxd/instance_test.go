@@ -402,6 +402,51 @@ func (suite *containerTestSuite) TestContainer_findIdmap_isolated() {
 	}
 }
 
+func (suite *containerTestSuite) TestContainer_findIdmap_sameNameOtherProject() {
+	err := suite.d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p2"})
+		if err != nil {
+			return err
+		}
+
+		return cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"features.profiles": "false"})
+	})
+	suite.Req.NoError(err)
+
+	c1, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+		Type:    instancetype.Container,
+		Project: "default",
+		Name:    "isol",
+		Config: map[string]string{
+			"security.idmap.isolated": "true",
+		},
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c1.Delete(suite.T().Context(), true, "", nil) }()
+
+	c2, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+		Type:    instancetype.Container,
+		Project: "p2",
+		Name:    "isol",
+		Config: map[string]string{
+			"security.idmap.isolated": "true",
+		},
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c2.Delete(suite.T().Context(), true, "", nil) }()
+
+	map1, err := c1.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+	map2, err := c2.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+
+	host := suite.d.os.IdmapSet.Idmap[0]
+	suite.Req.Equal(host.Hostid+65536, map1.Idmap[0].Hostid)
+	suite.Req.Equal(host.Hostid+65536*2, map2.Idmap[0].Hostid, "same-named container in another project got an overlapping range")
+}
+
 func (suite *containerTestSuite) TestContainer_findIdmap_mixed() {
 	c1, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
