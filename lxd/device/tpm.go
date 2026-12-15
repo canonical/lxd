@@ -164,7 +164,7 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 	// Stop the TPM emulator if anything goes wrong.
 	revert.Add(func() { _ = proc.Stop() })
 
-	err = d.saveProcess(proc, escapedDeviceName+".pid")
+	err = d.saveProcess(proc, tpmPIDFileName(d.name))
 	if err != nil {
 		return nil, fmt.Errorf("Failed saving swtpm state for device %q: %w", d.name, err)
 	}
@@ -350,7 +350,7 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 
 	revert.Add(func() { _ = proc.Stop() })
 
-	err = d.saveProcess(proc, escapedDeviceName+".pid")
+	err = d.saveProcess(proc, tpmPIDFileName(d.name))
 	if err != nil {
 		return nil, fmt.Errorf("Failed saving swtpm state for device %q: %w", d.name, err)
 	}
@@ -359,6 +359,13 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 	revert.Success()
 
 	return &runConf, nil
+}
+
+// tpmPIDFileName returns the name of the swtpm PID file in the instance's devices directory.
+// A device name cannot start with a dot, so the leading dot keeps the name apart from any file or mount
+// that is named after a device, such as a disk mount or a PID file written before the name was prefixed.
+func tpmPIDFileName(deviceName string) string {
+	return ".swtpm-" + filesystem.PathNameEncode(deviceName) + ".pid"
 }
 
 // saveProcess saves the swtpm process details to the named file in the instance's devices directory.
@@ -375,8 +382,7 @@ func (d *tpm) saveProcess(proc *subprocess.Process, pidFileName string) error {
 
 // Stop terminates the TPM emulator.
 func (d *tpm) Stop() (*deviceConfig.RunConfig, error) {
-	escapedDeviceName := filesystem.PathNameEncode(d.name)
-	pidFileName := escapedDeviceName + ".pid"
+	pidFileName := tpmPIDFileName(d.name)
 	runConf := deviceConfig.RunConfig{}
 
 	devices, err := d.inst.OpenDevices()
