@@ -20,6 +20,7 @@ test/lxd-client/lxd-client
 test/rbac/rbac
 test/syscall/sysinfo/sysinfo
 test/syscall/threadmknod/threadmknod
+test/syscall/syscallmount/syscallmount
 
 # Sphinx
 doc/html/
