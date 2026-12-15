@@ -3,6 +3,7 @@
 package idmap
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -451,6 +452,45 @@ func Test_getFromProc(t *testing.T) {
 
 			if !reflect.DeepEqual(result, tt.expected) {
 				t.Errorf("got %v, want %v", result, tt.expected)
+			}
+		})
+	}
+}
+
+func Test_shiftCapsRootUID(t *testing.T) {
+	set := &IdmapSet{Idmap: []IdmapEntry{{Isuid: true, Isgid: true, Hostid: 1000000, Nsid: 0, Maprange: 65536}}}
+
+	// Revision 2 capabilities have no root user ID.
+	v2 := binary.LittleEndian.AppendUint32(nil, 0x02000001)
+	v2 = append(v2, make([]byte, 16)...)
+
+	v3 := func(rootUID uint32) []byte {
+		caps := binary.LittleEndian.AppendUint32(nil, 0x03000001)
+		caps = append(caps, make([]byte, 16)...)
+		return binary.LittleEndian.AppendUint32(caps, rootUID)
+	}
+
+	tests := []struct {
+		name string
+		caps []byte
+		how  string
+		want int64
+	}{
+		{"in_v2", v2, "in", 1000000},
+		{"in_v3_root", v3(0), "in", 1000000},
+		{"in_v3_user", v3(1000), "in", 1001000},
+		{"in_v3_unmapped", v3(70000), "in", -1},
+		{"out_v2", v2, "out", 0},
+		{"out_v3_root", v3(1000000), "out", 0},
+		{"out_v3_user", v3(1001000), "out", 1000},
+		{"out_v3_unmapped", v3(5), "out", -1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := shiftCapsRootUID(set, tt.caps, tt.how)
+			if got != tt.want {
+				t.Errorf("shiftCapsRootUID() = %d, want %d", got, tt.want)
 			}
 		})
 	}
