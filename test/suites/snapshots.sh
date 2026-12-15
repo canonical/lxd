@@ -412,6 +412,42 @@ restore_and_compare_fs() {
   fi
 }
 
+test_snapshot_restore_invalid_root_disk() {
+  local tamper_dir="${LXD_DIR}/snapshot-tamper"
+
+  ensure_import_testimage
+  lxc init testimage c1 -d "${SMALL_ROOT_DISK}"
+  lxc config device set c1 root boot.priority=10
+  lxc snapshot c1 snap0
+  lxc config device set c1 root boot.priority=20
+
+  # Make the root disk of the snapshot invalid through a backup import, which does not validate snapshots.
+  lxc export c1 "${LXD_DIR}/c1.tar.gz"
+  lxc delete c1
+  mkdir "${tamper_dir}"
+  tar --warning=no-timestamp -xzf "${LXD_DIR}/c1.tar.gz" -C "${tamper_dir}"
+  # Only the snapshot has boot.priority 10, the instance has 20.
+  sed -i 's/boot.priority: "\?10"\?$/boot.priority: invalid/' "${tamper_dir}/backup/index.yaml"
+  grep -qF 'boot.priority: invalid' "${tamper_dir}/backup/index.yaml"
+  tar -czf "${LXD_DIR}/c1-tampered.tar.gz" -C "${tamper_dir}" backup
+  lxc import "${LXD_DIR}/c1-tampered.tar.gz"
+
+  sub_test "Restoring a snapshot with an invalid root disk fails"
+  restore_err="$(! lxc restore c1 snap0 2>&1 || false)"
+  grep -qF 'validation for device "root"' <<< "${restore_err}"
+  [ "$(lxc config device get c1 root boot.priority)" = "20" ]
+
+  sub_test "Restoring a snapshot with an invalid root disk leaves a running instance running"
+  lxc start c1
+  restore_err="$(! lxc restore c1 snap0 2>&1 || false)"
+  grep -qF 'validation for device "root"' <<< "${restore_err}"
+  [ "$(lxc list -f csv -c s c1)" = "RUNNING" ]
+  [ "$(lxc config device get c1 root boot.priority)" = "20" ]
+
+  lxc delete -f c1
+  rm -rf "${tamper_dir}" "${LXD_DIR}/c1.tar.gz" "${LXD_DIR}/c1-tampered.tar.gz"
+}
+
 test_snapshot_expiry() {
   lxc init --empty c1 -d "${SMALL_ROOT_DISK}"
   lxc snapshot c1

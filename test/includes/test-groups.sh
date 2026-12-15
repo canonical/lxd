@@ -326,6 +326,7 @@ readonly test_group_standalone_storage=(
     "projects_force_delete"
     "snapshots"
     "snapshot_restore"
+    "snapshot_restore_invalid_root_disk"
     "snapshot_expiry"
     "snapshot_schedule"
     "snapshot_volume_db_recovery"
