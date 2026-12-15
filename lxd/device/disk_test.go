@@ -1,10 +1,14 @@
 package device
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/canonical/lxd/lxd/db"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/shared/api"
@@ -224,4 +228,40 @@ func TestValidateEnvironmentSourcePathRestrictedProject(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpdateVolumeIdmapConfigKeepsConcurrentChanges(t *testing.T) {
+	db.StorageRemoteDriverNames = func() []string { return nil }
+
+	c, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	poolID, err := c.CreateStoragePool("pool1", "", "dir", nil)
+	require.NoError(t, err)
+
+	_, err = c.CreateStoragePoolVolume("default", "vol1", "Old", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{"size": "1GiB", "security.shifted": "false"}, db.StoragePoolVolumeContentTypeFS)
+	require.NoError(t, err)
+
+	// A volume update happens while the volume is being shifted.
+	err = c.UpdateStoragePoolVolume("default", "vol1", db.StoragePoolVolumeTypeCustom, poolID, "New", map[string]string{"size": "5GiB", "security.shifted": "false"})
+	require.NoError(t, err)
+
+	err = c.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return updateVolumeIdmapConfig(ctx, tx, poolID, "default", "vol1", db.StoragePoolVolumeTypeCustom, "[last]", "[next]")
+	})
+	require.NoError(t, err)
+
+	var vol *db.StorageVolume
+	err = c.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		vol, err = tx.GetStoragePoolVolume(ctx, poolID, "default", db.StoragePoolVolumeTypeCustom, "vol1", true)
+		return err
+	})
+	require.NoError(t, err)
+	require.Equal(t, "New", vol.Description)
+	require.Equal(t, map[string]string{
+		"size":                "5GiB",
+		"security.shifted":    "false",
+		"volatile.idmap.last": "[last]",
+		"volatile.idmap.next": "[next]",
+	}, vol.Config)
 }
