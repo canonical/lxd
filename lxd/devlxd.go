@@ -32,9 +32,10 @@ import (
 // /dev/lxd Unix socket endpoint created inside containers.
 func devLxdServer(d *Daemon) *http.Server {
 	return &http.Server{
-		Handler:     devLxdAPI(d),
-		ConnState:   pidMapper.ConnStateHandler,
-		ConnContext: request.SaveConnectionInContext,
+		Handler:        devLxdAPI(d),
+		ConnState:      pidMapper.ConnStateHandler,
+		ConnContext:    request.SaveConnectionInContext,
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
 	}
 }
 
