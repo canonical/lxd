@@ -221,6 +221,7 @@ func lxcCreate(ctx context.Context, s *state.State, args db.InstanceArgs, p api.
 	if !d.IsPrivileged() {
 		idmap, base, err = findIdmap(
 			s,
+			d.project.Name,
 			args.Name,
 			d.expandedConfig["security.idmap.isolated"],
 			d.expandedConfig["security.idmap.base"],
@@ -421,7 +422,7 @@ func idmapSize(state *state.State, isolatedStr string, size string) (int64, erro
 
 var idmapLock sync.Mutex
 
-func findIdmap(state *state.State, cName string, isolatedStr string, configBase string, configSize string, rawIdmap string) (*idmap.IdmapSet, int64, error) {
+func findIdmap(state *state.State, cProject string, cName string, isolatedStr string, configBase string, configSize string, rawIdmap string) (*idmap.IdmapSet, int64, error) {
 	isolated := shared.IsTrue(isolatedStr)
 
 	rawMaps, err := idmap.ParseRawIdmap(rawIdmap)
@@ -494,10 +495,8 @@ func findIdmap(state *state.State, cName string, isolatedStr string, configBase 
 			continue
 		}
 
-		name := container.Name()
-
-		/* Don't change our map Just Because. */
-		if name == cName {
+		/* Don't change our map Just Because. Instance names are only unique within a project. */
+		if container.Project().Name == cProject && container.Name() == cName {
 			continue
 		}
 
@@ -2928,6 +2927,7 @@ func (d *lxc) rebuildIdmap() (map[string]string, error) {
 
 	idmapSet, base, err := findIdmap(
 		d.state,
+		d.Project().Name,
 		d.Name(),
 		d.expandedConfig["security.idmap.isolated"],
 		d.expandedConfig["security.idmap.base"],
@@ -4145,6 +4145,7 @@ func (d *lxc) Update(ctx context.Context, args db.InstanceArgs, actionType insta
 			// update the idmap
 			idmap, base, err = findIdmap(
 				d.state,
+				d.Project().Name,
 				d.Name(),
 				d.expandedConfig["security.idmap.isolated"],
 				d.expandedConfig["security.idmap.base"],
