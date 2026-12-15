@@ -5,6 +5,9 @@ package linux
 */
 import "C"
 
+// IoctlBtrfsSetReceivedSubvol is used to set information about a received subvolume.
+const IoctlBtrfsSetReceivedSubvol = C.BTRFS_IOC_SET_RECEIVED_SUBVOL
+
 // IoctlBtrfsSnapCreateV2 is used to create a snapshot of a subvolume.
 const IoctlBtrfsSnapCreateV2 = C.BTRFS_IOC_SNAP_CREATE_V2
 
