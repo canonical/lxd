@@ -225,3 +225,30 @@ func TestChownUnixSocket(t *testing.T) {
 	require.NoError(t, unix.Lstat(other, &st))
 	require.Equal(t, []uint32{0, 0}, []uint32{st.Uid, st.Gid})
 }
+
+func TestGetListenerFileFamily(t *testing.T) {
+	tests := []struct {
+		protocol string
+		addr     string
+		family   int
+	}{
+		{"tcp", "0.0.0.0:0", unix.AF_INET},
+		{"tcp", "[::ffff:0.0.0.0]:0", unix.AF_INET},
+		{"tcp", "127.0.0.1:0", unix.AF_INET},
+		{"tcp", "[::]:0", unix.AF_INET6},
+		{"udp", "0.0.0.0:0", unix.AF_INET},
+		{"udp", "[::]:0", unix.AF_INET6},
+	}
+
+	for _, tt := range tests {
+		file, err := getListenerFile(tt.protocol, tt.addr)
+		require.NoError(t, err)
+
+		family, err := unix.GetsockoptInt(int(file.Fd()), unix.SOL_SOCKET, unix.SO_DOMAIN)
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+
+		// The IPv4 wildcard address must not listen on IPv6 too.
+		require.Equal(t, tt.family, family, "%s:%s", tt.protocol, tt.addr)
+	}
+}
