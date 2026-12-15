@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/auth"
@@ -613,7 +614,18 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 		}
 
 		run := func(ctx context.Context, op *operations.Operation) error {
-			return doProfileUpdateCluster(ctx, s, details.effectiveProject.Name, details.profileName, old)
+			err := doProfileUpdateCluster(ctx, s, details.effectiveProject.Name, details.profileName, old)
+
+			// Tell the notifying member to revert the profile.
+			var revertErr profileRevertRequestError
+			if errors.As(err, &revertErr) {
+				mdErr := op.ExtendMetadata(map[string]any{profileRevertRequestedKey: true})
+				if mdErr != nil {
+					logger.Error("Failed requesting profile update revert", logger.Ctx{"project": details.effectiveProject.Name, "profile": details.profileName, "err": mdErr})
+				}
+			}
+
+			return err
 		}
 
 		args := operations.OperationArgs{
@@ -665,10 +677,18 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 	}
 
 	run := func(ctx context.Context, op *operations.Operation) error {
+		// This also sets profile to the profile that got replaced.
 		profileUpdateErr := doProfileUpdate(ctx, s, details.effectiveProject, details.profileName, profile, req)
 
-		if profileUpdateErr == nil && !clusterNotification {
-			err := profileUpdateNotify(ctx, s, details.effectiveProject.Name, details.profileName, profile.Writable())
+		// The profile is saved even when some local instances failed updating, so the other members must
+		// still apply it to their instances.
+		var instancesErr profileInstancesError
+		if profileUpdateErr != nil && !errors.As(profileUpdateErr, &instancesErr) {
+			return profileUpdateErr
+		}
+
+		if !clusterNotification {
+			err := profileUpdateNotify(ctx, s, details.effectiveProject.Name, details.profileName, profile.Writable(), req)
 			if err != nil {
 				return err
 			}
@@ -701,22 +721,53 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 }
 
 // profileUpdateNotify notifies the other cluster members that a profile was updated, so that they apply it to
-// their instances. The old profile config is sent, as the new one is already in the database.
+// their instances. The old profile config is sent, as the new one (applied) is already in the database.
 // Members that are down are ignored.
-func profileUpdateNotify(ctx context.Context, s *state.State, projectName string, profileName string, old api.ProfilePut) error {
-	notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
-	if err != nil {
-		return err
-	}
-
-	return notifier(func(_ db.NodeInfo, client lxd.InstanceServer) error {
-		notifyOp, err := client.UseProject(projectName).UpdateProfile(profileName, old, "")
+// If a member could not apply a lowered limit its project accounts for, it asks for a revert: the profile is
+// then restored, applied to the local instances and the other members are told about the revert.
+func profileUpdateNotify(ctx context.Context, s *state.State, projectName string, profileName string, old api.ProfilePut, applied api.ProfilePut) error {
+	notify := func(old api.ProfilePut) (error, error) {
+		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
-		return notifyOp.WaitContext(ctx)
-	})
+		var revertErr error
+		var revertErrMu sync.Mutex
+
+		err = notifier(func(member db.NodeInfo, client lxd.InstanceServer) error {
+			notifyOp, err := client.UseProject(projectName).UpdateProfile(profileName, old, "")
+			if err != nil {
+				return err
+			}
+
+			err = notifyOp.WaitContext(ctx)
+			if err != nil && profileRevertRequested(notifyOp) {
+				revertErrMu.Lock()
+				revertErr = fmt.Errorf("Cluster member %q: %w", member.Name, err)
+				revertErrMu.Unlock()
+
+				return nil
+			}
+
+			return err
+		})
+
+		return revertErr, err
+	}
+
+	restore := func() error {
+		return profileUpdateRestore(ctx, s, projectName, profileName, applied, old)
+	}
+
+	return profileUpdateNotifyRevert(projectName, profileName, old, applied, notify, restore)
+}
+
+// profileRevertRequested returns whether the cluster member running the profile update operation asked for the
+// profile to be reverted.
+func profileRevertRequested(op lxd.Operation) bool {
+	requested, _ := op.Get().Metadata[profileRevertRequestedKey].(bool)
+	return requested
 }
 
 // swagger:operation PATCH /1.0/profiles/{name} profiles profile_patch
@@ -844,10 +895,18 @@ func profilePatch(d *Daemon, r *http.Request) response.Response {
 
 	clusterNotification := requestor.IsClusterNotification()
 	run := func(ctx context.Context, op *operations.Operation) error {
+		// This also sets profile to the profile that got replaced.
 		profileUpdateErr := doProfileUpdate(ctx, s, details.effectiveProject, details.profileName, profile, req)
 
-		if profileUpdateErr == nil && !clusterNotification {
-			err := profileUpdateNotify(ctx, s, details.effectiveProject.Name, details.profileName, profile.Writable())
+		// The profile is saved even when some local instances failed updating, so the other members must
+		// still apply it to their instances.
+		var instancesErr profileInstancesError
+		if profileUpdateErr != nil && !errors.As(profileUpdateErr, &instancesErr) {
+			return profileUpdateErr
+		}
+
+		if !clusterNotification {
+			err := profileUpdateNotify(ctx, s, details.effectiveProject.Name, details.profileName, profile.Writable(), req)
 			if err != nil {
 				return err
 			}

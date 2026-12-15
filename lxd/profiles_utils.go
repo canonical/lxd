@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/canonical/lxd/lxd/db"
@@ -15,8 +16,11 @@ import (
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/project/limits"
+	"github.com/canonical/lxd/lxd/resources"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/shared/api"
+	"github.com/canonical/lxd/shared/logger"
+	"github.com/canonical/lxd/shared/units"
 )
 
 // checkProfileNICDeviceUsage checks if there are any instances of this profile attached to network load balancer pools.
@@ -118,6 +122,37 @@ func checkProfileRootDiskUsage(insts map[int]db.InstanceArgs, profileName string
 	return nil
 }
 
+// profileInstancesError is returned when a profile update was saved but could not be applied to some
+// local instances.
+type profileInstancesError struct {
+	msg string
+}
+
+// Error returns the list of instances that failed updating.
+func (e profileInstancesError) Error() string {
+	return e.msg
+}
+
+// profileFailuresMessage lists the instances that failed updating, and what happened to the profile change.
+func profileFailuresMessage(outcome string, failures map[*db.InstanceArgs]error) string {
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "The following instances failed updating (%s):\n", outcome)
+	for inst, err := range failures {
+		fmt.Fprintf(&msg, " - Project: %s, Instance: %s: %v\n", inst.Project, inst.Name, err)
+	}
+
+	return msg.String()
+}
+
+// profileUpdateFailures returns the error reporting the instances a saved profile update could not be
+// applied to.
+func profileUpdateFailures(failures map[*db.InstanceArgs]error) error {
+	return profileInstancesError{msg: profileFailuresMessage("profile change still saved", failures)}
+}
+
+// doProfileUpdate updates the profile and the local instances using it.
+// On return, profile holds the profile that got replaced, even when the error is a
+// profileInstancesError, as the update was saved then.
 func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profileName string, profile *api.Profile, req api.ProfilePut) error {
 	// Quick checks.
 	err := instance.ValidConfig(s.OS, req.Config, false, instancetype.Any)
@@ -132,8 +167,12 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 		return err
 	}
 
-	var insts map[int]db.InstanceArgs
-	var projects map[string]*api.Project
+	insts, projects, err := getProfileInstancesInfo(ctx, s.DB.Cluster, p.Name, profileName)
+	if err != nil {
+		return fmt.Errorf("Failed querying instances associated with profile %q: %w", profileName, err)
+	}
+
+	var old *api.Profile
 
 	// Check the OVN external routes the profile change brings to its instances aren't used elsewhere.
 	// Instance device validation doesn't run for profile changes until after they're saved.
@@ -183,87 +222,82 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 			return err
 		}
 
-		// Update the database.
-		devices, err := cluster.APIToDevices(req.Devices)
+		// Load the profile being replaced, as it may have changed since the caller loaded it.
+		_, old, err = tx.GetProfile(ctx, p.Name, profileName)
 		if err != nil {
 			return err
 		}
 
-		err = cluster.UpdateProfile(ctx, tx.Tx(), p.Name, profileName, cluster.Profile{
-			Project:     p.Name,
-			Name:        profileName,
-			Description: req.Description,
-		})
-		if err != nil {
-			return err
-		}
-
-		id, err := cluster.GetProfileID(ctx, tx.Tx(), p.Name, profileName)
-		if err != nil {
-			return err
-		}
-
-		err = cluster.UpdateProfileConfig(ctx, tx.Tx(), id, req.Config)
-		if err != nil {
-			return err
-		}
-
-		err = cluster.UpdateProfileDevices(ctx, tx.Tx(), id, devices)
-		if err != nil {
-			return err
-		}
-
-		newProfiles, err := cluster.GetProfilesIfEnabled(ctx, tx.Tx(), p.Name, []string{profileName})
-		if err != nil {
-			return err
-		}
-
-		if len(newProfiles) != 1 {
-			return fmt.Errorf("Failed finding profile %q in project %q", profileName, p.Name)
-		}
-
-		return nil
+		return updateProfileDB(ctx, tx, p.Name, profileName, req)
 	})
 	if err != nil {
 		return err
 	}
 
+	// Hand the replaced profile back to the caller, it is the old profile sent in cluster notifications.
+	*profile = *old
+
 	// Update all the instances on this node using the profile. Must be done after db.TxCommit due to DB lock.
-	failures := map[*db.InstanceArgs]error{}
-	for _, it := range insts {
-		inst := it // Local var for instance pointer.
-
-		if inst.Node != "" && inst.Node != s.ServerName {
-			continue // This instance does not belong to this member, skip.
-		}
-
-		err := doProfileUpdateInstance(ctx, s, inst, *projects[inst.Project])
-		if err != nil {
-			failures[&inst] = err
-		}
+	// The instances were loaded ahead of the update, so diff against what actually got replaced.
+	failures := updateProfileLocalInstances(ctx, s, insts, projects, profileName, old.Writable())
+	if len(failures) == 0 {
+		return nil
 	}
 
-	if len(failures) != 0 {
-		var msg strings.Builder
-		msg.WriteString("The following instances failed updating (profile change still saved):\n")
-		for inst, err := range failures {
-			fmt.Fprintf(&msg, " - Project: %s, Instance: %s: %v\n", inst.Project, inst.Name, err)
-		}
+	isRunning := func(inst *db.InstanceArgs) bool { return profileInstanceRunning(s, inst) }
+	if profileLimitsRevertNeeded(failures, projects, profileName, old.Writable(), req, isRunning) {
+		return profileUpdateRevert(ctx, s, p.Name, profileName, req, old.Writable(), failures)
+	}
 
-		return errors.New(msg.String())
+	return profileUpdateFailures(failures)
+}
+
+// updateProfileDB replaces the profile in the database with req.
+func updateProfileDB(ctx context.Context, tx *db.ClusterTx, projectName string, profileName string, req api.ProfilePut) error {
+	devices, err := cluster.APIToDevices(req.Devices)
+	if err != nil {
+		return err
+	}
+
+	err = cluster.UpdateProfile(ctx, tx.Tx(), projectName, profileName, cluster.Profile{
+		Project:     projectName,
+		Name:        profileName,
+		Description: req.Description,
+	})
+	if err != nil {
+		return err
+	}
+
+	id, err := cluster.GetProfileID(ctx, tx.Tx(), projectName, profileName)
+	if err != nil {
+		return err
+	}
+
+	err = cluster.UpdateProfileConfig(ctx, tx.Tx(), id, req.Config)
+	if err != nil {
+		return err
+	}
+
+	err = cluster.UpdateProfileDevices(ctx, tx.Tx(), id, devices)
+	if err != nil {
+		return err
+	}
+
+	newProfiles, err := cluster.GetProfilesIfEnabled(ctx, tx.Tx(), projectName, []string{profileName})
+	if err != nil {
+		return err
+	}
+
+	if len(newProfiles) != 1 {
+		return fmt.Errorf("Failed finding profile %q in project %q", profileName, projectName)
 	}
 
 	return nil
 }
 
-// Like doProfileUpdate but does not update the database, since it was already
-// updated by doProfileUpdate itself, called on the notifying node.
-func doProfileUpdateCluster(ctx context.Context, s *state.State, projectName string, profileName string, old api.ProfilePut) error {
-	insts, projects, err := getProfileInstancesInfo(ctx, s.DB.Cluster, projectName, profileName)
-	if err != nil {
-		return fmt.Errorf("Failed querying instances associated with profile %q: %w", profileName, err)
-	}
-
+// updateProfileLocalInstances applies the profile in the database to the instances of this member using it.
+// The old profile is what the instances were last updated with. It returns the instances that failed updating.
+func updateProfileLocalInstances(ctx context.Context, s *state.State, insts map[int]db.InstanceArgs, projects map[string]*api.Project, profileName string, old api.ProfilePut) map[*db.InstanceArgs]error {
 	failures := map[*db.InstanceArgs]error{}
 	for _, it := range insts {
 		inst := it // Local var for instance pointer.
@@ -272,11 +306,11 @@ func doProfileUpdateCluster(ctx context.Context, s *state.State, projectName str
 			continue // This instance does not belong to this member, skip.
 		}
 
+		// Overwrite the profile config from the database with the old config and devices, so that
+		// doProfileUpdateInstance will detect the changes and apply them.
+		inst.Profiles = slices.Clone(inst.Profiles)
 		for i, profile := range inst.Profiles {
 			if profile.Name == profileName {
-				// As profile has already been updated in the database by this point, overwrite the
-				// new config from the database with the old config and devices, so that
-				// doProfileUpdateInstance will detect the changes and apply them.
 				inst.Profiles[i].Config = old.Config
 				inst.Profiles[i].Devices = old.Devices
 				break
@@ -289,17 +323,269 @@ func doProfileUpdateCluster(ctx context.Context, s *state.State, projectName str
 		}
 	}
 
-	if len(failures) != 0 {
-		var msg strings.Builder
-		msg.WriteString("The following instances failed updating (profile change still saved):\n")
-		for inst, err := range failures {
-			fmt.Fprintf(&msg, " - Project: %s, Instance: %s: %v\n", inst.Project, inst.Name, err)
-		}
+	return failures
+}
 
-		return errors.New(msg.String())
+// profileLimitsKeys are the profile keys which, when they cannot be applied to a running instance, would let
+// the instance use more than the project limit of the same name accounts for.
+var profileLimitsKeys = []string{"limits.cpu", "limits.memory"}
+
+// profileLimitLowered returns whether changing the limits.cpu or limits.memory value from old to new lowers it.
+// An empty value is unlimited. Values that cannot be compared are taken as lowered.
+func profileLimitLowered(key string, oldValue string, newValue string) bool {
+	if oldValue == newValue || newValue == "" {
+		return false
 	}
 
+	if oldValue == "" {
+		return true
+	}
+
+	parse := func(value string) (float64, error) {
+		if key == "limits.cpu" {
+			count, err := strconv.ParseInt(value, 10, 64)
+			if err == nil {
+				return float64(count), nil
+			}
+
+			cpus, err := resources.ParseCpuset(value)
+			if err != nil {
+				return 0, err
+			}
+
+			return float64(len(cpus)), nil
+		}
+
+		percent, isPercent := strings.CutSuffix(value, "%")
+		if isPercent {
+			return strconv.ParseFloat(percent, 64)
+		}
+
+		size, err := units.ParseByteSizeString(value)
+		return float64(size), err
+	}
+
+	oldLimit, err := parse(oldValue)
+	if err != nil {
+		return true
+	}
+
+	newLimit, err := parse(newValue)
+	if err != nil {
+		return true
+	}
+
+	// Percentages and absolute sizes cannot be compared.
+	if strings.HasSuffix(oldValue, "%") != strings.HasSuffix(newValue, "%") {
+		return true
+	}
+
+	return newLimit < oldLimit
+}
+
+// profileLimitsRevertNeeded returns whether a profile update must be reverted because it lowered a limit of a
+// running instance that failed applying it, and whose project accounts for that limit.
+// The limits are compared in the expanded config of each instance, as other profiles or the instance itself can
+// set them too.
+func profileLimitsRevertNeeded(failures map[*db.InstanceArgs]error, projects map[string]*api.Project, profileName string, old api.ProfilePut, req api.ProfilePut, isRunning func(inst *db.InstanceArgs) bool) bool {
+	expand := func(inst *db.InstanceArgs, profileConfig map[string]string) map[string]string {
+		profiles := slices.Clone(inst.Profiles)
+		for i := range profiles {
+			if profiles[i].Name == profileName {
+				profiles[i].Config = profileConfig
+			}
+		}
+
+		return instancetype.ExpandInstanceConfig(nil, inst.Config, profiles)
+	}
+
+	for inst := range failures {
+		p := projects[inst.Project]
+		if p == nil {
+			continue
+		}
+
+		oldExpanded := expand(inst, old.Config)
+		newExpanded := expand(inst, req.Config)
+
+		for _, key := range profileLimitsKeys {
+			if p.Config[key] == "" || !profileLimitLowered(key, oldExpanded[key], newExpanded[key]) {
+				continue
+			}
+
+			// A stopped instance holds nothing.
+			if isRunning(inst) {
+				return true
+			}
+
+			break
+		}
+	}
+
+	return false
+}
+
+// profileInstanceRunning returns whether the instance is running. An instance that cannot be loaded is taken as
+// running.
+func profileInstanceRunning(s *state.State, inst *db.InstanceArgs) bool {
+	loaded, err := instance.LoadByProjectAndName(s, inst.Project, inst.Name)
+	if err != nil {
+		return true
+	}
+
+	return loaded.IsRunning()
+}
+
+// profilePutEqual returns whether two profiles have the same description, config and devices.
+func profilePutEqual(a api.ProfilePut, b api.ProfilePut) bool {
+	if a.Description != b.Description || !maps.Equal(a.Config, b.Config) || len(a.Devices) != len(b.Devices) {
+		return false
+	}
+
+	for name, dev := range a.Devices {
+		other, ok := b.Devices[name]
+		if !ok || !maps.Equal(dev, other) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// profileLimitsError is returned when a profile update was reverted because a running instance could not
+// apply a changed limit that its project accounts for.
+type profileLimitsError struct {
+	msg string
+}
+
+// Error returns the list of instances that failed updating.
+func (e profileLimitsError) Error() string {
+	return e.msg
+}
+
+// profileRevertRequestError is returned by a cluster member that could not apply a profile update which lowered a
+// limit its project accounts for. The member does not revert the profile itself, it asks the notifying member to.
+type profileRevertRequestError struct {
+	msg string
+}
+
+// Error returns the list of instances that failed updating.
+func (e profileRevertRequestError) Error() string {
+	return e.msg
+}
+
+// profileRevertRequestedKey is the operation metadata key a cluster member sets when it returns a
+// profileRevertRequestError, so that the notifying member knows it must revert the profile.
+const profileRevertRequestedKey = "profile_revert_requested"
+
+// profileUpdateRevert restores the restore profile in the database, if it still holds the applied profile,
+// and applies it again to the instances of this member.
+func profileUpdateRevert(ctx context.Context, s *state.State, projectName string, profileName string, applied api.ProfilePut, restore api.ProfilePut, failures map[*db.InstanceArgs]error) error {
+	err := profileUpdateRestore(ctx, s, projectName, profileName, applied, restore)
+	if err != nil {
+		logger.Error("Failed reverting profile update", logger.Ctx{"project": projectName, "profile": profileName, "err": err})
+		return profileUpdateFailures(failures)
+	}
+
+	return profileLimitsError{msg: profileFailuresMessage("profile change reverted", failures)}
+}
+
+// profileUpdateRestore restores the restore profile in the database, if it still holds the applied profile,
+// and applies it again to the instances of this member. Only the member that saved the applied profile calls
+// it, so that a member failing to apply the restored profile never reverts the revert.
+func profileUpdateRestore(ctx context.Context, s *state.State, projectName string, profileName string, applied api.ProfilePut, restore api.ProfilePut) error {
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		_, current, err := tx.GetProfile(ctx, projectName, profileName)
+		if err != nil {
+			return err
+		}
+
+		if !profilePutEqual(current.Writable(), applied) {
+			return errors.New("Profile was changed concurrently")
+		}
+
+		return updateProfileDB(ctx, tx, projectName, profileName, restore)
+	})
+	if err != nil {
+		return err
+	}
+
+	profileRevertLocalInstances(ctx, s, projectName, profileName, applied)
+
 	return nil
+}
+
+// profileRevertLocalInstances applies the reverted profile to the instances of this member, replacing the applied
+// profile. It does not go through doProfileUpdateCluster, as a failure there would revert the revert.
+func profileRevertLocalInstances(ctx context.Context, s *state.State, projectName string, profileName string, applied api.ProfilePut) {
+	insts, projects, err := getProfileInstancesInfo(ctx, s.DB.Cluster, projectName, profileName)
+	if err != nil {
+		logger.Error("Failed querying instances to revert profile update", logger.Ctx{"project": projectName, "profile": profileName, "err": err})
+		return
+	}
+
+	revertFailures := updateProfileLocalInstances(ctx, s, insts, projects, profileName, applied)
+	for inst, err := range revertFailures {
+		logger.Error("Failed reverting profile update on instance", logger.Ctx{"project": inst.Project, "instance": inst.Name, "profile": profileName, "err": err})
+	}
+}
+
+// profileUpdateNotifyRevert notifies the other cluster members that the profile replaced old, and reverts the
+// profile to old if a member asks for it. The notify function returns the error of a member asking for a revert
+// separately from the other errors, and restore reverts the profile in the database and on this member.
+// After a revert, the members are notified once more to apply the restored profile. A member failing then cannot
+// ask for another revert: the revert is only logged, so that the profile never goes back to the applied one.
+func profileUpdateNotifyRevert(projectName string, profileName string, old api.ProfilePut, applied api.ProfilePut, notify func(old api.ProfilePut) (revertErr error, err error), restore func() error) error {
+	revertErr, err := notify(old)
+	if revertErr == nil {
+		return err
+	}
+
+	restoreErr := restore()
+	if restoreErr != nil {
+		return fmt.Errorf("Failed reverting profile update: %w (after: %w)", restoreErr, revertErr)
+	}
+
+	undoRevertErr, undoErr := notify(applied)
+	if undoRevertErr != nil || undoErr != nil {
+		logger.Error("Failed notifying cluster members of profile update revert", logger.Ctx{"project": projectName, "profile": profileName, "err": errors.Join(undoRevertErr, undoErr)})
+	}
+
+	return fmt.Errorf("Profile change reverted: %w", revertErr)
+}
+
+// Like doProfileUpdate but does not update the database, since it was already
+// updated by doProfileUpdate itself, called on the notifying node.
+// If the profile must be reverted, it returns a profileRevertRequestError and leaves the revert to the notifying
+// member.
+func doProfileUpdateCluster(ctx context.Context, s *state.State, projectName string, profileName string, old api.ProfilePut) error {
+	insts, projects, err := getProfileInstancesInfo(ctx, s.DB.Cluster, projectName, profileName)
+	if err != nil {
+		return fmt.Errorf("Failed querying instances associated with profile %q: %w", profileName, err)
+	}
+
+	failures := updateProfileLocalInstances(ctx, s, insts, projects, profileName, old)
+	if len(failures) == 0 {
+		return nil
+	}
+
+	var current *api.Profile
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		_, current, err = tx.GetProfile(ctx, projectName, profileName)
+		return err
+	})
+	if err != nil {
+		// Fail closed if we cannot read the current profile to confirm whether limits were lowered.
+		logger.Error("Failed reading current profile after cluster update failure, requesting revert", logger.Ctx{"project": projectName, "profile": profileName, "err": err})
+		return profileRevertRequestError{msg: profileFailuresMessage("profile change must be reverted", failures)}
+	}
+
+	isRunning := func(inst *db.InstanceArgs) bool { return profileInstanceRunning(s, inst) }
+	if profileLimitsRevertNeeded(failures, projects, profileName, old, current.Writable(), isRunning) {
+		return profileRevertRequestError{msg: profileFailuresMessage("profile change must be reverted", failures)}
+	}
+
+	return profileUpdateFailures(failures)
 }
 
 // Profile update of a single instance.
