@@ -760,7 +760,7 @@ func (d *proxy) setupProxyProcInfo() (*proxyProcInfo, error) {
 		listenAddrMode: listenAddrMode,
 		securityGID:    d.config["security.gid"],
 		securityUID:    d.config["security.uid"],
-		proxyProtocol:  d.config["proxy_protocol"],
+		proxyProtocol:  strconv.FormatBool(shared.IsTrue(d.config["proxy_protocol"])),
 		inheritFds:     inheritFd,
 	}
 
