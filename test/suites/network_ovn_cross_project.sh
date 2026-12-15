@@ -137,6 +137,13 @@ test_network_ovn_cross_project() {
   lxc delete c-prof c-ext
   lxc profile delete xprof
 
+  echo "==> Addresses of instances directly on the uplink can't be claimed through OVN."
+  lxc init --empty c-uplink --no-profiles -s "${pool}"
+  lxc config device add c-uplink eth0 nic nictype=routed parent=xdummy0 ipv4.address=198.51.100.10
+  ! lxc config device override c1 eth0 ipv4.routes.external=198.51.100.0/26 --project "${project}" || false
+  ! lxc network forward create "${ovn_network}" 198.51.100.10 || false
+  lxc delete c-uplink
+
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"
   lxc profile device remove default eth0 --project "${project}"
