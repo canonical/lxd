@@ -574,12 +574,13 @@ func (d Nftables) applyNftConfigRaw(tpl *template.Template, tplFields map[string
 	return nil
 }
 
-// removeChains removes the specified chains from the specified families.
-// If not empty, chain suffix is appended to each chain name, separated with "_".
-func (d Nftables) removeChains(families []string, chainSuffix string, chains ...string) error {
+// findChains returns the specified chains that exist in the specified families.
+// If not empty, chain suffix is appended to each chain name, separated with nftablesChainSeparator.
+// The chains are returned in the order specified.
+func (d Nftables) findChains(families []string, chainSuffix string, chains ...string) ([]nftGenericItem, error) {
 	ruleset, err := d.nftParseRuleset()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	fullChains := chains
@@ -590,23 +591,30 @@ func (d Nftables) removeChains(families []string, chainSuffix string, chains ...
 		}
 	}
 
-	// Search ruleset for chains we are looking for.
-	foundChains := make(map[string]nftGenericItem)
-	for _, family := range families {
-		for _, item := range ruleset {
-			if item.itemType == "chain" && item.Family == family && item.Table == nftablesNamespace && slices.Contains(fullChains, item.Name) {
-				foundChains[item.Name] = item
+	foundChains := []nftGenericItem{}
+	for _, fullChain := range fullChains {
+		for _, family := range families {
+			for _, item := range ruleset {
+				if item.itemType == "chain" && item.Family == family && item.Table == nftablesNamespace && item.Name == fullChain {
+					foundChains = append(foundChains, item)
+				}
 			}
 		}
 	}
 
-	// Delete the chains in the order specified in chains slice (to avoid dependency issues).
-	for _, fullChain := range fullChains {
-		item, found := foundChains[fullChain]
-		if !found {
-			continue
-		}
+	return foundChains, nil
+}
 
+// removeChains removes the specified chains from the specified families.
+// If not empty, chain suffix is appended to each chain name, separated with nftablesChainSeparator.
+func (d Nftables) removeChains(families []string, chainSuffix string, chains ...string) error {
+	foundChains, err := d.findChains(families, chainSuffix, chains...)
+	if err != nil {
+		return err
+	}
+
+	// Delete the chains in the order specified in chains slice (to avoid dependency issues).
+	for _, item := range foundChains {
 		_, err = shared.RunCommand(context.TODO(), "nft", "flush", "chain", item.Family, nftablesNamespace, item.Name, ";", "delete", "chain", item.Family, nftablesNamespace, item.Name)
 		if err != nil {
 			return fmt.Errorf("Failed deleting nftables chain %q (%s): %w", item.Name, item.Family, err)
