@@ -161,6 +161,35 @@ do_copy() {
   [ ! -e "${LXD_DIR}/storage-pools/${target_pool}/containers-snapshots/c2/snap-bad" ]
   lxc delete c1/snap-bad
 
+  sub_test "Strip disallowed metadata entries left by a failed refresh"
+  # A tree whose path exceeds PATH_MAX, sorted before the disallowed entry, makes the refresh fail part way.
+  local deep_name c2_path
+  deep_name="$(printf 'a%.0s' {1..243})"
+  c2_path="$(realpath "${LXD_DIR}/containers/c2")"
+  lxc start c1
+  (
+    cd "${c1_templates_dir}/.." || exit 1
+    for _ in $(seq 17); do
+      mkdir "${deep_name}"
+      cd "${deep_name}" || exit 1
+    done
+  )
+  ln -s /etc/shadow "${c1_templates_dir}/evil.tpl"
+  lxc stop -f c1
+
+  # shellcheck disable=2086
+  if lxc copy c1 c2 --refresh --instance-only ${targetPoolFlag}; then
+    echo "ERROR: Refreshing an instance with an over-long path in its metadata unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  [ ! -L "${c2_path}/templates/evil.tpl" ]
+
+  lxc start c1
+  rm -rf "${c1_templates_dir:?}/../${deep_name}" "${c1_templates_dir}/evil.tpl"
+  lxc stop -f c1
+  rm -rf "${c2_path:?}/${deep_name}"
+
   sub_test "Copied and refreshed snapshots preserve their own filesystem contents"
   # Copy c1 with its snapshots into a fresh container c3 and check snapshot contents on both c3 (copy) and c2 (refresh).
   # shellcheck disable=2086
