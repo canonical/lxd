@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -707,8 +708,9 @@ func (c *cmdImageImport) packImageDir(path string) (string, error) {
 	defer func() { _ = outFile.Close() }()
 
 	outFileName := outFile.Name()
-	_, err = shared.RunCommand("tar", "-C", path, "--numeric-owner", "--restrict", "--force-local", "--xattrs", "-cJf", outFileName, "rootfs", "templates", "metadata.yaml")
+	_, _, err = shared.RunCommandSplit(context.TODO(), shared.CleanTarEnv(os.Environ()), nil, "tar", "-C", path, "--numeric-owner", "--restrict", "--force-local", "--no-selinux", "--xattrs", "--xattrs-exclude=security.selinux", "-cJf", outFileName, "--", "rootfs", "templates", "metadata.yaml")
 	if err != nil {
+		_ = os.Remove(outFileName)
 		return "", err
 	}
 
