@@ -24,9 +24,9 @@ import (
 const nftablesNamespace = "lxd"
 const nftablesContentTemplate = "nftablesContent"
 
-// nftablesChainSeparator The "." character is specifically chosen here so as to prevent the ability for collisions
-// between project prefix (which is empty if project is default) and device name combinations that both are allowed
-// to contain underscores (where as instance name is not).
+// nftablesChainSeparator The "." character is specifically chosen here as instance names cannot contain it.
+// Collisions between project prefix (which is empty if project is default) and device name combinations, that both
+// are allowed to contain it, are prevented by project.InstanceDevice.
 const nftablesChainSeparator = "."
 
 // Nftables is an implementation of LXD firewall using nftables.
@@ -333,7 +333,7 @@ func (d Nftables) NetworkClear(networkName string, _ bool, _ []uint) error {
 
 // instanceDeviceLabel returns the unique label used for instance device chains.
 func (d Nftables) instanceDeviceLabel(projectName, instanceName, deviceName string) string {
-	return project.Instance(projectName, instanceName) + nftablesChainSeparator + deviceName
+	return project.InstanceDevice(projectName, instanceName, deviceName)
 }
 
 // InstanceSetupBridgeFilter sets up the filter rules to apply bridged device IP filtering.
