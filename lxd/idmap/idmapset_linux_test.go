@@ -285,6 +285,27 @@ func TestIdmapHostIDMapRange(t *testing.T) {
 	assert.True(t, combinedEntry.HostIDsCoveredBy(allowedCombinedMaps, allowedCombinedMaps))
 }
 
+func TestIdmapHostIDsCoveredBy_invalidRanges(t *testing.T) {
+	allowed := []IdmapEntry{{Isuid: true, Isgid: true, Hostid: 1000, Maprange: 1}}
+
+	tests := []struct {
+		name  string
+		entry IdmapEntry
+	}{
+		{name: "negative range", entry: IdmapEntry{Isuid: true, Hostid: 1000, Nsid: 1001, Maprange: -997}},
+		{name: "negative range from a large base", entry: IdmapEntry{Isuid: true, Hostid: 4294967296, Nsid: 4294968296, Maprange: -4294966295}},
+		{name: "empty range", entry: IdmapEntry{Isgid: true, Hostid: 1000, Nsid: 1, Maprange: 0}},
+		{name: "negative host ID", entry: IdmapEntry{Isuid: true, Hostid: -1, Nsid: 1, Maprange: 1}},
+		{name: "wrapping range", entry: IdmapEntry{Isuid: true, Hostid: 4611686018427387904, Nsid: 1000, Maprange: 4611686018427387904}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.False(t, tt.entry.HostIDsCoveredBy(allowed, allowed))
+		})
+	}
+}
+
 func Test_getFromShadow(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -140,6 +140,39 @@ both 2000-2009 100-109`,
 			},
 		},
 		{
+			name:    "host ID above 32 bits",
+			input:   "uid 4294967296 1000",
+			wantErr: true,
+		},
+		{
+			name:    "container ID above 32 bits",
+			input:   "uid 1000 4294967296",
+			wantErr: true,
+		},
+		{
+			name:    "inverted ranges of equal negative size",
+			input:   "uid 1000-2 1001-3",
+			wantErr: true,
+			errMsg:  `Invalid ID map range "1000-2"`,
+		},
+		{
+			name:    "inverted ranges wrapping to a small host ID",
+			input:   "uid 4294967296-1000 4294968296-2000",
+			wantErr: true,
+		},
+		{
+			name:    "range ending at the int64 limit",
+			input:   "uid 4611686018427387904-9223372036854775807 1000-4611686018427388903",
+			wantErr: true,
+		},
+		{
+			name:  "range ending at the 32-bit limit",
+			input: "gid 4294967294-4294967295 4294967294-4294967295",
+			expected: []IdmapEntry{
+				{Hostid: 4294967294, Nsid: 4294967294, Maprange: 2, Isuid: false, Isgid: true},
+			},
+		},
+		{
 			name:  "single number treated as range of 1",
 			input: "uid 1000 0",
 			expected: []IdmapEntry{
@@ -154,7 +187,7 @@ both 2000-2009 100-109`,
 
 			if tt.wantErr {
 				if err == nil {
-					t.Error("expected error but got none")
+					t.Fatal("expected error but got none")
 				}
 
 				if tt.errMsg != "" && !strings.Contains(err.Error(), tt.errMsg) {
