@@ -340,10 +340,10 @@ test_filemanip() {
   '
 
   # Kill any existing forkfile process so the running-instance test spawns a fresh one.
-  if [ -f "${LXD_DIR}/logs/test_filemanip/forkfile.pid" ]; then
-    kill -TERM "$(cat "${LXD_DIR}/logs/test_filemanip/forkfile.pid")" 2>/dev/null || true
+  if [ -f "${LXD_DIR}/logs/test_filemanip/forkfile.yaml" ]; then
+    kill -TERM "$(sed -n 's/^pid: //p' "${LXD_DIR}/logs/test_filemanip/forkfile.yaml")" 2>/dev/null || true
     for _ in $(seq 50); do
-      [ ! -f "${LXD_DIR}/logs/test_filemanip/forkfile.pid" ] && break
+      [ ! -f "${LXD_DIR}/logs/test_filemanip/forkfile.yaml" ] && break
       sleep 0.1
     done
   fi

@@ -52,6 +52,28 @@ func NewProcessWithFds(name string, args []string, stdin io.ReadCloser, stdout i
 	return &proc
 }
 
+// NewProcessFromPID returns a process object for a running process that was not started by this package.
+// It records the boot ID and start time of the process, so that a saved record whose PID was reused by
+// another process is not acted on once imported. It fails closed if either cannot be read.
+func NewProcessFromPID(name string, args []string, pid int) (*Process, error) {
+	starttime, err := processStartTime(pid)
+	if err != nil {
+		return nil, fmt.Errorf("Failed reading start time for PID %d: %w", pid, err)
+	}
+
+	bootID, err := currentBootID()
+	if err != nil {
+		return nil, fmt.Errorf("Failed reading current boot ID: %w", err)
+	}
+
+	proc := NewProcessWithFds(name, args, nil, nil, nil)
+	proc.PID = pid
+	proc.StartTime = starttime
+	proc.BootID = bootID
+
+	return proc, nil
+}
+
 // ImportProcess imports a saved process into a subprocess object.
 func ImportProcess(path string) (*Process, error) {
 	file, err := os.Open(path)
