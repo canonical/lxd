@@ -33,6 +33,14 @@ func tpmPathNameEncode(name string) string {
 	return strings.ReplaceAll(name, "/", "%2F")
 }
 
+// tpmPIDFileName returns the name of the swtpm PID file in the instance's devices directory.
+// A device name cannot start with a dot, so the leading dot keeps the name apart from any file or mount
+// that is named after a device, such as a disk mount or a PID file written before the name was prefixed.
+// The name is flattened, as nothing creates directories for it in the devices directory.
+func tpmPIDFileName(deviceName string) string {
+	return ".swtpm-" + filesystem.PathNameEncode(deviceName) + ".pid"
+}
+
 // CanMigrate returns whether the device can be migrated to any other cluster member.
 func (d *tpm) CanMigrate() bool {
 	return true
@@ -140,7 +148,7 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 	// Stop the TPM emulator if anything goes wrong.
 	revert.Add(func() { _ = proc.Stop() })
 
-	pidPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("%s.pid", escapedDeviceName))
+	pidPath := filepath.Join(d.inst.DevicesPath(), tpmPIDFileName(d.name))
 
 	err = proc.Save(pidPath)
 	if err != nil {
@@ -269,7 +277,7 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 
 	revert.Add(func() { _ = proc.Stop() })
 
-	pidPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("%s.pid", escapedDeviceName))
+	pidPath := filepath.Join(d.inst.DevicesPath(), tpmPIDFileName(d.name))
 
 	err = proc.Save(pidPath)
 	if err != nil {
@@ -283,8 +291,7 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 
 // Stop terminates the TPM emulator.
 func (d *tpm) Stop() (*deviceConfig.RunConfig, error) {
-	escapedDeviceName := tpmPathNameEncode(d.name)
-	pidPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("%s.pid", escapedDeviceName))
+	pidPath := filepath.Join(d.inst.DevicesPath(), tpmPIDFileName(d.name))
 	runConf := deviceConfig.RunConfig{}
 
 	defer func() { _ = os.Remove(pidPath) }()
