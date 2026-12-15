@@ -11,18 +11,24 @@ table {{.family}} {{.namespace}} {
 `))
 
 var nftablesNetForwardingPolicy = template.Must(template.New("nftablesNetForwardingPolicy").Parse(`
-chain fwd{{.chainSeparator}}{{.networkName}} {
-	type filter hook forward priority 0; policy accept;
+{{- range .preamble}}
+{{.}}
+{{- end}}
 
-	{{if .ip4Action -}}
-	ip version 4 oifname "{{.networkName}}" {{.ip4Action}}
-	ip version 4 iifname "{{.networkName}}" {{.ip4Action}}
-	{{- end}}
+table {{.family}} {{.namespace}} {
+	chain fwd{{.chainSeparator}}{{.networkName}} {
+		type filter hook forward priority 0; policy accept;
 
-	{{if .ip6Action -}}
-	ip6 version 6 oifname "{{.networkName}}" {{.ip6Action}}
-	ip6 version 6 iifname "{{.networkName}}" {{.ip6Action}}
-	{{- end}}
+		{{if .ip4Action -}}
+		ip version 4 oifname "{{.networkName}}" {{.ip4Action}}
+		ip version 4 iifname "{{.networkName}}" {{.ip4Action}}
+		{{- end}}
+
+		{{if .ip6Action -}}
+		ip6 version 6 oifname "{{.networkName}}" {{.ip6Action}}
+		ip6 version 6 iifname "{{.networkName}}" {{.ip6Action}}
+		{{- end}}
+	}
 }
 `))
 
@@ -121,13 +127,14 @@ table {{.family}} {{.namespace}} {
 }
 `))
 
+// nftablesNetACLSetup creates the ACL chains and the rules that jump to the acl chain. The acl chain itself is not
+// flushed, so that the rules from a previous setup apply until nftablesNetACLRules replaces them atomically.
 var nftablesNetACLSetup = template.Must(template.New("nftablesNetACLSetup").Parse(`
 add table {{.family}} {{.namespace}}
 add chain {{.family}} {{.namespace}} acl{{.chainSeparator}}{{.networkName}}
 add chain {{.family}} {{.namespace}} aclin{{.chainSeparator}}{{.networkName}} {type filter hook input priority filter; policy accept;}
 add chain {{.family}} {{.namespace}} aclout{{.chainSeparator}}{{.networkName}} {type filter hook output priority filter; policy accept;}
 add chain {{.family}} {{.namespace}} aclfwd{{.chainSeparator}}{{.networkName}} {type filter hook forward priority filter; policy accept;}
-flush chain {{.family}} {{.namespace}} acl{{.chainSeparator}}{{.networkName}}
 flush chain {{.family}} {{.namespace}} aclin{{.chainSeparator}}{{.networkName}}
 flush chain {{.family}} {{.namespace}} aclout{{.chainSeparator}}{{.networkName}}
 flush chain {{.family}} {{.namespace}} aclfwd{{.chainSeparator}}{{.networkName}}

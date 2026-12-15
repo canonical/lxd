@@ -29,6 +29,9 @@ const nftablesContentTemplate = "nftablesContent"
 // are allowed to contain it, are prevented by project.InstanceDevice.
 const nftablesChainSeparator = "."
 
+// nftablesNetACLChains are the network ACL chains, in the order they can be removed in.
+var nftablesNetACLChains = []string{"aclin", "aclout", "aclfwd", "acl"}
+
 // Nftables is an implementation of LXD firewall using nftables.
 type Nftables struct {
 	kernelVersion version.DottedVersion
@@ -179,7 +182,22 @@ func (d Nftables) networkSetupForwardingPolicy(networkName string, ip4Allow *boo
 		tplFields["ip6Action"] = ip6Action
 	}
 
-	err := d.applyNftConfig(nftablesNetForwardingPolicy, tplFields)
+	// Replace any existing forwarding policy chains in the same transaction that adds the new one, so that
+	// there is no window in which the network has no forwarding policy.
+	existingChains, err := d.findChains([]string{"inet", "ip", "ip6"}, networkName, "fwd")
+	if err != nil {
+		return err
+	}
+
+	preamble := make([]string, 0, len(existingChains)*2)
+	for _, chain := range existingChains {
+		preamble = append(preamble, "flush chain "+chain.Family+" "+nftablesNamespace+" "+chain.Name)
+		preamble = append(preamble, "delete chain "+chain.Family+" "+nftablesNamespace+" "+chain.Name)
+	}
+
+	tplFields["preamble"] = preamble
+
+	err = d.applyNftConfigRaw(nftablesNetForwardingPolicy, tplFields)
 	if err != nil {
 		return fmt.Errorf("Failed adding forwarding policy rules for network %q (%s): %w", networkName, tplFields["family"], err)
 	}
@@ -269,6 +287,11 @@ func (d Nftables) NetworkSetup(networkName string, ip4Address net.IP, ip6Address
 		if err != nil {
 			return err
 		}
+	} else {
+		err := d.removeChains([]string{"inet", "ip", "ip6"}, networkName, nftablesNetACLChains...)
+		if err != nil {
+			return fmt.Errorf("Failed removing ACL chains for network %q: %w", networkName, err)
+		}
 	}
 
 	if opts.SNATV4 != nil || opts.SNATV6 != nil {
@@ -306,19 +329,30 @@ func (d Nftables) NetworkSetup(networkName string, ip4Address net.IP, ip6Address
 		if err != nil {
 			return err
 		}
+	} else {
+		err := d.removeChains([]string{"inet", "ip", "ip6"}, networkName, "fwd")
+		if err != nil {
+			return fmt.Errorf("Failed removing forwarding policy chain for network %q: %w", networkName, err)
+		}
 	}
 
 	return nil
 }
 
 // NetworkClear removes the LXD network related chains.
-// The delete and ipeVersions arguments have no effect for nftables driver.
-func (d Nftables) NetworkClear(networkName string, _ bool, _ []uint) error {
+// Unless remove is true, the forwarding policy and ACL chains are kept so that traffic is not left unfiltered
+// while the network is set up again. NetworkSetup then replaces or removes them.
+// The ipVersions argument has no effect for nftables driver.
+func (d Nftables) NetworkClear(networkName string, remove bool, _ []uint) error {
 	removeChains := []string{
-		"fwd", "pstrt", "in", "out", // Chains used for network operation rules.
-		"aclin", "aclout", "aclfwd", "acl", // Chains used by ACL rules.
+		"pstrt", "in", "out", // Chains used for network operation rules.
 		"fwdprert", "fwdout", "fwdpstrt", // Chains used by Address Forward rules.
 		"egress", // Chains added for limits.priority option
+	}
+
+	if remove {
+		removeChains = append(removeChains, "fwd") // Chain used for the forwarding policy.
+		removeChains = append(removeChains, nftablesNetACLChains...)
 	}
 
 	// Remove chains created by network rules.
