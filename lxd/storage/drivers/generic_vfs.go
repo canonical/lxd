@@ -206,7 +206,7 @@ func genericVFSMigrateVolume(d Driver, s *state.State, vol VolumeCopy, conn io.R
 			return fmt.Errorf("Error getting VM block volume disk path: %w", err)
 		}
 
-		from, err := os.Open(path)
+		from, err := openVolumeDiskFile(vol, path, os.O_RDONLY)
 		if err != nil {
 			return fmt.Errorf("Error opening file for reading %q: %w", path, err)
 		}
@@ -563,6 +563,35 @@ func genericVFSGetVolumeDiskPath(vol Volume) (string, error) {
 	}
 
 	return filepath.Join(vol.MountPath(), genericVolumeDiskFile), nil
+}
+
+// openVolumeDiskFile opens the block disk file at path of vol with the given flags.
+// A disk file inside the volume's mount path is volume content, which may have been replaced with a
+// symlink or a FIFO, so it is opened without following symlinks or blocking and must be a regular file.
+// Any other path is a driver-provided device (e.g. /dev/vg/lv) and is opened as is.
+func openVolumeDiskFile(vol Volume, path string, flag int) (*os.File, error) {
+	mountPath := filepath.Clean(vol.MountPath())
+	if filepath.Dir(filepath.Clean(path)) != mountPath {
+		return os.OpenFile(path, flag, 0)
+	}
+
+	f, err := os.OpenFile(path, flag|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	fileInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+
+	if !fileInfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("Volume disk file %q is not a regular file", path)
+	}
+
+	return f, nil
 }
 
 // genericVFSBackupVolume is a generic BackupVolume implementation for VFS-only drivers.
