@@ -783,6 +783,16 @@ func (set *IdmapSet) doUidShiftIntoContainer(dir string, testmode bool, how stri
 	return filepath.Walk(dir, convert)
 }
 
+// shiftCapsRootUID returns the root user ID to restrict shifted file capabilities to, or -1 if it is not mapped.
+func shiftCapsRootUID(set *IdmapSet, caps []byte, how string) int64 {
+	rootUID := capsRootUID(caps)
+	if how == "in" || rootUID != 0 {
+		rootUID, _ = set.doShiftIntoNs(rootUID, -1, how)
+	}
+
+	return rootUID
+}
+
 // openShiftEntry opens path without following symlinks and checks that it is inside of dir.
 func openShiftEntry(dir string, path string) (*os.File, error) {
 	fd, err := unix.Open(path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
