@@ -1,3 +1,111 @@
+# _nic_bridged_filtering_frame_delivered sends an IPv6 frame from the eth0 interface in the network namespace of
+# senderPid and succeeds if it is received on listenIface in the network namespace of listenerPid (or of the host if
+# empty). The remaining arguments describe the frame: <srcMAC> <dstMAC> <kind> <srcIP> <dstIP>. The kind is one of
+# "dhcpv6" or "rs". A srcIP of "eui64" is the link-local address derived from srcMAC.
+_nic_bridged_filtering_frame_delivered() {
+  local senderPid="$1"
+  local listenerPid="$2"
+  local listenIface="$3"
+  shift 3
+  local marker="lxd-test-$$-${RANDOM}"
+  local workDir listenPid rc
+  workDir="$(mktemp -d)"
+
+  cat > "${workDir}/frame.py" <<'EOF'
+import pathlib
+import socket
+import struct
+import sys
+import time
+
+mode, iface, marker = sys.argv[1], sys.argv[2], sys.argv[3].encode()
+
+if mode == "listen":
+    ready_file, received_file = sys.argv[4], sys.argv[5]
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+    sock.bind((iface, 0))
+    sock.settimeout(0.2)
+    pathlib.Path(ready_file).write_text("ready", encoding="utf-8")
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            data = sock.recv(65535)
+        except socket.timeout:
+            continue
+
+        if marker in data:
+            pathlib.Path(received_file).write_text("received", encoding="utf-8")
+            break
+
+    sys.exit(0)
+
+
+def checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+
+    return ~total & 0xFFFF
+
+
+src_mac, dst_mac, kind, src_ip, dst_ip = sys.argv[4:9]
+mac = bytes.fromhex(src_mac.replace(":", ""))
+if src_ip == "eui64":
+    src_ip = socket.inet_ntop(socket.AF_INET6, b"\xfe\x80" + b"\0" * 6 + bytes([mac[0] ^ 2]) + mac[1:3] + b"\xff\xfe" + mac[3:])
+
+src = socket.inet_pton(socket.AF_INET6, src_ip)
+dst = socket.inet_pton(socket.AF_INET6, dst_ip)
+if kind == "dhcpv6":
+    next_header, csum_offset = 17, 6
+    payload = b"\x01\x00\x00\x01" + marker
+    upper = struct.pack("!HHHH", 546, 547, 8 + len(payload), 0) + payload
+elif kind == "rs":
+    next_header, csum_offset = 58, 2
+    upper = struct.pack("!BBHI", 133, 0, 0, 0) + marker
+else:
+    sys.exit("Unknown frame kind " + kind)
+
+pseudo = src + dst + struct.pack("!I3xB", len(upper), next_header)
+csum = checksum(pseudo + upper)
+upper = upper[:csum_offset] + struct.pack("!H", csum) + upper[csum_offset + 2:]
+packet = struct.pack("!IHBB", 6 << 28, len(upper), next_header, 255) + src + dst + upper
+frame = bytes.fromhex(dst_mac.replace(":", "")) + mac + b"\x86\xdd" + packet
+
+sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+sock.bind((iface, 0))
+sock.send(frame)
+EOF
+
+  if [ -n "${listenerPid}" ]; then
+    nsenter -t "${listenerPid}" -n python3 "${workDir}/frame.py" listen "${listenIface}" "${marker}" "${workDir}/ready" "${workDir}/received" &
+  else
+    python3 "${workDir}/frame.py" listen "${listenIface}" "${marker}" "${workDir}/ready" "${workDir}/received" &
+  fi
+
+  listenPid=$!
+  for _ in $(seq 50); do
+    if [ -e "${workDir}/ready" ]; then
+      break
+    fi
+
+    sleep 0.1
+  done
+
+  nsenter -t "${senderPid}" -n python3 "${workDir}/frame.py" send eth0 "${marker}" "$@"
+  wait "${listenPid}"
+
+  rc=1
+  if [ -e "${workDir}/received" ]; then
+    rc=0
+  fi
+
+  rm -rf "${workDir}"
+  return "${rc}"
+}
+
 test_container_devices_nic_bridged_filtering() {
   firewallDriver=$(lxc info | awk -F ":" '/firewall:/{gsub(/ /, "", $0); print $2}')
 
@@ -482,6 +590,21 @@ test_container_devices_nic_bridged_filtering() {
   # Check DHCPv6 allocation still works (if udhcpc6 is in busybox image).
   if lxc exec "${ctPrefix}A" -- busybox --list | grep udhcpc6 ; then
       lxc exec "${ctPrefix}A" -- udhcpc6 -f -i eth0 -n -q -t5 2>&1 | grep 'IPv6 obtained'
+  fi
+
+  sub_test "Check DHCPv6 and router solicitations to the host are only allowed from the instance link-local address"
+  ctAPid="$(lxc query "/1.0/instances/${ctPrefix}A/state" | jq --exit-status '.pid')"
+  _nic_bridged_filtering_frame_delivered "${ctAPid}" "" "${brName}" "${ctAMAC}" 33:33:00:01:00:02 dhcpv6 eui64 ff02::1:2
+  _nic_bridged_filtering_frame_delivered "${ctAPid}" "" "${brName}" "${ctAMAC}" 33:33:00:00:00:02 rs eui64 ff02::2
+  # Link-local address of another instance (MAC 00:16:3e:00:00:99).
+  if _nic_bridged_filtering_frame_delivered "${ctAPid}" "" "${brName}" "${ctAMAC}" 33:33:00:01:00:02 dhcpv6 fe80::216:3eff:fe00:99 ff02::1:2; then
+    echo "DHCPv6 from a spoofed link-local address reached the host"
+    false
+  fi
+
+  if _nic_bridged_filtering_frame_delivered "${ctAPid}" "" "${brName}" "${ctAMAC}" 33:33:00:00:00:02 rs fe80::216:3eff:fe00:99 ff02::2; then
+    echo "Router solicitation from a spoofed link-local address reached the host"
+    false
   fi
 
   lxc exec "${ctPrefix}A" -- ip -6 a flush dev eth0
