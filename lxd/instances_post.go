@@ -16,6 +16,7 @@ import (
 	"github.com/pkg/errors"
 	log "gopkg.in/inconshreveable/log15.v2"
 
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/db"
@@ -602,7 +603,7 @@ func createFromBackup(d *Daemon, r *http.Request, projectName string, data io.Re
 		defer os.Remove(tarFile.Name())
 
 		// Decompress to tarData temporary file.
-		err = shared.RunCommandWithFds(nil, tarFile, decomArgs[0], decomArgs[1:]...)
+		err = archive.ExtractWithFds(d.os, decomArgs[0], decomArgs[1:], nil, backupFile.Name(), nil, tarFile)
 		if err != nil {
 			return response.InternalError(err)
 		}

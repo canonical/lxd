@@ -15,12 +15,14 @@ import (
 	"golang.org/x/sys/unix"
 	log "gopkg.in/inconshreveable/log15.v2"
 
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/revert"
 	"github.com/canonical/lxd/lxd/rsync"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/storage/filesystem"
+	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/instancewriter"
@@ -695,7 +697,7 @@ func customVolumeTarTransformArg(srcPrefix string) string {
 // created and a revert function that can be used to undo the actions this function performs should something
 // subsequently fail. For VolumeTypeCustom volumes, a nil post hook is returned as it is expected that the DB
 // record be created before the volume is unpacked due to differences in the archive format that allows this.
-func genericVFSBackupUnpack(d Driver, vol Volume, snapshots []string, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
+func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol Volume, snapshots []string, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
 	// Define function to extract a volume from a backup tarball file.
 	extractVolume := func(r io.ReadSeeker, tarArgs []string, unpacker []string, srcPrefix string, mountPath string, diskIsImageFile bool) error {
 		volTypeName := "container"
@@ -743,8 +745,24 @@ func genericVFSBackupUnpack(d Driver, vol Volume, snapshots []string, srcData io
 
 			// Extract filesystem volume.
 			d.Logger().Debug(fmt.Sprintf("Unpacking %s filesystem volume", volTypeName), log.Ctx{"source": srcPrefix, "target": mountPath, "args": args})
-			srcData.Seek(0, 0)
-			err = shared.RunCommandWithFds(r, nil, "tar", args...)
+			_, err = srcData.Seek(0, io.SeekStart)
+			if err != nil {
+				return err
+			}
+
+			f, err := os.Open(mountPath)
+			if err != nil {
+				return err
+			}
+
+			defer f.Close()
+
+			var allowedCmds []string
+			if len(unpacker) > 0 {
+				allowedCmds = append(allowedCmds, unpacker[0])
+			}
+
+			err = archive.ExtractWithFds(sysOS, "tar", args, allowedCmds, "", io.NopCloser(r), f)
 			if err != nil {
 				return errors.Wrapf(err, "Error starting unpack")
 			}

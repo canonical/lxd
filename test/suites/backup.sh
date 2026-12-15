@@ -462,7 +462,7 @@ test_backup_import_with_project() {
 }
 
 test_backup_import_device_node() {
-  local lxd_backend tmpDir modes mode kind out exportFlags
+  local lxd_backend tmpDir modes mode kind out exportFlags backup_import_err
 
   lxd_backend="$(storage_backend "${LXD_DIR}")"
   tmpDir="$(mktemp -d -p "${TEST_DIR}" XXX)"
@@ -521,7 +521,12 @@ test_backup_import_device_node() {
         exit 1
       fi
 
-      echo "${out}" | grep -F 'Untrusted file tree contains device node'
+      backup_import_err="Cannot mknod: Operation not permitted"
+      if [ "${mode}" = "optimized" ] || [ ! -d /sys/kernel/security/apparmor ]; then
+        backup_import_err='Untrusted file tree contains device node'
+      fi
+
+      echo "${out}" | grep -F "${backup_import_err}"
       if lxc info c1 > /dev/null 2>&1; then
         echo "ERROR: Instance c1 unexpectedly exists after a rejected import" >&2
         exit 1
