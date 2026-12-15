@@ -46,7 +46,7 @@ The following configuration options are available for the `ovn` network type:
 Key                                  | Type      | Condition             | Default                   | Description
 :--                                  | :--       | :--                   | :--                       | :--
 `network`                            | string    | -                     | -                         | Uplink network to use for external network access
-`bridge.hwaddr`                      | string    | -                     | -                         | MAC address for the bridge
+`bridge.hwaddr`                      | string    | -                     | -                         | MAC address for the bridge (in a restricted project, the router port on the uplink network keeps its generated MAC address)
 `bridge.mtu`                         | integer   | -                     | `1442`                    | Bridge MTU (default allows host to host Geneve tunnels)
 `dns.domain`                         | string    | -                     | `lxd`                     | Domain to advertise to DHCP clients and use for DNS resolution
 `dns.search`                         | string    | -                     | -                         | Full comma-separated domain search list, defaulting to `dns.domain` value
