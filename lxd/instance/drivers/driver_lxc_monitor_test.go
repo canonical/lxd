@@ -1,10 +1,14 @@
 package drivers
 
 import (
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestLxcCommandSocket(t *testing.T) {
@@ -38,4 +42,67 @@ func TestLxcCommandSocket(t *testing.T) {
 			assert.Equal(t, tt.expected, lxcCommandSocket(lxcPath, tt.instance))
 		})
 	}
+}
+
+func TestLxcSocketHolder(t *testing.T) {
+	addr := fmt.Sprintf("@lxd-test/%d/%s/command", os.Getpid(), t.Name())
+
+	// Nothing listens yet.
+	cred, err := lxcSocketHolder(addr, os.Geteuid())
+	require.NoError(t, err)
+	assert.Nil(t, cred)
+
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer func() { _ = unix.Close(fd) }()
+
+	require.NoError(t, unix.Bind(fd, &unix.SockaddrUnix{Name: addr}))
+	require.NoError(t, unix.Listen(fd, 16))
+
+	// A listener of the expected user is accepted.
+	cred, err = lxcSocketHolder(addr, os.Geteuid())
+	require.NoError(t, err)
+	require.NotNil(t, cred)
+	assert.Equal(t, int32(os.Getpid()), cred.Pid)
+
+	// A listener of any other user is refused.
+	cred, err = lxcSocketHolder(addr, os.Geteuid()+1)
+	assert.Error(t, err)
+	assert.Nil(t, cred)
+}
+
+func TestLxcMonitorQuery(t *testing.T) {
+	lxcPath := fmt.Sprintf("/lxd-test/%d", os.Getpid())
+	name := "c1"
+
+	queried := false
+	query := func() error {
+		queried = true
+		return nil
+	}
+
+	// A container with no LXC monitor is not running, and is not queried.
+	running, err := lxcMonitorQuery(lxcPath, name, query)
+	require.NoError(t, err)
+	assert.False(t, running)
+	assert.False(t, queried)
+
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer func() { _ = unix.Close(fd) }()
+
+	require.NoError(t, unix.Bind(fd, &unix.SockaddrUnix{Name: lxcCommandSocket(lxcPath, name)}))
+	require.NoError(t, unix.Listen(fd, 16))
+
+	running, err = lxcMonitorQuery(lxcPath, name, query)
+	require.NoError(t, err)
+	assert.True(t, running)
+	assert.True(t, queried)
+
+	// The monitor going away during the query means the container is not running.
+	running, err = lxcMonitorQuery(lxcPath, name, func() error {
+		return unix.Close(fd)
+	})
+	require.NoError(t, err)
+	assert.False(t, running)
 }
