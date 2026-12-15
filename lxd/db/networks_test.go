@@ -106,3 +106,47 @@ func TestNetworksCreatePending_NonExistingNode(t *testing.T) {
 	err := tx.CreatePendingNetwork(context.Background(), "buzz", api.ProjectDefaultName, "network1", db.NetworkTypeBridge, map[string]string{})
 	require.True(t, response.IsNotFoundError(err))
 }
+
+// RestorePendingNetworkPeer reverts the target side of a mutual peering created by CreateNetworkPeer.
+func TestRestorePendingNetworkPeer(t *testing.T) {
+	cluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	err := cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		netA, err := tx.CreateNetwork(ctx, api.ProjectDefaultName, "neta", "", db.NetworkTypeOVN, nil)
+		require.NoError(t, err)
+
+		netB, err := tx.CreateNetwork(ctx, api.ProjectDefaultName, "netb", "", db.NetworkTypeOVN, nil)
+		require.NoError(t, err)
+
+		// Pending peer from B to A.
+		_, mutual, err := tx.CreateNetworkPeer(ctx, netB, &api.NetworkPeersPost{Name: "tob", TargetProject: api.ProjectDefaultName, TargetNetwork: "neta"})
+		require.NoError(t, err)
+		require.False(t, mutual)
+
+		// Peer from A to B links both sides.
+		peerID, mutual, err := tx.CreateNetworkPeer(ctx, netA, &api.NetworkPeersPost{Name: "toa", TargetProject: api.ProjectDefaultName, TargetNetwork: "netb"})
+		require.NoError(t, err)
+		require.True(t, mutual)
+
+		_, peer, err := tx.GetNetworkPeer(ctx, netB, "tob")
+		require.NoError(t, err)
+		require.Equal(t, api.NetworkStatusCreated, peer.Status)
+
+		// Revert A's peer creation.
+		err = tx.RestorePendingNetworkPeer(ctx, netA, api.ProjectDefaultName, "neta", api.ProjectDefaultName, "netb")
+		require.NoError(t, err)
+
+		_, err = tx.Tx().ExecContext(ctx, "DELETE FROM networks_peers WHERE id = ?", peerID)
+		require.NoError(t, err)
+
+		_, peer, err = tx.GetNetworkPeer(ctx, netB, "tob")
+		require.NoError(t, err)
+		assert.Equal(t, api.NetworkStatusPending, peer.Status)
+		assert.Equal(t, api.ProjectDefaultName, peer.TargetProject)
+		assert.Equal(t, "neta", peer.TargetNetwork)
+
+		return nil
+	})
+	require.NoError(t, err)
+}
