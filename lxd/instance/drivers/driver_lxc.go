@@ -290,6 +290,7 @@ func lxcCreate(s *state.State, args db.InstanceArgs, volumeConfig map[string]str
 	if !d.IsPrivileged() {
 		idmap, base, err = findIdmap(
 			s,
+			d.project,
 			args.Name,
 			d.expandedConfig["security.idmap.isolated"],
 			d.expandedConfig["security.idmap.base"],
@@ -501,7 +502,7 @@ func idmapSize(state *state.State, isolatedStr string, size string) (int64, erro
 
 var idmapLock sync.Mutex
 
-func findIdmap(state *state.State, cName string, isolatedStr string, configBase string, configSize string, rawIdmap string) (*idmap.IdmapSet, int64, error) {
+func findIdmap(state *state.State, cProject string, cName string, isolatedStr string, configBase string, configSize string, rawIdmap string) (*idmap.IdmapSet, int64, error) {
 	isolated := false
 	if shared.IsTrue(isolatedStr) {
 		isolated = true
@@ -577,10 +578,8 @@ func findIdmap(state *state.State, cName string, isolatedStr string, configBase 
 			continue
 		}
 
-		name := container.Name()
-
-		/* Don't change our map Just Because. */
-		if name == cName {
+		/* Don't change our map Just Because. Instance names are only unique within a project. */
+		if container.Project() == cProject && container.Name() == cName {
 			continue
 		}
 
@@ -4187,6 +4186,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 			// update the idmap
 			idmap, base, err = findIdmap(
 				d.state,
+				d.Project(),
 				d.Name(),
 				d.expandedConfig["security.idmap.isolated"],
 				d.expandedConfig["security.idmap.base"],
