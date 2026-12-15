@@ -1961,6 +1961,11 @@ func (d *disk) localSourceOpen(srcPath string) (*os.File, error) {
 	return f, nil
 }
 
+// isSameInstance returns whether a and b refer to the same instance.
+func isSameInstance(a instance.Instance, b instance.Instance) bool {
+	return a.Project().Name == b.Project().Name && a.Name() == b.Name()
+}
+
 func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName string, volumeType cluster.StoragePoolVolumeType, remapPath string) error {
 	var err error
 	var dbVolume *db.StorageVolume
@@ -2077,7 +2082,8 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 				// If we're the only one who's attached that container
 				// we can shift the storage volume.
 				// I'm not sure if we want some locking here.
-				if volumeUsedBy[0].Name() != d.inst.Name() {
+				// Instance names are only unique within a project.
+				if !isSameInstance(volumeUsedBy[0], d.inst) {
 					return errors.New("Idmaps of container and storage volume are not identical")
 				}
 			}
