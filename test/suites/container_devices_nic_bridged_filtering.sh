@@ -634,6 +634,39 @@ test_container_devices_nic_bridged_filtering() {
 
   lxc delete -f "${ctPrefix}A"
 
+  sub_test "Check NIC filters are not shared with a same-named NIC in another project"
+  # Device "p_c1.eth0" of instance "${ctPrefix}" in the default project used to get the same firewall label and
+  # DHCP static allocation file as device "eth0" of instance "c1" in project "${ctPrefix}.p".
+  victimProject="${ctPrefix}.p"
+  lxc project create "${victimProject}" -c features.images=false -c features.profiles=false
+  lxc init testimage c1 --project "${victimProject}" -p "${ctPrefix}"
+  lxc config device add c1 eth0 nic --project "${victimProject}" name=eth0 nictype=bridged parent="${brName}" security.mac_filtering=true
+  lxc start c1 --project "${victimProject}"
+  victimHost=$(lxc config get c1 volatile.eth0.host_name --project "${victimProject}")
+  victimMAC=$(lxc config get c1 volatile.eth0.hwaddr --project "${victimProject}")
+  victimStaticFile="${LXD_DIR}/networks/${brName}/dnsmasq.hosts/${victimProject}_c1.eth0"
+  [ -f "${victimStaticFile}" ]
+
+  lxc init testimage "${ctPrefix}" -p "${ctPrefix}"
+  lxc config device add "${ctPrefix}" eth0 none
+  lxc config device add "${ctPrefix}" p_c1.eth0 nic name=eth0 nictype=bridged parent="${brName}" security.mac_filtering=true
+  lxc start "${ctPrefix}"
+  lxc stop -f "${ctPrefix}"
+
+  if [ "$firewallDriver" = "xtables" ]; then
+    ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-s ! ${victimMAC} -i ${victimHost} -j DROP"
+  else
+    for table in "prert" "in" "fwd"; do
+      nft -nn list chain bridge lxd "${table}.${victimProject}_c1.eth0" | grep -F "iifname \"${victimHost}\""
+    done
+  fi
+
+  lxc delete "${ctPrefix}"
+  [ -f "${victimStaticFile}" ]
+
+  lxc delete -f c1 --project "${victimProject}"
+  lxc project delete "${victimProject}"
+
   # Check filtering works with non-DHCP statically defined IPs and a bridge with no IP address and DHCP disabled.
   lxc network set "${brName}" ipv4.dhcp false
   lxc network set "${brName}" ipv4.address none
