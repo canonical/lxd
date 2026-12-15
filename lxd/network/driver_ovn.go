@@ -4629,8 +4629,23 @@ func (n *ovn) InstanceDevicePortRemove(instanceUUID string, deviceName string, d
 			return err
 		}
 
-		// Delete routes from switch address set.
-		err = client.AddressSetRemove(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), removeRoutes...)
+		// Delete routes from switch address set, keeping the network's own subnets in it.
+		ownSubnets := []string{}
+		for _, key := range []string{"ipv4.address", "ipv6.address"} {
+			_, ownSubnet, err := net.ParseCIDR(n.config[key])
+			if err == nil {
+				ownSubnets = append(ownSubnets, ownSubnet.String())
+			}
+		}
+
+		addressSetRoutes := make([]net.IPNet, 0, len(removeRoutes))
+		for _, removeRoute := range removeRoutes {
+			if !slices.Contains(ownSubnets, removeRoute.String()) {
+				addressSetRoutes = append(addressSetRoutes, removeRoute)
+			}
+		}
+
+		err = client.AddressSetRemove(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), addressSetRoutes...)
 		if err != nil {
 			return fmt.Errorf("Failed deleting switch address set entries: %w", err)
 		}

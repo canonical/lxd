@@ -34,6 +34,14 @@ test_network_ovn_cross_project() {
   lxc config device remove c1 eth0 --project "${project}"
   lxc project unset "${project}" restricted.networks.subnets
 
+  echo "==> Internal routes on a shared network are reserved to the network's project."
+  ! lxc config device override c1 eth0 ipv4.routes=10.24.150.0/24 --project "${project}" || false
+  ! lxc config device override c1 eth0 ipv6.routes=fd42:bd85:5f89:6293::/64 --project "${project}" || false
+  lxc project set "${project}" restricted=false
+  lxc config device override c1 eth0 ipv4.routes=10.24.151.0/24 --project "${project}"
+  lxc config device remove c1 eth0 --project "${project}"
+  lxc project set "${project}" restricted=true
+
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"
   lxc profile device remove default eth0 --project "${project}"
