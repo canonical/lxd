@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -7618,8 +7619,32 @@ func (d *lxc) ConsoleLog(opts liblxc.ConsoleLogOptions) (string, error) {
 	return string(msg), nil
 }
 
+// lxcExecAttachTimeout is how long forkexec gets to attach to the container.
+const lxcExecAttachTimeout = 30 * time.Second
+
+// readAttachedPid reads the PID of the attached child sent by forkexec.
+// It returns os.ErrDeadlineExceeded if forkexec does not report within the timeout.
+func readAttachedPid(r *os.File, timeout time.Duration) (int32, error) {
+	err := r.SetReadDeadline(time.Now().Add(timeout))
+	if err != nil {
+		return -1, err
+	}
+
+	var pid int32
+	err = binary.Read(r, binary.NativeEndian, &pid)
+	if err != nil {
+		return -1, err
+	}
+
+	return pid, nil
+}
+
 // Exec executes a command inside the instance.
 func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, stderr *os.File) (instance.Cmd, error) {
+	// The instance may have been frozen since the request was validated.
+	if d.IsFrozen() {
+		return nil, errors.New("Instance is frozen")
+	}
 	// Generate the LXC config if missing.
 	configPath := filepath.Join(d.LogPath(), "lxc.conf")
 	if !shared.PathExists(configPath) {
@@ -7740,6 +7765,9 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 
+	// Use a separate process group so that a stalled attach can be killed as a whole.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
 	// Mitigation for CVE-2019-5736
 	useRexec := false
 	if d.expandedConfig["raw.idmap"] != "" {
@@ -7775,7 +7803,19 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 	defer func() { _ = rGate.Close() }()
 	defer func() { _ = wGate.Close() }()
 
+	// Attach one command at a time so that a container stalling the attach cannot pile up helpers.
+	lockCtx, lockCancel := context.WithTimeout(context.Background(), lxcExecAttachTimeout)
+	defer lockCancel()
+
+	unlock, err := locking.Lock(lockCtx, fmt.Sprintf("forkexec_%d", d.id))
+	if err != nil {
+		return nil, errors.New("Timed out attaching to the instance")
+	}
+
+	defer unlock()
+
 	var attachedPid int
+	var attachErr error
 
 	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, argsFile, rGate}
 
@@ -7789,7 +7829,8 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 			return err
 		}
 
-		attachedPid = linux.ReadPid(rStatus)
+		// A frozen cgroup in the container stalls the attach, so do not wait for it forever.
+		attachedPid, attachErr = readAttachedPid(rStatus, lxcExecAttachTimeout)
 
 		return nil
 	})
@@ -7804,6 +7845,10 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 			_ = unix.Kill(attachedPid, unix.SIGKILL)
 		}
 
+		if cmd.Process != nil {
+			_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+		}
+
 		_ = wGate.Close()
 
 		if cmd.Process != nil {
@@ -7813,10 +7858,19 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		return nil, err
 	}
 
-	if attachedPid <= 0 {
+	if attachErr != nil || attachedPid <= 0 {
+		// Kill the whole process group, the liblxc attach child may be what is stuck.
+		_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+		_ = wGate.Close()
 		_ = cmd.Wait()
-		d.logger.Error("Failed to retrieve PID of executing child process")
-		return nil, errors.New("Failed to retrieve PID of executing child process")
+
+		if errors.Is(attachErr, os.ErrDeadlineExceeded) {
+			d.logger.Error("Timed out attaching to the instance")
+			return nil, errors.New("Timed out attaching to the instance")
+		}
+
+		d.logger.Error("Failed retrieving PID of executing child process")
+		return nil, errors.New("Failed retrieving PID of executing child process")
 	}
 
 	// Let the command run.
