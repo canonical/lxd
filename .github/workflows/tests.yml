@@ -341,6 +341,7 @@ jobs:
             /home/runner/go/bin/threadmknod
             /home/runner/go/bin/setxattr
             /home/runner/go/bin/syscallmount
+            /home/runner/go/bin/bpfload
           retention-days: 3
 
       - name: Pick fast backend for system tests

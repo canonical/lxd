@@ -190,7 +190,7 @@ run_dependency_checks() {
   fi
 
   echo "==> Checking test dependencies"
-  if ! check_dependencies devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr sched_setscheduler syscallmount; then
+  if ! check_dependencies devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr sched_setscheduler syscallmount bpfload; then
     make -C "${MAIN_DIR}/.." test-binaries
   fi
 
