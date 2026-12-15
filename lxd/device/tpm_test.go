@@ -8,6 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/state"
@@ -311,4 +315,96 @@ func TestTPMStopIgnoresDiskMountedAtLegacyPIDPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Disk mount path was removed: %v", err)
 	}
+}
+
+// TestMigrateLegacyTPMPIDFile checks that the migration renames only a genuine legacy PID file.
+// The rename and the mount-point cases need root, for example in a user namespace with `unshare -Urm`.
+func TestMigrateLegacyTPMPIDFile(t *testing.T) {
+	devName := "tpm0"
+	legacyName := legacyTPMPIDFileName(devName)
+	currentName := tpmPIDFileName(devName)
+
+	t.Run("renames a legacy regular PID file", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("Needs root so the PID file is owned by root")
+		}
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, legacyName), []byte("123"), 0o600))
+
+		require.NoError(t, MigrateLegacyTPMPIDFile(dir, devName))
+		assert.NoFileExists(t, filepath.Join(dir, legacyName))
+		assert.FileExists(t, filepath.Join(dir, currentName))
+	})
+
+	t.Run("migrates devices whose names nest, in any order", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("Needs root so the PID files are owned by root")
+		}
+
+		// The legacy name of "swtpm/tpm0" is "swtpm-tpm0.pid", which must not be mistaken for a migrated "tpm0".
+		names := []string{"tpm0", "swtpm/tpm0"}
+		for _, order := range [][]string{names, {names[1], names[0]}} {
+			dir := t.TempDir()
+			for _, n := range names {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, legacyTPMPIDFileName(n)), []byte(n), 0o600))
+			}
+
+			for _, n := range order {
+				require.NoError(t, MigrateLegacyTPMPIDFile(dir, n))
+			}
+
+			for _, n := range names {
+				content, err := os.ReadFile(filepath.Join(dir, tpmPIDFileName(n)))
+				require.NoError(t, err, "order %v: %q not migrated", order, n)
+				assert.Equal(t, n, string(content))
+				assert.NoFileExists(t, filepath.Join(dir, legacyTPMPIDFileName(n)))
+			}
+		}
+	})
+
+	t.Run("skips a missing legacy file", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, MigrateLegacyTPMPIDFile(dir, devName))
+		assert.NoFileExists(t, filepath.Join(dir, currentName))
+	})
+
+	t.Run("skips a symlink at the legacy name", func(t *testing.T) {
+		dir := t.TempDir()
+		canary := filepath.Join(dir, "canary")
+		require.NoError(t, os.WriteFile(canary, []byte("x"), 0o600))
+		require.NoError(t, os.Symlink(canary, filepath.Join(dir, legacyName)))
+
+		require.NoError(t, MigrateLegacyTPMPIDFile(dir, devName))
+		assert.NoFileExists(t, filepath.Join(dir, currentName))
+		assert.FileExists(t, canary)
+	})
+
+	t.Run("skips when the prefixed file already exists", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, legacyName), []byte("1"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, currentName), []byte("2"), 0o600))
+
+		require.NoError(t, MigrateLegacyTPMPIDFile(dir, devName))
+		assert.FileExists(t, filepath.Join(dir, legacyName))
+	})
+
+	t.Run("skips a disk mounted at the legacy name", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("Needs root to create a mount")
+		}
+
+		dir := t.TempDir()
+		legacyPath := filepath.Join(dir, legacyName)
+		require.NoError(t, os.WriteFile(legacyPath, nil, 0o600))
+
+		src := filepath.Join(dir, "src")
+		require.NoError(t, os.WriteFile(src, []byte("guest"), 0o600))
+		require.NoError(t, unix.Mount(src, legacyPath, "none", unix.MS_BIND, ""))
+		t.Cleanup(func() { _ = unix.Unmount(legacyPath, unix.MNT_DETACH) })
+
+		require.NoError(t, MigrateLegacyTPMPIDFile(dir, devName))
+		assert.NoFileExists(t, filepath.Join(dir, currentName))
+		assert.True(t, filesystem.IsMountPoint(legacyPath))
+	})
 }
