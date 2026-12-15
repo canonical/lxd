@@ -79,6 +79,29 @@ test_network_ovn_cross_project() {
   lxc network peer delete "${ovn_network}" topeer
   lxc network delete ovnpeer
 
+  echo "==> A static address can't take another NIC's dynamic address."
+  lxc init --empty c-dyn -n "${ovn_network}" -s "${pool}"
+  local net_id dyn_port dyn_ip=""
+  net_id="$(lxd sql global --format csv "SELECT id FROM networks WHERE name = '${ovn_network}'")"
+  dyn_port="lxd-net${net_id}-instance-$(lxc config get c-dyn volatile.uuid)-eth0"
+  for _ in $(seq 10); do
+    dyn_ip="$(ovn-nbctl get logical_switch_port "${dyn_port}" dynamic_addresses | grep -oE '10\.24\.150\.[0-9]+' || true)"
+    [ -n "${dyn_ip}" ] && break
+    sleep 0.5
+  done
+  [ -n "${dyn_ip}" ]
+  ! lxc config device override c1 eth0 ipv4.address="${dyn_ip}" --project "${project}" || false
+
+  echo "==> An ACL change doesn't create the port of a NIC with a conflicting address."
+  lxc network acl create xacl$$
+  lxc init --empty c-acl -s "${pool}"
+  lxc config device add c-acl eth0 nic network="${ovn_network}" ipv4.address="${dyn_ip}"
+  ! lxc config device set c-acl eth0 security.acls=xacl$$ || false
+  ! ovn-nbctl list logical_switch_port "lxd-net${net_id}-instance-$(lxc config get c-acl volatile.uuid)-eth0" || false
+  lxc delete c-acl
+  lxc network acl delete xacl$$
+  lxc delete c-dyn
+
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"
   lxc profile device remove default eth0 --project "${project}"
