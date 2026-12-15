@@ -1536,6 +1536,13 @@ func (d *common) restoreCommon(ctx context.Context, inst instance.Instance, sour
 		return false, nil, err
 	}
 
+	// Check the root disk of the snapshot before stopping the instance, as the update below fails on an
+	// invalid root disk and would leave the instance stopped.
+	err = d.validateRestoreRootDisk(source)
+	if err != nil {
+		return false, nil, err
+	}
+
 	// Get attached volume snapshots.
 	var restoreVolumes []*db.StorageVolume
 	if diskVolumesMode == api.DiskVolumesModeAllExclusive {
@@ -1670,6 +1677,23 @@ func (d *common) restoreCommon(ctx context.Context, inst instance.Instance, sour
 	}
 
 	return wasRunning, op, nil
+}
+
+// validateRestoreRootDisk validates the root disk of the snapshot to restore. Unlike other devices, devicesUpdate
+// does not skip an invalid root disk on internal updates.
+func (d *common) validateRestoreRootDisk(source instance.Instance) error {
+	for _, entry := range source.ExpandedDevices().Sorted() {
+		if !filters.IsRootDisk(entry.Config) {
+			continue
+		}
+
+		err := device.Validate(source, d.state, entry.Name, entry.Config.Clone())
+		if err != nil {
+			return fmt.Errorf("Failed validation for device %q: %w", entry.Name, err)
+		}
+	}
+
+	return nil
 }
 
 // resolveRestoreSnapshots returns a list of snapshot volumes to include in an instance restore.
@@ -2406,7 +2430,9 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
+			// The root disk size is accounted for in the project limits, so its config must never be
+			// recorded without being applied.
+			if userRequested || filters.IsRootDisk(entry.Config) {
 				return nil, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
 			}
 
@@ -2419,7 +2445,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 		err = d.deviceAdd(dev, instanceRunning)
 		if err != nil {
-			if userRequested {
+			if userRequested || filters.IsRootDisk(entry.Config) {
 				return nil, fmt.Errorf("Failed adding device %q: %w", dev.Name(), err)
 			}
 
@@ -2485,7 +2511,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
+			if userRequested || filters.IsRootDisk(entry.Config) {
 				return nil, fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
 			}
 
