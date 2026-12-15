@@ -202,7 +202,27 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 	if err != nil {
 		return nil, nil, errors.Wrapf(err, "Failed to create temporary directory %q", tmpUnpackDir)
 	}
-	defer os.RemoveAll(tmpUnpackDir)
+
+	type btrfsCopyOp struct {
+		src        string
+		volRoot    string
+		subVolPath string
+	}
+
+	// copyOps represents the moves which need to take place once all subvolumes have been unpacked, as making
+	// a received subvolume writable clears the received UUID that later incremental streams look up.
+	var copyOps []btrfsCopyOp
+
+	defer func() {
+		// Delete the unpacked subvolumes that were not moved, as the temporary directory cannot be removed while they exist.
+		for _, copyOp := range copyOps {
+			if shared.PathExists(copyOp.src) {
+				_ = d.deleteSubvolume(copyOp.src, true)
+			}
+		}
+
+		_ = os.RemoveAll(tmpUnpackDir)
+	}()
 
 	err = os.Chmod(tmpUnpackDir, 0100)
 	if err != nil {
@@ -260,28 +280,26 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 			// Define where we will move the subvolume after it is unpacked.
 			subVolTargetPath := filepath.Join(v.MountPath(), subVol.Path)
 
-			d.Logger().Debug("Unpacking optimized volume", log.Ctx{"name": v.name, "source": srcFilePath, "unpackPath": tmpUnpackDir, "path": subVolTargetPath})
+			// Unpack each subvolume into its own empty directory, as all of them are kept until moved.
+			subVolUnpackDir := filepath.Join(tmpUnpackDir, strconv.Itoa(len(copyOps)))
+			err := os.Mkdir(subVolUnpackDir, 0100)
+			if err != nil {
+				return errors.Wrapf(err, "Failed to create %q", subVolUnpackDir)
+			}
+
+			d.Logger().Debug("Unpacking optimized volume", log.Ctx{"name": v.name, "source": srcFilePath, "unpackPath": subVolUnpackDir, "path": subVolTargetPath})
 
 			// Unpack the volume into the temporary unpackDir.
-			unpackedSubVolPath, err := unpackSubVolume(srcData, unpacker, srcFilePath, tmpUnpackDir)
+			unpackedSubVolPath, err := unpackSubVolume(srcData, unpacker, srcFilePath, subVolUnpackDir)
 			if err != nil {
 				return err
 			}
 
-			// Move unpacked subvolume into its final location.
-			dest, closer, err := d.resolveSubvolumeDest(v.MountPath(), subVol.Path)
-			if err != nil {
-				return err
-			}
-
-			// Clear the target for the subvol to use.
-			os.Remove(dest)
-
-			err = os.Rename(unpackedSubVolPath, dest)
-			closer()
-			if err != nil {
-				return err
-			}
+			copyOps = append(copyOps, btrfsCopyOp{
+				src:        unpackedSubVolPath,
+				volRoot:    v.MountPath(),
+				subVolPath: subVol.Path,
+			})
 		}
 
 		return nil
@@ -331,6 +349,34 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 	err = unpackVolume(vol, srcFilePrefix)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// Move the unpacked subvolumes into their final location.
+	for _, copyOp := range copyOps {
+		src, err := d.prepareReceivedSubvolume(copyOp.src)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		dest, closer, err := d.resolveSubvolumeDest(copyOp.volRoot, copyOp.subVolPath)
+		if err != nil {
+			_ = src.Close()
+			return nil, nil, err
+		}
+
+		// Clear the target for the subvol to use.
+		os.Remove(dest)
+
+		err = os.Rename(copyOp.src, dest)
+		if err == nil {
+			err = checkMovedSubvolume(src, dest)
+		}
+
+		closer()
+		_ = src.Close()
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	// Restore readonly property on subvolumes that need it.
@@ -659,8 +705,14 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 			destPath, _ = instanceRootfsSubvolumePath(copyOp.subVolPath)
 		}
 
+		src, err := d.prepareReceivedSubvolume(copyOp.src)
+		if err != nil {
+			return err
+		}
+
 		dest, closer, err := d.resolveSubvolumeDest(destRoot, destPath)
 		if err != nil {
+			_ = src.Close()
 			return err
 		}
 
@@ -669,9 +721,16 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 
 		// And move it to the target path.
 		err = os.Rename(copyOp.src, dest)
-		closer()
 		if err != nil {
-			return errors.Wrapf(err, "Failed to rename '%s' to '%s'", copyOp.src, filepath.Join(copyOp.volRoot, copyOp.subVolPath))
+			err = errors.Wrapf(err, "Failed to rename '%s' to '%s'", copyOp.src, filepath.Join(copyOp.volRoot, copyOp.subVolPath))
+		} else {
+			err = checkMovedSubvolume(src, dest)
+		}
+
+		closer()
+		_ = src.Close()
+		if err != nil {
+			return err
 		}
 
 		if copyOp.vol.IsSnapshot() && !installedSnapshots[copyOp.vol.name] {
