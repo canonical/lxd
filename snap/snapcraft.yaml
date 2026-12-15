@@ -1683,22 +1683,28 @@ parts:
     source-depth: 1
     source-type: git
     plugin: nil
-    build-packages:
-      - nodejs
-      - npm
+    # The Node 24 snap is unavailable on armhf and riscv64.
+    build-snaps:
+      - on amd64: [node/24/stable]
+      - on arm64: [node/24/stable]
+      - on ppc64el: [node/24/stable]
+      - on s390x: [node/24/stable]
     override-prime: |-
       [ "${CRAFT_ARCH_BUILD_FOR}" = "armhf" ] && exit 0
+      [ "${CRAFT_ARCH_BUILD_FOR}" = "riscv64" ] && exit 0
       craftctl default
     override-pull: |-
       [ "${CRAFT_ARCH_BUILD_FOR}" = "armhf" ] && exit 0
+      [ "${CRAFT_ARCH_BUILD_FOR}" = "riscv64" ] && exit 0
 
       craftctl default
     override-build: |
       [ "${CRAFT_ARCH_BUILD_FOR}" = "armhf" ] && exit 0
+      [ "${CRAFT_ARCH_BUILD_FOR}" = "riscv64" ] && exit 0
 
       craftctl default
 
-      npm install yarn --global
+      export PATH="/snap/node/current/bin:${PATH}"
       yarn install --network-timeout 600000
       yarn build
 
