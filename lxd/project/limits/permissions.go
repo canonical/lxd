@@ -1184,7 +1184,7 @@ func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config
 
 // AllowVolumeUpdate returns an error if any project-specific limit or
 // restriction is violated when updating an existing custom volume.
-func AllowVolumeUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, volumeName string, req api.StorageVolumePut, currentConfig map[string]string) error {
+func AllowVolumeUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, poolName, volumeName string, req api.StorageVolumePut, currentConfig map[string]string) error {
 	info, err := FetchProject(ctx, tx, projectName, true)
 	if err != nil {
 		return err
@@ -1201,7 +1201,7 @@ func AllowVolumeUpdate(ctx context.Context, globalConfig *clusterConfig.Config, 
 
 	// Change the volume being updated.
 	for i, volume := range info.Volumes {
-		if volume.Name != volumeName {
+		if volume.PoolName != poolName || volume.Name != volumeName {
 			continue
 		}
 
