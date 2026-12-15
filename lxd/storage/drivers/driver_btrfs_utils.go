@@ -166,25 +166,67 @@ func (d *btrfs) getSubvolumes(path string) ([]string, error) {
 			return nil, err
 		}
 
-		path = strings.TrimPrefix(path, poolMountPath+"/")
-		scanner := bufio.NewScanner(&stdout)
-		for scanner.Scan() {
-			fields := strings.Fields(scanner.Text())
-
-			if len(fields) != 9 {
+		for _, subVolPath := range parseSubvolumeList(&stdout, strings.TrimPrefix(path, poolMountPath+"/")) {
+			// Only keep entries that really are subvolumes inside the volume.
+			if !isSubvolumeBeneath(path, subVolPath) {
 				continue
 			}
 
-			subvolPath, found := strings.CutPrefix(fields[8], path)
-			if !found {
-				continue
-			}
-
-			result = append(result, subvolPath)
+			result = append(result, subVolPath)
 		}
 	}
 
 	return result, nil
+}
+
+// parseSubvolumeList parses the output of "btrfs subvolume list" and returns the unique paths of the
+// subvolumes found below prefix, relative to prefix. As the paths are printed unescaped, a line break in a
+// file name can forge entries, so only clean relative paths are returned and the caller must check that
+// each of them really is a subvolume.
+func parseSubvolumeList(r io.Reader, prefix string) []string {
+	var result []string
+
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+
+		if len(fields) != 9 {
+			continue
+		}
+
+		subVolPath, found := strings.CutPrefix(fields[8], prefix)
+		if !found {
+			continue
+		}
+
+		if !filepath.IsLocal(subVolPath) || subVolPath != filepath.Clean(subVolPath) || slices.Contains(result, subVolPath) {
+			continue
+		}
+
+		result = append(result, subVolPath)
+	}
+
+	return result
+}
+
+// isSubvolumeBeneath checks that subPath is a subvolume reached from rootPath without following symlinks.
+func isSubvolumeBeneath(rootPath string, subPath string) bool {
+	subVol, err := openVolumeDir(rootPath, subPath)
+	if err != nil {
+		return false
+	}
+
+	defer func() { _ = subVol.Close() }()
+
+	stat := unix.Stat_t{}
+	err = unix.Fstat(int(subVol.Fd()), &stat)
+	if err != nil {
+		return false
+	}
+
+	// Check if BTRFS_FIRST_FREE_OBJECTID is the inode number. As openVolumeDir does not cross mounts, the
+	// subvolume is on the same btrfs filesystem as rootPath.
+	return stat.Ino == 256
 }
 
 // btrfsIoctlVolArgs matches struct btrfs_ioctl_vol_args.
@@ -699,7 +741,7 @@ func (d *btrfs) getSubvolumesMetaData(vol Volume) ([]BTRFSSubVolume, error) {
 		}
 
 		uuidMap := make(map[string]string)
-		receivedUUIDMap := make(map[string]string)
+		duplicates := make(map[string]bool)
 
 		scanner := bufio.NewScanner(strings.NewReader(stdout.String()))
 
@@ -710,11 +752,20 @@ func (d *btrfs) getSubvolumesMetaData(vol Volume) ([]BTRFSSubVolume, error) {
 				continue
 			}
 
-			uuidMap[filepath.Join(poolMountPath, fields[12])] = fields[10]
+			subVolPath := filepath.Join(poolMountPath, fields[12])
 
-			if fields[8] != "-" {
-				receivedUUIDMap[filepath.Join(poolMountPath, fields[12])] = fields[8]
+			// Paths are printed unescaped, so a line break in a file name can forge an entry for the path
+			// of a real subvolume. Do not trust a UUID for a path listed more than once.
+			_, found := uuidMap[subVolPath]
+			if found {
+				duplicates[subVolPath] = true
 			}
+
+			uuidMap[subVolPath] = fields[10]
+		}
+
+		for subVolPath := range duplicates {
+			delete(uuidMap, subVolPath)
 		}
 
 		for i, subVol := range subVols {
@@ -736,6 +787,9 @@ func (d *btrfs) getSubVolumeReceivedUUID(vol Volume) (string, error) {
 		return "", err
 	}
 
+	var receivedUUID string
+	matches := 0
+
 	scanner := bufio.NewScanner(strings.NewReader(stdout.String()))
 
 	for scanner.Scan() {
@@ -745,12 +799,19 @@ func (d *btrfs) getSubVolumeReceivedUUID(vol Volume) (string, error) {
 			continue
 		}
 
-		if vol.MountPath() == filepath.Join(poolMountPath, fields[10]) && fields[8] != "-" {
-			return fields[8], nil
+		if vol.MountPath() == filepath.Join(poolMountPath, fields[10]) {
+			matches++
+			receivedUUID = fields[8]
 		}
 	}
 
-	return "", nil
+	// Paths are printed unescaped, so a line break in a file name can forge an entry for the path of a
+	// real subvolume. Do not trust a received UUID for a path listed more than once.
+	if matches != 1 || receivedUUID == "-" {
+		return "", nil
+	}
+
+	return receivedUUID, nil
 }
 
 // BTRFSMetaDataHeader is the meta data header about the volumes being sent/stored.
