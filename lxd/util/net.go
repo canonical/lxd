@@ -73,6 +73,12 @@ func (a *inMemoryAddr) String() string {
 	return ""
 }
 
+// HTTPServerMaxHeaderBytes bounds the size of the request line and headers that LXD's HTTP servers accept.
+// Credentials in headers, query parameters and cookies are parsed before the caller is authenticated, so this bounds
+// the memory an unauthenticated request can cause to be allocated. It leaves room for OIDC access tokens carrying
+// group claims and for request URIs holding a percent-encoded path of up to PATH_MAX.
+const HTTPServerMaxHeaderBytes = 32 * 1024
+
 // CanonicalNetworkAddress parses the given network address and returns a string of the form "host:port",
 // possibly filling it with the default port if it's missing. It will also wrap a bare IPv6 address with square
 // brackets if needed.

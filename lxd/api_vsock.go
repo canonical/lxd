@@ -18,7 +18,8 @@ import (
 // vSockServer creates an http.Server capable of handling /dev/lxd requests over vsock.
 func vSockServer(d *Daemon) *http.Server {
 	return &http.Server{
-		Handler: devLXDAPI(d, vSockAuthenticator{}),
+		Handler:        devLXDAPI(d, vSockAuthenticator{}),
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
 	}
 }
 

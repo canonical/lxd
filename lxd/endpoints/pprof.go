@@ -19,7 +19,8 @@ func pprofCreateServer() *http.Server {
 
 	// Setup an http server
 	srv := &http.Server{
-		Handler: pprofMux,
+		Handler:        pprofMux,
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
 	}
 
 	return srv

@@ -221,8 +221,9 @@ func restServer(d *Daemon) *http.Server {
 	metrics.InitAPIMetrics()
 
 	return &http.Server{
-		Handler:     &lxdHTTPServer{r: mux, d: d},
-		ConnContext: request.SaveConnectionInContext,
+		Handler:        &lxdHTTPServer{r: mux, d: d},
+		ConnContext:    request.SaveConnectionInContext,
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
 	}
 }
 
@@ -257,7 +258,10 @@ func metricsServer(d *Daemon) *http.Server {
 		_ = response.NotFound(nil).Render(w, r)
 	})
 
-	return &http.Server{Handler: &lxdHTTPServer{r: mux, d: d}}
+	return &http.Server{
+		Handler:        &lxdHTTPServer{r: mux, d: d},
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
+	}
 }
 
 func storageBucketsServer(d *Daemon) *http.Server {
@@ -398,7 +402,10 @@ func storageBucketsServer(d *Daemon) *http.Server {
 		rproxy.ServeHTTP(w, r)
 	})
 
-	return &http.Server{Handler: &lxdHTTPServer{r: m, d: d}}
+	return &http.Server{
+		Handler:        &lxdHTTPServer{r: m, d: d},
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
+	}
 }
 
 type lxdHTTPServer struct {
