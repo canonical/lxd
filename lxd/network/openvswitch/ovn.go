@@ -496,22 +496,83 @@ func (o *OVN) LogicalRouterRouteAdd(routerName OVNRouter, mayExist bool, routes 
 	return nil
 }
 
-// LogicalRouterRouteDelete deletes a static route from the logical router.
-func (o *OVN) LogicalRouterRouteDelete(routerName OVNRouter, prefixes ...net.IPNet) error {
-	args := []string{}
-
-	// Delete specific destination routes on router.
-	for _, prefix := range prefixes {
-		if len(args) > 0 {
-			args = append(args, "--")
+// logicalRouterRouteMatches checks if an existing static route is the one described by route.
+// The next hop and port are only compared when set in route.
+func logicalRouterRouteMatches(ipPrefix string, nextHop string, outputPort string, route OVNRouterRoute) bool {
+	// Normal CIDR entry or IP-only entry.
+	if ipPrefix != route.Prefix.String() {
+		ones, bits := route.Prefix.Mask.Size()
+		if ones != bits || ipPrefix != route.Prefix.IP.String() {
+			return false
 		}
-
-		args = append(args, "--if-exists", "lr-route-del", string(routerName), prefix.String())
 	}
 
-	_, err := o.nbctl(args...)
+	if (nextHop == "discard") != route.Discard {
+		return false
+	}
+
+	if route.NextHop != nil && !route.NextHop.Equal(net.ParseIP(nextHop)) {
+		return false
+	}
+
+	if route.Port != "" && outputPort != string(route.Port) {
+		return false
+	}
+
+	return true
+}
+
+// LogicalRouterRouteDelete deletes static routes from the logical router.
+// Only the routes matching the prefix, and the next hop and port when set, are deleted, leaving other
+// routes for the same prefix alone.
+func (o *OVN) LogicalRouterRouteDelete(routerName OVNRouter, routes ...OVNRouterRoute) error {
+	if len(routes) == 0 {
+		return nil
+	}
+
+	// Get the static routes of the router.
+	output, err := o.nbctl("--data=bare", "--no-headings", "get", "logical_router", string(routerName), "static_routes")
 	if err != nil {
 		return err
+	}
+
+	routerRouteUUIDs := strings.Fields(output)
+	if len(routerRouteUUIDs) == 0 {
+		return nil
+	}
+
+	output, err = o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=_uuid,ip_prefix,nexthop,output_port", "list", "logical_router_static_route")
+	if err != nil {
+		return err
+	}
+
+	args := []string{}
+	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ",")
+		if len(fields) != 4 || !slices.Contains(routerRouteUUIDs, fields[0]) {
+			continue
+		}
+
+		for _, route := range routes {
+			if !logicalRouterRouteMatches(fields[1], fields[2], fields[3], route) {
+				continue
+			}
+
+			if len(args) > 0 {
+				args = append(args, "--")
+			}
+
+			args = append(args, "remove", "logical_router", string(routerName), "static_routes", fields[0])
+
+			break
+		}
+	}
+
+	if len(args) > 0 {
+		_, err = o.nbctl(args...)
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
