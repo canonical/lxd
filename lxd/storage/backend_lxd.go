@@ -6016,6 +6016,12 @@ func (b *lxdBackend) CreateCustomVolumeFromMigration(ctx context.Context, projec
 		}
 	}
 
+	// Refuse snapshots from the migration source for content types that do not support them.
+	contentType := drivers.ContentType(args.ContentType)
+	if len(args.Snapshots) > 0 && contentType != drivers.ContentTypeFS && contentType != drivers.ContentTypeBlock {
+		return fmt.Errorf("Volume of content type %q does not support snapshots", contentType)
+	}
+
 	var volumeConfig map[string]string
 
 	// Check if the volume exists in database.
