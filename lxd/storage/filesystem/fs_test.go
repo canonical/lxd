@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/shared/osroot"
 )
@@ -212,4 +213,53 @@ func TestRemoveLXCConfigFile(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		require.NoError(t, RemoveLXCConfigFile(t.TempDir()))
 	})
+}
+
+func TestUnescapeMountinfoPath(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{`/var/lib/lxd/devices/v1/disk.share.mnt`, `/var/lib/lxd/devices/v1/disk.share.mnt`},
+		{`/mnt/a\040b`, `/mnt/a b`},
+		{`/mnt/tab\011x`, "/mnt/tab\tx"},
+		{`/mnt/nl\012x`, "/mnt/nl\nx"},
+		{`/mnt/back\134slash`, `/mnt/back\slash`},
+		{`/mnt/trailing\`, `/mnt/trailing\`},
+		{`/mnt/short\04`, `/mnt/short\04`},
+		{`/mnt/notoctal\09x`, `/mnt/notoctal\09x`},
+		{`/mnt/toolarge\777`, `/mnt/toolarge\777`},
+	}
+
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, unescapeMountinfoPath(tt.in), tt.in)
+	}
+}
+
+// TestIsMountPointSpacedBindMount checks bind mounts on the same filesystem whose paths have spaces.
+// The device numbers are equal, so only the mountinfo entry can tell that the path is a mount point.
+// The kernel escapes ASCII whitespace in mountinfo but leaves other Unicode whitespace as it is.
+// Mounting needs root, for example in a user and mount namespace with `unshare -Urm`.
+func TestIsMountPointSpacedBindMount(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to create mounts")
+	}
+
+	for _, name := range []string{"dst dir", "dst\ttab", "dst\u2003em space", "dst\u00a0no-break space"} {
+		t.Run(name, func(t *testing.T) {
+			base := filepath.Join(t.TempDir(), "with space")
+			require.NoError(t, os.Mkdir(base, 0o700))
+
+			src := filepath.Join(base, "src dir")
+			dst := filepath.Join(base, name)
+			require.NoError(t, os.Mkdir(src, 0o700))
+			require.NoError(t, os.Mkdir(dst, 0o700))
+
+			require.NoError(t, unix.Mount(src, dst, "none", unix.MS_BIND, ""))
+			t.Cleanup(func() { _ = unix.Unmount(dst, unix.MNT_DETACH) })
+
+			assert.True(t, IsMountPoint(dst), "bind mount at %q is not detected", dst)
+			assert.False(t, IsMountPoint(src), "bind source is not a mount point")
+		})
+	}
 }
