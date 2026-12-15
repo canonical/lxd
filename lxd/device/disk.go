@@ -889,6 +889,13 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 
 				revert.Add(revertFunc)
 
+				// The share stays mounted on the host while the VM runs, and only virtiofsd needs it.
+				// Setuid files and device nodes that the guest puts on it must not take effect on the host.
+				err = filesystem.SetMountNoSuidNoDev(mount.DevPath)
+				if err != nil {
+					return nil, err
+				}
+
 				mount.TargetPath = d.config["path"]
 				mount.FSType = "9p"
 
