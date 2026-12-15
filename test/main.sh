@@ -631,6 +631,7 @@ if [ "${1:-"all"}" != "snap" ] && [ "${1:-"all"}" != "cluster" ]; then
     run_test test_network_forward "network address forwards"
     run_test test_network_zone "network DNS zones"
     run_test test_network_ovn "OVN network management"
+    run_test test_network_ovn_cross_project "OVN cross-project restrictions"
     run_test test_idmap "id mapping"
     run_test test_template "file templating"
     run_test test_pki "PKI mode"

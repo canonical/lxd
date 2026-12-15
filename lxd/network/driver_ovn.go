@@ -3837,7 +3837,7 @@ func (n *ovn) instanceDevicePortRoutesParse(deviceConfig map[string]string) (int
 }
 
 // InstanceDevicePortValidateExternalRoutes validates the external routes for an OVN instance port.
-func (n *ovn) InstanceDevicePortValidateExternalRoutes(deviceInstance instance.Instance, deviceName string, portExternalRoutes []*net.IPNet) error {
+func (n *ovn) InstanceDevicePortValidateExternalRoutes(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, portExternalRoutes []*net.IPNet) error {
 	var p *api.Project
 	var uplink *api.Network
 
@@ -3896,6 +3896,15 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(deviceInstance instance.I
 		return err
 	}
 
+	// Get the restricted subnets of the instance's project when it uses a network from another project.
+	var instanceRestrictedSubnets []*net.IPNet
+	if instanceProject.Name != n.project {
+		instanceRestrictedSubnets, err = n.projectRestrictedSubnets(&instanceProject, n.config["network"])
+		if err != nil {
+			return err
+		}
+	}
+
 	// Check if uplink has routed ingress anycast mode enabled, as this relaxes the overlap checks.
 	ipv4UplinkAnycast := n.uplinkHasIngressRoutedAnycastIPv4(uplink)
 	ipv6UplinkAnycast := n.uplinkHasIngressRoutedAnycastIPv6(uplink)
@@ -3906,6 +3915,14 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(deviceInstance instance.I
 		err = n.validateExternalSubnet(uplinkRoutes, projectRestrictedSubnets, portExternalRoute)
 		if err != nil {
 			return err
+		}
+
+		// Check the external port route is allowed within the instance project's restricted subnets too.
+		if instanceRestrictedSubnets != nil {
+			err = n.validateExternalSubnet(uplinkRoutes, instanceRestrictedSubnets, portExternalRoute)
+			if err != nil {
+				return err
+			}
 		}
 
 		// Skip overlap checks if the external route's protocol has anycast mode enabled on the uplink.

@@ -1,0 +1,47 @@
+test_network_ovn_cross_project() {
+  if ! ovn_enabled; then
+    export TEST_UNMET_REQUIREMENT="OVN not configured"
+    return
+  fi
+
+  setup_ovn
+
+  local uplink_network="xupl$$"
+  local ovn_network="xovn$$"
+  local project="xproj$$"
+  local pool
+  pool="$(lxc profile device get default root pool)"
+
+  echo "==> Create an uplink and a default project OVN network shared with a restricted project."
+  ip link add xdummy0 type dummy
+  lxc network create "${uplink_network}" --type=physical parent=xdummy0 \
+    ipv4.gateway=192.0.2.1/24 ipv6.gateway=2001:db8:1:2::1/64 \
+    ipv4.ovn.ranges=192.0.2.100-192.0.2.254 ipv6.ovn.ranges=2001:db8:1:2::100-2001:db8:1:2::254 \
+    ipv4.routes=192.0.2.0/24,198.51.100.0/24 ipv6.routes=2001:db8:1:2::/64,2001:db8:2::/64
+  lxc network create "${ovn_network}" --type=ovn network="${uplink_network}" \
+    ipv4.address=10.24.150.1/24 ipv4.nat=true ipv6.address=fd42:bd85:5f89:6293::1/64 ipv6.nat=true
+
+  lxc project create "${project}" -c features.networks=false -c features.images=false -c features.profiles=true \
+    -c restricted=true -c restricted.networks.access="${ovn_network}"
+  lxc profile device add default root disk path=/ pool="${pool}" --project "${project}"
+  lxc profile device add default eth0 nic network="${ovn_network}" --project "${project}"
+  lxc init --empty c1 --project "${project}"
+
+  echo "==> External routes of a NIC on a shared network are limited to the instance project's restricted subnets."
+  lxc project set "${project}" restricted.networks.subnets="${uplink_network}:198.51.100.0/26"
+  ! lxc config device override c1 eth0 ipv4.routes.external=198.51.100.128/26 --project "${project}" || false
+  lxc config device override c1 eth0 ipv4.routes.external=198.51.100.0/26 --project "${project}"
+  lxc config device remove c1 eth0 --project "${project}"
+  lxc project unset "${project}" restricted.networks.subnets
+
+  echo "==> Cleanup."
+  lxc delete c1 --project "${project}"
+  lxc profile device remove default eth0 --project "${project}"
+  lxc profile device remove default root --project "${project}"
+  lxc project delete "${project}"
+  lxc network delete "${ovn_network}"
+  lxc network delete "${uplink_network}"
+  ip link delete xdummy0
+
+  unset_ovn_configuration
+}
