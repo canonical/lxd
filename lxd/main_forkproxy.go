@@ -722,7 +722,7 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 				continue
 			}
 
-			err := listenerInstance(epFd, lAddr, cAddr, curFd, srcConn, args[11] == "true")
+			err := listenerInstance(epFd, lAddr, cAddr, curFd, srcConn, shared.IsTrue(args[11]))
 			if err != nil {
 				fmt.Printf("Warning: Failed to prepare new listener instance: %v\n", err)
 			}
