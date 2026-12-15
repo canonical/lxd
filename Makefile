@@ -144,8 +144,13 @@ syscallmount:
 	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/syscallmount
 	@echo "$@ built successfully"
 
+.PHONY: bpfload
+bpfload:
+	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/bpfload
+	@echo "$@ built successfully"
+
 .PHONY: test-binaries
-test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr sched_setscheduler syscallmount
+test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr sched_setscheduler syscallmount bpfload
 	@echo "$@ built successfully"
 
 .PHONY: dqlite
