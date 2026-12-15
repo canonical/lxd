@@ -610,36 +610,18 @@ func findIdmap(state *state.State, cName string, isolatedStr string, configBase 
 
 	sort.Sort(mapentries)
 
-	for i := range mapentries {
-		if i == 0 {
-			if mapentries[0].Hostid < offset+size {
-				offset = mapentries[0].Hostid + mapentries[0].Maprange
-				continue
-			}
-
-			set, err := mkIdmap(offset, size)
-			if err != nil && err == idmap.ErrHostIdIsSubId {
-				return nil, 0, err
-			}
-
-			return set, offset, nil
-		}
-
-		if mapentries[i-1].Hostid+mapentries[i-1].Maprange > offset {
-			offset = mapentries[i-1].Hostid + mapentries[i-1].Maprange
+	// Find the first gap that fits, only ever moving the offset up.
+	for _, entry := range mapentries {
+		// Skip ranges ending below the offset, such as those of containers recording a base of 0.
+		if entry.Hostid+entry.Maprange <= offset {
 			continue
 		}
 
-		offset = mapentries[i-1].Hostid + mapentries[i-1].Maprange
-		if offset+size < mapentries[i].Hostid {
-			set, err := mkIdmap(offset, size)
-			if err != nil && err == idmap.ErrHostIdIsSubId {
-				return nil, 0, err
-			}
-
-			return set, offset, nil
+		if offset+size <= entry.Hostid {
+			break
 		}
-		offset = mapentries[i].Hostid + mapentries[i].Maprange
+
+		offset = entry.Hostid + entry.Maprange
 	}
 
 	if offset+size < state.OS.IdmapSet.Idmap[0].Hostid+state.OS.IdmapSet.Idmap[0].Maprange {
