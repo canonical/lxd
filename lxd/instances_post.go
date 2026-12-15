@@ -1292,6 +1292,12 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		return response.InternalError(err)
 	}
 
+	// Check that the instance name is not already in use before touching storage.
+	err = checkInstanceNameAvailable(r.Context(), s, bInfo.Project, bInfo.Name)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Ensure the backup's config included in the index reflects the current state.
 	// It is used later to create the actual backup's config.
 	err = backup.UpdateInstanceConfigInPlace(s.DB.Cluster, bInfo)
@@ -1314,6 +1320,20 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		// Check if the backup is optimized that the source pool driver matches the target pool driver.
 		if *bInfo.OptimizedStorage && pool.Driver().Info().Name != bInfo.Backend {
 			return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, pool.Driver().Info().Name)
+		}
+
+		// The volume is unpacked before the instance is created in the database, so serialize imports
+		// under the same name until the instance exists, and check the name again once holding the lock.
+		unlock, err := instanceOperationLock(ctx, bInfo.Project, bInfo.Name)
+		if err != nil {
+			return err
+		}
+
+		defer unlock()
+
+		err = checkInstanceNameAvailable(ctx, s, bInfo.Project, bInfo.Name)
+		if err != nil {
+			return err
 		}
 
 		// Dump tarball to storage. Because the backup file is unpacked and restored onto the storage
@@ -1381,6 +1401,20 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 	revert.Success()
 	return response.OperationResponse(op)
+}
+
+// checkInstanceNameAvailable returns a conflict error if an instance with the given name exists in the project.
+func checkInstanceNameAvailable(ctx context.Context, s *state.State, projectName string, instanceName string) error {
+	return s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		existingID, err := tx.GetInstanceID(ctx, projectName, instanceName)
+		if err != nil && !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return fmt.Errorf("Failed checking for existing instance: %w", err)
+		} else if existingID > 0 {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q already exists", instanceName)
+		}
+
+		return nil
+	})
 }
 
 // instanceProfilesFromNames loads the named profiles from the database and returns them as API
