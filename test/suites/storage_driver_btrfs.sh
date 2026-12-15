@@ -154,6 +154,40 @@ test_storage_driver_btrfs() {
     lxc exec c1pool1 -- touch /a/b/c/w.txt
 
     lxc delete -f c1pool1
+
+    sub_test "Forged subvolume list entries are not followed"
+    pool1_path="${LXD_DIR}/storage-pools/lxdtest-$(basename "${LXD_DIR}")-pool1"
+    lxc init testimage victim -s "lxdtest-$(basename "${LXD_DIR}")-pool1"
+    lxc init testimage attacker -s "lxdtest-$(basename "${LXD_DIR}")-pool1"
+    echo secret > "${pool1_path}/containers/victim/rootfs/secret"
+
+    # "btrfs subvolume list" prints paths unescaped, so a subvolume below a directory whose name contains a
+    # line break makes it print a forged entry for "containers/attacker/rootfs/link", a symlink to the victim.
+    forged_dir="${pool1_path}/containers/attacker/rootfs/$(printf 'a b\nID 1 gen 1 top level 5 path containers')"
+    mkdir -p "${forged_dir}/attacker/rootfs"
+    btrfs subvolume create "${forged_dir}/attacker/rootfs/link"
+    ln -s ../../victim "${pool1_path}/containers/attacker/rootfs/link"
+    btrfs subvolume list "${pool1_path}" | grep -xF "ID 1 gen 1 top level 5 path containers/attacker/rootfs/link"
+
+    # Snapshotting must not copy the victim into the snapshot through the symlink.
+    lxc snapshot attacker snap0
+    [ -L "${pool1_path}/containers-snapshots/attacker/snap0/rootfs/link" ]
+    if [ -e "${pool1_path}/containers-snapshots/attacker/snap0/rootfs/link/rootfs/secret" ]; then
+      echo "ERROR: Snapshot of attacker contains the victim volume"
+      exit 1
+    fi
+
+    lxc delete attacker/snap0
+
+    # Deleting the instance must not delete the victim through the symlink. The real nested subvolume is
+    # hidden from the listing by the line break, so the deletion fails until it is removed.
+    lxc delete attacker || true
+    [ "$(stat -c %i "${pool1_path}/containers/victim")" = "256" ]
+    [ "$(cat "${pool1_path}/containers/victim/rootfs/secret")" = "secret" ]
+    btrfs subvolume delete "${forged_dir}/attacker/rootfs/link"
+    lxc delete attacker
+    lxc delete victim
+
     lxc profile device remove default root
     lxc storage delete "lxdtest-$(basename "${LXD_DIR}")-pool1"
     lxc storage delete "lxdtest-$(basename "${LXD_DIR}")-pool2"
