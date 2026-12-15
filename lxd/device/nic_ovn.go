@@ -42,6 +42,7 @@ type ovnNet interface {
 	InstanceDevicePortStart(opts *network.OVNInstanceNICSetupOpts, securityACLsRemove []string) (openvswitch.OVNSwitchPort, error)
 	InstanceDevicePortRemove(instanceUUID string, deviceName string, deviceConfig deviceConfig.Device) error
 	InstanceDevicePortIPs(instanceUUID string, deviceName string) ([]net.IP, error)
+	InstanceDevicePortValidateAddresses(instanceUUID string, deviceName string, ipv4Address string, ipv6Address string, hwaddr string) error
 }
 
 type nicOVN struct {
@@ -412,7 +413,7 @@ func (d *nicOVN) checkAddressConflict() error {
 	}
 
 	// Check if any instance devices use this network.
-	return network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
+	err := network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
 		// Skip our own device. This avoids triggering duplicate device errors during
 		// updates or when making temporary copies of our instance during migrations.
 		sameLogicalInstance := instance.IsSameLogicalInstance(d.inst, &inst)
@@ -456,6 +457,26 @@ func (d *nicOVN) checkAddressConflict() error {
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// checkPortAddressConflict checks that the NIC's addresses aren't held by another port on the network's
+// internal switch (their dynamic addresses aren't in the NIC configs).
+// This needs the OVN northbound database, so it is only run right before the NIC's port is set up on start
+// or update rather than during validation. Instances with conflicting NICs can still be created, copied or
+// restored, as with the other address conflicts, but the NIC can't be started.
+// Returns api.StatusError with status code set to http.StatusConflict if conflicting address found.
+func (d *nicOVN) checkPortAddressConflict() error {
+	hwaddr := d.config["hwaddr"]
+	if hwaddr == "" {
+		hwaddr = d.volatileGet()["hwaddr"]
+	}
+
+	return d.network.InstanceDevicePortValidateAddresses(d.inst.LocalConfig()["volatile.uuid"], d.name, d.config["ipv4.address"], d.config["ipv6.address"], hwaddr)
 }
 
 // Add is run when a device is added to a non-snapshot instance whether or not the instance is running.
@@ -475,6 +496,19 @@ func (d *nicOVN) Add() error {
 	})
 	if err != nil {
 		return fmt.Errorf("Failed to load uplink network %q: %w", uplinkNetworkName, err)
+	}
+
+	// Don't create the port if its addresses are held by another NIC's port. As with the other address
+	// conflicts, this still allows the instance to be created, copied or restored, and the conflict is
+	// reported when starting the NIC.
+	err = d.checkPortAddressConflict()
+	if err != nil {
+		if api.StatusErrorCheck(err, http.StatusConflict) {
+			d.logger.Warn("Skipping OVN port creation due to address conflict", logger.Ctx{"err": err})
+			return nil
+		}
+
+		return err
 	}
 
 	err = d.network.InstanceDevicePortAdd(d.inst.LocalConfig()["volatile.uuid"], d.name, d.config)
@@ -614,6 +648,12 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 
 	// Populate device config with volatile fields if needed.
 	networkVethFillFromVolatile(d.config, saveData)
+
+	// Ensure the underlying OVN logical switch port exists and its addresses do not conflict.
+	err = d.checkPortAddressConflict()
+	if err != nil {
+		return nil, err
+	}
 
 	// Add new OVN logical switch port for instance.
 	logicalPortName, err := d.network.InstanceDevicePortStart(&network.OVNInstanceNICSetupOpts{
@@ -881,6 +921,13 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 
 	// Apply any changes needed when assigned ACLs change.
 	if d.config["security.acls"] != oldConfig["security.acls"] {
+		// Check the addresses against the other ports before creating or updating the port, which an ACL
+		// change also does, as Add() skips creating the port of a NIC with a conflicting address.
+		err := d.checkPortAddressConflict()
+		if err != nil {
+			return err
+		}
+
 		// Work out which ACLs have been removed and remove logical port from those groups.
 		oldACLs := shared.SplitNTrimSpace(oldConfig["security.acls"], ",", -1, true)
 		newACLs := shared.SplitNTrimSpace(d.config["security.acls"], ",", -1, true)

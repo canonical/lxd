@@ -3891,6 +3891,59 @@ func ovnNICRouteConflict(existingRoutes []openvswitch.OVNRouterRoute, routes []o
 	return ovnRouteConflict(protected, routes)
 }
 
+// InstanceDevicePortValidateAddresses checks that no other port on the internal switch holds the NIC's addresses.
+// Returns api.StatusError with status code set to http.StatusConflict if conflicting address found.
+func (n *ovn) InstanceDevicePortValidateAddresses(instanceUUID string, deviceName string, ipv4Address string, ipv6Address string, hwaddr string) error {
+	addresses := make([]net.IP, 0, 3)
+	for _, value := range []string{ipv4Address, ipv6Address} {
+		address := net.ParseIP(value)
+		if address != nil {
+			addresses = append(addresses, address)
+		}
+	}
+
+	// Without a static IPv6 address the port gets the EUI64 one.
+	_, routerIntPortIPv6Net, _ := n.parseRouterIntPortIPv6Net()
+	mac, _ := net.ParseMAC(hwaddr)
+	if ipv6Address == "" && routerIntPortIPv6Net != nil && mac != nil {
+		eui64IP, err := eui64.ParseMAC(routerIntPortIPv6Net.IP, mac)
+		if err == nil {
+			addresses = append(addresses, eui64IP)
+		}
+	}
+
+	if len(addresses) == 0 {
+		return nil
+	}
+
+	client, err := openvswitch.NewOVN(n.state.GlobalConfig.NetworkOVNNorthboundConnection(), n.state.GlobalConfig.NetworkOVNSSL)
+	if err != nil {
+		return fmt.Errorf("Failed getting OVN client: %w", err)
+	}
+
+	// The ports also have the dynamic and generated addresses that aren't part of the NIC configs.
+	existingPortIPs, err := client.LogicalSwitchIPs(n.getIntSwitchName())
+	if err != nil {
+		return fmt.Errorf("Failed getting existing switch port IPs: %w", err)
+	}
+
+	instancePortName := n.getInstanceDevicePortName(instanceUUID, deviceName)
+	for portName, ips := range existingPortIPs {
+		// Skip our own port (this allows for its dynamic addresses to be made static).
+		if portName == instancePortName {
+			continue
+		}
+
+		for _, address := range addresses {
+			if slices.ContainsFunc(ips, address.Equal) {
+				return api.StatusErrorf(http.StatusConflict, "IP address %q already in use on another NIC", address.String())
+			}
+		}
+	}
+
+	return nil
+}
+
 // ovnRouteConflict returns an error if any of the routes would replace an existing route for the same
 // prefix going to a different next hop or port.
 func ovnRouteConflict(existingRoutes []openvswitch.OVNRouterRoute, routes []openvswitch.OVNRouterRoute) error {
