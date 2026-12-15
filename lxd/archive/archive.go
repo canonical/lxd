@@ -155,9 +155,17 @@ func CommonTarExtractArgs(targetDir string) []string {
 	}
 }
 
-func tarExtractArgs(targetDir string, isImage bool, extractArgs []string) []string {
+type unpackTarget int
+
+const (
+	rawVolume unpackTarget = iota
+	imageVolume
+	imageRootfs
+)
+
+func tarExtractArgs(targetDir string, target unpackTarget, extractArgs []string) []string {
 	args := []string{}
-	if isImage {
+	if target != rawVolume {
 		// Exclude /dev.
 		args = append(args,
 			"--anchored",
@@ -165,6 +173,11 @@ func tarExtractArgs(targetDir string, isImage bool, extractArgs []string) []stri
 			"--exclude=dev/*",
 			"--exclude=/dev/*",
 			"--exclude=./dev/*",
+		)
+	}
+
+	if target == imageVolume {
+		args = append(args,
 			"--exclude=rootfs/dev/*",
 			"--exclude=/rootfs/dev/*",
 			"--exclude=./rootfs/dev/*",
@@ -172,7 +185,7 @@ func tarExtractArgs(targetDir string, isImage bool, extractArgs []string) []stri
 	}
 
 	args = append(args, CommonTarExtractArgs(targetDir)...)
-	if isImage {
+	if target == imageVolume {
 		args = append(args, "--no-overwrite-dir")
 	}
 
@@ -183,13 +196,13 @@ func tarExtractArgs(targetDir string, isImage bool, extractArgs []string) []stri
 }
 
 // doUnpack unpacks the specified file to the given path.
-// When isImage is true, /dev is excluded:
+// For image volumes and root filesystems, /dev is excluded:
 //   - Security scanning will fail if device nodes are present, else static device nodes can reference host devices.
 //   - Standard devices are mounted under /dev (see https://canonical.com/lxd/docs/latest/reference/standard_devices/).
 //     No other devices are allowed, unless added via `unix-{char,block}` devices in instance or profile configuration.
 //   - Images from the built-in "ubuntu" image registry contain device nodes (only under /dev), so these files must be
 //     excluded to be compatible and pass security scans (this also simplifies the resulting filesystem).
-func doUnpack(s *state.State, file string, path string, blockBackend bool, isImage bool, tracker *ioprogress.ProgressTracker) error {
+func doUnpack(s *state.State, file string, path string, blockBackend bool, target unpackTarget, tracker *ioprogress.ProgressTracker) error {
 	extractArgs, extension, unpacker, err := shared.DetectCompression(file)
 	if err != nil {
 		return err
@@ -198,11 +211,10 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 	command := ""
 	args := []string{}
 	var allowedCmds []string
-	var reader io.Reader
+	var reader io.ReadCloser
 	if strings.HasPrefix(extension, ".tar") {
 		command = "tar"
-
-		args = tarExtractArgs(path, isImage, extractArgs)
+		args = tarExtractArgs(path, target, extractArgs)
 
 		f, err := os.Open(file)
 		if err != nil {
@@ -212,8 +224,6 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 		defer func() { _ = f.Close() }()
 
 		reader = f
-
-		// Attach the ProgressTracker if supplied.
 		if tracker != nil {
 			fsinfo, err := f.Stat()
 			if err != nil {
@@ -221,10 +231,7 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 			}
 
 			tracker.Length = fsinfo.Size()
-			reader = &ioprogress.ProgressReader{
-				ReadCloser: f,
-				Tracker:    tracker,
-			}
+			reader = &ioprogress.ProgressReader{ReadCloser: f, Tracker: tracker}
 		}
 
 		// Allow supplementary commands for the unpacker to use.
@@ -237,9 +244,15 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 		command = "unsquashfs"
 		args = append(args, "-f", "-d", path, "-n", "-xattrs-exclude", `^security\.selinux$`)
 
-		// Exclude /dev. The arguments below cover both split and unified images.
-		if isImage {
-			args = append(args, "-ex", "dev/*", "rootfs/dev/*", ";")
+		// Exclude /dev. The arguments below cover both split and unified images,
+		// including dotfiles (unsquashfs globbing uses FNM_PERIOD).
+		if target != rawVolume {
+			args = append(args, "-ex", "dev/*", "dev/.*")
+			if target == imageVolume {
+				args = append(args, "rootfs/dev/*", "rootfs/dev/.*")
+			}
+
+			args = append(args, ";")
 		}
 
 		// Limit unsquashfs chunk size to 10% of memory and up to 256MiB (default)
@@ -263,12 +276,7 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 
 	defer func() { _ = outputDir.Close() }()
 
-	var readCloser io.ReadCloser
-	if reader != nil {
-		readCloser = io.NopCloser(reader)
-	}
-
-	err = ExtractWithFds(s, command, args, allowedCmds, file, readCloser, outputDir)
+	err = ExtractWithFds(s, command, args, allowedCmds, file, reader, outputDir)
 	if err != nil {
 		// Check if we ran out of space
 		fs := unix.Statfs_t{}
@@ -281,18 +289,25 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 		// Check if we're running out of space
 		if int64(fs.Bfree) < 10 {
 			if blockBackend {
-				return errors.New("Unable to unpack image, run out of disk space (consider increasing your pool's volume.size)")
+				return errors.New("Cannot unpack image, run out of disk space (consider increasing your pool's volume.size)")
 			}
 
-			return errors.New("Unable to unpack image, run out of disk space")
+			return errors.New("Cannot unpack image, run out of disk space")
 		}
 
 		logger.Warn("Unpack failed", logger.Ctx{"file": file, "allowedCmds": allowedCmds, "extension": extension, "path": path, "err": err})
 		return fmt.Errorf("Unpack failed: %w", err)
 	}
 
+	if target != rawVolume {
+		err = cleanImageDevDirs(path, target)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Scan the received tree for any malicious files.
-	err = filesystem.SecurityScan(path, isImage)
+	err = filesystem.SecurityScan(path, target == imageVolume)
 	if err != nil {
 		return err
 	}
@@ -300,12 +315,103 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, isIma
 	return nil
 }
 
+// cleanImageDevDirs removes any entries extracted under dev/ or rootfs/dev/ in an unpacked image
+// and rejects a non-directory entry at either location. GNU tar evaluates --exclude patterns before
+// normalizing member names, so non-canonical paths such as "././dev/foo" can bypass --anchored
+// --exclude rules while still landing inside dev/.
+func cleanImageDevDirs(path string, target unpackTarget) error {
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	err = cleanDevDirInRoot(root, "dev", "dev")
+	if err != nil {
+		return err
+	}
+
+	if target == imageRootfs {
+		return nil
+	}
+
+	rootfsInfo, err := root.Lstat("rootfs")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if !rootfsInfo.IsDir() {
+		return nil
+	}
+
+	rootfsRoot, err := root.OpenRoot("rootfs")
+	if err != nil {
+		return fmt.Errorf("Failed opening image rootfs directory: %w", err)
+	}
+
+	defer func() { _ = rootfsRoot.Close() }()
+
+	return cleanDevDirInRoot(rootfsRoot, "dev", "rootfs/dev")
+}
+
+func cleanDevDirInRoot(parent *os.Root, name string, displayPath string) error {
+	info, err := parent.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	if !info.IsDir() {
+		return fmt.Errorf("Image %q entry is not a directory", displayPath)
+	}
+
+	devRoot, err := parent.OpenRoot(name)
+	if err != nil {
+		return fmt.Errorf("Failed opening image %q directory: %w", displayPath, err)
+	}
+
+	defer func() { _ = devRoot.Close() }()
+
+	dirFile, err := devRoot.Open(".")
+	if err != nil {
+		return err
+	}
+
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		err = devRoot.RemoveAll(entry.Name())
+		if err != nil {
+			return fmt.Errorf("Failed removing image %q entry %q: %w", displayPath, entry.Name(), err)
+		}
+	}
+
+	return nil
+}
+
 // UnpackImage extracts image from archive.
 func UnpackImage(s *state.State, file string, path string, blockBackend bool, tracker *ioprogress.ProgressTracker) error {
-	return doUnpack(s, file, path, blockBackend, true, tracker)
+	return doUnpack(s, file, path, blockBackend, imageVolume, tracker)
+}
+
+// UnpackImageRootfs extracts a split image's guest filesystem, including its root metadata.
+func UnpackImageRootfs(s *state.State, file string, path string, blockBackend bool, tracker *ioprogress.ProgressTracker) error {
+	return doUnpack(s, file, path, blockBackend, imageRootfs, tracker)
 }
 
 // UnpackRaw extracts all content from archive.
 func UnpackRaw(s *state.State, file string, path string, blockBackend bool, tracker *ioprogress.ProgressTracker) error {
-	return doUnpack(s, file, path, blockBackend, false, tracker)
+	return doUnpack(s, file, path, blockBackend, rawVolume, tracker)
 }
