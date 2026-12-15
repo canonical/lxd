@@ -49,6 +49,7 @@ test_container_devices_proxy() {
 
   container_devices_proxy_validation
   container_devices_proxy_tcp
+  container_devices_proxy_tcp_proxy_protocol
   container_devices_proxy_tcp_unix
   container_devices_proxy_tcp_udp
   container_devices_proxy_udp
@@ -125,6 +126,34 @@ container_devices_proxy_validation() {
 
   # Check that the forkproxy process is gone so the same listen address can be used again.
   lxc config device add proxyTester proxyDev proxy "listen=tcp:127.0.0.1:$HOST_TCP_PORT" connect=tcp:127.0.0.1:4321 bind=host
+
+  lxc delete -f proxyTester
+}
+
+container_devices_proxy_tcp_proxy_protocol() {
+  echo "====> Testing tcp proxying with proxy_protocol"
+
+  MESSAGE="Proxy device test string: proxy_protocol"
+  lxc launch testimage proxyTester
+  PID="$(lxc query /1.0/instances/proxyTester/state | jq --exit-status .pid)"
+
+  # Any boolean value accepted by the validator must enable the PROXY header.
+  for value in true yes 1 on; do
+    nsenter -n -U -t "${PID}" -- socat tcp4-listen:4321 exec:/bin/cat &
+    NSENTER_PID=$!
+    wait_container_port "${PID}" tcp 4321
+    lxc config device add proxyTester proxyDev proxy "listen=tcp:127.0.0.1:$HOST_TCP_PORT" connect=tcp:127.0.0.1:4321 bind=host proxy_protocol="${value}"
+
+    ECHO=$( echo "${MESSAGE}" | socat - tcp4:127.0.0.1:"${HOST_TCP_PORT}",shut-down)
+    kill "${NSENTER_PID}" 2>/dev/null || true
+    wait "${NSENTER_PID}" 2>/dev/null || true
+    lxc config device remove proxyTester proxyDev
+
+    if [[ "${ECHO%%$'\n'*}" != "PROXY TCP4 "* ]]; then
+      echo "Proxy device did not send the PROXY header with proxy_protocol=${value}"
+      false
+    fi
+  done
 
   lxc delete -f proxyTester
 }
