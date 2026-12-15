@@ -90,6 +90,34 @@ func checkProfileNICDeviceUsage(ctx context.Context, tx *db.ClusterTx, insts map
 	return nil
 }
 
+// checkProfileRootDiskUsage checks that a profile update does not change or remove the
+// expanded root disk pool of any instance using the profile.
+// This also covers a profile gaining a root disk it did not have before, which would move
+// the root disk of instances that inherited it from another profile.
+func checkProfileRootDiskUsage(insts map[int]db.InstanceArgs, profileName string, newDevices map[string]map[string]string) error {
+	for _, inst := range insts {
+		_, oldRootDiskDevice, err := api.GetRootDiskDevice(instancetype.ExpandInstanceDevices(inst.Devices, inst.Profiles).CloneNative())
+		if err != nil {
+			continue
+		}
+
+		// Expand the instance devices with the new profile devices.
+		newProfiles := slices.Clone(inst.Profiles)
+		for i := range newProfiles {
+			if newProfiles[i].Name == profileName {
+				newProfiles[i].Devices = newDevices
+			}
+		}
+
+		_, newRootDiskDevice, err := api.GetRootDiskDevice(instancetype.ExpandInstanceDevices(inst.Devices, newProfiles).CloneNative())
+		if err != nil || oldRootDiskDevice["pool"] != newRootDiskDevice["pool"] {
+			return errors.New("At least one instance relies on this profile's root disk device")
+		}
+	}
+
+	return nil
+}
+
 func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profileName string, profile *api.Profile, req api.ProfilePut) error {
 	// Quick checks.
 	err := instance.ValidConfig(s.OS, req.Config, false, instancetype.Any)
@@ -104,53 +132,8 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 		return err
 	}
 
-	insts, projects, err := getProfileInstancesInfo(ctx, s.DB.Cluster, p.Name, profileName)
-	if err != nil {
-		return fmt.Errorf("Failed querying instances associated with profile %q: %w", profileName, err)
-	}
-
-	// Check if the root disk device's pool would be changed or removed and prevent that if there are instances
-	// using that root disk device.
-	oldProfileRootDiskDeviceKey, oldProfileRootDiskDevice, _ := api.GetRootDiskDevice(profile.Devices)
-	_, newProfileRootDiskDevice, _ := api.GetRootDiskDevice(req.Devices)
-	if oldProfileRootDiskDevice["pool"] != newProfileRootDiskDevice["pool"] {
-		// Check for instances using the device.
-		for _, inst := range insts {
-			// Check if the device is locally overridden.
-			k, v, _ := api.GetRootDiskDevice(inst.Devices.CloneNative())
-			if k != "" && v["pool"] != "" {
-				continue
-			}
-
-			err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-				// Check what profile the device comes from by working backwards along the profiles list.
-				for _, v := range slices.Backward(inst.Profiles) {
-					_, profile, err := tx.GetProfile(ctx, p.Name, v.Name)
-					if err != nil {
-						return err
-					}
-
-					// Check if we find a match for the device.
-					_, ok := profile.Devices[oldProfileRootDiskDeviceKey]
-					if ok {
-						// Found the profile.
-						if v.Name == profileName {
-							// If it's the current profile, then we can't modify that root device.
-							return errors.New("At least one instance relies on this profile's root disk device")
-						}
-
-						// If it's not, then move on to the next instance.
-						break
-					}
-				}
-
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-		}
-	}
+	var insts map[int]db.InstanceArgs
+	var projects map[string]*api.Project
 
 	// Check the OVN external routes the profile change brings to its instances aren't used elsewhere.
 	// Instance device validation doesn't run for profile changes until after they're saved.
@@ -160,19 +143,26 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 	}
 
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		// Check project limits and restrictions for the profile's own project and for every
-		// project whose instances inherit the profile. A profile can be shared by instances
-		// across projects with different restrictions, so the proposed configuration must satisfy
-		// each affected project's restrictions, not just those of the profile's own project. The
-		// validation and the write stay in one transaction, so a concurrent profile attachment or
-		// project restriction change cannot bypass the check.
-		projectInstNames, err := tx.GetInstancesWithProfile(ctx, p.Name, profileName)
+		// Query instances using the profile, check root disk pool invariance, check project
+		// limits and restrictions for the profile's own project and every project whose
+		// instances inherit the profile, and write the updated profile all in one transaction
+		// so a concurrent profile attachment or project restriction change cannot bypass any
+		// check.
+		var err error
+
+		insts, projects, err = getProfileInstancesInfoTx(ctx, tx, p.Name, profileName)
+		if err != nil {
+			return fmt.Errorf("Failed querying instances associated with profile %q: %w", profileName, err)
+		}
+
+		// Check that the update does not change or remove the root disk pool of an instance using the profile.
+		err = checkProfileRootDiskUsage(insts, profileName, req.Devices)
 		if err != nil {
 			return err
 		}
 
 		affectedProjects := []string{p.Name}
-		for instProject := range projectInstNames {
+		for instProject := range projects {
 			if instProject != p.Name {
 				affectedProjects = append(affectedProjects, instProject)
 			}
@@ -382,58 +372,60 @@ func doProfileUpdateInstance(ctx context.Context, s *state.State, args db.Instan
 
 // Query the db for information about instances associated with the given profile.
 func getProfileInstancesInfo(ctx context.Context, dbCluster *db.Cluster, projectName string, profileName string) (map[int]db.InstanceArgs, map[string]*api.Project, error) {
-	var projectInstNames map[string][]string
+	var instances map[int]db.InstanceArgs
+	var projects map[string]*api.Project
 
-	// Query the db for information about instances associated with the given profile.
 	err := dbCluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 
-		projectInstNames, err = tx.GetInstancesWithProfile(ctx, projectName, profileName)
+		instances, projects, err = getProfileInstancesInfoTx(ctx, tx, projectName, profileName)
 
 		return err
 	})
 	if err != nil {
+		return nil, nil, err
+	}
+
+	return instances, projects, nil
+}
+
+// getProfileInstancesInfoTx queries information about instances associated with the given profile
+// within an existing database transaction.
+func getProfileInstancesInfoTx(ctx context.Context, tx *db.ClusterTx, projectName string, profileName string) (map[int]db.InstanceArgs, map[string]*api.Project, error) {
+	projectInstNames, err := tx.GetInstancesWithProfile(ctx, projectName, profileName)
+	if err != nil {
 		return nil, nil, fmt.Errorf("Failed querying instances with profile %q: %w", profileName, err)
 	}
 
-	var instances map[int]db.InstanceArgs
 	projects := make(map[string]*api.Project)
+	var dbInstances []cluster.Instance
 
-	err = dbCluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		var dbInstances []cluster.Instance
-
-		for instProject, instNames := range projectInstNames {
-			// Load project if not already loaded.
-			_, found := projects[instProject]
-			if !found {
-				dbProject, err := cluster.GetProject(context.Background(), tx.Tx(), instProject)
-				if err != nil {
-					return err
-				}
-
-				projects[instProject], err = dbProject.ToAPI(ctx, tx.Tx())
-				if err != nil {
-					return err
-				}
+	for instProject, instNames := range projectInstNames {
+		// Load project if not already loaded.
+		_, found := projects[instProject]
+		if !found {
+			dbProject, err := cluster.GetProject(ctx, tx.Tx(), instProject)
+			if err != nil {
+				return nil, nil, fmt.Errorf("Failed fetching instances: %w", err)
 			}
 
-			for _, instName := range instNames {
-				dbInst, err := cluster.GetInstance(ctx, tx.Tx(), instProject, instName)
-				if err != nil {
-					return err
-				}
-
-				dbInstances = append(dbInstances, *dbInst)
+			projects[instProject], err = dbProject.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return nil, nil, fmt.Errorf("Failed fetching instances: %w", err)
 			}
 		}
 
-		instances, err = tx.InstancesToInstanceArgs(ctx, true, dbInstances...)
-		if err != nil {
-			return err
-		}
+		for _, instName := range instNames {
+			dbInst, err := cluster.GetInstance(ctx, tx.Tx(), instProject, instName)
+			if err != nil {
+				return nil, nil, fmt.Errorf("Failed fetching instances: %w", err)
+			}
 
-		return nil
-	})
+			dbInstances = append(dbInstances, *dbInst)
+		}
+	}
+
+	instances, err := tx.InstancesToInstanceArgs(ctx, true, dbInstances...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed fetching instances: %w", err)
 	}
