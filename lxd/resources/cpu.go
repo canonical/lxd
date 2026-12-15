@@ -68,6 +68,11 @@ func parseRangedListToInt64Slice(input string) ([]int64, error) {
 				return nil, fmt.Errorf("Invalid CPU/NUMA set value: %w", err)
 			}
 
+			// Reject reversed ranges as they would result in an empty set.
+			if low > high {
+				return nil, fmt.Errorf("Invalid CPU/NUMA set range: %q", chunk)
+			}
+
 			for i := low; i <= high; i++ {
 				res = append(res, i)
 			}
