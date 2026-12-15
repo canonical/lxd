@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -357,6 +359,39 @@ func (suite *containerTestSuite) TestContainer_Rename() {
 
 	suite.Req.NoError(c.Rename(suite.T().Context(), "testFoo2", true), "Failed renaming the container.")
 	suite.Req.Equal(shared.VarPath("containers", "testFoo2"), c.Path())
+}
+
+func (suite *containerTestSuite) TestContainer_RenameSnapshotKeepsParentPaths() {
+	c, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "testFoo",
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c.Delete(suite.T().Context(), true, "", nil) }()
+
+	snap, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+		Type:     instancetype.Container,
+		Name:     "testFoo/disk.share.mnt",
+		Snapshot: true,
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+
+	// Entries of the parent that are also the snapshot's own paths.
+	devicePath := filepath.Join(c.DevicesPath(), "disk.share.mnt", "disk.x")
+	shmountPath := filepath.Join(shared.VarPath("shmounts", c.Name()), "disk.share.mnt", "keep")
+	logPath := filepath.Join(c.LogPath(), "disk.share.mnt", "keep")
+	for _, path := range []string{devicePath, shmountPath, logPath} {
+		suite.Req.NoError(os.MkdirAll(filepath.Dir(path), 0700))
+		suite.Req.NoError(os.WriteFile(path, nil, 0600))
+	}
+
+	suite.Req.NoError(snap.Rename(suite.T().Context(), "testFoo/snap1", false))
+
+	for _, path := range []string{devicePath, shmountPath, logPath} {
+		suite.Req.FileExists(path, "Renaming a snapshot removed a path of its parent")
+	}
 }
 
 func (suite *containerTestSuite) TestContainer_findIdmap_isolated() {
