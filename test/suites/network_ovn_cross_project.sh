@@ -20,6 +20,8 @@ test_network_ovn_cross_project() {
     ipv4.routes=192.0.2.0/24,198.51.100.0/24 ipv6.routes=2001:db8:1:2::/64,2001:db8:2::/64
   lxc network create "${ovn_network}" --type=ovn network="${uplink_network}" \
     ipv4.address=10.24.150.1/24 ipv4.nat=true ipv6.address=fd42:bd85:5f89:6293::1/64 ipv6.nat=true
+  local router
+  router="lxd-net$(lxd sql global --format csv "SELECT id FROM networks WHERE name = '${ovn_network}'")-lr"
 
   lxc project create "${project}" -c features.networks=false -c features.images=false -c features.profiles=true \
     -c restricted=true -c restricted.networks.access="${ovn_network}"
@@ -41,6 +43,15 @@ test_network_ovn_cross_project() {
   lxc config device override c1 eth0 ipv4.routes=10.24.151.0/24 --project "${project}"
   lxc config device remove c1 eth0 --project "${project}"
   lxc project set "${project}" restricted=true
+
+  echo "==> Removing a NIC's routes leaves the router's default route alone."
+  lxc init --empty c-route -s "${pool}"
+  lxc config device add c-route eth1 nic network="${ovn_network}" ipv4.routes=10.24.152.0/24
+  ovn-nbctl lr-route-list "${router}" | grep -wF '10.24.152.0/24'
+  lxc config device remove c-route eth1
+  ! ovn-nbctl lr-route-list "${router}" | grep -wF '10.24.152.0/24' || false
+  ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext'
+  lxc delete c-route
 
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"

@@ -2724,7 +2724,11 @@ func (n *ovn) setup(update bool) error {
 		// Clear default routes (if existing) and re-apply based on current config.
 		defaultIPv4Route := net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 		defaultIPv6Route := net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
-		deleteRoutes := []net.IPNet{defaultIPv4Route, defaultIPv6Route}
+		deleteRoutes := []openvswitch.OVNRouterRoute{
+			{Prefix: defaultIPv4Route, Port: n.getRouterExtPortName()},
+			{Prefix: defaultIPv6Route, Port: n.getRouterExtPortName()},
+		}
+
 		defaultRoutes := make([]openvswitch.OVNRouterRoute, 0, 2)
 
 		if routerIntPortIPv4Net != nil {
@@ -2738,7 +2742,7 @@ func (n *ovn) setup(update bool) error {
 					Discard: true,
 				})
 			} else {
-				deleteRoutes = append(deleteRoutes, *routerIntPortIPv4Net)
+				deleteRoutes = append(deleteRoutes, openvswitch.OVNRouterRoute{Prefix: *routerIntPortIPv4Net, Discard: true})
 			}
 		}
 
@@ -2753,7 +2757,7 @@ func (n *ovn) setup(update bool) error {
 					Discard: true,
 				})
 			} else {
-				deleteRoutes = append(deleteRoutes, *routerIntPortIPv6Net)
+				deleteRoutes = append(deleteRoutes, openvswitch.OVNRouterRoute{Prefix: *routerIntPortIPv6Net, Discard: true})
 			}
 		}
 
@@ -4451,7 +4455,7 @@ func (n *ovn) InstanceDevicePortAdd(opts *OVNInstanceNICSetupOpts, securityACLsR
 			routePrefixes = append(routePrefixes, route.Prefix)
 		}
 
-		revert.Add(func() { _ = client.LogicalRouterRouteDelete(n.getRouterName(), routePrefixes...) })
+		revert.Add(func() { _ = client.LogicalRouterRouteDelete(n.getRouterName(), routes...) })
 
 		// Add routes to internal switch's address set for ACL usage.
 		err = client.AddressSetAdd(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), routePrefixes...)
@@ -4500,7 +4504,7 @@ func (n *ovn) InstanceDevicePortAdd(opts *OVNInstanceNICSetupOpts, securityACLsR
 				return fmt.Errorf("Failed adding static routes to peer network %q in project %q: %w", targetOVNNet.Name(), targetOVNNet.Project(), err)
 			}
 
-			revert.Add(func() { _ = client.LogicalRouterRouteDelete(targetRouterName, routePrefixes...) })
+			revert.Add(func() { _ = client.LogicalRouterRouteDelete(targetRouterName, targetRouterRoutes...) })
 
 			return nil
 		})
@@ -4889,8 +4893,23 @@ func (n *ovn) InstanceDevicePortRemove(opts *OVNInstanceNICSetupOpts) error {
 	}
 
 	if len(removeRoutes) > 0 {
-		// Delete routes from local router.
-		err = client.LogicalRouterRouteDelete(n.getRouterName(), removeRoutes...)
+		// Delete routes from local router (only those going to the port).
+		routes := make([]openvswitch.OVNRouterRoute, 0, len(removeRoutes))
+		for _, removeRoute := range removeRoutes {
+			for _, dnsIP := range dnsIPs {
+				if (dnsIP.To4() == nil) != (removeRoute.IP.To4() == nil) {
+					continue
+				}
+
+				routes = append(routes, openvswitch.OVNRouterRoute{
+					Prefix:  removeRoute,
+					NextHop: dnsIP,
+					Port:    n.getRouterIntPortName(),
+				})
+			}
+		}
+
+		err = client.LogicalRouterRouteDelete(n.getRouterName(), routes...)
 		if err != nil {
 			return err
 		}
@@ -4918,8 +4937,18 @@ func (n *ovn) InstanceDevicePortRemove(opts *OVNInstanceNICSetupOpts) error {
 
 		// Delete routes from peer routers.
 		err = n.forPeers(func(targetOVNNet *ovn) error {
+			// Only delete the routes going through the peer port to our router.
 			targetRouterName := targetOVNNet.getRouterName()
-			err = client.LogicalRouterRouteDelete(targetRouterName, removeRoutes...)
+			targetRouterPort := targetOVNNet.getLogicalRouterPeerPortName(n.ID())
+			targetRouterRoutes := make([]openvswitch.OVNRouterRoute, 0, len(removeRoutes))
+			for _, removeRoute := range removeRoutes {
+				targetRouterRoutes = append(targetRouterRoutes, openvswitch.OVNRouterRoute{
+					Prefix: removeRoute,
+					Port:   targetRouterPort,
+				})
+			}
+
+			err = client.LogicalRouterRouteDelete(targetRouterName, targetRouterRoutes...)
 			if err != nil {
 				return fmt.Errorf("Failed deleting static routes from peer network %q in project %q: %w", targetOVNNet.Name(), targetOVNNet.Project(), err)
 			}
