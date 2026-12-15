@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
@@ -80,6 +82,34 @@ func ExtractWithFds(sysOS *sys.OS, cmd string, args []string, allowedCmds []stri
 	}
 
 	return nil
+}
+
+// CompressedTarReader rewinds r and returns a tar reader and its cleanup function.
+// A non-empty inputPath is passed to unpackers that require a named input file.
+func CompressedTarReader(sysOS *sys.OS, ctx context.Context, r io.ReadSeeker, unpacker []string, inputPath string) (*tar.Reader, context.CancelFunc, error) {
+	_, err := r.Seek(0, io.SeekStart)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if len(unpacker) == 0 {
+		return tar.NewReader(r), func() {}, nil
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	reader, finish, err := unpackerStream(sysOS, ctx, unpacker, inputPath, io.NopCloser(r))
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+
+	var once sync.Once
+	return tar.NewReader(reader), func() {
+		once.Do(func() {
+			cancel()
+			_ = finish()
+		})
+	}, nil
 }
 
 // unpackerStream starts a confined unpacker. After consuming its output, call finish

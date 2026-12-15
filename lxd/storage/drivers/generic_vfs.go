@@ -781,7 +781,7 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol Volume, snapshots []str
 
 			srcFile := fmt.Sprintf("%s.%s", srcPrefix, genericVolumeBlockExtension)
 
-			tr, cancelFunc, err := shared.CompressedTarReader(context.Background(), r, unpacker)
+			tr, cancelFunc, err := archive.CompressedTarReader(sysOS, context.Background(), r, unpacker, "")
 			if err != nil {
 				return err
 			}

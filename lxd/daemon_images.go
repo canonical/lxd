@@ -465,7 +465,7 @@ func (d *Daemon) ImageDownload(r *http.Request, op *operations.Operation, args *
 		}
 
 		// Parse the image
-		imageMeta, imageType, err := getImageMetadata(destName)
+		imageMeta, imageType, err := getImageMetadata(d.shutdownCtx, d.os, destName)
 		if err != nil {
 			return nil, err
 		}

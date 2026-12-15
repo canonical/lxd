@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 	log "gopkg.in/inconshreveable/log15.v2"
 
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/migration"
@@ -306,7 +307,7 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 	// Define function to unpack a volume from a backup tarball file.
 	unpackVolume := func(v Volume, r io.ReadSeeker, unpacker []string, srcFile string, target string) error {
 		d.Logger().Debug("Unpacking optimized volume", log.Ctx{"source": srcFile, "target": target})
-		tr, cancelFunc, err := shared.CompressedTarReader(context.Background(), r, unpacker)
+		tr, cancelFunc, err := archive.CompressedTarReader(d.state.OS, context.Background(), r, unpacker, "")
 		if err != nil {
 			return err
 		}

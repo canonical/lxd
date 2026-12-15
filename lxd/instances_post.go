@@ -619,7 +619,7 @@ func createFromBackup(d *Daemon, r *http.Request, projectName string, data io.Re
 	// Parse the backup information.
 	backupFile.Seek(0, 0)
 	logger.Debug("Reading backup file info")
-	bInfo, err := backup.GetInfo(backupFile)
+	bInfo, err := backup.GetInfo(backupFile, d.os)
 	if err != nil {
 		return response.BadRequest(err)
 	}

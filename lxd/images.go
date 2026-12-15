@@ -30,6 +30,7 @@ import (
 
 	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/apparmor"
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/filter"
@@ -44,6 +45,7 @@ import (
 	"github.com/canonical/lxd/lxd/revert"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/lxd/task"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
@@ -641,7 +643,7 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 	}
 
 	var imageType string
-	imageMeta, imageType, err = getImageMetadata(imageTmpFilename)
+	imageMeta, imageType, err = getImageMetadata(d.shutdownCtx, d.os, imageTmpFilename)
 	if err != nil {
 		logger.Error("Failed to get image metadata", log.Ctx{"err": err})
 		return nil, err
@@ -1029,8 +1031,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	return operations.OperationResponse(op)
 }
 
-func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
-	var tr *tar.Reader
+func getImageMetadata(ctx context.Context, sysOS *sys.OS, fname string) (*api.ImageMetadata, string, error) {
 	var result api.ImageMetadata
 
 	// Open the file
@@ -1045,40 +1046,20 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 	if err != nil {
 		return nil, "unknown", err
 	}
-	r.Seek(0, 0)
-
-	if unpacker == nil {
-		return nil, "unknown", fmt.Errorf("Unsupported backup compression")
+	inputPath := ""
+	if algo == ".squashfs" {
+		// Metadata inspection only needs file contents and names. Older sqfs2tar
+		// versions cannot decode all out-of-line xattr values.
+		unpacker = append(unpacker, "--no-xattr")
+		inputPath = fname
 	}
 
-	// Open the tarball
-	if len(unpacker) > 0 {
-		if algo == ".squashfs" {
-			// sqfs2tar can only read from a file
-			unpacker = append(unpacker, fname)
-		}
-		cmd := exec.Command(unpacker[0], unpacker[1:]...)
-		cmd.Stdin = r
-
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, "unknown", err
-		}
-		defer stdout.Close()
-
-		err = cmd.Start()
-		if err != nil {
-			return nil, "unknown", err
-		}
-		defer cmd.Wait()
-
-		// Double close stdout, this is to avoid blocks in Wait()
-		defer stdout.Close()
-
-		tr = tar.NewReader(stdout)
-	} else {
-		tr = tar.NewReader(r)
+	tr, cleanup, err := archive.CompressedTarReader(sysOS, ctx, r, unpacker, inputPath)
+	if err != nil {
+		return nil, "unknown", err
 	}
+
+	defer cleanup()
 
 	// Parse the content
 	hasMeta := false
