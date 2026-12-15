@@ -282,16 +282,108 @@ func (n *ovn) getExternalSubnetInUse(uplinkNetworkName string) ([]externalSubnet
 		return nil, err
 	}
 
+	// Load the instances once for both the OVN NIC external routes and the uplink NIC addresses.
+	instances, err := n.instancesWithProjects()
+	if err != nil {
+		return nil, err
+	}
+
 	// Get external routes configured on OVN NICs using networks that use our uplink.
-	ovnNICExternalRoutes, err := n.ovnNICExternalRoutes(ovnProjectNetworksWithOurUplink)
+	ovnNICExternalRoutes := ovnNICExternalRoutesFromInstances(instances, ovnProjectNetworksWithOurUplink)
+
+	// Get static addresses of the NICs that are connected to our uplink directly.
+	uplinkNICAddresses, err := n.uplinkNICAddresses(uplinkNetworkName, instances)
 	if err != nil {
 		return nil, err
 	}
 
 	externalSubnets = append(externalSubnets, ovnNetworkExternalSubnets...)
 	externalSubnets = append(externalSubnets, ovnNICExternalRoutes...)
+	externalSubnets = append(externalSubnets, uplinkNICAddresses...)
 
 	return externalSubnets, nil
+}
+
+// ovnInstanceWithProject is an instance along with its project.
+type ovnInstanceWithProject struct {
+	inst    db.InstanceArgs
+	project api.Project
+}
+
+// instancesWithProjects returns all instances along with their projects.
+func (n *ovn) instancesWithProjects() ([]ovnInstanceWithProject, error) {
+	var instances []ovnInstanceWithProject
+
+	err := n.state.DB.Cluster.InstanceList(context.TODO(), func(inst db.InstanceArgs, p api.Project) error {
+		instances = append(instances, ovnInstanceWithProject{inst: inst, project: p})
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return instances, nil
+}
+
+// uplinkNICAddresses returns a list of the static addresses used by NICs of the instances connected directly to
+// the uplink network.
+func (n *ovn) uplinkNICAddresses(uplinkNetworkName string, instances []ovnInstanceWithProject) ([]externalSubnetUsage, error) {
+	// Uplink networks are always in the default project.
+	_, uplink, _, err := n.state.DB.Cluster.GetNetworkInAnyState(api.ProjectDefaultName, uplinkNetworkName)
+	if err != nil {
+		return nil, fmt.Errorf("Failed loading uplink network %q: %w", uplinkNetworkName, err)
+	}
+
+	// NICs can use the uplink through its network name or the host interface it uses.
+	uplinkHostDevices := []string{uplinkNetworkName}
+	if uplink.Config["parent"] != "" {
+		uplinkHostDevices = append(uplinkHostDevices, GetHostDevice(uplink.Config["parent"], uplink.Config["vlan"]))
+	}
+
+	nicAddresses := make([]externalSubnetUsage, 0)
+	for _, entry := range instances {
+		inst := entry.inst
+		p := entry.project
+		devices := instancetype.ExpandInstanceDevices(inst.Devices.Clone(), inst.Profiles)
+		for devName, devConfig := range devices {
+			if devConfig["type"] != "nic" {
+				continue
+			}
+
+			usesUplink := devConfig["network"] == uplinkNetworkName && project.NetworkProjectFromRecord(&p) == api.ProjectDefaultName
+			if !usesUplink && devConfig["parent"] != "" {
+				usesUplink = shared.StringInSlice(GetHostDevice(devConfig["parent"], devConfig["vlan"]), uplinkHostDevices)
+			}
+
+			if !usesUplink {
+				continue
+			}
+
+			for _, key := range []string{"ipv4.address", "ipv6.address"} {
+				// Routed and IPVLAN NICs accept a list of addresses.
+				for _, address := range shared.SplitNTrimSpace(devConfig[key], ",", -1, true) {
+					address, _, _ = strings.Cut(address, "/")
+					nicIP := net.ParseIP(address)
+					if nicIP == nil {
+						continue
+					}
+
+					nicAddresses = append(nicAddresses, externalSubnetUsage{
+						subnet:          IPToNet(nicIP),
+						networkProject:  api.ProjectDefaultName,
+						networkName:     uplinkNetworkName,
+						instanceProject: inst.Project,
+						instanceName:    inst.Name,
+						instanceDevice:  devName,
+						usageType:       subnetUsageInstance,
+					})
+				}
+			}
+		}
+	}
+
+	return nicAddresses, nil
 }
 
 // Validate network config.
@@ -4567,14 +4659,16 @@ func (n *ovn) ovnNetworkExternalSubnets(ovnProjectNetworksWithOurUplink map[stri
 	return externalSubnets, nil
 }
 
-// ovnNICExternalRoutes returns a list of external routes currently used by OVN NICs that are connected to OVN
-// networks that share the same uplink as this network uses.
-func (n *ovn) ovnNICExternalRoutes(ovnProjectNetworksWithOurUplink map[string][]*api.Network) ([]externalSubnetUsage, error) {
+// ovnNICExternalRoutesFromInstances returns the external routes of the OVN NICs of the instances that are
+// connected to the OVN networks supplied.
+func ovnNICExternalRoutesFromInstances(instances []ovnInstanceWithProject, ovnProjectNetworksWithOurUplink map[string][]*api.Network) []externalSubnetUsage {
 	externalRoutes := make([]externalSubnetUsage, 0)
 
-	err := n.state.DB.Cluster.InstanceList(context.TODO(), func(inst db.InstanceArgs, p api.Project) error {
+	for _, entry := range instances {
+		inst := entry.inst
+
 		// Get the instance's effective network project name.
-		instNetworkProject := project.NetworkProjectFromRecord(&p)
+		instNetworkProject := project.NetworkProjectFromRecord(&entry.project)
 		devices := instancetype.ExpandInstanceDevices(inst.Devices.Clone(), inst.Profiles)
 
 		// Iterate through each of the instance's devices, looking for OVN NICs that are linked to networks
@@ -4611,14 +4705,9 @@ func (n *ovn) ovnNICExternalRoutes(ovnProjectNetworksWithOurUplink map[string][]
 				}
 			}
 		}
-
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 
-	return externalRoutes, nil
+	return externalRoutes
 }
 
 // ovnProjectNetworksWithUplink accepts a map of all networks in all projects and returns a filtered map of OVN
