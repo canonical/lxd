@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 )
 
@@ -198,4 +199,28 @@ type errorReader struct {
 // Read implements [io.Reader] and always returns the configured error.
 func (r *errorReader) Read(p []byte) (int, error) {
 	return 0, r.err
+}
+
+func TestCleanTarEnv(t *testing.T) {
+	input := []string{
+		"PATH=/usr/bin:/bin",
+		"TAR_OPTIONS=--verbose",
+		"TAPE=remote:/dev/st0",
+		"SIMPLE_BACKUP_SUFFIX=.bak",
+		"VERSION_CONTROL=numbered",
+		"POSIXLY_CORRECT=1",
+		"LD_LIBRARY_PATH=/snap/lxd/current/lib",
+		"TAR_EXTRA=keep",
+	}
+
+	got := CleanTarEnv(input)
+	want := []string{
+		"PATH=/usr/bin:/bin",
+		"LD_LIBRARY_PATH=/snap/lxd/current/lib",
+		"TAR_EXTRA=keep",
+	}
+
+	if !slices.Equal(got, want) {
+		t.Fatalf("Expected %v, got %v", want, got)
+	}
 }
