@@ -8340,6 +8340,13 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			return fmt.Errorf("Failed cancelling block job: %w", err)
 		}
 
+		// Cancellation is asynchronous. Keep the guest paused and the NBD export available
+		// until QEMU has flushed the mirror and released its block nodes.
+		err = monitor.BlockJobWaitGone(rootSnapshotDiskName)
+		if err != nil {
+			return fmt.Errorf("Failed waiting for migration storage mirror to finish: %w", err)
+		}
+
 		d.logger.Debug("Migration storage snapshot transfer commit finished")
 
 		// Finalise the migration state transfer (the guest OS will remain paused).
