@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"go.yaml.in/yaml/v2"
@@ -424,6 +426,35 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		err = d.setNestedSubvolumeReadonlyProperty(v.MountPath(), subVol.Path, true)
 		if err != nil {
 			return nil, nil, err
+		}
+	}
+
+	// Hold custom volumes to their configured size, which the project limits account for.
+	// Instances get theirs from the root disk once created.
+	if vol.volType == VolumeTypeCustom && (vol.contentType == ContentTypeFS || vol.contentType == ContentTypeBlock) {
+		err = d.SetVolumeQuota(vol.Volume, vol.ConfigSize(), false, progressReporter)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		// btrfs qgroup limit only prevents future writes and allows existing referenced data
+		// to exceed the limit, so verify the received subvolume fits within its configured size.
+		if vol.contentType == ContentTypeFS {
+			sizeBytes, err := units.ParseByteSizeString(vol.ConfigSize())
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if sizeBytes > 0 {
+				usage, err := d.receivedVolumeUsage(vol.Volume)
+				if err != nil {
+					return nil, nil, err
+				}
+
+				if usage > sizeBytes {
+					return nil, nil, fmt.Errorf("Received volume exceeds configured size (%d > %d)", usage, sizeBytes)
+				}
+			}
 		}
 	}
 
@@ -1055,6 +1086,65 @@ func (d *btrfs) GetVolumeUsage(vol Volume) (int64, error) {
 	}
 
 	return usage, nil
+}
+
+// receivedVolumeUsage returns the disk space used by a freshly received filesystem subvolume.
+// It prefers btrfs qgroup accounting via GetVolumeUsage (after a rescan so accounting is current)
+// and falls back to walking the subvolume when quotas are unavailable.
+func (d *btrfs) receivedVolumeUsage(vol Volume) (int64, error) {
+	volPath := vol.MountPath()
+
+	// Ensure qgroup accounting reflects the received data before reading it.
+	_, _ = shared.RunCommand(context.TODO(), "btrfs", "quota", "rescan", "-w", volPath)
+
+	usage, err := d.GetVolumeUsage(vol)
+	if err == nil && usage >= 0 {
+		return usage, nil
+	}
+
+	// Quotas are unavailable (e.g. inside a user namespace); sum allocated blocks across unique inodes.
+	type devIno struct {
+		dev uint64
+		ino uint64
+	}
+
+	seen := map[devIno]struct{}{}
+	var total int64
+
+	err = filepath.WalkDir(volPath, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			if info.Mode().IsRegular() {
+				total += info.Size()
+			}
+
+			return nil
+		}
+
+		key := devIno{dev: uint64(st.Dev), ino: st.Ino}
+		_, exists := seen[key]
+		if exists {
+			return nil
+		}
+
+		seen[key] = struct{}{}
+		total += st.Blocks * 512
+		return nil
+	})
+	if err != nil {
+		return -1, fmt.Errorf("Failed calculating received volume usage: %w", err)
+	}
+
+	return total, nil
 }
 
 // SetVolumeQuota applies a size limit on volume.
