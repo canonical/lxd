@@ -2,12 +2,14 @@ package drivers
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/linux"
 )
@@ -454,6 +456,66 @@ func Test_btrfs_openVolumeDir(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, filepath.Join(volRoot, tt.subPath), f.Name())
+			require.NoError(t, f.Close())
+		})
+	}
+}
+
+// Test_openSubvolumeBeneath asserts that only a btrfs subvolume reached without following any
+// symlink is accepted as a received subvolume. The subvolume cases need TMPDIR on btrfs and
+// permission to create subvolumes, and are skipped otherwise.
+func Test_openSubvolumeBeneath(t *testing.T) {
+	root := t.TempDir()
+
+	var statfs unix.Statfs_t
+	err := unix.Statfs(root, &statfs)
+	require.NoError(t, err)
+
+	hasSubvolume := false
+	if statfs.Type == unix.BTRFS_SUPER_MAGIC {
+		err = exec.Command("btrfs", "subvolume", "create", filepath.Join(root, "subvol")).Run()
+		hasSubvolume = err == nil
+		if hasSubvolume {
+			t.Cleanup(func() { _ = exec.Command("btrfs", "subvolume", "delete", filepath.Join(root, "subvol")).Run() })
+		}
+	}
+
+	require.NoError(t, os.Mkdir(filepath.Join(root, "dir"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "file"), nil, 0600))
+	require.NoError(t, os.Symlink("subvol", filepath.Join(root, "link")))
+	require.NoError(t, os.Symlink("/", filepath.Join(root, "abslink")))
+	require.NoError(t, os.Symlink(".", filepath.Join(root, "dirlink")))
+
+	tests := []struct {
+		name         string
+		path         string
+		needsSubvol  bool
+		wantAccepted bool
+	}{
+		{name: "Subvolume", path: "subvol", needsSubvol: true, wantAccepted: true},
+		{name: "Plain directory", path: "dir"},
+		{name: "Regular file", path: "file"},
+		{name: "Symlink to subvolume", path: "link"},
+		{name: "Symlink to host root", path: "abslink"},
+		{name: "Subvolume through symlinked directory", path: "dirlink/subvol"},
+		{name: "Missing", path: "missing"},
+		{name: "Root itself", path: "."},
+		{name: "Outside root", path: ".."},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.needsSubvol && !hasSubvolume {
+				t.Skip("Cannot create btrfs subvolumes in TMPDIR")
+			}
+
+			f, err := openSubvolumeBeneath(root, filepath.Join(root, tt.path))
+			if !tt.wantAccepted {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
 			require.NoError(t, f.Close())
 		})
 	}
