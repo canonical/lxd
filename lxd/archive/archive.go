@@ -58,6 +58,7 @@ func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []str
 
 	var buffer bytes.Buffer
 	p := subprocess.NewProcessWithFds(cmd, args, stdin, output, &nullWriteCloser{&buffer})
+	p.SetEnv(shared.CleanTarEnv(os.Environ()))
 	if profileName != "" {
 		p.SetApparmor(profileName)
 	}
@@ -110,6 +111,7 @@ func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, u
 
 		pipeReader, pipeWriter := io.Pipe()
 		p := subprocess.NewProcessWithFds(unpacker[0], unpacker[1:], io.NopCloser(r), pipeWriter, nil)
+		p.SetEnv(shared.CleanTarEnv(os.Environ()))
 		if profileName != "" {
 			p.SetApparmor(profileName)
 		}
