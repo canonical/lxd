@@ -222,6 +222,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_basic_usage "basic usage"
     run_test test_remote_url "remote url handling"
     run_test test_remote_admin "remote administration"
+    run_test test_remote_header_size_limit "remote header size limit"
     run_test test_remote_usage "remote usage"
 fi
 
