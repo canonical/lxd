@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/gorilla/mux"
 
@@ -619,6 +620,13 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 		}
 
 		err = doProfileUpdateCluster(r.Context(), s, details.effectiveProject.Name, details.profileName, old)
+
+		// Tell the notifying member to revert the profile.
+		var revertErr profileRevertRequestError
+		if errors.As(err, &revertErr) {
+			return response.SmartError(api.StatusErrorf(http.StatusConflict, "%s", err.Error()))
+		}
+
 		return response.SmartError(err)
 	}
 
@@ -654,10 +662,18 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	err = doProfileUpdate(r.Context(), s, details.effectiveProject, details.profileName, profile, req)
+	// This also sets profile to the profile that got replaced.
+	profileUpdateErr := doProfileUpdate(r.Context(), s, details.effectiveProject, details.profileName, profile, req)
 
-	if err == nil && !clusterNotification {
-		err := profileUpdateNotify(s, details.effectiveProject.Name, details.profileName, profile.Writable())
+	// The profile is saved even when some local instances failed updating, so the other members must
+	// still apply it to their instances.
+	var instancesErr profileInstancesError
+	if profileUpdateErr != nil && !errors.As(profileUpdateErr, &instancesErr) {
+		return response.SmartError(profileUpdateErr)
+	}
+
+	if !clusterNotification {
+		err := profileUpdateNotify(r.Context(), s, details.effectiveProject.Name, details.profileName, profile.Writable(), req)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -665,21 +681,45 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 
 	s.Events.SendLifecycle(details.effectiveProject.Name, lifecycle.ProfileUpdated.Event(details.profileName, details.effectiveProject.Name, requestor.EventLifecycleRequestor(), nil))
 
-	return response.SmartError(err)
+	return response.SmartError(profileUpdateErr)
 }
 
 // profileUpdateNotify notifies the other cluster members that a profile was updated, so that they apply it to
-// their instances. The old profile config is sent, as the new one is already in the database.
+// their instances. The old profile config is sent, as the new one (applied) is already in the database.
 // Members that are down are ignored.
-func profileUpdateNotify(s *state.State, projectName string, profileName string, old api.ProfilePut) error {
-	notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
-	if err != nil {
-		return err
+// If a member could not apply a lowered limit its project accounts for, it asks for a revert: the profile is
+// then restored, applied to the local instances and the other members are told about the revert.
+func profileUpdateNotify(ctx context.Context, s *state.State, projectName string, profileName string, old api.ProfilePut, applied api.ProfilePut) error {
+	notify := func(old api.ProfilePut) (error, error) {
+		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
+		if err != nil {
+			return nil, err
+		}
+
+		var revertErr error
+		var revertErrMu sync.Mutex
+
+		err = notifier(func(member db.NodeInfo, client lxd.InstanceServer) error {
+			err := client.UseProject(projectName).UpdateProfile(profileName, old, "")
+			if err != nil && api.StatusErrorCheck(err, http.StatusConflict) {
+				revertErrMu.Lock()
+				revertErr = fmt.Errorf("Cluster member %q: %w", member.Name, err)
+				revertErrMu.Unlock()
+
+				return nil
+			}
+
+			return err
+		})
+
+		return revertErr, err
 	}
 
-	return notifier(func(_ db.NodeInfo, client lxd.InstanceServer) error {
-		return client.UseProject(projectName).UpdateProfile(profileName, old, "")
-	})
+	restore := func() error {
+		return profileUpdateRestore(ctx, s, projectName, profileName, applied, old)
+	}
+
+	return profileUpdateNotifyRevert(projectName, profileName, old, applied, notify, restore)
 }
 
 // swagger:operation PATCH /1.0/profiles/{name} profiles profile_patch
@@ -801,14 +841,25 @@ func profilePatch(d *Daemon, r *http.Request) response.Response {
 	}
 
 	requestor := request.CreateRequestor(r.Context())
-	s.Events.SendLifecycle(details.effectiveProject.Name, lifecycle.ProfileUpdated.Event(details.profileName, details.effectiveProject.Name, requestor, nil))
 
-	err = doProfileUpdate(r.Context(), s, details.effectiveProject, details.profileName, profile, req)
+	// This also sets profile to the profile that got replaced.
+	profileUpdateErr := doProfileUpdate(r.Context(), s, details.effectiveProject, details.profileName, profile, req)
+
+	// The profile is saved even when some local instances failed updating, so the other members must
+	// still apply it to their instances.
+	var instancesErr profileInstancesError
+	if profileUpdateErr != nil && !errors.As(profileUpdateErr, &instancesErr) {
+		return response.SmartError(profileUpdateErr)
+	}
+
+	err = profileUpdateNotify(r.Context(), s, details.effectiveProject.Name, details.profileName, profile.Writable(), req)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	return response.SmartError(profileUpdateNotify(s, details.effectiveProject.Name, details.profileName, profile.Writable()))
+	s.Events.SendLifecycle(details.effectiveProject.Name, lifecycle.ProfileUpdated.Event(details.profileName, details.effectiveProject.Name, requestor, nil))
+
+	return response.SmartError(profileUpdateErr)
 }
 
 // swagger:operation POST /1.0/profiles/{name} profiles profile_post
