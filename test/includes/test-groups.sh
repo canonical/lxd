@@ -298,6 +298,7 @@ readonly test_group_standalone_storage=(
     "devlxd_volume_management_snapshots"
     "filemanip"
     "filemanip_concurrent_copy"
+    "filemanip_proc_namespaces"
     "filemanip_req_content_type"
     "fuidshift"
     "idmap"

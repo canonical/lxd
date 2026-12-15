@@ -467,6 +467,21 @@ test_filemanip_req_content_type() {
   lxc delete "${inst}" --force
 }
 
+test_filemanip_proc_namespaces() {
+  ensure_import_testimage
+
+  lxc launch testimage c-proc-ns
+
+  # Parts of /proc follow the namespaces of the reader, so they must show the container's view.
+  # The file API cannot read /proc/sys files as their size is 0, so list a directory instead.
+  local api_ifaces
+  api_ifaces="$(lxc query "/1.0/instances/c-proc-ns/files?path=/proc/sys/net/ipv4/conf" | jq --exit-status -r '.[]' | sort)"
+  [ "${api_ifaces}" = "$(lxc exec c-proc-ns -- ls -1 /proc/sys/net/ipv4/conf | sort)" ]
+  [ "${api_ifaces}" != "$(find /proc/sys/net/ipv4/conf -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" ]
+
+  lxc delete c-proc-ns --force
+}
+
 # _forkfile_copy_worker is the per-worker body of test_filemanip_concurrent_copy.
 # Each worker repeatedly copies the stopped base instance into a new instance,
 # immediately performs a file push on the copy, then deletes it. Any failure
