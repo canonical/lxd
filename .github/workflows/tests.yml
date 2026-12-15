@@ -101,8 +101,7 @@ jobs:
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         if: github.event_name == 'pull_request' && github.repository == 'canonical/lxd'
 
-      # XXX: `make static-analysis` also run shellcheck but this one provides
-      #      useful feedback in the PR through github-code-scanning bot
+      # Report ShellCheck findings on the PR through the github-code-scanning bot.
       - id: ShellCheck
         name: Differential ShellCheck
         uses: redhat-plumbers-in-action/differential-shellcheck@f51c7c0d32777d00de777131d25918617a246415 # v5.5.7
@@ -271,6 +270,8 @@ jobs:
 
       - name: Run static analysis
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.static-analysis }}
+        env:
+          DIFFERENTIAL_SHELLCHECK_OUTCOME: ${{ steps.ShellCheck.outcome }}
         run: |
           set -eux
           # For `make update-api`
