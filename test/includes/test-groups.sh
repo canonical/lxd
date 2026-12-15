@@ -283,6 +283,7 @@ readonly test_group_standalone_storage=(
     "backup_export"
     "backup_rename"
     "backup_volume_export"
+    "backup_volume_import_optimized_size"
     "backup_export_import_instance_only"
     "backup_metadata"
     "backup_volume_rename_delete"

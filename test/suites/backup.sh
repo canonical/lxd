@@ -1470,6 +1470,67 @@ EOF
   )
 }
 
+test_backup_volume_import_optimized_size() {
+  local lxd_backend
+  lxd_backend=$(storage_backend "$LXD_DIR")
+  if [ "${lxd_backend}" != "zfs" ] && [ "${lxd_backend}" != "btrfs" ]; then
+    export TEST_UNMET_REQUIREMENT="Requires a storage driver with optimized volume backups (zfs or btrfs)"
+    return 0
+  fi
+
+  local pool tamper_dir
+  pool="lxdtest-$(basename "${LXD_DIR}")"
+  tamper_dir="${LXD_DIR}/volume-tamper"
+
+  lxc storage volume create "${pool}" vol1 --type=block size=20MiB
+  lxc storage volume export "${pool}" vol1 "${LXD_DIR}/vol1.tar.gz" --volume-only --optimized-storage
+  lxc storage volume delete "${pool}" vol1
+
+  # Declare a smaller size than the volume in the backup has.
+  mkdir "${tamper_dir}"
+  tar --warning=no-timestamp -xzf "${LXD_DIR}/vol1.tar.gz" -C "${tamper_dir}"
+  sed -i 's/size: 20MiB$/size: 1MiB/' "${tamper_dir}/backup/index.yaml"
+  grep -qF 'size: 1MiB' "${tamper_dir}/backup/index.yaml"
+  tar -czf "${LXD_DIR}/vol1-tampered.tar.gz" -C "${tamper_dir}" backup
+
+  sub_test "Optimized volume import refuses a volume larger than its declared size"
+  if lxc storage volume import "${pool}" "${LXD_DIR}/vol1-tampered.tar.gz" vol1; then
+    echo "ERROR: Import of a volume larger than its declared size succeeded"
+    exit 1
+  fi
+
+  ! lxc storage volume show "${pool}" vol1 || false
+
+  rm -rf "${tamper_dir}" "${LXD_DIR}/vol1.tar.gz" "${LXD_DIR}/vol1-tampered.tar.gz"
+
+  # Also check custom filesystem volumes whose real data exceeds the tampered size.
+  ensure_import_testimage
+  lxc storage volume create "${pool}" vol-fs --type=filesystem size=20MiB
+  lxc launch testimage c-vol-fs
+  lxc storage volume attach "${pool}" vol-fs c-vol-fs /mnt
+  lxc exec c-vol-fs -- dd if=/dev/urandom of=/mnt/data bs=1M count=10
+  lxc storage volume detach "${pool}" vol-fs c-vol-fs
+  lxc delete -f c-vol-fs
+  lxc storage volume export "${pool}" vol-fs "${LXD_DIR}/vol-fs.tar.gz" --volume-only --optimized-storage
+  lxc storage volume delete "${pool}" vol-fs
+
+  mkdir "${tamper_dir}"
+  tar --warning=no-timestamp -xzf "${LXD_DIR}/vol-fs.tar.gz" -C "${tamper_dir}"
+  sed -i 's/size: 20MiB$/size: 1MiB/' "${tamper_dir}/backup/index.yaml"
+  grep -qF 'size: 1MiB' "${tamper_dir}/backup/index.yaml"
+  tar -czf "${LXD_DIR}/vol-fs-tampered.tar.gz" -C "${tamper_dir}" backup
+
+  sub_test "Optimized filesystem volume import refuses a volume larger than its declared size"
+  if lxc storage volume import "${pool}" "${LXD_DIR}/vol-fs-tampered.tar.gz" vol-fs; then
+    echo "ERROR: Import of a filesystem volume larger than its declared size succeeded"
+    exit 1
+  fi
+
+  ! lxc storage volume show "${pool}" vol-fs || false
+
+  rm -rf "${tamper_dir}" "${LXD_DIR}/vol-fs.tar.gz" "${LXD_DIR}/vol-fs-tampered.tar.gz"
+}
+
 test_backup_export_import_instance_only() {
   local poolName
   poolName="lxdtest-$(basename "${LXD_DIR}")"
