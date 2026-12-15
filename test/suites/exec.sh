@@ -237,3 +237,36 @@ test_exec_exit_code() {
     sysctl --write kernel.apparmor_restrict_unprivileged_unconfined="${initial_unprivileged_unconfined}"
   fi
 }
+
+test_exec_frozen_cgroup() {
+  if [ "$(stat -f -c %T /sys/fs/cgroup)" != "cgroup2fs" ]; then
+    export TEST_UNMET_REQUIREMENT="Requires the unified cgroup hierarchy"
+    return 0
+  fi
+
+  ensure_import_testimage
+  lxc launch testimage x1
+
+  # Freeze the container cgroup behind LXD's back so the attach stalls.
+  local initPID cgroupPath
+  initPID="$(lxc query /1.0/instances/x1/state | jq --exit-status '.pid')"
+  cgroupPath="/sys/fs/cgroup$(awk -F: '$1 == "0" {print $3}' "/proc/${initPID}/cgroup")"
+  echo 1 > "${cgroupPath}/cgroup.freeze"
+
+  sub_test "Exec into a frozen cgroup times out"
+  if timeout 60 lxc exec x1 -- true; then
+    echo "ERROR: Exec into a frozen cgroup succeeded"
+    exit 1
+  fi
+
+  sub_test "Exec into a frozen cgroup leaves no forkexec helper behind"
+  if pgrep -f "forkexec x1 "; then
+    echo "ERROR: Exec into a frozen cgroup left a forkexec helper behind"
+    exit 1
+  fi
+
+  echo 0 > "${cgroupPath}/cgroup.freeze"
+  lxc exec x1 -- true
+
+  lxc delete --force x1
+}

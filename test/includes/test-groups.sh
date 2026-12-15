@@ -105,6 +105,7 @@ readonly test_group_instance=(
     "devlxd_vm"
     "exec"
     "exec_exit_code"
+    "exec_frozen_cgroup"
     "lxd_benchmark_basic"
     "vm_empty"
     "vm_pcie_bus"
