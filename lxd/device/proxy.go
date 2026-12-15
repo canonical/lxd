@@ -13,8 +13,6 @@ import (
 	"strings"
 	"time"
 
-	liblxc "github.com/lxc/go-lxc"
-
 	"github.com/canonical/lxd/lxd/apparmor"
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/warningtype"
@@ -26,7 +24,6 @@ import (
 	"github.com/canonical/lxd/lxd/ip"
 	"github.com/canonical/lxd/lxd/linux"
 	"github.com/canonical/lxd/lxd/network"
-	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/lxd/warnings"
 	"github.com/canonical/lxd/shared"
@@ -688,25 +685,20 @@ func (d *proxy) rewriteHostAddr(addr string) string {
 }
 
 func (d *proxy) setupProxyProcInfo() (*proxyProcInfo, error) {
-	cname := project.Instance(d.inst.Project().Name, d.inst.Name())
-	cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
-	if err != nil {
-		return nil, err
+	// Go through the instance, which checks that the LXC monitor answering is the container's own.
+	c, ok := d.inst.(instance.Container)
+	if !ok {
+		return nil, errors.New("Instance is not a container")
 	}
 
-	// Discard any config liblxc loaded from the (untrusted) instance volume.
-	cc.ClearConfig()
-
-	defer func() { _ = cc.Release() }()
-
-	containerPid := strconv.Itoa(cc.InitPid())
+	containerPid := strconv.Itoa(c.InitPID())
 	lxdPid := strconv.Itoa(os.Getpid())
 
 	containerPidFd := -1
 	lxdPidFd := -1
 	var inheritFd []*os.File
 	if d.state.OS.PidFds.Load() {
-		cPidFd, err := cc.InitPidFd()
+		cPidFd, err := c.InitPidFd()
 		if err == nil {
 			dPidFd, err := linux.PidFdOpen(os.Getpid(), 0)
 			if err == nil {
