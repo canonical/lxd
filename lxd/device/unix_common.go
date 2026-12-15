@@ -59,7 +59,7 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 			}
 
 			// The source is used as the path inside the container when "path" is not set.
-			err := validate.IsNoParentPathComponent(value)
+			err := validate.IsInstanceDevicePath(value)
 			if err != nil {
 				return err
 			}
@@ -77,7 +77,7 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 		//  type: string
 		//  required: either `source` or `path` must be set
 		//  shortdesc: Path inside the container
-		"path": validate.IsNoParentPathComponent,
+		"path": validate.IsInstanceDevicePath,
 
 		// lxdmeta:generate(entities=device-unix-{char+block}; group=device-conf; key=major)
 		//
