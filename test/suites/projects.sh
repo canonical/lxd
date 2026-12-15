@@ -767,6 +767,14 @@ test_projects_limits() {
   ! lxc config device set c2 root size 110MiB || false
   ! lxc storage volume set "${pool}" v1 size 110MiB || false
 
+  sub_test "Volume PATCH is bounded by limits.disk"
+  if lxc query --wait -X PATCH "/1.0/storage-pools/${pool}/volumes/custom/v1?project=p1" --data '{\"config\": {\"size\": \"110MiB\"}}'; then
+    echo "ERROR: Volume PATCH exceeding limits.disk succeeded"
+    exit 1
+  fi
+
+  [ "$(lxc storage volume get "${pool}" v1 size)" = "50MiB" ]
+
   # Can't create a custom volume without specifying a size.
   ! lxc storage volume create "${pool}" v2 || false
 
