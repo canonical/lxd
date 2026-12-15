@@ -20,6 +20,17 @@ func ExampleInstance() {
 	// project_name_test1
 }
 
+func ExampleInstanceDevice() {
+	fmt.Println(project.InstanceDevice(api.ProjectDefaultName, "c1", "eth0"))
+	fmt.Println(project.InstanceDevice(api.ProjectDefaultName, "c1", "my_eth0"))
+	fmt.Println(project.InstanceDevice("foo.bar", "c1", "eth0"))
+	fmt.Println(project.InstanceDevice(api.ProjectDefaultName, "foo", "bar_c1.eth0"))
+	// Output: c1.eth0
+	// c1.my_eth0
+	// foo.bar_c1.eth0
+	// default_foo.bar_c1.eth0
+}
+
 func ExampleInstanceParts() {
 	projectName, name := project.InstanceParts("unprefixed")
 	fmt.Println(projectName, name)

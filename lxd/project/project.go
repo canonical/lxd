@@ -70,6 +70,22 @@ func Instance(projectName string, instanceName string) string {
 	return instanceName
 }
 
+// InstanceDevice returns the "<instance>.<device>" name of an instance device, prefixed as Instance does.
+// The result is unique across projects.
+func InstanceDevice(projectName string, instanceName string, deviceName string) string {
+	prefix := Instance(projectName, instanceName)
+
+	// Project and device names can contain dots, so device "bar_c1.eth0" of instance "foo" in the default project
+	// would otherwise get the same name as device "eth0" of instance "c1" in project "foo.bar".
+	// Non-default project names cannot contain underscores, so a "default_" prefix cannot collide.
+	_, after, _ := strings.Cut(deviceName, separator)
+	if projectName == api.ProjectDefaultName && strings.Contains(after, ".") {
+		prefix = projectName + separator + instanceName
+	}
+
+	return prefix + "." + deviceName
+}
+
 // DNS adds ".<project>" as a suffix to instance name when the given project name is not "default".
 func DNS(projectName string, instanceName string) string {
 	if projectName != api.ProjectDefaultName {
