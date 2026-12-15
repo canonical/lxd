@@ -9,8 +9,13 @@ echo "==> Install LXD"
 install_lxd
 
 echo "==> Setup node"
-if ! command -v node > /dev/null; then
-  snap install node --channel=22/stable --classic
+if ! node -e 'process.exit(parseInt(process.versions.node, 10) >= 24 ? 0 : 1)' 2>/dev/null; then
+  if snap list node > /dev/null 2>&1; then
+    snap refresh node --channel=24/stable
+  else
+    snap install node --channel=24/stable --classic
+  fi
+  export PATH="/snap/bin:${PATH}"
 fi
 node --version
 
