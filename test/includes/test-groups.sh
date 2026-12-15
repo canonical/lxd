@@ -178,6 +178,7 @@ readonly test_group_network=(
     "network_zone"
     "network_ovn"
     "network_ovn_cluster"
+    "network_ovn_cross_project"
 )
 
 readonly test_group_standalone=(
