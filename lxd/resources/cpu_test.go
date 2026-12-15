@@ -543,3 +543,17 @@ func TestGetCPU_OfflineThread(t *testing.T) {
 	assert.True(t, online[0], "cpu0 should be online")
 	assert.False(t, online[1], "cpu1 should be offline")
 }
+
+func TestParseCpusetInvalid(t *testing.T) {
+	for _, value := range []string{"3-1", "0-1,5-4"} {
+		_, err := ParseCpuset(value)
+		assert.Error(t, err, "value=%q", value)
+
+		_, err = ParseNumaNodeSet(value)
+		assert.Error(t, err, "value=%q", value)
+	}
+
+	cpus, err := ParseCpuset("0-2,4")
+	require.NoError(t, err)
+	assert.Equal(t, []int64{0, 1, 2, 4}, cpus)
+}
