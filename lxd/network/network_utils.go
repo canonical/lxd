@@ -862,6 +862,11 @@ func InterfaceRemove(nic string) error {
 
 // InterfaceExists returns true if network interface exists.
 func InterfaceExists(nic string) bool {
+	// Path-like names would resolve outside of /sys/class/net/.
+	if nic == "." || nic == ".." || strings.Contains(nic, "/") {
+		return false
+	}
+
 	if nic != "" && shared.PathExists(fmt.Sprintf("/sys/class/net/%s", nic)) {
 		return true
 	}
