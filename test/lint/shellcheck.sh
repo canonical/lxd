@@ -3,8 +3,7 @@ set -eu
 set -o pipefail
 shopt -s inherit_errexit
 
-# differential-shellcheck is run via GitHub actions so avoid checking twice
-if [ -n "${GITHUB_ACTIONS:-}" ]; then
+if [ "${DIFFERENTIAL_SHELLCHECK_OUTCOME:-}" = "success" ]; then
     echo "Skipping shellcheck script (already done by differential-shellcheck action)"
     exit 0
 fi
