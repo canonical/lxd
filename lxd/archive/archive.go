@@ -53,6 +53,8 @@ func archiveProcess(sysOS *sys.OS, cmd string, args []string, allowedCmds []stri
 	}
 
 	p := subprocess.NewProcessWithFds(cmd, args, stdin, stdout, stderr)
+
+	p.SetEnv(shared.CleanTarEnv(os.Environ()))
 	return p, cleanup, nil
 }
 
@@ -113,6 +115,7 @@ func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string
 
 		pipeReader, pipeWriter := io.Pipe()
 		p := subprocess.NewProcessWithFds(unpacker[0], unpacker[1:], io.NopCloser(r), pipeWriter, nil)
+		p.SetEnv(shared.CleanTarEnv(os.Environ()))
 		if profileName != "" {
 			p.SetApparmor(profileName)
 		}
