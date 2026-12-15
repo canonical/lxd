@@ -198,7 +198,8 @@ func Test_bridgePreroutingMACFilter(t *testing.T) {
 	assert.NotContains(t, fwdBody, "ether saddr !=")
 
 	xt := Xtables{}
-	rules := xt.generateFilterEbtablesRules("veth1234", "00:16:3e:aa:bb:cc", nil, nil)
+	rules, err := xt.generateFilterEbtablesRules("veth1234", "00:16:3e:aa:bb:cc", nil, nil)
+	require.NoError(t, err)
 	expectedPrerouting := []string{"ebtables", "-t", "nat", "-A", "PREROUTING", "-s", "!", "00:16:3e:aa:bb:cc", "-i", "veth1234", "-j", "DROP"}
 	assert.Equal(t, expectedPrerouting, rules[0])
 
