@@ -32,6 +32,7 @@ import (
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/lxd/db/warningtype"
+	"github.com/canonical/lxd/lxd/device"
 	"github.com/canonical/lxd/lxd/device/filters"
 	"github.com/canonical/lxd/lxd/idmap"
 	"github.com/canonical/lxd/lxd/instance"
@@ -144,6 +145,7 @@ var patches = []patch{
 	{name: "config_remove_cluster_healing_threshold", stage: patchPreLoadClusterConfig, run: patchRemoveClusterHealingThreshold},
 	{name: "oidc_entra_id_subject_and_clear_session_tokens", stage: patchPreLoadClusterConfig, run: patchOIDCEntraIDSubjectAndClearSessionTokens},
 	{name: "network_ovn_acl_rules", stage: patchPostDaemonStorage, run: patchGenericNetwork(patchNetworkOVNACLRules)},
+	{name: "instance_migrate_legacy_swtpm_pid_files", stage: patchPostInstancesLoaded, run: patchMigrateLegacyTPMPIDFiles},
 }
 
 // errRetryNextTime can be returned by a patch to skip marking it applied so it runs again on next startup.
@@ -3029,6 +3031,36 @@ func runNetworkOVNACLMigration(reverter *revert.Reverter, targets []ovnACLMigrat
 	reapplyACLs(false)
 
 	reverter.Success()
+	return nil
+}
+
+// patchMigrateLegacyTPMPIDFiles renames the legacy swtpm PID files of instances to the prefixed name.
+// An swtpm started before the name was prefixed keeps the old name, so a later Stop cannot find it and
+// leaves it running without its AppArmor profile. It checks every instance, as a VM whose monitor is
+// unreachable reports an error state while its swtpm still runs. A stale record of a stopped instance is
+// harmless, as importing a process checks its boot ID and start time.
+//
+// This is a soft patch: it never returns an error, so a failure cannot stop the daemon from starting.
+func patchMigrateLegacyTPMPIDFiles(name string, d *Daemon) error {
+	instances, err := instance.LoadNodeAll(d.State(), instancetype.Any)
+	if err != nil {
+		logger.Error("Failed loading instances, skipping swtpm PID file migration", logger.Ctx{"name": name, "err": err})
+		return nil
+	}
+
+	for _, inst := range instances {
+		for devName, devConfig := range inst.ExpandedDevices() {
+			if devConfig["type"] != "tpm" {
+				continue
+			}
+
+			err := device.MigrateLegacyTPMPIDFile(inst.DevicesPath(), devName)
+			if err != nil {
+				logger.Warn("Failed migrating legacy swtpm PID file", logger.Ctx{"name": name, "project": inst.Project().Name, "instance": inst.Name(), "device": devName, "err": err})
+			}
+		}
+	}
+
 	return nil
 }
 
