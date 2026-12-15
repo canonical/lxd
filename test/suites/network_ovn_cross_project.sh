@@ -139,6 +139,16 @@ test_network_ovn_cross_project() {
   ! lxc network forward create "${ovn_network}" 198.51.100.10 || false
   lxc delete c-uplink
 
+  echo "==> Restricted projects can't choose the router MAC address on the uplink."
+  lxc project create xmac -c features.networks=true -c restricted=true -c restricted.networks.uplinks="${uplink_network}"
+  lxc network create xmacnet --type=ovn network="${uplink_network}" bridge.hwaddr=00:16:3e:aa:bb:cc --project xmac
+  local mac_router
+  mac_router="lxd-net$(lxd sql global --format csv "SELECT id FROM networks WHERE name = 'xmacnet'")-lr"
+  [ "$(ovn-nbctl get logical_router_port "${mac_router}-lrp-ext" mac)" != '"00:16:3e:aa:bb:cc"' ]
+  [ "$(ovn-nbctl get logical_router_port "${mac_router}-lrp-int" mac)" = '"00:16:3e:aa:bb:cc"' ]
+  lxc network delete xmacnet --project xmac
+  lxc project delete xmac
+
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"
   lxc profile device remove default eth0 --project "${project}"
