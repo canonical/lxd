@@ -280,6 +280,37 @@ func (d *zfs) getDatasetProperty(dataset string, key string) (string, error) {
 	return strings.TrimSpace(output), nil
 }
 
+// checkReceivedVolumeSize checks that a received zvol is not larger than the configured size of the volume.
+func (d *zfs) checkReceivedVolumeSize(vol Volume) error {
+	sizeBytes, err := units.ParseByteSizeString(vol.ConfigSize())
+	if err != nil {
+		return err
+	}
+
+	dataset := d.dataset(vol, false)
+	props, err := d.getDatasetProperties(dataset, "volsize", "volblocksize")
+	if err != nil {
+		return err
+	}
+
+	volSize, err := strconv.ParseInt(props["volsize"], 10, 64)
+	if err != nil {
+		return fmt.Errorf("Failed parsing size of received dataset %q: %w", dataset, err)
+	}
+
+	blockSize, err := strconv.ParseInt(props["volblocksize"], 10, 64)
+	if err != nil || blockSize <= 0 {
+		return fmt.Errorf("Invalid block size of received dataset %q", dataset)
+	}
+
+	// The source rounded the size up to its own block size.
+	if volSize > roundAbove(blockSize, sizeBytes) {
+		return fmt.Errorf("Received dataset %q is larger than the volume size", dataset)
+	}
+
+	return nil
+}
+
 func (d *zfs) getDatasetProperties(dataset string, keys ...string) (map[string]string, error) {
 	output, err := shared.RunCommandContext(context.TODO(), "zfs", "get", "-H", "-p", "-o", "property,value", strings.Join(keys, ","), dataset)
 	if err != nil {

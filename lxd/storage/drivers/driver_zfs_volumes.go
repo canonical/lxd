@@ -556,6 +556,20 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 			}
 		}
 
+		// Hold custom volumes to their configured size, which the project limits account for.
+		// Instances get theirs from the root disk once created.
+		if v.volType == VolumeTypeCustom {
+			if IsContentBlock(v.contentType) || d.isBlockBacked(v) {
+				err = d.checkReceivedVolumeSize(v)
+			} else {
+				err = d.SetVolumeQuota(v, v.ConfigSize(), false, op)
+			}
+
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+
 		// Only mount instance filesystem volumes for backup.yaml access.
 		if v.volType != VolumeTypeCustom && v.contentType != ContentTypeBlock {
 			// The import requires a mounted volume, so mount it and have it unmounted as a post hook.
