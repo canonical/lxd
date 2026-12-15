@@ -18,6 +18,7 @@ test/lxd-client/lxd-client
 test/macaroon-identity/macaroon-identity
 test/syscall/threadmknod/threadmknod
 test/syscall/syscallmount/syscallmount
+test/syscall/setxattr/setxattr
 
 # Sphinx
 doc/html/
