@@ -340,6 +340,48 @@ func TestRemoveLXCConfigFile(t *testing.T) {
 	})
 }
 
+// TestSetMountNoSuidNoDev checks that the flags apply to a bind mount and the mounts below it, not to the source.
+// Mounting needs root, for example in a user and mount namespace with `unshare -Urm`.
+func TestSetMountNoSuidNoDev(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to create mounts")
+	}
+
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	dst := filepath.Join(base, "dst")
+	require.NoError(t, os.Mkdir(src, 0o700))
+	require.NoError(t, os.Mkdir(dst, 0o700))
+
+	// A source filesystem with a second filesystem below it, as a recursive disk share has.
+	require.NoError(t, unix.Mount("tmpfs", src, "tmpfs", 0, ""))
+	t.Cleanup(func() { _ = unix.Unmount(src, unix.MNT_DETACH) })
+	require.NoError(t, os.Mkdir(filepath.Join(src, "sub"), 0o700))
+	require.NoError(t, unix.Mount("tmpfs", filepath.Join(src, "sub"), "tmpfs", 0, ""))
+
+	// The host-side share mount is a recursive bind mount of the source.
+	require.NoError(t, unix.Mount(src, dst, "none", unix.MS_BIND|unix.MS_REC, ""))
+	t.Cleanup(func() { _ = unix.Unmount(dst, unix.MNT_DETACH) })
+
+	require.NoError(t, SetMountNoSuidNoDev(dst))
+
+	flags := func(path string) int64 {
+		var st unix.Statfs_t
+		require.NoError(t, unix.Statfs(path, &st))
+		// Statfs_t.Flags is int32 on 32-bit targets such as armhf, so convert it explicitly.
+		return int64(st.Flags)
+	}
+
+	for _, path := range []string{dst, filepath.Join(dst, "sub")} {
+		assert.NotZero(t, flags(path)&unix.ST_NOSUID, "%q is not nosuid", path)
+		assert.NotZero(t, flags(path)&unix.ST_NODEV, "%q is not nodev", path)
+	}
+
+	// The flags belong to the bind mount, so the source mount keeps its own.
+	assert.Zero(t, flags(src)&unix.ST_NOSUID, "source mount became nosuid")
+	assert.Zero(t, flags(src)&unix.ST_NODEV, "source mount became nodev")
+}
+
 func TestUnescapeMountinfoPath(t *testing.T) {
 	tests := []struct {
 		in   string
