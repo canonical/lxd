@@ -3616,7 +3616,7 @@ See {ref}`devices-nic-hw-acceleration` for more information.
 ```{config:option} bridge.hwaddr network-ovn-network-conf
 :shortdesc: "MAC address for the bridge"
 :type: "string"
-
+In a restricted project, the router port on the uplink network keeps its generated MAC address.
 ```
 
 ```{config:option} bridge.mtu network-ovn-network-conf
