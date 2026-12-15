@@ -589,9 +589,10 @@ func (d *cephfs) RestoreVolume(vol Volume, snapVol Volume, progressReporter iopr
 	_, snapshotName, _ := api.GetParentAndSnapshotName(snapVol.name)
 	cephSnapPath := filepath.Join(sourcePath, ".snap", snapshotName)
 
-	// Restore using rsync.
+	// Restore file xattrs, leaving CephFS layout and quota attributes alone.
+	// Rsync handles POSIX ACLs separately with -A and SELinux labels stay filtered as for any rsync copy.
 	bwlimit := d.config["rsync.bwlimit"]
-	output, err := rsync.LocalCopy(cephSnapPath, vol.MountPath(), bwlimit, false, "--checksum")
+	output, err := rsync.LocalCopy(cephSnapPath, vol.MountPath(), bwlimit, true, "--checksum", "--filter=-x ceph.*", "--filter=-x system.*")
 	if err != nil {
 		return fmt.Errorf("Failed rsyncing volume: %s: %w", string(output), err)
 	}
