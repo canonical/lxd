@@ -1656,7 +1656,7 @@ func (d *common) restoreCommon(ctx context.Context, inst instance.Instance, sour
 					return err
 				}
 
-				return limits.AllowVolumeUpdate(ctx, d.state.GlobalConfig, tx, volume.Project, volName, api.StorageVolumePut{}, dbVolume.Config)
+				return limits.AllowVolumeUpdate(ctx, d.state.GlobalConfig, tx, volume.Project, volume.Pool, volName, api.StorageVolumePut{}, dbVolume.Config)
 			})
 			if err != nil {
 				return false, nil, fmt.Errorf("Failed checking if volume %q snapshot %q restore is allowed in storage pool %q: %w", volName, snapName, volume.Pool, err)
