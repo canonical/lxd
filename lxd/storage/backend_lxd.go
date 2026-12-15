@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -722,6 +723,14 @@ func (b *lxdBackend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.
 	// We don't know the volume's config yet as tarball hasn't been unpacked.
 	// We will apply the config as part of the post hook function returned if driver needs to.
 	vol := b.newVolume(volType, contentType, volStorageName, nil)
+
+	// Refuse to take over the path of an existing instance whose volume lives elsewhere, such as on
+	// another pool. A dangling symlink is a leftover and may be replaced.
+	symlinkPath := InstancePath(instanceType, srcBackup.Project, srcBackup.Name, false)
+	symlinkTarget, err := os.Readlink(symlinkPath)
+	if err == nil && symlinkTarget != vol.MountPath() && shared.PathExists(symlinkTarget) {
+		return nil, nil, api.StatusErrorf(http.StatusConflict, "Cannot restore instance %q, it already exists on another storage pool", srcBackup.Name)
+	}
 
 	revert := revert.New()
 	defer revert.Fail()
