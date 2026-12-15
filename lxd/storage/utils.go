@@ -738,7 +738,7 @@ func ImageUnpack(s *state.State, projectName string, imageFile string, vol drive
 		}
 
 		// Try unpacking a separate rootfs file if present.
-		err = archive.UnpackImage(s, imageRootfsFile, rootfsPath, vol.IsBlockBacked(), progressHandler)
+		err = archive.UnpackImageRootfs(s, imageRootfsFile, rootfsPath, vol.IsBlockBacked(), progressHandler)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return -1, err
 		}
