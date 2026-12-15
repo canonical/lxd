@@ -249,6 +249,7 @@ func ExampleIsValidCPUSet() {
 		"1,2,3,3", // invalid: Duplicate CPU
 		"1-2,2",   // invalid: Duplicate CPU
 		"1-2,2-3", // invalid: Duplicate CPU
+		"3-1",     // invalid: Reversed range
 	}
 
 	for _, t := range tests {
@@ -269,4 +270,5 @@ func ExampleIsValidCPUSet() {
 	// Cannot define CPU multiple times
 	// Cannot define CPU multiple times
 	// Cannot define CPU multiple times
+	// Invalid cpuset range: 3-1
 }

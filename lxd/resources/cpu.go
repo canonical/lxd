@@ -65,6 +65,11 @@ func ParseCpuset(cpu string) ([]int64, error) {
 				return nil, fmt.Errorf("Invalid cpuset value: %s", cpu)
 			}
 
+			// Reject reversed ranges as they would result in an empty set.
+			if low > high {
+				return nil, fmt.Errorf("Invalid CPU/NUMA set range: %q", chunk)
+			}
+
 			for i := low; i <= high; i++ {
 				cpus = append(cpus, i)
 			}

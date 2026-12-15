@@ -2958,6 +2958,10 @@ func (d *qemu) addCPUMemoryConfig(sb *strings.Builder) (int, error) {
 
 	// Determine per-node memory limit.
 	memSizeBytes = memSizeBytes / 1024 / 1024
+	if len(hostNodes) == 0 {
+		return -1, fmt.Errorf("No NUMA nodes available for the requested CPUs")
+	}
+
 	nodeMemory := int64(memSizeBytes / int64(len(hostNodes)))
 	memSizeBytes = nodeMemory * int64(len(hostNodes))
 	ctx["memory"] = nodeMemory
@@ -5718,14 +5722,19 @@ func (d *qemu) UpdateBackupFile() error {
 // cpuTopology takes a user cpu range and returns the number of sockets, cores and threads to configure
 // as well as a map of vcpu to threadid for pinning and a map of numa nodes to vcpus for NUMA layout.
 func (d *qemu) cpuTopology(limit string) (int, int, int, map[uint64]uint64, map[uint64][]uint64, error) {
-	// Get CPU topology.
-	cpus, err := resources.GetCPU()
+	// Expand the pins.
+	pins, err := resources.ParseCpuset(limit)
 	if err != nil {
 		return -1, -1, -1, nil, nil, err
 	}
 
-	// Expand the pins.
-	pins, err := resources.ParseCpuset(limit)
+	// An empty set (e.g. a reversed range such as "3-1") would result in an invalid topology.
+	if len(pins) == 0 {
+		return -1, -1, -1, nil, nil, fmt.Errorf("No CPUs requested: %s", limit)
+	}
+
+	// Get CPU topology.
+	cpus, err := resources.GetCPU()
 	if err != nil {
 		return -1, -1, -1, nil, nil, err
 	}
