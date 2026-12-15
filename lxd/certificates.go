@@ -153,7 +153,7 @@ func certificatesGet(d *Daemon, r *http.Request) response.Response {
 	}
 
 	var certResponses []*api.Certificate
-	var certURLs []string
+	certURLs := []string{}
 	urlToCertificate := make(map[*api.URL]auth.EntitlementReporter)
 	err = d.State().DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		baseCerts, err := dbCluster.GetCertificates(ctx, tx.Tx())
