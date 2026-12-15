@@ -734,6 +734,31 @@ test_backup_import_device_node() {
     lxc storage volume delete "${pool}" vol2
   done
 
+  sub_test "Non-optimized custom volume backup transform preserves symlinks and hardlinks across regex snapshot names"
+  lxc storage volume create "${pool}" vol-transform size=1MiB
+  lxc storage volume attach "${pool}" vol-transform c1 /mnt-transform
+  lxc start c1
+  lxc exec c1 -- mkdir -p /mnt-transform/sub
+  lxc exec c1 -- sh -c 'printf hello > /mnt-transform/file.txt && ln /mnt-transform/file.txt /mnt-transform/sub/hardlink.txt'
+  lxc exec c1 -- ln -s "backup/volume-snapshots/v1.0/untouched" /mnt-transform/sym-snap
+  lxc exec c1 -- ln -s "backup/volume/untouched" /mnt-transform/sym-main
+  lxc stop -f c1
+
+  lxc storage volume snapshot "${pool}" vol-transform "v1.0"
+  lxc storage volume export "${pool}" vol-transform "${tmpDir}/vol-transform.tar" --compression none
+  lxc storage volume import "${pool}" "${tmpDir}/vol-transform.tar" vol-transform-restored
+
+  lxc storage volume attach "${pool}" vol-transform-restored c1 /mnt-restored
+  lxc start c1
+  [ "$(lxc exec c1 -- readlink /mnt-restored/sym-snap)" = "backup/volume-snapshots/v1.0/untouched" ]
+  [ "$(lxc exec c1 -- readlink /mnt-restored/sym-main)" = "backup/volume/untouched" ]
+  [ "$(lxc exec c1 -- stat -c '%i' /mnt-restored/file.txt)" = "$(lxc exec c1 -- stat -c '%i' /mnt-restored/sub/hardlink.txt)" ]
+  lxc stop -f c1
+  lxc storage volume detach "${pool}" vol-transform c1
+  lxc storage volume detach "${pool}" vol-transform-restored c1
+  lxc storage volume delete "${pool}" vol-transform
+  lxc storage volume delete "${pool}" vol-transform-restored
+
   lxc delete c1
   lxc storage volume delete "${pool}" vol1
   rm -rf "${tmpDir}"
