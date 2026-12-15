@@ -54,7 +54,7 @@ type Info struct {
 }
 
 // GetInfo extracts backup information from a given ReadSeeker.
-func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
+func GetInfo(r io.ReadSeeker, sysOS *sys.OS) (*Info, error) {
 	result := Info{}
 	hasIndexFile := false
 
@@ -63,7 +63,7 @@ func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
 	optimizedHeaderFalse := false
 
 	// Extract.
-	tr, cancelFunc, err := TarReader(r, sysOS, outputPath)
+	tr, cancelFunc, err := TarReader(r, sysOS)
 	if err != nil {
 		return nil, err
 	}

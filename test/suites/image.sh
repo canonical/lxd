@@ -110,7 +110,11 @@ test_image_import_dir() {
     tar -C unpacked -xf "$image"
     # shellcheck disable=2039,2034,2155,3043
     local fingerprint="$(lxc image import unpacked | awk '{print $NF;}')"
-    rm -rf "$image" unpacked
+    # sqfs2tar needs a named input for unified image metadata.
+    mksquashfs unpacked image-import-dir.squashfs -noappend -quiet
+    lxc image import image-import-dir.squashfs --alias image-import-dir-squashfs
+    lxc image delete image-import-dir-squashfs
+    rm -rf "$image" unpacked image-import-dir.squashfs
 
     lxc image export "$fingerprint"
     # shellcheck disable=2039,2034,2155,3043

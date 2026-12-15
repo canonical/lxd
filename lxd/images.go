@@ -24,13 +24,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/canonical/lxd/lxd/apparmor"
-	"github.com/canonical/lxd/lxd/sys"
 	"github.com/gorilla/mux"
 	"github.com/kballard/go-shellquote"
 	"gopkg.in/yaml.v2"
 
 	"github.com/canonical/lxd/client"
+	"github.com/canonical/lxd/lxd/apparmor"
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/db"
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
@@ -45,6 +45,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/lxd/task"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
@@ -691,7 +692,7 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 	}
 
 	var imageType string
-	imageMeta, imageType, err = getImageMetadata(imageTmpFilename)
+	imageMeta, imageType, err = getImageMetadata(s.ShutdownCtx, s.OS, imageTmpFilename)
 	if err != nil {
 		l.Error("Failed to get image metadata", logger.Ctx{"err": err})
 		return nil, err
@@ -1193,8 +1194,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	return operations.OperationResponse(op)
 }
 
-func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
-	var tr *tar.Reader
+func getImageMetadata(ctx context.Context, sysOS *sys.OS, fname string) (*api.ImageMetadata, string, error) {
 	var result api.ImageMetadata
 
 	// Open the file
@@ -1211,46 +1211,20 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 		return nil, "unknown", err
 	}
 
-	_, err = r.Seek(0, io.SeekStart)
+	inputPath := ""
+	if algo == ".squashfs" {
+		// Metadata inspection only needs file contents and names. Older sqfs2tar
+		// versions cannot decode all out-of-line xattr values.
+		unpacker = append(unpacker, "--no-xattr")
+		inputPath = fname
+	}
+
+	tr, cleanup, err := archive.CompressedTarReader(sysOS, ctx, r, unpacker, inputPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "unknown", err
 	}
 
-	if unpacker == nil {
-		return nil, "unknown", fmt.Errorf("Unsupported backup compression")
-	}
-
-	// Open the tarball
-	if len(unpacker) > 0 {
-		if algo == ".squashfs" {
-			// sqfs2tar can only read from a file
-			unpacker = append(unpacker, fname)
-		}
-
-		cmd := exec.Command(unpacker[0], unpacker[1:]...)
-		cmd.Stdin = r
-
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, "unknown", err
-		}
-
-		defer func() { _ = stdout.Close() }()
-
-		err = cmd.Start()
-		if err != nil {
-			return nil, "unknown", err
-		}
-
-		defer func() { _ = cmd.Wait() }()
-
-		// Double close stdout, this is to avoid blocks in Wait()
-		defer func() { _ = stdout.Close() }()
-
-		tr = tar.NewReader(stdout)
-	} else {
-		tr = tar.NewReader(r)
-	}
+	defer cleanup()
 
 	// Parse the content
 	hasMeta := false
