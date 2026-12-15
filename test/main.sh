@@ -352,6 +352,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_exec_frozen_cgroup "exec frozen cgroup"
     run_test test_concurrent "concurrent startup"
     run_test test_snapshots "container snapshots"
+    run_test test_snapshot_restore_invalid_root_disk "snapshot restore invalid root disk"
     run_test test_snap_restore "snapshot restores"
     run_test test_snap_expiry "snapshot expiry"
     run_test test_snap_schedule "snapshot scheduling"
