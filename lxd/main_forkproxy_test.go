@@ -252,3 +252,57 @@ func TestGetListenerFileFamily(t *testing.T) {
 		require.Equal(t, tt.family, family, "%s:%s", tt.protocol, tt.addr)
 	}
 }
+
+func TestOpenListenDir(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	require.NoError(t, os.Mkdir(realDir, 0700))
+
+	sameDir := func(t *testing.T, f *os.File, path string) {
+		t.Helper()
+
+		var got unix.Stat_t
+		require.NoError(t, unix.Fstat(int(f.Fd()), &got))
+
+		var want unix.Stat_t
+		require.NoError(t, unix.Stat(path, &want))
+		require.Equal(t, want.Dev, got.Dev)
+		require.Equal(t, want.Ino, got.Ino)
+	}
+
+	t.Run("plain directory", func(t *testing.T) {
+		f, name, err := openListenDir(filepath.Join(realDir, "sock"))
+		require.NoError(t, err)
+		defer func() { _ = f.Close() }()
+
+		require.Equal(t, "sock", name)
+		sameDir(t, f, realDir)
+	})
+
+	t.Run("symlink not owned by root", func(t *testing.T) {
+		link := filepath.Join(dir, "link")
+		require.NoError(t, os.Symlink(realDir, link))
+		if os.Geteuid() == 0 {
+			require.NoError(t, os.Lchown(link, 1000, 1000))
+		}
+
+		_, _, err := openListenDir(filepath.Join(link, "sock"))
+		require.Error(t, err)
+	})
+
+	t.Run("symlink owned by root", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("Needs root to create a symlink owned by root")
+		}
+
+		link := filepath.Join(dir, "rootlink")
+		require.NoError(t, os.Symlink(realDir, link))
+
+		f, name, err := openListenDir(filepath.Join(link, "sock"))
+		require.NoError(t, err)
+		defer func() { _ = f.Close() }()
+
+		require.Equal(t, "sock", name)
+		sameDir(t, f, realDir)
+	})
+}
