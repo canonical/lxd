@@ -74,6 +74,29 @@ func FSTypeToName(fsType int32) (string, error) {
 	return fmt.Sprintf("0x%x", fsType), nil
 }
 
+// unescapeMountinfoPath decodes the octal escapes, such as "\040" for a space, that the kernel uses for paths in mountinfo.
+func unescapeMountinfoPath(path string) string {
+	if !strings.Contains(path, `\`) {
+		return path
+	}
+
+	var b strings.Builder
+	for i := 0; i < len(path); i++ {
+		if path[i] == '\\' && i+3 < len(path) {
+			value, err := strconv.ParseUint(path[i+1:i+4], 8, 8)
+			if err == nil {
+				b.WriteByte(byte(value))
+				i += 3
+				continue
+			}
+		}
+
+		b.WriteByte(path[i])
+	}
+
+	return b.String()
+}
+
 func hasMountEntry(name string) int {
 	// In case someone uses symlinks we need to look for the actual
 	// mountpoint.
@@ -92,12 +115,14 @@ func hasMountEntry(name string) int {
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
-		tokens := strings.Fields(line)
+
+		// Fields are separated by single ASCII spaces, and other whitespace in a path is not escaped.
+		tokens := strings.Split(line, " ")
 		if len(tokens) < 5 {
 			return -1
 		}
 
-		cleanPath := filepath.Clean(tokens[4])
+		cleanPath := filepath.Clean(unescapeMountinfoPath(tokens[4]))
 		if cleanPath == actualPath {
 			return 1
 		}
