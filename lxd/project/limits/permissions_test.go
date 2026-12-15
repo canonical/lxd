@@ -676,6 +676,40 @@ func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
 	require.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
 }
 
+// In a restricted project, volatile.* keys are checked against the recorded config of the instance.
+func TestAllowInstanceUpdate_RestrictedVolatileUsesRecordedConfig(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
+	require.NoError(t, err)
+
+	id, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = cluster.CreateInstanceConfig(ctx, tx.Tx(), id, map[string]string{"volatile.idmap.base": "1131072"})
+	require.NoError(t, err)
+
+	req := api.InstancePut{Config: map[string]string{"volatile.idmap.base": "1131072"}}
+	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", req)
+	require.NoError(t, err)
+
+	// A value the instance had before, such as one in a copy loaded before the request was read.
+	req.Config["volatile.idmap.base"] = "1065536"
+	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", req)
+	require.EqualError(t, err, `Changing "volatile.idmap.base" on container "c1" in project "p1" is forbidden`)
+}
+
 func setupRestrictedProfileProject(t *testing.T) (*db.ClusterTx, func()) {
 	tx, cleanup := db.NewTestClusterTx(t)
 
