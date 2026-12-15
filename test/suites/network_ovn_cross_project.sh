@@ -165,6 +165,23 @@ test_network_ovn_cross_project() {
   lxc network unset "${ovn_network}" ipv4.nat.address
   lxc network unset "${uplink_network}" ovn.ingress_mode
 
+  echo "==> Changing the uplink re-validates forwards and NIC external routes."
+  ip link add xdummy1 type dummy
+  lxc network create "${uplink_network}b" --type=physical parent=xdummy1 \
+    ipv4.gateway=203.0.113.1/24 ipv4.ovn.ranges=203.0.113.100-203.0.113.254 ipv4.routes=203.0.113.0/24
+  lxc network forward create "${ovn_network}" 198.51.100.60
+  ! lxc network set "${ovn_network}" network="${uplink_network}b" || false
+  [ "$(lxc network get "${ovn_network}" network)" = "${uplink_network}" ]
+  lxc network forward delete "${ovn_network}" 198.51.100.60
+
+  echo "==> Internal forwards don't prevent changing the uplink."
+  lxc network forward create "${ovn_network}" 10.24.150.200
+  lxc network set "${ovn_network}" network="${uplink_network}b"
+  lxc network set "${ovn_network}" network="${uplink_network}"
+  lxc network forward delete "${ovn_network}" 10.24.150.200
+  lxc network delete "${uplink_network}b"
+  ip link delete xdummy1
+
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"
   lxc profile device remove default eth0 --project "${project}"
