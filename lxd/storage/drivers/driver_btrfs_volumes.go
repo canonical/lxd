@@ -1,7 +1,6 @@
 package drivers
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -2004,25 +2003,20 @@ func (d *btrfs) volumeSnapshotsSorted(vol Volume, progressReporter ioprogress.Pr
 	var snapshotNames []string
 
 	snapshotPrefix := string(vol.volType) + "-snapshots/" + vol.name + "/"
-	scanner := bufio.NewScanner(&stdout)
+	snapshotsPath := GetVolumeSnapshotDir(vol.pool, vol.volType, vol.name)
 
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-
-		if len(fields) != 9 {
+	for _, snapshotName := range parseSubvolumeList(&stdout, snapshotPrefix) {
+		// Exclude subvolumes of snapshots.
+		if strings.Contains(snapshotName, "/") {
 			continue
 		}
 
-		if !strings.HasPrefix(fields[8], snapshotPrefix) {
+		// Paths are printed unescaped, so a line break in a file name can forge an entry.
+		if !isSubvolumeBeneath(snapshotsPath, snapshotName) {
 			continue
 		}
 
-		// Exclude subvolumes of snapshots
-		if strings.Contains(strings.TrimPrefix(fields[8], snapshotPrefix), "/") {
-			continue
-		}
-
-		snapshotNames = append(snapshotNames, filepath.Base(fields[8]))
+		snapshotNames = append(snapshotNames, snapshotName)
 	}
 
 	return snapshotNames, nil
