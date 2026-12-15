@@ -164,6 +164,7 @@ type Container interface {
 
 	CurrentIdmap() (*idmap.IdmapSet, error)
 	DiskIdmap() (*idmap.IdmapSet, error)
+	ShmountsPath() string
 	NextIdmap() (*idmap.IdmapSet, error)
 	ConsoleLog(opts liblxc.ConsoleLogOptions) (string, error)
 	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
