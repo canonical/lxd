@@ -2,9 +2,11 @@ package device
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
@@ -300,5 +302,57 @@ func TestTPMRemoveDeletesEncodedStateDirectoryForDashedName(t *testing.T) {
 	_, err = os.Stat(rawPath)
 	if err != nil {
 		t.Fatalf("Raw-name TPM state directory was removed: %v", err)
+	}
+}
+
+func TestTPMStopIgnoresDiskMountedAtLegacyPIDPath(t *testing.T) {
+	devicesPath := t.TempDir()
+
+	// A disk named "x" with path "/y.pid" is mounted where a TPM named "disk.x.y" used to keep its PID file.
+	diskDev := &disk{}
+	diskDev.inst = tpmTestInstance{devicesPath: devicesPath}
+	diskPath := diskDev.getDevicePath("x", map[string]string{"path": "/y.pid"})
+
+	process, err := subprocess.NewProcess("sleep", []string{"30"}, "", "")
+	if err != nil {
+		t.Fatalf("Failed creating process: %v", err)
+	}
+
+	err = process.Start(context.Background())
+	if err != nil {
+		t.Fatalf("Failed starting process: %v", err)
+	}
+
+	t.Cleanup(func() { _ = process.Stop() })
+
+	// The instance controls the content of the disk, and makes it point at another process.
+	err = process.Save(diskPath)
+	if err != nil {
+		t.Fatalf("Failed saving process: %v", err)
+	}
+
+	name := "disk.x.y"
+	dev := tpm{deviceCommon: deviceCommon{
+		inst:  tpmTestInstance{name: name, devicesPath: devicesPath},
+		name:  name,
+		state: &state.State{OS: &sys.OS{}},
+	}}
+
+	_, err = dev.Stop()
+	if err != nil {
+		t.Fatalf("Failed stopping TPM device: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	_, err = process.Wait(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Process referenced by the disk was stopped: %v", err)
+	}
+
+	_, err = os.Stat(diskPath)
+	if err != nil {
+		t.Fatalf("Disk mount path was removed: %v", err)
 	}
 }
