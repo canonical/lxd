@@ -19,7 +19,6 @@ import (
 	"github.com/canonical/lxd/shared/validate"
 )
 
-const staticAllocationDeviceSeparator = "."
 const staticAllocationRemovingSuffix = ".removing"
 
 // DHCPAllocation represents an IP allocation from dnsmasq.
@@ -310,7 +309,7 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 func StaticAllocationFileName(projectName string, instanceName string, deviceName string) string {
 	escapedDeviceName := filesystem.PathNameEncode(deviceName)
 
-	return strings.Join([]string{project.Instance(projectName, instanceName), escapedDeviceName}, staticAllocationDeviceSeparator)
+	return project.InstanceDevice(projectName, instanceName, escapedDeviceName)
 }
 
 // CleanupLeftoverRemovingFiles removes any leftover .removing files in the network directory.
