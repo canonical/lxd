@@ -228,7 +228,7 @@ func ConnectCluster(ctx context.Context, clusterLink api.ClusterLink, args *lxd.
 
 	var errs []error
 	for _, address := range addresses {
-		client, err := lxd.ConnectLXD("https://"+address, args)
+		client, err := lxd.ConnectLXDWithContext(ctx, "https://"+address, args)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("Failed connecting to %q: %w", address, err))
 			continue
