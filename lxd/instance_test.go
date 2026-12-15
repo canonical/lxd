@@ -482,6 +482,41 @@ func (suite *containerTestSuite) TestContainer_findIdmap_sameNameOtherProject() 
 	suite.Req.Equal(host.Hostid+65536*2, map2.Idmap[0].Hostid, "same-named container in another project got an overlapping range")
 }
 
+// TestContainer_patchRestrictInstanceDevicesAccess checks that the upgrade patch restricts the directories of an existing container.
+// Changing ownership needs root, for example in a user namespace with `unshare --map-auto --map-root-user`.
+func (suite *containerTestSuite) TestContainer_patchRestrictInstanceDevicesAccess() {
+	if os.Geteuid() != 0 {
+		suite.T().Skip("Needs root to change the ownership of the directories")
+	}
+
+	c, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "patched",
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c.Delete(suite.T().Context(), true, "", nil) }()
+
+	ct, ok := c.(instance.Container)
+	suite.Req.True(ok)
+
+	// Directories left by a container started before the upgrade.
+	dirPaths := []string{ct.DevicesPath(), ct.ShmountsPath()}
+	for _, dirPath := range dirPaths {
+		suite.Req.NoError(os.MkdirAll(dirPath, 0o711))
+		suite.Req.NoError(os.Chmod(dirPath, 0o711))
+		defer func() { _ = os.RemoveAll(dirPath) }()
+	}
+
+	suite.Req.NoError(patchRestrictInstanceDevicesAccess("instance_restrict_devices_access", suite.d))
+
+	for _, dirPath := range dirPaths {
+		fi, err := os.Stat(dirPath)
+		suite.Req.NoError(err)
+		suite.Req.Equal(os.FileMode(0o710), fi.Mode().Perm(), dirPath)
+	}
+}
+
 func (suite *containerTestSuite) TestContainer_findIdmap_mixed() {
 	c1, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
