@@ -178,6 +178,21 @@ static bool forkfile_drop_caps(void)
 	return true;
 }
 
+// Joins the namespace @ns of the process behind @ns_fd if it differs from ours.
+static bool forkfile_join_ns(int ns_fd, const char *ns, int flag)
+{
+	__do_close int fd = -EBADF;
+
+	fd = in_same_namespace(getpid(), ns_fd, ns);
+	if (fd == -EINVAL)
+		return true;
+
+	if (fd < 0)
+		return false;
+
+	return setns(fd, flag) == 0;
+}
+
 void forkfile(void)
 {
 	__do_close int ns_fd = -EBADF;
@@ -222,6 +237,15 @@ void forkfile(void)
 
 	// Attach to the container.
 	if (ns_fd >= 0) {
+		// Parts of /proc follow the namespaces of the reader, so join those too.
+		if (!forkfile_join_ns(ns_fd, "net", CLONE_NEWNET) ||
+		    !forkfile_join_ns(ns_fd, "ipc", CLONE_NEWIPC) ||
+		    !forkfile_join_ns(ns_fd, "uts", CLONE_NEWUTS) ||
+		    !forkfile_join_ns(ns_fd, "cgroup", CLONE_NEWCGROUP)) {
+			error("error: setns");
+			_exit(1);
+		}
+
 		attach_userns_fd(ns_fd);
 
 		if (!change_namespaces(pidfd, ns_fd, CLONE_NEWNS)) {
