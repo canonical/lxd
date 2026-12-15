@@ -179,6 +179,7 @@ type Container interface {
 	ConsoleLog(opts liblxc.ConsoleLogOptions) (string, error)
 	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
 	DevptsFd() (*os.File, error)
+	InitPidFd() (*os.File, error)
 	IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
 	StopForkFile(force bool)
 	MoveMount(source string, target string, fstype string, flags int, idmapType idmap.IdmapStorageType) error
