@@ -1,7 +1,10 @@
 # _nic_bridged_filtering_frame_delivered sends an IPv6 frame from the eth0 interface in the network namespace of
 # senderPid and succeeds if it is received on listenIface in the network namespace of listenerPid (or of the host if
-# empty). The remaining arguments describe the frame: <srcMAC> <dstMAC> <kind> <srcIP> <dstIP>. The kind is one of
-# "dhcpv6" or "rs". A srcIP of "eui64" is the link-local address derived from srcMAC.
+# empty). The remaining arguments describe the frame: <srcMAC> <dstMAC> <kind> <srcIP> <dstIP> [<target> <tllaMAC>
+# [<decoyTarget>]]. The kind is one of "dhcpv6", "rs", "na" or "na-dstopt". A "na-dstopt" neighbor advertisement
+# follows a Destination Options extension header whose padding holds decoyTarget and srcMAC where the target and
+# TLLA MAC would be found in a neighbor advertisement without extension headers. A srcIP of "eui64" is the
+# link-local address derived from srcMAC.
 _nic_bridged_filtering_frame_delivered() {
   local senderPid="$1"
   local listenerPid="$2"
@@ -58,6 +61,7 @@ if src_ip == "eui64":
 
 src = socket.inet_pton(socket.AF_INET6, src_ip)
 dst = socket.inet_pton(socket.AF_INET6, dst_ip)
+ext = b""
 if kind == "dhcpv6":
     next_header, csum_offset = 17, 6
     payload = b"\x01\x00\x00\x01" + marker
@@ -65,13 +69,24 @@ if kind == "dhcpv6":
 elif kind == "rs":
     next_header, csum_offset = 58, 2
     upper = struct.pack("!BBHI", 133, 0, 0, 0) + marker
+elif kind in ("na", "na-dstopt"):
+    next_header, csum_offset = 58, 2
+    target = socket.inet_pton(socket.AF_INET6, sys.argv[9])
+    tlla = bytes.fromhex(sys.argv[10].replace(":", ""))
+    upper = struct.pack("!BBHI", 136, 0, 0, 0x20000000) + target + b"\x02\x01" + tlla + marker
+    if kind == "na-dstopt":
+        # Destination Options header holding a PadN option that spans packet offsets 44 to 71, with the decoy
+        # target at offset 48 and the source MAC at offset 66.
+        decoy = socket.inet_pton(socket.AF_INET6, sys.argv[11])
+        ext = bytes([58, 3, 1, 28]) + b"\0" * 4 + decoy + b"\0" * 2 + mac
 else:
     sys.exit("Unknown frame kind " + kind)
 
 pseudo = src + dst + struct.pack("!I3xB", len(upper), next_header)
 csum = checksum(pseudo + upper)
 upper = upper[:csum_offset] + struct.pack("!H", csum) + upper[csum_offset + 2:]
-packet = struct.pack("!IHBB", 6 << 28, len(upper), next_header, 255) + src + dst + upper
+first_header = 60 if ext else next_header
+packet = struct.pack("!IHBB", 6 << 28, len(ext) + len(upper), first_header, 255) + src + dst + ext + upper
 frame = bytes.fromhex(dst_mac.replace(":", "")) + mac + b"\x86\xdd" + packet
 
 sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
@@ -606,6 +621,34 @@ test_container_devices_nic_bridged_filtering() {
     echo "Router solicitation from a spoofed link-local address reached the host"
     false
   fi
+
+  sub_test "Check neighbor advertisements are only allowed for the instance IPv6 addresses"
+  ctBPid="$(lxc query "/1.0/instances/${ctPrefix}B/state" | jq --exit-status '.pid')"
+  # Each case is checked on the way to the host (bridge) and to the other instance (forwarded to B).
+  for listener in "::${brName}" "${ctBPid}::eth0"; do
+    listenerPid="${listener%%::*}"
+    listenIface="${listener##*::}"
+
+    _nic_bridged_filtering_frame_delivered "${ctAPid}" "${listenerPid}" "${listenIface}" "${ctAMAC}" 33:33:00:00:00:01 na 2001:db8:1::2 ff02::1 2001:db8:1::2 "${ctAMAC}"
+
+    # Target address of B from an allowed source address.
+    if _nic_bridged_filtering_frame_delivered "${ctAPid}" "${listenerPid}" "${listenIface}" "${ctAMAC}" 33:33:00:00:00:01 na 2001:db8:1::2 ff02::1 2001:db8:1::3 "${ctAMAC}"; then
+      echo "Neighbor advertisement for another instance address from an allowed source address was delivered (${listenIface})"
+      false
+    fi
+
+    # Target address of B behind an extension header that puts an allowed target where it would be without it.
+    if _nic_bridged_filtering_frame_delivered "${ctAPid}" "${listenerPid}" "${listenIface}" "${ctAMAC}" 33:33:00:00:00:01 na-dstopt eui64 ff02::1 2001:db8:1::3 "${ctAMAC}" 2001:db8:1::2; then
+      echo "Neighbor advertisement for another instance address behind an extension header was delivered (${listenIface})"
+      false
+    fi
+
+    # Spoofed TLLA MAC behind an extension header that puts the instance MAC where it would be without it.
+    if _nic_bridged_filtering_frame_delivered "${ctAPid}" "${listenerPid}" "${listenIface}" "${ctAMAC}" 33:33:00:00:00:01 na-dstopt 2001:db8:1::2 ff02::1 2001:db8:1::2 00:16:3e:00:00:99 2001:db8:1::2; then
+      echo "Neighbor advertisement with a spoofed MAC behind an extension header was delivered (${listenIface})"
+      false
+    fi
+  done
 
   lxc exec "${ctPrefix}A" -- ip -6 a flush dev eth0
   lxc exec "${ctPrefix}A" -- ip -6 a add 2001:db8:1::2/64 dev eth0
