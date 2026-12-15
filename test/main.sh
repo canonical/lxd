@@ -610,6 +610,7 @@ if [ "${1:-"all"}" != "snap" ] && [ "${1:-"all"}" != "cluster" ]; then
     run_test test_lxd_benchmark_basic "lxd-benchmark basic init/start/stop/delete"
     run_test test_shutdown "lxd shutdown sequence"
     run_test test_snapshots "container snapshots"
+    run_test test_snapshot_restore_invalid_root_disk "snapshot restore invalid root disk"
     run_test test_snapshot_restore "snapshot restores"
     run_test test_snapshot_expiry "snapshot expiry"
     run_test test_snapshot_schedule "snapshot scheduling"
