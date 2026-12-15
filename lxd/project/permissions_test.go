@@ -741,3 +741,49 @@ func TestAllowProjectUpdate_EmptyRestrictionUsesDefault(t *testing.T) {
 	err = project.AllowProjectUpdate(tx, "p1", config, []string{"restricted.devices.disk"})
 	assert.Error(t, err)
 }
+
+// The space budget is what is left under "limits.disk".
+func TestGetSpaceBudget(t *testing.T) {
+	c, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	err := c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		_, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+		return err
+	})
+	require.NoError(t, err)
+
+	poolID, err := c.CreateStoragePool("pool1", "", "dir", nil)
+	require.NoError(t, err)
+
+	_, err = c.CreateStoragePoolVolume("p1", "v1", "", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{"size": "5B"}, db.StoragePoolVolumeContentTypeFS)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		config map[string]string
+		budget int64
+	}{
+		{name: "No disk limit", config: map[string]string{"limits.instances": "5"}, budget: -1},
+		{name: "Project disk limit", config: map[string]string{"limits.disk": "30B"}, budget: 25},
+		{name: "Disk limit used up", config: map[string]string{"limits.disk": "5B"}, budget: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var budget int64
+			err := c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				err := cluster.UpdateProject(ctx, tx.Tx(), "p1", api.ProjectPut{Config: tt.config})
+				if err != nil {
+					return err
+				}
+
+				budget, err = project.GetSpaceBudget(tx, "p1")
+				return err
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.budget, budget)
+		})
+	}
+}
