@@ -10,6 +10,7 @@ import (
 
 	"github.com/canonical/lxd/lxd/apparmor"
 	"github.com/canonical/lxd/lxd/sys"
+	"github.com/canonical/lxd/shared"
 )
 
 // archiveProcess prepares a helper and returns the cleanup for its temporary profile.
@@ -38,6 +39,7 @@ func archiveProcess(ctx context.Context, sysOS *sys.OS, cmd string, args []strin
 	p.Stdin = stdin
 	p.Stdout = stdout
 	p.Stderr = stderr
+	p.Env = shared.CleanTarEnv(os.Environ())
 	return p, cleanup, nil
 }
 
