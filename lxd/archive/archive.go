@@ -90,6 +90,52 @@ func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []str
 	return nil
 }
 
+// DecompressFile runs a decompression helper on inputPath and writes its output to output, failing once more
+// than limit bytes were written. A negative limit means no limit.
+func DecompressFile(s *state.State, cmd string, args []string, inputPath string, output io.Writer, limit int64) error {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = reader.Close() }()
+
+	var buffer bytes.Buffer
+	p, cleanup, err := archiveProcess(s, cmd, args, nil, inputPath, "", nil, writer, &nullWriteCloser{&buffer})
+	if err != nil {
+		_ = writer.Close()
+		return fmt.Errorf("Failed preparing archive helper: %w", err)
+	}
+
+	defer cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Close this end of the pipe once the process holds it, so reading stops when the process exits.
+	err = p.Start(ctx)
+	_ = writer.Close()
+	if err != nil {
+		return fmt.Errorf("Failed starting decompression: Failed running %s: %w", cmd, err)
+	}
+
+	_, copyErr := io.Copy(shared.NewQuotaWriter(output, limit), reader)
+	if copyErr != nil {
+		cancel()
+	}
+
+	_, err = p.Wait(context.Background())
+	if copyErr != nil {
+		return fmt.Errorf("Failed writing decompressed data: %w", copyErr)
+	}
+
+	if err != nil {
+		return shared.NewRunError(cmd, args, err, nil, &buffer)
+	}
+
+	return nil
+}
+
 // CompressedTarReader rewinds r and returns a tar reader and its cleanup function.
 // A non-empty inputPath is passed to unpackers that require a named input file.
 func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, unpacker []string, inputPath string) (*tar.Reader, context.CancelFunc, error) {
