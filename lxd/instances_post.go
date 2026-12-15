@@ -645,6 +645,12 @@ func createFromBackup(d *Daemon, r *http.Request, projectName string, data io.Re
 		"snapshots": bInfo.Snapshots,
 	})
 
+	// Check that the instance name is not already in use before touching storage.
+	err = checkInstanceNameAvailable(d, bInfo.Project, bInfo.Name)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Check storage pool exists.
 	_, _, _, err = d.State().Cluster.GetStoragePoolInAnyState(bInfo.Pool)
 	if errors.Cause(err) == db.ErrNoSuchObject {
@@ -687,6 +693,16 @@ func createFromBackup(d *Daemon, r *http.Request, projectName string, data io.Re
 		// Check if the backup is optimized that the source pool driver matches the target pool driver.
 		if *bInfo.OptimizedStorage && pool.Driver().Info().Name != bInfo.Backend {
 			return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, pool.Driver().Info().Name)
+		}
+
+		// The volume is unpacked before the instance is created in the database, so serialize imports
+		// under the same name until the instance exists, and check the name again once holding the lock.
+		unlock := instanceOperationLock(bInfo.Project, bInfo.Name)
+		defer unlock()
+
+		err = checkInstanceNameAvailable(d, bInfo.Project, bInfo.Name)
+		if err != nil {
+			return err
 		}
 
 		// Dump tarball to storage. Because the backup file is unpacked and restored onto the storage
@@ -737,6 +753,20 @@ func createFromBackup(d *Daemon, r *http.Request, projectName string, data io.Re
 
 	revert.Success()
 	return operations.OperationResponse(op)
+}
+
+// checkInstanceNameAvailable returns a conflict error if an instance with the given name exists in the project.
+func checkInstanceNameAvailable(d *Daemon, projectName string, instanceName string) error {
+	_, err := d.cluster.GetInstanceID(projectName, instanceName)
+	if err == nil {
+		return api.StatusErrorf(http.StatusConflict, "Instance %q already exists", instanceName)
+	}
+
+	if errors.Cause(err) != db.ErrNoSuchObject {
+		return errors.Wrap(err, "Failed checking for existing instance")
+	}
+
+	return nil
 }
 
 // swagger:operation POST /1.0/instances instances instances_post
