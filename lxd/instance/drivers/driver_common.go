@@ -22,6 +22,7 @@ import (
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/device"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
+	"github.com/canonical/lxd/lxd/device/filters"
 	"github.com/canonical/lxd/lxd/device/nictype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
@@ -982,6 +983,13 @@ func (d *common) restoreCommon(inst instance.Instance, source instance.Instance)
 		return false, nil, err
 	}
 
+	// Check the root disk of the snapshot before stopping the instance, as the update below fails on an
+	// invalid root disk and would leave the instance stopped.
+	err = d.validateRestoreRootDisk(source)
+	if err != nil {
+		return false, nil, err
+	}
+
 	op, err = operationlock.Create(d.Project().Name, d.Name(), operationlock.ActionRestore, false, false)
 	if err != nil {
 		return false, nil, fmt.Errorf("Failed creating instance restore operation: %w", err)
@@ -1064,6 +1072,23 @@ func (d *common) restoreCommon(inst instance.Instance, source instance.Instance)
 	}
 
 	return wasRunning, op, nil
+}
+
+// validateRestoreRootDisk validates the root disk of the snapshot to restore. Unlike other devices, devicesUpdate
+// does not skip an invalid root disk on internal updates.
+func (d *common) validateRestoreRootDisk(source instance.Instance) error {
+	for _, entry := range source.ExpandedDevices().Sorted() {
+		if !filters.IsRootDisk(entry.Config) {
+			continue
+		}
+
+		err := device.Validate(source, d.state, entry.Name, entry.Config.Clone())
+		if err != nil {
+			return fmt.Errorf("Failed validation for device %q: %w", entry.Name, err)
+		}
+	}
+
+	return nil
 }
 
 // insertConfigkey function attempts to insert the instance config key into the database. If the insert fails
@@ -1828,7 +1853,9 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
+			// The root disk size is accounted for in the project limits, so its config must never be
+			// recorded without being applied.
+			if userRequested || filters.IsRootDisk(entry.Config) {
 				return nil, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
 			}
 
@@ -1841,8 +1868,8 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 		err = d.deviceAdd(dev, instanceRunning)
 		if err != nil {
-			if userRequested {
-				return nil, fmt.Errorf("Failed to add device %q: %w", dev.Name(), err)
+			if userRequested || filters.IsRootDisk(entry.Config) {
+				return nil, fmt.Errorf("Failed adding device %q: %w", dev.Name(), err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
@@ -1907,7 +1934,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
+			if userRequested || filters.IsRootDisk(entry.Config) {
 				return nil, fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
 			}
 

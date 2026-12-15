@@ -3740,6 +3740,13 @@ func (d *lxc) Snapshot(name string, expiry *time.Time, stateful bool) error {
 func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool) error {
 	var ctxMap logger.Ctx
 
+	// Check the root disk of the snapshot before stopping the container, as the update below fails on an
+	// invalid root disk and would leave the container stopped.
+	err := d.validateRestoreRootDisk(sourceContainer)
+	if err != nil {
+		return err
+	}
+
 	op, err := operationlock.Create(d.Project().Name, d.Name(), operationlock.ActionRestore, false, false)
 	if err != nil {
 		return fmt.Errorf("Failed to create instance restore operation: %w", err)
