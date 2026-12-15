@@ -3955,3 +3955,10 @@ Changing the value from `none` to any other value revokes all OIDC sessions.
 
 OVN networks now apply the egress rules of network ACLs and the egress default rules of instance NICs as the traffic leaves the instance NIC, rather than as it reaches its destination.
 This extension does not change the API. In a cluster, it makes the upgraded members wait until all members are upgraded, as the members of a cluster running different versions would apply conflicting rules.
+
+(extension-event-lifecycle-instance-shutdown-action)=
+## `event_lifecycle_instance_shutdown_action`
+
+The `instance-shutdown` lifecycle event now has an `action` field in its context, set to `reboot` if the instance is about to start again or `stop` if it stays stopped.
+
+The field is only set when LXD sends the `instance-shutdown` event, which happens for a clean or instance-initiated shutdown. A forced stop, such as `lxc stop --force`, sends `instance-stopped` instead and has no `action`.
