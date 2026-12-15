@@ -121,6 +121,39 @@ func lxcStatusCode(state liblxc.State) api.StatusCode {
 	}[int(state)]
 }
 
+// lxcCheckCommandSocket checks that the instance name does not share its liblxc command socket with another container.
+func lxcCheckCommandSocket(ctx context.Context, tx *db.ClusterTx, lxcPath string, projectName string, instanceName string, instanceID int) error {
+	cname := project.Instance(projectName, instanceName)
+
+	// Short names use the raw path as the address and cannot be shared.
+	if lxcCommandSocket(lxcPath, cname) == "@"+lxcPath+"/"+cname+"/command" {
+		return nil
+	}
+
+	instType := instancetype.Container
+	dbInstances, err := cluster.GetInstances(ctx, tx.Tx(), cluster.InstanceFilter{Type: &instType})
+	if err != nil {
+		return err
+	}
+
+	others := make([]string, 0, len(dbInstances))
+	for _, dbInst := range dbInstances {
+		if dbInst.ID == instanceID {
+			continue
+		}
+
+		others = append(others, project.Instance(dbInst.Project, dbInst.Name))
+	}
+
+	other, conflict := lxcCommandSocketConflict(lxcPath, cname, others)
+	if conflict {
+		logger.Warn("Refusing instance name sharing its LXC command socket", logger.Ctx{"project": projectName, "instance": instanceName, "other": other})
+		return fmt.Errorf("Instance name %q conflicts with the LXC command socket of another instance", instanceName)
+	}
+
+	return nil
+}
+
 // lxcCreate creates the DB storage records and sets up instance devices.
 // Returns a revert fail function that can be used to undo this function if a subsequent step fails.
 func lxcCreate(ctx context.Context, s *state.State, args db.InstanceArgs, p api.Project) (instance.Instance, revert.Hook, error) {
@@ -177,6 +210,14 @@ func lxcCreate(ctx context.Context, s *state.State, args db.InstanceArgs, p api.
 
 	// When not a snapshot, perform full validation.
 	if !args.Snapshot {
+		// Check the command socket once the instance is recorded, so that concurrent creations cannot all pass.
+		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			return lxcCheckCommandSocket(ctx, tx, s.OS.LxcPath, d.project.Name, d.name, d.id)
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+
 		// Validate expanded config (allows mixed instance types for profiles).
 		err = instance.ValidConfig(s.OS, d.expandedConfig, true, instancetype.Any)
 		if err != nil {
@@ -3688,6 +3729,15 @@ func (d *lxc) Rename(ctx context.Context, newName string, applyTemplateTrigger b
 		return err
 	}
 
+	if !d.IsSnapshot() {
+		// Check the command socket of the new name before touching storage.
+		err = d.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			return lxcCheckCommandSocket(ctx, tx, d.state.OS.LxcPath, d.project.Name, newName, d.id)
+		})
+		if err != nil {
+			return err
+		}
+	}
 	if d.IsRunning() {
 		return errors.New("Renaming of running instance not allowed")
 	}
@@ -3769,6 +3819,12 @@ func (d *lxc) Rename(ctx context.Context, newName string, applyTemplateTrigger b
 			oldParent, oldSnap, _ := strings.Cut(oldName, shared.SnapshotDelimiter)
 			_, newSnap, _ := strings.Cut(newName, shared.SnapshotDelimiter)
 			return cluster.RenameInstanceSnapshot(ctx, tx.Tx(), d.project.Name, oldParent, oldSnap, newSnap)
+		}
+
+		// Check again as the new name gets recorded.
+		err := lxcCheckCommandSocket(ctx, tx, d.state.OS.LxcPath, d.project.Name, newName, d.id)
+		if err != nil {
+			return err
 		}
 
 		return cluster.RenameInstance(ctx, tx.Tx(), d.project.Name, oldName, newName)
