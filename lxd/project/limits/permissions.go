@@ -1069,8 +1069,9 @@ func isVMLowLevelOptionForbidden(key string) bool {
 //
 // allowVolatileRemoval indicates that the update is driven by LXD itself (for example a
 // snapshot restore) and may drop volatile keys that a user cannot set, change or remove.
-func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string, allowVolatileRemoval bool) error {
+func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, allowVolatileRemoval bool) error {
 	var updatedInstance *api.Instance
+	var currentConfig map[string]string
 
 	info, err := FetchProject(ctx, tx, projectName, true)
 	if err != nil {
@@ -1086,6 +1087,9 @@ func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config
 		if instance.Name != instanceName {
 			continue
 		}
+
+		// Compare the volatile.* keys against the recorded config rather than a copy loaded earlier.
+		currentConfig = instance.Config
 
 		info.Instances[i].Profiles = req.Profiles
 		info.Instances[i].Config = req.Config
