@@ -378,7 +378,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 	}
 
 	for _, copyOp := range copyOps {
-		err = d.setSubvolumeReadonlyProperty(copyOp.src, false)
+		src, err := d.prepareReceivedSubvolume(copyOp.src)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -386,6 +386,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		// Move unpacked subvolume into its final location.
 		dest, closer, err := d.resolveSubvolumeDest(copyOp.volRoot, copyOp.subVolPath)
 		if err != nil {
+			_ = src.Close()
 			return nil, nil, err
 		}
 
@@ -393,7 +394,12 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		_ = os.Remove(dest)
 
 		err = os.Rename(copyOp.src, dest)
+		if err == nil {
+			err = checkMovedSubvolume(src, dest)
+		}
+
 		closer()
+		_ = src.Close()
 		if err != nil {
 			return nil, nil, err
 		}
@@ -854,7 +860,7 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 
 	// Make all received subvolumes read-write and move them to their final destination
 	for _, op := range copyOps {
-		err = d.setSubvolumeReadonlyProperty(op.src, false)
+		src, err := d.prepareReceivedSubvolume(op.src)
 		if err != nil {
 			return err
 		}
@@ -871,7 +877,13 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 
 		dest, closeDest, err := d.resolveSubvolumeDest(destRoot, destPath)
 		if err != nil {
+			_ = src.Close()
 			return err
+		}
+
+		cleanup := func() {
+			closeDest()
+			_ = src.Close()
 		}
 
 		// Clear the target for the subvol to use. During refresh the volume root may already be a
@@ -879,7 +891,7 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		// volume root; a nested destination can only already be a subvolume if the header is malformed.
 		if d.isSubvolume(dest) {
 			if dest != op.volRoot {
-				closeDest()
+				cleanup()
 				return fmt.Errorf("Subvolume %q already exists under %q", op.subVolPath, op.volRoot)
 			}
 
@@ -889,8 +901,12 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		}
 
 		err = os.Rename(op.src, dest)
+		if err == nil {
+			err = checkMovedSubvolume(src, dest)
+		}
+
 		if err != nil {
-			closeDest()
+			cleanup()
 			return err
 		}
 
@@ -906,13 +922,13 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		// incremental streams (error: "cannot find parent subvolume").
 		// Setting the "Received UUID" field to the value of the received subvolume (before making
 		// it rw) solves this issue.
-		err = setReceivedUUID(dest, op.receivedUUID)
+		err = setReceivedUUID(src, op.receivedUUID)
 		if err != nil {
-			closeDest()
+			cleanup()
 			return fmt.Errorf("Failed setting received UUID: %w", err)
 		}
 
-		closeDest()
+		cleanup()
 	}
 
 	// Restore readonly property on subvolumes that need it.
