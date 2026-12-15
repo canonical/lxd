@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -742,6 +743,13 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 	return nil
 }
 
+// customVolumeTarTransformArg builds a GNU tar --transform option that rewrites srcPrefix to "."
+// for archive member names and hardlink targets without altering symlink targets.
+func customVolumeTarTransformArg(srcPrefix string) string {
+	escapedPrefix := strings.ReplaceAll(regexp.QuoteMeta(srcPrefix), "/", `\/`)
+	return "--transform=s/^" + escapedPrefix + `($|\/)/.\1/xS`
+}
+
 // genericVFSBackupUnpack unpacks a non-optimized backup tarball through a storage driver.
 // Returns a post hook function that should be called once the database entries for the restored backup have been
 // created and a revert function that can be used to undo the actions this function performs should something
@@ -774,6 +782,7 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 				"--xattrs-include=*",
 				"--restrict",
 				"--force-local",
+				"--no-unquote",
 				"--numeric-owner",
 				"-C", mountPath,
 			}...)
@@ -783,15 +792,15 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 				// directory's ownership from the backup. We cannot use --strip-components flag because it
 				// removes the top level directory from the unpack list. Instead we use the --transform
 				// flag to remove the prefix path and transform it into the "." current unpack directory.
-				args = append(args, "--transform=s/^"+strings.ReplaceAll(srcPrefix, "/", `\/`)+"/./")
+				args = append(args, customVolumeTarTransformArg(srcPrefix))
 			} else {
 				// For instance volumes, the user created files are stored in the rootfs sub-directory
 				// and so strip-components flag works fine.
 				args = append(args, "--strip-components="+strconv.Itoa(numSrcParts))
 			}
 
-			// Directory to unpack comes after other options.
-			args = append(args, srcPrefix)
+			// Pass the directory to unpack after the end-of-options marker.
+			args = append(args, "--", srcPrefix)
 
 			// Extract filesystem volume.
 			d.Logger().Debug("Unpacking "+volTypeName+" filesystem volume", logger.Ctx{"source": srcPrefix, "target": mountPath, "args": fmt.Sprintf("%+v", args)})
