@@ -364,35 +364,31 @@ func storageVolumeSnapshotConfig(ctx context.Context, tx *ClusterTx, volumeSnaps
 
 // UpdateStoragePoolVolume updates the storage volume attached to a given storage pool.
 func (c *Cluster) UpdateStoragePoolVolume(projectName string, volumeName string, volumeType int, poolID int64, volumeDescription string, volumeConfig map[string]string) error {
-	var err error
+	return c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		return tx.UpdateStoragePoolVolume(ctx, projectName, volumeName, volumeType, poolID, volumeDescription, volumeConfig)
+	})
+}
 
+// UpdateStoragePoolVolume updates the storage volume attached to a given storage pool.
+func (c *ClusterTx) UpdateStoragePoolVolume(ctx context.Context, projectName string, volumeName string, volumeType int, poolID int64, volumeDescription string, volumeConfig map[string]string) error {
 	isSnapshot := strings.Contains(volumeName, shared.SnapshotDelimiter)
 
-	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		volume, err := tx.GetStoragePoolVolume(ctx, poolID, projectName, volumeType, volumeName, true)
-		if err != nil {
-			return err
-		}
+	volume, err := c.GetStoragePoolVolume(ctx, poolID, projectName, volumeType, volumeName, true)
+	if err != nil {
+		return err
+	}
 
-		err = storageVolumeConfigClear(tx.tx, volume.ID, isSnapshot)
-		if err != nil {
-			return err
-		}
+	err = storageVolumeConfigClear(c.tx, volume.ID, isSnapshot)
+	if err != nil {
+		return err
+	}
 
-		err = storageVolumeConfigAdd(tx.tx, volume.ID, volumeConfig, isSnapshot)
-		if err != nil {
-			return err
-		}
+	err = storageVolumeConfigAdd(c.tx, volume.ID, volumeConfig, isSnapshot)
+	if err != nil {
+		return err
+	}
 
-		err = storageVolumeDescriptionUpdate(tx.tx, volume.ID, volumeDescription, isSnapshot)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-
-	return err
+	return storageVolumeDescriptionUpdate(c.tx, volume.ID, volumeDescription, isSnapshot)
 }
 
 // RemoveStoragePoolVolume deletes the storage volume attached to a given storage

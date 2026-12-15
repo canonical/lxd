@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1704,14 +1705,34 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 	}
 
 	// Update last idmap.
-	poolVolumePut.Config["volatile.idmap.last"] = jsonIdmap
-
-	err = d.state.DB.Cluster.UpdateStoragePoolVolume(projectName, volumeName, volumeType, d.pool.ID(), poolVolumePut.Description, poolVolumePut.Config)
+	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return updateVolumeIdmapConfig(ctx, tx, d.pool.ID(), projectName, volumeName, volumeType, jsonIdmap, nextJSONMap)
+	})
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// updateVolumeIdmapConfig sets the volatile.idmap.last and volatile.idmap.next keys of a storage volume.
+// The rest of the volume config is read again inside the transaction, so that changes made by a concurrent
+// volume update since the volume was loaded are not reverted.
+func updateVolumeIdmapConfig(ctx context.Context, tx *db.ClusterTx, poolID int64, projectName string, volumeName string, volumeType int, lastIdmap string, nextIdmap string) error {
+	dbVolume, err := tx.GetStoragePoolVolume(ctx, poolID, projectName, volumeType, volumeName, true)
+	if err != nil {
+		return err
+	}
+
+	config := maps.Clone(dbVolume.Config)
+	if config == nil {
+		config = map[string]string{}
+	}
+
+	config["volatile.idmap.last"] = lastIdmap
+	config["volatile.idmap.next"] = nextIdmap
+
+	return tx.UpdateStoragePoolVolume(ctx, projectName, volumeName, volumeType, poolID, dbVolume.Description, config)
 }
 
 // Stop is run when the device is removed from the instance.
