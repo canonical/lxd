@@ -6253,8 +6253,10 @@ func (d *qemu) Rename(ctx context.Context, newName string, applyTemplateTrigger 
 		return errors.New("Renaming of running instance not allowed")
 	}
 
-	// Clean things up.
-	d.cleanup()
+	// Clean things up. A snapshot's paths are nested in those of its instance, so leave them alone.
+	if !d.IsSnapshot() {
+		d.cleanup()
+	}
 
 	pool, err := storagePools.LoadByInstance(d.state, d)
 	if err != nil {
@@ -6369,13 +6371,15 @@ func (d *qemu) Rename(ctx context.Context, newName string, applyTemplateTrigger 
 		return err
 	}
 
-	// Rename the logging path.
-	newFullName := project.Instance(d.Project().Name, d.Name())
-	_ = os.RemoveAll(shared.LogPath(newFullName))
-	err = os.Rename(d.LogPath(), shared.LogPath(newFullName))
-	if err != nil && !os.IsNotExist(err) {
-		d.logger.Error("Failed renaming instance", ctxMap)
-		return err
+	// Rename the logging path. A snapshot has none of its own.
+	if !d.IsSnapshot() {
+		newFullName := project.Instance(d.Project().Name, d.Name())
+		_ = os.RemoveAll(shared.LogPath(newFullName))
+		err = os.Rename(d.LogPath(), shared.LogPath(newFullName))
+		if err != nil && !os.IsNotExist(err) {
+			d.logger.Error("Failed renaming instance", ctxMap)
+			return err
+		}
 	}
 
 	revert := revert.New()

@@ -981,8 +981,8 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 
 	revert.Add(cleanup)
 
-	// Wipe any existing log for this instance name.
-	if clearLogDir {
+	// Wipe any existing log for this instance name. A snapshot's path is inside its parent's.
+	if clearLogDir && !inst.IsSnapshot() {
 		_ = os.RemoveAll(inst.LogPath())
 	}
 
