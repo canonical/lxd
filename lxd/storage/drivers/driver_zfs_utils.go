@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -518,6 +519,44 @@ type ZFSDataset struct {
 // ZFSMetaDataHeader is the meta data header about the datasets being sent/stored.
 type ZFSMetaDataHeader struct {
 	SnapshotDatasets []ZFSDataset `json:"snapshot_datasets" yaml:"snapshot_datasets"`
+}
+
+// validateDatasetHeader rejects a migration header received from the peer whose snapshot names
+// could escape the parent volume, or that lists a snapshot more than once.
+func (d *zfs) validateDatasetHeader(header ZFSMetaDataHeader) error {
+	seen := make(map[string]struct{}, len(header.SnapshotDatasets))
+	for _, dataset := range header.SnapshotDatasets {
+		err := instancetype.ValidSnapName(dataset.Name)
+		if err != nil {
+			return fmt.Errorf("Invalid dataset snapshot name %q: %w", dataset.Name, err)
+		}
+
+		// ValidSnapName accepts ".", which filepath.Clean collapses to the parent snapshot directory.
+		if dataset.Name == "." {
+			return fmt.Errorf("Invalid dataset snapshot name %q", dataset.Name)
+		}
+
+		_, found := seen[dataset.Name]
+		if found {
+			return fmt.Errorf("Dataset snapshot %q is listed more than once", dataset.Name)
+		}
+
+		seen[dataset.Name] = struct{}{}
+	}
+
+	return nil
+}
+
+// validateSnapshotsToSync rejects a refresh that would receive a snapshot which was neither
+// negotiated for the migration nor already present on the target.
+func (d *zfs) validateSnapshotsToSync(syncSnapshots []string, negotiatedSnapshots []string, localSnapshots []string) error {
+	for _, snapName := range syncSnapshots {
+		if !slices.Contains(negotiatedSnapshots, snapName) && !slices.Contains(localSnapshots, snapName) {
+			return fmt.Errorf("Dataset snapshot %q was not negotiated for this migration", snapName)
+		}
+	}
+
+	return nil
 }
 
 func (d *zfs) datasetHeader(vol Volume, snapshots []string) (*ZFSMetaDataHeader, error) {
