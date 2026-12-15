@@ -703,7 +703,9 @@ func (d *common) rebuildCommon(inst instance.Instance, img *api.Image, op *opera
 	}
 
 	// Reset relevant volatile keys.
-	delete(instLocalConfig, "volatile.idmap.next")
+	// The on-disk ID map is reset, but "volatile.idmap.next" is kept as the map allocated for the next start
+	// still applies. Dropping it would make the next start fall back to "volatile.idmap.current", which may be
+	// an older map that overlaps ranges since allocated to other containers.
 	delete(instLocalConfig, "volatile.last_state.idmap")
 
 	pool, err := d.getStoragePool()

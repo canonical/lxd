@@ -3042,21 +3042,26 @@ func (d *lxc) Rebuild(img *api.Image, op *operations.Operation) error {
 
 // rebuildIdmap returns the volatile keys holding a newly allocated ID map for an unprivileged container
 // whose ID map would be empty after a rebuild, or nil if none is needed.
-// A rebuild removes "volatile.idmap.next" but leaves "volatile.idmap.current", which may be an empty
-// map saved by an earlier unmapped start, so the map must be checked by content.
+// A rebuild keeps "volatile.idmap.next" and "volatile.idmap.current", either of which may be an empty
+// map saved by an earlier unmapped start, so the map used for the next start must be checked by content.
 func (d *lxc) rebuildIdmap() (map[string]string, error) {
 	if d.IsPrivileged() || d.state.OS.IdmapSet == nil {
 		return nil, nil
 	}
 
-	jsonCurrent, ok := d.localConfig["volatile.idmap.current"]
+	// Mirror NextIdmap, but without falling back to "volatile.last_state.idmap" as the rebuild removes it.
+	jsonIdmap, ok := d.localConfig["volatile.idmap.next"]
+	if !ok {
+		jsonIdmap, ok = d.localConfig["volatile.idmap.current"]
+	}
+
 	if ok {
-		currentIdmap, err := idmap.JSONUnmarshal(jsonCurrent)
+		nextIdmap, err := idmap.JSONUnmarshal(jsonIdmap)
 		if err != nil {
-			return nil, fmt.Errorf("Failed getting current ID map: %w", err)
+			return nil, fmt.Errorf("Failed getting next ID map: %w", err)
 		}
 
-		if currentIdmap != nil && len(currentIdmap.Idmap) > 0 {
+		if nextIdmap != nil && len(nextIdmap.Idmap) > 0 {
 			return nil, nil
 		}
 	}
