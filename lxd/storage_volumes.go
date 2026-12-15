@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/locking"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/project/limits"
@@ -2343,7 +2345,12 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 
 	checkVolumeUpdateLimits := func(putReq api.StorageVolumePut) error {
 		return s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return limits.AllowVolumeUpdate(ctx, s.GlobalConfig, tx, effectiveProjectName, details.volumeName, putReq, dbVolume.Config)
+			currentVolume, err := tx.GetStoragePoolVolume(ctx, details.pool.ID(), effectiveProjectName, details.volumeType, details.volumeName, true)
+			if err != nil {
+				return err
+			}
+
+			return limits.AllowVolumeUpdate(ctx, s.GlobalConfig, tx, effectiveProjectName, details.pool.Name(), details.volumeName, putReq, currentVolume.Config)
 		})
 	}
 
@@ -2362,6 +2369,14 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 
 	switch details.volumeType {
 	case cluster.StoragePoolVolumeTypeCustom:
+		// Serialize custom volume quota checks and updates per project so concurrent
+		// PUT/PATCH operations cannot both observe pre-update sizes and exceed limits.disk.
+		unlock, err := locking.Lock(r.Context(), "ProjectVolumeUpdate_"+effectiveProjectName)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		defer unlock()
 		// Restore custom volume from snapshot if requested. This should occur first
 		// before applying config changes so that changes are applied to the
 		// restored volume.
@@ -2528,7 +2543,9 @@ func storagePoolVolumePatch(d *Daemon, r *http.Request) response.Response {
 		req.Config = map[string]string{}
 	}
 
-	// Merge current config with requested changes.
+	patchConfig := maps.Clone(req.Config)
+
+	// Merge current config with requested changes for synchronous validation.
 	for k, v := range dbVolume.Config {
 		_, ok := req.Config[k]
 		if !ok {
@@ -2541,11 +2558,46 @@ func storagePoolVolumePatch(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Serialize custom volume quota checks and updates per project so concurrent
+	// PUT/PATCH operations cannot both observe pre-update sizes or clobber merged keys.
+	unlock, err := locking.Lock(r.Context(), "ProjectVolumeUpdate_"+effectiveProjectName)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	defer unlock()
+
+	var mergedReq api.StorageVolumePut
+	var currentVolume *db.StorageVolume
+
+	// Check that applying the merged config to the volume does not exceed project limits.
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		currentVolume, err = tx.GetStoragePoolVolume(ctx, details.pool.ID(), effectiveProjectName, details.volumeType, details.volumeName, true)
+		if err != nil {
+			return err
+		}
+
+		mergedConfig := maps.Clone(currentVolume.Config)
+		if mergedConfig == nil {
+			mergedConfig = map[string]string{}
+		}
+
+		maps.Copy(mergedConfig, patchConfig)
+
+		mergedReq = req
+		mergedReq.Config = mergedConfig
+
+		return limits.AllowVolumeUpdate(ctx, s.GlobalConfig, tx, effectiveProjectName, details.pool.Name(), details.volumeName, mergedReq, currentVolume.Config)
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Use an empty operation for this sync response to pass the requestor
 	op := &operations.Operation{}
 	op.SetRequestor(r.Context())
 
-	err = details.pool.UpdateCustomVolume(effectiveProjectName, dbVolume.Name, req.Description, req.Config, op)
+	err = details.pool.UpdateCustomVolume(effectiveProjectName, currentVolume.Name, mergedReq.Description, mergedReq.Config, op)
 	if err != nil {
 		return response.SmartError(err)
 	}

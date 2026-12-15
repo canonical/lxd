@@ -6513,6 +6513,14 @@ func (b *lxdBackend) UpdateCustomVolume(projectName string, volName string, newD
 	// Get the volume name on storage.
 	volStorageName := project.StorageVolume(projectName, volName)
 
+	// Serialize updates, so that one cannot record a config that another has since changed on storage.
+	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("UpdateCustomVolume", b.name, drivers.VolumeTypeCustom, "", volStorageName))
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
 	// Get current config to compare what has changed.
 	curVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
 	if err != nil {
