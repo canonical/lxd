@@ -229,7 +229,11 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		return nil, nil, fmt.Errorf("Failed to create temporary directory %q: %w", tmpUnpackDir, err)
 	}
 
-	defer func() { _ = os.RemoveAll(tmpUnpackDir) }()
+	defer func() {
+		// Delete the unpacked subvolumes that were not moved, as the temporary directory cannot be removed while they exist.
+		d.deleteReceivedSubvolumes(tmpUnpackDir)
+		_ = os.RemoveAll(tmpUnpackDir)
+	}()
 
 	err = os.Chmod(tmpUnpackDir, 0100)
 	if err != nil {
@@ -379,7 +383,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 	}
 
 	for _, copyOp := range copyOps {
-		err = d.setSubvolumeReadonlyProperty(copyOp.src, false)
+		src, err := d.prepareReceivedSubvolume(copyOp.src)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -387,6 +391,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		// Move unpacked subvolume into its final location.
 		dest, closer, err := d.resolveSubvolumeDest(copyOp.volRoot, copyOp.subVolPath)
 		if err != nil {
+			_ = src.Close()
 			return nil, nil, err
 		}
 
@@ -394,7 +399,12 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		_ = os.Remove(dest)
 
 		err = os.Rename(copyOp.src, dest)
+		if err == nil {
+			err = checkMovedSubvolume(src, dest)
+		}
+
 		closer()
+		_ = src.Close()
 		if err != nil {
 			return nil, nil, err
 		}
@@ -789,12 +799,13 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 
 	defer func() {
 		// Delete the received subvolumes that were not moved, as the temporary directory cannot be removed while they exist.
+		// A later stream may have replaced any of them with a symlink, so they are reached without following any symlink.
 		for _, path := range receivedPaths {
-			if shared.PathExists(path) {
-				_ = d.deleteSubvolume(path, true)
-			}
+			_ = d.deleteReceivedSubvolume(tmpVolumesMountPoint, path)
 		}
 
+		// Also delete any subvolume a stream created but that was rejected or moved, so it is not in receivedPaths.
+		d.deleteReceivedSubvolumes(tmpVolumesMountPoint)
 		_ = os.RemoveAll(tmpVolumesMountPoint)
 	}()
 
@@ -876,7 +887,7 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 
 	// Make all received subvolumes read-write and move them to their final destination
 	for _, op := range copyOps {
-		err = d.setSubvolumeReadonlyProperty(op.src, false)
+		src, err := d.prepareReceivedSubvolume(op.src)
 		if err != nil {
 			return err
 		}
@@ -893,15 +904,36 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 
 		dest, closeDest, err := d.resolveSubvolumeDest(destRoot, destPath)
 		if err != nil {
+			_ = src.Close()
 			return err
 		}
 
-		// Clear the target for the subvol to use.
-		_ = os.Remove(dest)
+		cleanup := func() {
+			closeDest()
+			_ = src.Close()
+		}
+
+		// Clear the target for the subvol to use. During refresh the volume root may already be a
+		// btrfs subvolume which os.Remove cannot delete. The lexical path is only trusted for the
+		// volume root; a nested destination can only already be a subvolume if the header is malformed.
+		if d.isSubvolume(dest) {
+			if dest != op.volRoot {
+				cleanup()
+				return fmt.Errorf("Subvolume %q already exists under %q", op.subVolPath, op.volRoot)
+			}
+
+			_ = d.deleteSubvolume(dest, true)
+		} else {
+			_ = os.Remove(dest)
+		}
 
 		err = os.Rename(op.src, dest)
+		if err == nil {
+			err = checkMovedSubvolume(src, dest)
+		}
+
 		if err != nil {
-			closeDest()
+			cleanup()
 			return err
 		}
 
@@ -917,13 +949,13 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		// incremental streams (error: "cannot find parent subvolume").
 		// Setting the "Received UUID" field to the value of the received subvolume (before making
 		// it rw) solves this issue.
-		err = setReceivedUUID(dest, op.receivedUUID)
+		err = setReceivedUUID(src, op.receivedUUID)
 		if err != nil {
-			closeDest()
+			cleanup()
 			return fmt.Errorf("Failed setting received UUID: %w", err)
 		}
 
-		closeDest()
+		cleanup()
 	}
 
 	// Restore readonly property on subvolumes that need it.
