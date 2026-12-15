@@ -147,6 +147,30 @@ func networkPeerConfigAdd(tx *sql.Tx, peerID int64, config map[string]string) er
 	return nil
 }
 
+// RestorePendingNetworkPeer reverts the peer of the target network linked to the network with ID networkID by
+// CreateNetworkPeer back to a pending peer joining the network by its project and name.
+func (c *Cluster) RestorePendingNetworkPeer(networkID int64, projectName string, networkName string, targetProject string, targetNetwork string) error {
+	return c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		_, err := tx.tx.ExecContext(ctx, `
+		UPDATE networks_peers SET
+			target_network_id = NULL,
+			target_network_project = ?,
+			target_network_name = ?
+		WHERE networks_peers.target_network_id = ?
+		AND networks_peers.network_id = (
+			SELECT networks.id FROM networks
+			JOIN projects ON projects.id = networks.project_id
+			WHERE projects.name = ? AND networks.name = ?
+		)
+		`, projectName, networkName, networkID, targetProject, targetNetwork)
+		if err != nil {
+			return fmt.Errorf("Failed restoring pending peering: %w", err)
+		}
+
+		return nil
+	})
+}
+
 // GetNetworkPeer returns the Network Peer ID and info for the given network ID and peer name.
 func (c *Cluster) GetNetworkPeer(networkID int64, peerName string) (int64, *api.NetworkPeer, error) {
 	// This query loads the specified local peer as well as trying to ascertain whether there is a mutual

@@ -5435,6 +5435,11 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 	}
 
 	revert.Add(func() {
+		// Restore the target network's peer that got linked to ours as it was before.
+		if mutualExists {
+			_ = n.state.DB.Cluster.RestorePendingNetworkPeer(n.ID(), n.project, n.name, peer.TargetProject, peer.TargetNetwork)
+		}
+
 		_ = n.state.DB.Cluster.DeleteNetworkPeer(n.ID(), peerID)
 	})
 
