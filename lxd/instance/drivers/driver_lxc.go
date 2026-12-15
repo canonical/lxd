@@ -2079,14 +2079,17 @@ func (d *lxc) startCommon() (revert.Hook, string, []func() error, error) {
 		return nil, "", nil, err
 	}
 
-	err = os.MkdirAll(d.DevicesPath(), 0711)
-	if err != nil {
-		return nil, "", nil, err
-	}
+	// Only root in the container needs to traverse the devices and shared mounts directories.
+	for _, dirPath := range []string{d.DevicesPath(), d.ShmountsPath()} {
+		err = os.MkdirAll(dirPath, 0710)
+		if err != nil {
+			return nil, "", nil, err
+		}
 
-	err = os.MkdirAll(d.ShmountsPath(), 0711)
-	if err != nil {
-		return nil, "", nil, err
+		err = instance.RestrictContainerHostDir(dirPath, nextIdmap)
+		if err != nil {
+			return nil, "", nil, err
+		}
 	}
 
 	volatileSet := make(map[string]string)
