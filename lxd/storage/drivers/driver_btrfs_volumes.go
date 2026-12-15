@@ -344,9 +344,9 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 			v, _ = vol.NewSnapshot(subVol.Snapshot)
 		}
 
-		path := filepath.Join(v.MountPath(), subVol.Path)
-		d.logger.Debug("Setting subvolume readonly", log.Ctx{"name": v.name, "path": path})
-		err = d.setSubvolumeReadonlyProperty(path, true)
+		// The subvolumes received earlier are in place by now and may contain symlinks.
+		d.logger.Debug("Setting subvolume readonly", log.Ctx{"name": v.name, "path": subVol.Path})
+		err = d.setNestedSubvolumeReadonlyProperty(v.MountPath(), subVol.Path, true)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -692,9 +692,9 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 			v, _ = vol.NewSnapshot(subVol.Snapshot)
 		}
 
-		path := filepath.Join(v.MountPath(), subVol.Path)
-		d.logger.Debug("Setting subvolume readonly", log.Ctx{"name": v.name, "path": path})
-		err = d.setSubvolumeReadonlyProperty(path, true)
+		// The subvolumes received earlier are in place by now and may contain symlinks.
+		d.logger.Debug("Setting subvolume readonly", log.Ctx{"name": v.name, "path": subVol.Path})
+		err = d.setNestedSubvolumeReadonlyProperty(v.MountPath(), subVol.Path, true)
 		if err != nil {
 			return err
 		}
