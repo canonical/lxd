@@ -237,6 +237,7 @@ jobs:
             /home/runner/go/bin/mini-oidc
             /home/runner/go/bin/sysinfo
             /home/runner/go/bin/threadmknod
+            /home/runner/go/bin/syscallmount
           retention-days: 1
 
   system-tests:

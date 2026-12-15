@@ -32,3 +32,36 @@ test_container_syscall_interception() {
 
   lxc delete -f c1
 }
+
+test_container_syscall_interception_fuse() {
+  ensure_import_testimage
+
+  # Privileged containers get no syscall interception, so this needs an unprivileged one.
+  lxc launch testimage c1 -c security.syscalls.intercept.mount=true -c security.syscalls.intercept.mount.fuse=ext4=fakefuse
+  lxc file push --quiet --mode=0755 "$(command -v syscallmount)" c1/bin/syscallmount
+
+  # A fake mount.fuse records the IDs and PID namespace it runs with.
+  for dir in /bin /sbin /usr/bin /usr/sbin; do
+    lxc exec c1 -- sh -c "mkdir -p ${dir} && printf '#!/bin/sh\necho \"\$(id -ru) \$(readlink /proc/self/ns/pid)\" > /tmp/fuse.log\n' > ${dir}/mount.fuse && chmod 755 ${dir}/mount.fuse"
+  done
+
+  lxc exec c1 -- mkdir -p /tmp/fuse-target
+  lxc exec c1 -- chmod 1777 /tmp
+
+  sub_test "Intercepted FUSE mount is refused for a caller without CAP_SYS_ADMIN"
+  if lxc exec c1 --user 1000 --group 1000 -- /bin/syscallmount ext4 none /tmp/fuse-target; then
+    echo "ERROR: Intercepted FUSE mount succeeded for an unprivileged caller" >&2
+    exit 1
+  fi
+
+  if lxc exec c1 -- test -e /tmp/fuse.log; then
+    echo "ERROR: mount.fuse ran for an unprivileged caller" >&2
+    exit 1
+  fi
+
+  sub_test "Intercepted FUSE mount runs mount.fuse for root"
+  lxc exec c1 -- /bin/syscallmount ext4 none /tmp/fuse-target
+  [ "$(lxc exec c1 -- cat /tmp/fuse.log)" = "0 $(lxc exec c1 -- readlink /proc/self/ns/pid)" ]
+
+  lxc delete -f c1
+}

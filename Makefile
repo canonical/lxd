@@ -124,8 +124,13 @@ threadmknod:
 	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/threadmknod
 	@echo "$@ built successfully"
 
+.PHONY: syscallmount
+syscallmount:
+	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/syscallmount
+	@echo "$@ built successfully"
+
 .PHONY: test-binaries
-test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-oidc sysinfo threadmknod
+test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-oidc sysinfo threadmknod syscallmount
 	@echo "$@ built successfully"
 
 .PHONY: dqlite
