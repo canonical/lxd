@@ -72,7 +72,7 @@ func TestTPMStopRemovesEncodedPIDFileForDashedName(t *testing.T) {
 
 	t.Cleanup(func() { _ = process.Stop() })
 
-	encodedPIDPath := filepath.Join(devicesPath, "test--dev1.pid")
+	encodedPIDPath := filepath.Join(devicesPath, ".swtpm-test--dev1.pid")
 	err = process.Save(encodedPIDPath)
 	if err != nil {
 		t.Fatalf("Failed saving process: %v", err)
