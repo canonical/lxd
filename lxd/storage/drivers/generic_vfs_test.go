@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/shared/logger"
 )
@@ -163,6 +164,120 @@ func TestSecurityScanVolume(t *testing.T) {
 			entries, err := os.ReadDir(mountPath)
 			require.NoError(t, err)
 			require.NotEmpty(t, entries)
+		})
+	}
+}
+
+func TestOpenVolumeDiskFile(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(t *testing.T, mountPath string, hostFile string) string
+		flag    int
+		wantErr bool
+	}{
+		{
+			name: "Regular file is read",
+			setup: func(t *testing.T, mountPath string, _ string) string {
+				path := filepath.Join(mountPath, genericVolumeDiskFile)
+				require.NoError(t, os.WriteFile(path, []byte("disk"), 0600))
+				return path
+			},
+			flag: os.O_RDONLY,
+		},
+		{
+			name: "Regular file is written",
+			setup: func(t *testing.T, mountPath string, _ string) string {
+				path := filepath.Join(mountPath, genericVolumeDiskFile)
+				require.NoError(t, os.WriteFile(path, []byte("disk"), 0600))
+				return path
+			},
+			flag: os.O_WRONLY | os.O_TRUNC,
+		},
+		{
+			name: "Symlink to host file is refused for reading",
+			setup: func(t *testing.T, mountPath string, hostFile string) string {
+				path := filepath.Join(mountPath, genericVolumeDiskFile)
+				require.NoError(t, os.Symlink(hostFile, path))
+				return path
+			},
+			flag:    os.O_RDONLY,
+			wantErr: true,
+		},
+		{
+			name: "Symlink to host file is refused for writing",
+			setup: func(t *testing.T, mountPath string, hostFile string) string {
+				path := filepath.Join(mountPath, genericVolumeDiskFile)
+				require.NoError(t, os.Symlink(hostFile, path))
+				return path
+			},
+			flag:    os.O_WRONLY | os.O_TRUNC,
+			wantErr: true,
+		},
+		{
+			name: "Relative symlink inside the volume is refused",
+			setup: func(t *testing.T, mountPath string, _ string) string {
+				require.NoError(t, os.WriteFile(filepath.Join(mountPath, "other"), []byte("disk"), 0600))
+				path := filepath.Join(mountPath, genericVolumeDiskFile)
+				require.NoError(t, os.Symlink("other", path))
+				return path
+			},
+			flag:    os.O_RDONLY,
+			wantErr: true,
+		},
+		{
+			name: "FIFO is refused without blocking",
+			setup: func(t *testing.T, mountPath string, _ string) string {
+				path := filepath.Join(mountPath, genericVolumeDiskFile)
+				require.NoError(t, unix.Mkfifo(path, 0600))
+				return path
+			},
+			flag:    os.O_RDONLY,
+			wantErr: true,
+		},
+		{
+			name: "Directory is refused",
+			setup: func(t *testing.T, mountPath string, _ string) string {
+				path := filepath.Join(mountPath, genericVolumeDiskFile)
+				require.NoError(t, os.Mkdir(path, 0700))
+				return path
+			},
+			flag:    os.O_RDONLY,
+			wantErr: true,
+		},
+		{
+			name: "Driver-provided device outside the volume is opened",
+			setup: func(t *testing.T, _ string, _ string) string {
+				return "/dev/null"
+			},
+			flag: os.O_RDONLY,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mountPath := filepath.Join(dir, "volume")
+			require.NoError(t, os.Mkdir(mountPath, 0700))
+
+			hostFile := filepath.Join(dir, "host-secret")
+			require.NoError(t, os.WriteFile(hostFile, []byte("secret"), 0600))
+
+			vol := Volume{volType: VolumeTypeCustom, contentType: ContentTypeBlock, mountCustomPath: mountPath}
+			path := tt.setup(t, mountPath, hostFile)
+
+			f, err := openVolumeDiskFile(vol, path, tt.flag)
+			if tt.wantErr {
+				assert.Error(t, err)
+				assert.Nil(t, f)
+			} else {
+				require.NoError(t, err)
+				assert.NoError(t, f.Close())
+			}
+
+			// The host file must never be truncated through the volume.
+			content, err := os.ReadFile(hostFile)
+			require.NoError(t, err)
+			assert.Equal(t, "secret", string(content))
 		})
 	}
 }
