@@ -149,7 +149,19 @@ restart:
 #define EXEC_STDOUT_FD 4
 #define EXEC_STDERR_FD 5
 #define EXEC_PIPE_FD 6
+#define EXEC_GATE_FD 7
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+
+// Only run the command once LXD has checked the LXC monitor that the attach went through.
+static int forkexec_run_command(void *payload)
+{
+	char c;
+
+	if (read_nointr(EXEC_GATE_FD, &c, 1) != 1)
+		return -1;
+
+	return lxc_attach_run_command(payload);
+}
 
 // We use a separate function because cleanup macros are called during stack
 // unwinding if I'm not mistaken and if the compiler knows it exits it won't
@@ -159,6 +171,7 @@ restart:
 __attribute__ ((noinline)) static int __forkexec(void)
 {
 	__do_close int status_pipe = EXEC_PIPE_FD;
+	__do_close int gate_pipe = EXEC_GATE_FD;
 	__do_free_string_list char **argvp = NULL, **envvp = NULL;
 	call_cleaner(lxc_container_put) struct lxc_container *c = NULL;
 	const char *config_path = NULL, *lxcpath = NULL, *name = NULL;
@@ -168,7 +181,7 @@ __attribute__ ((noinline)) static int __forkexec(void)
 	lxc_attach_command_t command = {
 		.program = NULL,
 	};
-	int fds_to_ignore[] = {EXEC_STDIN_FD, EXEC_STDOUT_FD, EXEC_STDERR_FD, EXEC_PIPE_FD};
+	int fds_to_ignore[] = {EXEC_STDIN_FD, EXEC_STDOUT_FD, EXEC_STDERR_FD, EXEC_PIPE_FD, EXEC_GATE_FD};
 	ssize_t ret;
 	pid_t attached_pid;
 	uid_t uid;
@@ -226,7 +239,7 @@ __attribute__ ((noinline)) static int __forkexec(void)
 	if (!argvp || !*argvp)
 		return log_error(EXIT_FAILURE, "No command specified");
 
-	ret = lxd_close_range(EXEC_PIPE_FD + 1, UINT_MAX, CLOSE_RANGE_UNSHARE);
+	ret = lxd_close_range(EXEC_GATE_FD + 1, UINT_MAX, CLOSE_RANGE_UNSHARE);
 	if (ret) {
 		// Fallback to close_inherited() when the syscall is not
 		// available or when CLOSE_RANGE_UNSHARE isn't supported.
@@ -242,6 +255,10 @@ __attribute__ ((noinline)) static int __forkexec(void)
 	ret = fd_cloexec(status_pipe, true);
 	if (ret)
 		return log_errno(EXIT_FAILURE, "Failed to make pipe close-on-exec");
+
+	ret = fd_cloexec(gate_pipe, true);
+	if (ret)
+		return log_errno(EXIT_FAILURE, "Failed making gate pipe close-on-exec");
 
 	c = lxc_container_new(name, lxcpath);
 	if (!c)
@@ -264,7 +281,7 @@ __attribute__ ((noinline)) static int __forkexec(void)
 	command.program = argvp[0];
 	command.argv = argvp;
 
-	ret = c->attach(c, lxc_attach_run_command, &command, &attach_options, &attached_pid);
+	ret = c->attach(c, forkexec_run_command, &command, &attach_options, &attached_pid);
 	if (ret < 0)
 		return EXIT_FAILURE;
 

@@ -13,7 +13,6 @@ import (
 
 	"github.com/pkg/errors"
 	log "gopkg.in/inconshreveable/log15.v2"
-	liblxc "gopkg.in/lxc/go-lxc.v2"
 
 	"github.com/canonical/lxd/lxd/apparmor"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
@@ -537,25 +536,20 @@ func (d *proxy) rewriteHostAddr(addr string) string {
 }
 
 func (d *proxy) setupProxyProcInfo() (*proxyProcInfo, error) {
-	cname := project.Instance(d.inst.Project(), d.inst.Name())
-	cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
-	if err != nil {
-		return nil, err
+	// Go through the instance, which checks that the LXC monitor answering is the container's own.
+	c, ok := d.inst.(instance.Container)
+	if !ok {
+		return nil, errors.New("Instance is not a container")
 	}
 
-	// Discard any config liblxc loaded from the (untrusted) instance volume.
-	cc.ClearConfig()
-
-	defer cc.Release()
-
-	containerPid := strconv.Itoa(cc.InitPid())
+	containerPid := strconv.Itoa(c.InitPID())
 	lxdPid := strconv.Itoa(os.Getpid())
 
 	containerPidFd := -1
 	lxdPidFd := -1
 	var inheritFd []*os.File
 	if d.state.OS.PidFds {
-		cPidFd, err := cc.InitPidFd()
+		cPidFd, err := c.InitPidFd()
 		if err == nil {
 			dPidFd, err := shared.PidFdOpen(os.Getpid(), 0)
 			if err == nil {
