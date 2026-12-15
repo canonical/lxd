@@ -4,6 +4,7 @@
 package idmap
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/ioutil"
@@ -371,6 +372,19 @@ func GetCaps(path string) ([]byte, error) {
 	}
 
 	return buf[:n], nil
+}
+
+// capsRootUID returns the root user ID that file capabilities are restricted to (0 prior to revision 3).
+func capsRootUID(caps []byte) int64 {
+	if len(caps) < C.sizeof_struct_vfs_ns_cap_data {
+		return 0
+	}
+
+	if binary.LittleEndian.Uint32(caps)&C.VFS_CAP_REVISION_MASK != C.VFS_CAP_REVISION_3 {
+		return 0
+	}
+
+	return int64(binary.LittleEndian.Uint32(caps[C.sizeof_struct_vfs_ns_cap_data-4:]))
 }
 
 // SetCaps applies the caps for a particular root uid
