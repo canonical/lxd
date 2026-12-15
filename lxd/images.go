@@ -1001,6 +1001,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return err
 	})
 	if err != nil {
+		cleanup(builddir, post)
 		return response.SmartError(err)
 	}
 
@@ -1029,6 +1030,11 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		imageUpload = true
+	}
+
+	if !imageUpload && req.Source == nil {
+		cleanup(builddir, post)
+		return response.BadRequest(errors.New("Image source is required"))
 	}
 
 	if !imageUpload && req.Source.Mode == "push" {
