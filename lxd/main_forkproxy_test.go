@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/network"
@@ -188,5 +189,31 @@ func TestParseAddr(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Equal(t, tt.expected, addr)
+	}
+}
+func TestGetListenerFileFamily(t *testing.T) {
+	tests := []struct {
+		protocol string
+		addr     string
+		family   int
+	}{
+		{"tcp", "0.0.0.0:0", unix.AF_INET},
+		{"tcp", "[::ffff:0.0.0.0]:0", unix.AF_INET},
+		{"tcp", "127.0.0.1:0", unix.AF_INET},
+		{"tcp", "[::]:0", unix.AF_INET6},
+		{"udp", "0.0.0.0:0", unix.AF_INET},
+		{"udp", "[::]:0", unix.AF_INET6},
+	}
+
+	for _, tt := range tests {
+		file, err := getListenerFile(tt.protocol, tt.addr)
+		require.NoError(t, err)
+
+		family, err := unix.GetsockoptInt(int(file.Fd()), unix.SOL_SOCKET, unix.SO_DOMAIN)
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+
+		// The IPv4 wildcard address must not listen on IPv6 too.
+		require.Equal(t, tt.family, family, "%s:%s", tt.protocol, tt.addr)
 	}
 }
