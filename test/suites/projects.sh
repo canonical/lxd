@@ -832,6 +832,14 @@ test_projects_limits() {
   ! lxc storage volume list limit1 -f csv -c n | grep -xF iso1 || false
   rm upload.iso
 
+  sub_test "Volume PATCH is bounded by limits.disk.pool.<name>"
+  if lxc query --wait -X PATCH "/1.0/storage-pools/limit1/volumes/custom/foo?project=p1" --data '{"config": {"size": "20MiB"}}'; then
+    echo "ERROR: Volume PATCH exceeding limits.disk.pool.limit1 succeeded"
+    exit 1
+  fi
+
+  [ "$(lxc storage volume get limit1 foo size)" = "10MiB" ]
+
   # Moving a volume into a pool must respect that pool's
   # limits.disk.pool.<name> quota.
   lxc storage volume create "${pool}" bar size=10MiB
