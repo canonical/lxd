@@ -840,7 +840,7 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 				allowedCmds = append(allowedCmds, unpacker[0])
 			}
 
-			err = archive.ExtractWithFds(s, "tar", args, allowedCmds, io.NopCloser(r), f)
+			err = archive.ExtractWithFds(s, "tar", args, allowedCmds, "", io.NopCloser(r), f)
 			if err != nil {
 				return fmt.Errorf("Error starting unpack: %w", err)
 			}
