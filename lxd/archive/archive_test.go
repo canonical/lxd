@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -133,4 +134,39 @@ func TestExtractSquashfsLegacySqfs2tarOmitsXattrs(t *testing.T) {
 	defer func() { _ = output.Close() }()
 
 	require.NoError(t, extractSquashfs(&state.State{OS: &sys.OS{}}, input, output, imageRootfs))
+}
+
+func TestDecompressFile(t *testing.T) {
+	s := &state.State{OS: &sys.OS{}}
+	input := filepath.Join(t.TempDir(), "input")
+	require.NoError(t, os.WriteFile(input, []byte("0123456789"), 0o600))
+
+	tests := []struct {
+		name      string
+		cmd       string
+		args      []string
+		limit     int64
+		expectOut string
+		expectErr bool
+	}{
+		{"No limit", "cat", []string{input}, -1, "0123456789", false},
+		{"Within the limit", "cat", []string{input}, 10, "0123456789", false},
+		{"Over the limit", "cat", []string{input}, 9, "", true},
+		{"Endless output", "yes", nil, 1024 * 1024, "", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			err := DecompressFile(s, tt.cmd, tt.args, input, &output, tt.limit)
+			if tt.expectErr {
+				require.Error(t, err)
+				assert.LessOrEqual(t, int64(output.Len()), tt.limit)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.expectOut, output.String())
+		})
+	}
 }

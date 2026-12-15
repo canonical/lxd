@@ -631,6 +631,14 @@ test_projects_limits() {
   lxc storage volume create limit2 foo size=10MiB
   ! lxc storage volume create limit2 bar size=10MiB || false
 
+  sub_test "Uploads are bounded by limits.disk.pool.<name>"
+  truncate -s 2MiB upload.iso
+  # The upload itself is refused, not only the volume created from it.
+  err="$(! lxc storage volume import limit1 ./upload.iso iso1 --type=iso 2>&1 || echo fail)"
+  [[ "${err}" == *"exceeding quota of 0"* ]]
+  ! lxc storage volume list limit1 -f csv -c n | grep -xF iso1 || false
+  rm upload.iso
+
   # Moving a volume into a pool must respect that pool's
   # limits.disk.pool.<name> quota.
   lxc storage volume create "${pool}" bar size=10MiB

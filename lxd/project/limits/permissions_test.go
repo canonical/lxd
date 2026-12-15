@@ -750,3 +750,62 @@ func TestAllowProfileUpdate_MissingProfileFails(t *testing.T) {
 	assert.Error(t, err)
 	assert.True(t, api.StatusErrorCheck(err, 404))
 }
+
+// The space budget takes both the project-wide and the pool-specific disk limits into account.
+func TestGetSpaceBudget_PoolLimits(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	_, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	poolID, err := tx.CreateStoragePool(ctx, "fast", "", "dir", nil)
+	require.NoError(t, err)
+
+	_, err = tx.CreateStoragePool(ctx, "slow", "", "dir", nil)
+	require.NoError(t, err)
+
+	_, err = tx.CreateStoragePoolVolume(ctx, "p1", "v1", "", cluster.StoragePoolVolumeTypeCustom, poolID, map[string]string{"size": "5B"}, cluster.StoragePoolVolumeContentTypeFS, time.Now())
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		config  map[string]string
+		budgets []int64 // No pool, "fast" and "slow".
+	}{
+		{name: "No disk limit", config: map[string]string{"limits.instances": "5"}, budgets: []int64{-1, -1, -1}},
+		{name: "Project disk limit", config: map[string]string{"limits.disk": "30B"}, budgets: []int64{25, 25, 25}},
+		{name: "Limit on one pool only", config: map[string]string{"limits.disk.pool.fast": "20B"}, budgets: []int64{-1, 15, -1}},
+		{name: "Limit on all pools", config: map[string]string{"limits.disk.pool.fast": "20B", "limits.disk.pool.slow": "50B"}, budgets: []int64{50, 15, 50}},
+		{name: "Project and pool limits", config: map[string]string{"limits.disk": "30B", "limits.disk.pool.fast": "20B", "limits.disk.pool.slow": "50B"}, budgets: []int64{25, 15, 25}},
+		{name: "Hidden pool", config: map[string]string{"limits.disk.pool.fast": "20B", "limits.disk.pool.slow": "0"}, budgets: []int64{15, 15, 0}},
+		{name: "Pool limit used up", config: map[string]string{"limits.disk.pool.fast": "5B"}, budgets: []int64{-1, 0, -1}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := cluster.UpdateProject(ctx, tx.Tx(), "p1", api.ProjectPut{Config: tt.config})
+			require.NoError(t, err)
+
+			poolNames := []string{"", "fast", "slow"}
+			budgets := make([]int64, 0, len(poolNames))
+			for _, poolName := range poolNames {
+				budget, err := limits.GetSpaceBudget(ctx, nil, tx, "p1", poolName)
+				require.NoError(t, err)
+
+				budgets = append(budgets, budget)
+			}
+
+			assert.Equal(t, tt.budgets, budgets)
+		})
+	}
+
+	t.Run("Unknown pool", func(t *testing.T) {
+		err := cluster.UpdateProject(ctx, tx.Tx(), "p1", api.ProjectPut{Config: map[string]string{"limits.disk.pool.fast": "20B"}})
+		require.NoError(t, err)
+
+		_, err = limits.GetSpaceBudget(ctx, nil, tx, "p1", "missing")
+		assert.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
+	})
+}
