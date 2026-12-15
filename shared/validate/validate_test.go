@@ -1208,6 +1208,9 @@ func Test_IsDeviceMountPath(t *testing.T) {
 		{"null byte", "/mnt/x\x00foo", true},
 		{"double quote", `/mnt/x"foo`, true},
 		{"delete control character", "/mnt/x\x7ffoo", true},
+		{"proc process root", "/proc/1/root/etc", true},
+		{"proc self cwd", "/proc/self/cwd/x", true},
+		{"proc sys path", "/proc/sys/kernel", false},
 	}
 
 	for _, tt := range tests {
@@ -1240,6 +1243,38 @@ func Test_IsNoParentPathComponent(t *testing.T) {
 			err := validate.IsNoParentPathComponent(tt.value)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("IsNoParentPathComponent(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func Test_IsInstanceDevicePath(t *testing.T) {
+	tests := []struct {
+		value   string
+		wantErr bool
+	}{
+		{"", false},
+		{"/dev/tpm0", false},
+		{"dev/tpm0", false},
+		{"/proc", false},
+		{"/proc/sys/kernel", false},
+		{"/proc/1a/x", false},
+		{"/procx/1/root", false},
+		{"/dev/../etc", true},
+		{"/proc/1", true},
+		{"/proc/1/root/etc/shadow", true},
+		{"proc/1/root/etc", true},
+		{"//proc/./1/root", true},
+		{"/proc/4294967295/root", true},
+		{"/proc/self/root/x", true},
+		{"/proc/thread-self/cwd", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			err := validate.IsInstanceDevicePath(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("IsInstanceDevicePath(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
 			}
 		})
 	}
