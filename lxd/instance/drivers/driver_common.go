@@ -99,9 +99,12 @@ type common struct {
 	volatileSetPersistDisable bool
 }
 
+// rebuildConfigResetPolicy lists the volatile keys reset by a rebuild.
+// The on-disk ID map is reset, but "volatile.idmap.next" is kept as the map allocated for the next start
+// still applies. Dropping it would make the next start fall back to "volatile.idmap.current", which may be
+// an older map that overlaps ranges since allocated to other containers.
 var rebuildConfigResetPolicy = api.ConfigKeyPolicy{
 	Remove: []string{
-		"volatile.idmap.next",
 		"volatile.last_state.idmap",
 	},
 }
