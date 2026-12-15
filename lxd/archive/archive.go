@@ -4,10 +4,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -150,8 +152,10 @@ func CommonTarExtractArgs(targetDir string) []string {
 	return []string{
 		"--restrict",
 		"--force-local",
+		"--no-selinux",
 		"--numeric-owner",
 		"--xattrs-include=*",
+		"--xattrs-exclude=security.selinux",
 		"-C", targetDir,
 	}
 }
@@ -193,14 +197,30 @@ func tarExtractArgs(targetDir string, target unpackTarget, extractArgs []string)
 	return args
 }
 
-// Unpack extracts image from archive.
-// /dev is excluded:
+// unsquashfsVersion reads the version without opening the image. Older
+// unsquashfs releases print the version but return a nonzero exit status.
+func unsquashfsVersion() (int, int, error) {
+	out, err := exec.Command("unsquashfs", "-version").CombinedOutput()
+	var major, minor int
+	_, parseErr := fmt.Sscanf(string(out), "unsquashfs version %d.%d", &major, &minor)
+	if parseErr != nil {
+		if err != nil {
+			return 0, 0, fmt.Errorf("Failed getting unsquashfs version: %w", err)
+		}
+		return 0, 0, fmt.Errorf("Invalid unsquashfs version: %w", parseErr)
+	}
+
+	return major, minor, nil
+}
+
+// doUnpack unpacks the specified file to the given path.
+// For image volumes and root filesystems, /dev is excluded:
 //   - Security scanning will fail if device nodes are present, else static device nodes can reference host devices.
-//   - Standard devices are mounted under /dev (see https://documentation.ubuntu.com/lxd/en/stable-5.0/reference/standard_devices/).
+//   - Standard devices are mounted under /dev (see https://canonical.com/lxd/docs/latest/reference/standard_devices/).
 //     No other devices are allowed, unless added via `unix-{char,block}` devices in instance or profile configuration.
 //   - Images from the built-in "ubuntu" image registry contain device nodes (only under /dev), so these files must be
 //     excluded to be compatible and pass security scans (this also simplifies the resulting filesystem).
-func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker *ioprogress.ProgressTracker) error {
+func doUnpack(sysOS *sys.OS, file string, path string, blockBackend bool, target unpackTarget, tracker *ioprogress.ProgressTracker) error {
 	extractArgs, extension, unpacker, err := shared.DetectCompression(file)
 	if err != nil {
 		return err
@@ -209,11 +229,10 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 	command := ""
 	args := []string{}
 	var allowedCmds []string
-	var reader io.Reader
+	var reader io.ReadCloser
 	if strings.HasPrefix(extension, ".tar") {
 		command = "tar"
-
-		args = tarExtractArgs(path, imageVolume, extractArgs)
+		args = tarExtractArgs(path, target, extractArgs)
 
 		f, err := os.Open(file)
 		if err != nil {
@@ -223,8 +242,6 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 		defer func() { _ = f.Close() }()
 
 		reader = f
-
-		// Attach the ProgressTracker if supplied.
 		if tracker != nil {
 			fsinfo, err := f.Stat()
 			if err != nil {
@@ -232,10 +249,7 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 			}
 
 			tracker.Length = fsinfo.Size()
-			reader = &ioprogress.ProgressReader{
-				ReadCloser: f,
-				Tracker:    tracker,
-			}
+			reader = &ioprogress.ProgressReader{ReadCloser: f, Tracker: tracker}
 		}
 
 		// Allow supplementary commands for the unpacker to use.
@@ -246,17 +260,34 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 		// unsquashfs does not support reading from stdin,
 		// so ProgressTracker is not possible.
 		command = "unsquashfs"
-		args = append(args, "-f", "-d", path, "-n")
+		major, minor, err := unsquashfsVersion()
+		if err != nil {
+			return err
+		}
 
-		// Exclude /dev. The arguments below cover both split and unified images.
-		args = append(args, "-ex", "dev/*", "rootfs/dev/*", ";")
+		args = append(args, "-f", "-d", path, "-n")
+		if major > 4 || (major == 4 && minor >= 6) {
+			args = append(args, "-xattrs-exclude", `^security\.selinux$`)
+		} else {
+			args = append(args, "-user-xattrs")
+		}
+
+		// Exclude /dev. The arguments below cover both split and unified images,
+		// including dotfiles (unsquashfs globbing uses FNM_PERIOD).
+		args = append(args, "-ex", "dev/*", "dev/.*")
+		if target == imageVolume {
+			args = append(args, "rootfs/dev/*", "rootfs/dev/.*")
+		}
+
+		args = append(args, ";")
 
 		// Limit unsquashfs chunk size to 10% of memory and up to 256MiB (default)
 		// When running on a low memory system, also disable multi-processing
 		mem, err := shared.DeviceTotalMemory()
 		mem = mem / 1024 / 1024 / 10
 		if err == nil && mem < 256 {
-			args = append(args, "-da", fmt.Sprintf("%d", mem), "-fr", fmt.Sprintf("%d", mem), "-p", "1")
+			memString := strconv.FormatInt(mem, 10)
+			args = append(args, "-da", memString, "-fr", memString, "-p", "1")
 		}
 
 		args = append(args, file)
@@ -271,51 +302,8 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 
 	defer func() { _ = outputDir.Close() }()
 
-	var readCloser io.ReadCloser
-	if reader != nil {
-		readCloser = io.NopCloser(reader)
-	}
-
-	err = ExtractWithFds(sysOS, command, args, allowedCmds, file, readCloser, outputDir)
+	err = ExtractWithFds(sysOS, command, args, allowedCmds, file, reader, outputDir)
 	if err != nil {
-		// We can't create char/block devices in unpriv containers so ignore related errors.
-		if sysOS.RunningInUserNS && command == "unsquashfs" {
-			runError, ok := err.(shared.RunError)
-			if !ok {
-				return err
-			}
-
-			stdErr := runError.StdErr().String()
-			if stdErr == "" {
-				return err
-			}
-
-			// Confirm that all errors are related to character or block devices.
-			found := false
-			for _, line := range strings.Split(stdErr, "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-
-				if !strings.Contains(line, "failed to create block device") {
-					continue
-				}
-
-				if !strings.Contains(line, "failed to create character device") {
-					continue
-				}
-
-				// We found an actual error.
-				found = true
-			}
-
-			if !found {
-				// All good, assume everything unpacked.
-				return nil
-			}
-		}
-
 		// Check if we ran out of space
 		fs := unix.Statfs_t{}
 
@@ -327,10 +315,10 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 		// Check if we're running out of space
 		if int64(fs.Bfree) < 10 {
 			if blockBackend {
-				return fmt.Errorf("Unable to unpack image, run out of disk space (consider increasing your pool's volume.size)")
+				return errors.New("Cannot unpack image, run out of disk space (consider increasing your pool's volume.size)")
 			}
 
-			return fmt.Errorf("Unable to unpack image, run out of disk space")
+			return errors.New("Cannot unpack image, run out of disk space")
 		}
 
 		logger.Warn("Unpack failed", logger.Ctx{"file": file, "allowedCmds": allowedCmds, "extension": extension, "path": path, "err": err})
@@ -338,10 +326,15 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 	}
 
 	// Scan the received tree for any malicious files.
-	err = filesystem.SecurityScan(path, true)
+	err = filesystem.SecurityScan(path, target == imageVolume)
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// Unpack extracts image from archive.
+func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker *ioprogress.ProgressTracker) error {
+	return doUnpack(sysOS, file, path, blockBackend, imageVolume, tracker)
 }
