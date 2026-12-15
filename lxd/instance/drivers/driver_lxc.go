@@ -2900,9 +2900,13 @@ func (d *lxc) Shutdown(ctx context.Context, timeout time.Duration) error {
 		}
 
 		return errPrefix
-	} else if op.Action() == "stop" {
+	} else if op.Action() == operationlock.ActionStop {
 		// If instance stopped, send lifecycle event (even if there has been an error cleaning up).
-		d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceShutdown.Event(ctx, d, nil))
+		d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceShutdown.Event(ctx, d, map[string]any{"action": "stop"}))
+	} else if op.Action() == operationlock.ActionRestart {
+		// A clean shutdown requested by restartCommon is followed by a start, so report it as a reboot,
+		// matching the event a VM sends for the same restart.
+		d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceShutdown.Event(ctx, d, map[string]any{"action": "reboot"}))
 	}
 
 	// Now handle errors from shutdown sequence and return to caller if wasn't completed cleanly.
@@ -3130,7 +3134,7 @@ func (d *lxc) onStop(ctx context.Context, args map[string]string) error {
 			}
 
 			d.logger.Info("Shut down instance", ctxMap)
-			d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceShutdown.Event(ctx, d, nil))
+			d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceShutdown.Event(ctx, d, map[string]any{"action": target}))
 		}
 
 		// Reboot the container
