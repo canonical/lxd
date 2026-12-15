@@ -144,6 +144,55 @@ func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string
 	return tr, cancelFunc, nil
 }
 
+// CommonTarExtractArgs returns the base GNU tar arguments shared across image
+// and backup extractions into targetDir.
+func CommonTarExtractArgs(targetDir string) []string {
+	return []string{
+		"--restrict",
+		"--force-local",
+		"--numeric-owner",
+		"--xattrs-include=*",
+		"-C", targetDir,
+	}
+}
+
+type unpackTarget int
+
+const (
+	imageVolume unpackTarget = iota
+	imageRootfs
+)
+
+func tarExtractArgs(targetDir string, target unpackTarget, extractArgs []string) []string {
+	args := []string{}
+	// Exclude /dev.
+	args = append(args,
+		"--anchored",
+		"--wildcards",
+		"--exclude=dev/*",
+		"--exclude=/dev/*",
+		"--exclude=./dev/*",
+	)
+
+	if target == imageVolume {
+		args = append(args,
+			"--exclude=rootfs/dev/*",
+			"--exclude=/rootfs/dev/*",
+			"--exclude=./rootfs/dev/*",
+		)
+	}
+
+	args = append(args, CommonTarExtractArgs(targetDir)...)
+	if target == imageVolume {
+		args = append(args, "--no-overwrite-dir")
+	}
+
+	args = append(args, extractArgs...)
+	args = append(args, "-")
+
+	return args
+}
+
 // Unpack extracts image from archive.
 // /dev is excluded:
 //   - Security scanning will fail if device nodes are present, else static device nodes can reference host devices.
@@ -164,20 +213,7 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 	if strings.HasPrefix(extension, ".tar") {
 		command = "tar"
 
-		// Exclude /dev.
-		args = append(args, "--anchored")
-		args = append(args, "--wildcards")
-		args = append(args, "--exclude=dev/*")
-		args = append(args, "--exclude=/dev/*")
-		args = append(args, "--exclude=./dev/*")
-		args = append(args, "--exclude=rootfs/dev/*")
-		args = append(args, "--exclude=/rootfs/dev/*")
-		args = append(args, "--exclude=./rootfs/dev/*")
-
-		args = append(args, "--restrict", "--force-local")
-		args = append(args, "-C", path, "--numeric-owner", "--xattrs-include=*")
-		args = append(args, extractArgs...)
-		args = append(args, "-")
+		args = tarExtractArgs(path, imageVolume, extractArgs)
 
 		f, err := os.Open(file)
 		if err != nil {
