@@ -44,13 +44,13 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   {{ .rootPath }}/run/systemd/resolve/stub-resolv.conf r,
 
 {{- if .sourcePath }}
-  {{ .sourcePath }}/** r,
-  {{ .sourcePath }}/ r,
+  "{{ .sourcePath }}/**" r,
+  "{{ .sourcePath }}/" r,
 {{- end }}
 
 {{- if .dstPath }}
-  {{ .dstPath }}/** rwkl,
-  {{ .dstPath }}/ rwkl,
+  "{{ .dstPath }}/**" rwkl,
+  "{{ .dstPath }}/" rwkl,
 {{- end }}
 
 {{- if .snap }}
@@ -60,12 +60,12 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   /snap/lxd/*/lib/**.so* mr,
 {{- end }}
 
-  {{ .execPath }} mixr,
+  "{{ .execPath }}" mixr,
 
 {{if .libraryPath -}}
-  # Entries from LD_LIBRARY_PATH
+  # Shared libraries
 {{range $index, $element := .libraryPath}}
-  {{$element}}/** mr,
+  "{{$element}}/**" mr,
 {{- end }}
 {{- end }}
 
@@ -181,17 +181,24 @@ func rsyncProfile(sysOS *sys.OS, name string, sourcePath string, dstPath string,
 		execPath = fullPath
 	}
 
+	for _, p := range []string{execPath, sourcePath, dstPath, socketPath} {
+		err = validateRulePath(p)
+		if err != nil {
+			return "", err
+		}
+	}
+
 	sb := &strings.Builder{}
 	err = rsyncProfileTpl.Execute(sb, map[string]any{
 		"name":        name,
-		"execPath":    execPath,
-		"sourcePath":  sourcePath,
-		"dstPath":     dstPath,
-		"socketPath":  socketPath,
+		"execPath":    rulePathEscaper.Replace(execPath),
+		"sourcePath":  rulePathEscaper.Replace(sourcePath),
+		"dstPath":     rulePathEscaper.Replace(dstPath),
+		"socketPath":  rulePathEscaper.Replace(socketPath),
 		"snap":        shared.InSnap(),
 		"rootPath":    rootPath,
 		"logPath":     logPath,
-		"libraryPath": strings.Split(os.Getenv("LD_LIBRARY_PATH"), ":"),
+		"libraryPath": escapeRulePaths(profileLibraryPaths(execPath)),
 	})
 	if err != nil {
 		return "", err

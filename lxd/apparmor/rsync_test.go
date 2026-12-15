@@ -28,3 +28,39 @@ func TestRsyncProfileSocketPath(t *testing.T) {
 		t.Errorf("Profile has unexpected socket rule:\n%s", profile)
 	}
 }
+
+func TestRsyncProfileEscapesPaths(t *testing.T) {
+	profile, err := rsyncProfile(&sys.OS{ExecPath: "/usr/bin/lxd"}, "lxd_test", `/src/v[1]{a,b}*?`, `/dst/v"1",x`, `/run/s[1]/sock`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rule := range []string{
+		`"/src/v\[1\]\{a,b\}\*\?/**" r,`,
+		`"/src/v\[1\]\{a,b\}\*\?/" r,`,
+		`"/dst/v\"1\",x/**" rwkl,`,
+		`"/dst/v\"1\",x/" rwkl,`,
+		`"/run/s\[1\]/sock" rw,`,
+	} {
+		if !strings.Contains(profile, "\n  "+rule+"\n") {
+			t.Errorf("Profile has no rule %q:\n%s", rule, profile)
+		}
+	}
+
+	_, err = rsyncProfile(&sys.OS{ExecPath: "/usr/bin/lxd"}, "lxd_test", "/src", "/dst\n  /** rw,", "")
+	if err == nil {
+		t.Error("Expected a path with a control character to be rejected")
+	}
+}
+
+func TestRsyncProfileEscapesExecPath(t *testing.T) {
+	profile, err := rsyncProfile(&sys.OS{ExecPath: `/opt/my lxd[1]/lxd`}, "lxd_test", "/src", "/dst", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rule := `"/opt/my lxd\[1\]/lxd" mixr,`
+	if !strings.Contains(profile, "\n  "+rule+"\n") {
+		t.Errorf("Profile has no rule %q:\n%s", rule, profile)
+	}
+}
