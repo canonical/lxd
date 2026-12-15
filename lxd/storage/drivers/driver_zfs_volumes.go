@@ -1049,6 +1049,13 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 		if err != nil {
 			return fmt.Errorf("Failed decoding ZFS migration header: %w", err)
 		}
+
+		// The header comes from the source peer and its snapshot names are used to build the
+		// snapshot volumes to receive, so they must be validated.
+		err = d.validateDatasetHeader(migrationHeader)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Record whether the target volume exists before the migration, as the refresh flag is cleared below when
@@ -1062,20 +1069,9 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 			return fmt.Errorf("Failed getting volume snapshots: %w", err)
 		}
 
-		// If there are no snapshots on the target, there's no point in doing an optimized
-		// refresh. Delete the existing volume if it exists so that zfs receive can create
-		// a fresh dataset (it cannot overwrite a clone with a full stream).
-		if len(snapshots) == 0 {
-			volTargetArgs.Refresh = false
-
-			err = d.DeleteVolume(vol.Volume, progressReporter)
-			if err != nil {
-				return err
-			}
-		}
-
 		var respSnapshots []ZFSDataset
 		var syncSnapshotNames []string
+		localSnapshotNames := make([]string, 0, len(snapshots))
 
 		// Get the GUIDs of all target snapshots.
 		for _, snapVol := range snapshots {
@@ -1087,6 +1083,7 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 			_, snapName, _ := api.GetParentAndSnapshotName(snapVol.name)
 
 			respSnapshots = append(respSnapshots, ZFSDataset{Name: snapName, GUID: guid})
+			localSnapshotNames = append(localSnapshotNames, snapName)
 		}
 
 		// Generate list of snapshots which need to be synced, i.e. are available on the source but not on the target.
@@ -1115,7 +1112,36 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 		//
 		// We therefore need to check the snapshots, and delete all target snapshots if the above
 		// scenario is true.
-		if !volumeOnly && len(respSnapshots) > 0 && len(migrationHeader.SnapshotDatasets) > 0 && respSnapshots[0].GUID != migrationHeader.SnapshotDatasets[0].GUID {
+		fullResync := !volumeOnly && len(respSnapshots) > 0 && len(migrationHeader.SnapshotDatasets) > 0 && respSnapshots[0].GUID != migrationHeader.SnapshotDatasets[0].GUID
+		if fullResync {
+			// Let the source know that we need all snapshots.
+			syncSnapshotNames = []string{}
+
+			for _, dataset := range migrationHeader.SnapshotDatasets {
+				syncSnapshotNames = append(syncSnapshotNames, dataset.Name)
+			}
+		}
+
+		// Only receive snapshots that were negotiated for this migration or that the target
+		// already has. Check this before deleting the target volume or any of its snapshots.
+		if !volumeOnly {
+			err = d.validateSnapshotsToSync(syncSnapshotNames, volTargetArgs.Snapshots, localSnapshotNames)
+			if err != nil {
+				return err
+			}
+		}
+
+		if len(snapshots) == 0 {
+			// If there are no snapshots on the target, there's no point in doing an optimized
+			// refresh. Delete the existing volume if it exists so that zfs receive can create
+			// a fresh dataset (it cannot overwrite a clone with a full stream).
+			volTargetArgs.Refresh = false
+
+			err = d.DeleteVolume(vol.Volume, progressReporter)
+			if err != nil {
+				return err
+			}
+		} else if fullResync {
 			for _, snapVol := range snapshots {
 				// Delete
 				err = d.DeleteVolume(snapVol, progressReporter)
@@ -1126,13 +1152,6 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 
 			// Let the source know that we don't have any snapshots.
 			respSnapshots = []ZFSDataset{}
-
-			// Let the source know that we need all snapshots.
-			syncSnapshotNames = []string{}
-
-			for _, dataset := range migrationHeader.SnapshotDatasets {
-				syncSnapshotNames = append(syncSnapshotNames, dataset.Name)
-			}
 		} else {
 			// Delete local snapshots which exist on the target but not on the source.
 			for _, snapVol := range snapshots {
