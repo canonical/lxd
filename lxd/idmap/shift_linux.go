@@ -400,6 +400,7 @@ static int create_detached_idmapped_mount(const char *path, const char *fstype)
 import "C"
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -445,7 +446,20 @@ func GetCaps(path string) ([]byte, error) {
 	return buf[:n], nil
 }
 
-// SetCaps applies the caps for a particular root uid
+// capsRootUID returns the root user ID that file capabilities are restricted to (0 prior to revision 3).
+func capsRootUID(caps []byte) int64 {
+	if len(caps) < C.sizeof_struct_vfs_ns_cap_data {
+		return 0
+	}
+
+	if binary.LittleEndian.Uint32(caps)&C.VFS_CAP_REVISION_MASK != C.VFS_CAP_REVISION_3 {
+		return 0
+	}
+
+	return int64(binary.LittleEndian.Uint32(caps[C.sizeof_struct_vfs_ns_cap_data-4:]))
+}
+
+// SetCaps applies the caps for a particular root uid.
 func SetCaps(path string, caps []byte, uid int64) error {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
