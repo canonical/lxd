@@ -325,6 +325,11 @@ func doUnpack(sysOS *sys.OS, file string, path string, blockBackend bool, target
 		return fmt.Errorf("Unpack failed: %w", err)
 	}
 
+	err = cleanImageDevDirs(path, target)
+	if err != nil {
+		return err
+	}
+
 	// Scan the received tree for any malicious files.
 	err = filesystem.SecurityScan(path, target == imageVolume)
 	if err != nil {
@@ -334,7 +339,98 @@ func doUnpack(sysOS *sys.OS, file string, path string, blockBackend bool, target
 	return nil
 }
 
+// cleanImageDevDirs removes any entries extracted under dev/ or rootfs/dev/ in an unpacked image
+// and rejects a non-directory entry at either location. GNU tar evaluates --exclude patterns before
+// normalizing member names, so non-canonical paths such as "././dev/foo" can bypass --anchored
+// --exclude rules while still landing inside dev/.
+func cleanImageDevDirs(path string, target unpackTarget) error {
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	err = cleanDevDirInRoot(root, "dev", "dev")
+	if err != nil {
+		return err
+	}
+
+	if target == imageRootfs {
+		return nil
+	}
+
+	rootfsInfo, err := root.Lstat("rootfs")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if !rootfsInfo.IsDir() {
+		return nil
+	}
+
+	rootfsRoot, err := root.OpenRoot("rootfs")
+	if err != nil {
+		return fmt.Errorf("Failed opening image rootfs directory: %w", err)
+	}
+
+	defer func() { _ = rootfsRoot.Close() }()
+
+	return cleanDevDirInRoot(rootfsRoot, "dev", "rootfs/dev")
+}
+
+func cleanDevDirInRoot(parent *os.Root, name string, displayPath string) error {
+	info, err := parent.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	if !info.IsDir() {
+		return fmt.Errorf("Image %q entry is not a directory", displayPath)
+	}
+
+	devRoot, err := parent.OpenRoot(name)
+	if err != nil {
+		return fmt.Errorf("Failed opening image %q directory: %w", displayPath, err)
+	}
+
+	defer func() { _ = devRoot.Close() }()
+
+	dirFile, err := devRoot.Open(".")
+	if err != nil {
+		return err
+	}
+
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		err = devRoot.RemoveAll(entry.Name())
+		if err != nil {
+			return fmt.Errorf("Failed removing image %q entry %q: %w", displayPath, entry.Name(), err)
+		}
+	}
+
+	return nil
+}
+
 // Unpack extracts image from archive.
 func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker *ioprogress.ProgressTracker) error {
 	return doUnpack(sysOS, file, path, blockBackend, imageVolume, tracker)
+}
+
+// UnpackImageRootfs extracts a split image's guest filesystem, including its root metadata.
+func UnpackImageRootfs(sysOS *sys.OS, file string, path string, blockBackend bool, tracker *ioprogress.ProgressTracker) error {
+	return doUnpack(sysOS, file, path, blockBackend, imageRootfs, tracker)
 }
