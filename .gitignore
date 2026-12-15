@@ -17,6 +17,7 @@ test/deps/devlxd-client
 test/lxd-client/lxd-client
 test/macaroon-identity/macaroon-identity
 test/syscall/threadmknod/threadmknod
+test/syscall/syscallmount/syscallmount
 
 # Sphinx
 doc/html/
