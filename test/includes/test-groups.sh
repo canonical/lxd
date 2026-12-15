@@ -98,6 +98,7 @@ readonly test_group_instance=(
     "container_snapshot_config"
     "container_sysctl"
     "container_syscall_interception"
+    "container_syscall_interception_caller_rights"
     "container_syscall_interception_fuse"
     "devlxd"
     "devlxd_vm"
