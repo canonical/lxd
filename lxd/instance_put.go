@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
+	"net"
 	"net/http"
 	"net/url"
 
@@ -14,9 +17,12 @@ import (
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
+	"github.com/canonical/lxd/lxd/device/nictype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/operations"
+	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
@@ -262,12 +268,91 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 		return err
 	}
 
+	// Check the OVN external routes the restore brings back aren't used by another instance.
+	// The restore replaces all of the instance's NICs, so none of the current ones is a conflict.
+	err = validateOVNExternalRoutes(s, inst, inst.Project(), source.ExpandedDevices(), inst.ExpandedDevices(), true)
+	if err != nil {
+		return fmt.Errorf("Invalid devices: %w", err)
+	}
+
 	// Generate a new `volatile.uuid.generation` to differentiate this instance restored from a snapshot from the original instance.
 	source.LocalConfig()["volatile.uuid.generation"] = uuid.New().String()
 
 	err = inst.Restore(source, stateful)
 	if err != nil {
 		return err
+	}
+
+	return nil
+}
+
+// validateOVNExternalRoutes checks that the external routes of the OVN NICs in devices that differ from
+// oldDevices aren't used elsewhere. Each NIC is left out of its own overlap check. If allOwnDevices is true,
+// all of the instance's current NICs are left out (used when all of them get replaced).
+func validateOVNExternalRoutes(s *state.State, inst instance.Instance, p api.Project, devices deviceConfig.Devices, oldDevices deviceConfig.Devices, allOwnDevices bool) error {
+	for name, dev := range devices {
+		if dev["type"] != "nic" {
+			continue
+		}
+
+		// A device left as is can't add a conflict.
+		if maps.Equal(oldDevices[name], dev) {
+			continue
+		}
+
+		nicType, err := nictype.NICType(s, p.Name, dev)
+		if err != nil || nicType != "ovn" {
+			continue
+		}
+
+		// Internal routes are installed on the network's router, so they are reserved to the network's own
+		// project (or unrestricted projects), as checked by the NIC's validation which is skipped here.
+		networkProjectName := project.NetworkProjectFromRecord(&p)
+		if shared.IsTrue(p.Config["restricted"]) && p.Name != networkProjectName {
+			for _, key := range []string{"ipv4.routes", "ipv6.routes"} {
+				if dev[key] != "" {
+					return fmt.Errorf("Device validation failed for %q: Cannot use %q in a restricted project on a network from another project", name, key)
+				}
+			}
+		}
+
+		var routes []*net.IPNet
+		for _, key := range []string{"ipv4.routes.external", "ipv6.routes.external"} {
+			if dev[key] == "" {
+				continue
+			}
+
+			routes, err = network.SubnetParseAppend(routes, shared.SplitNTrimSpace(dev[key], ",", -1, false)...)
+			if err != nil {
+				return fmt.Errorf("Device validation failed for %q: %w", name, err)
+			}
+		}
+
+		if len(routes) == 0 {
+			continue
+		}
+
+		n, err := network.LoadByName(s, networkProjectName, dev["network"])
+		if err != nil {
+			return fmt.Errorf("Failed loading network %q: %w", dev["network"], err)
+		}
+
+		ovnNet, ok := n.(interface {
+			InstanceDevicePortValidateExternalRoutes(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, externalRoutes []*net.IPNet) error
+		})
+		if !ok {
+			continue
+		}
+
+		deviceName := name
+		if allOwnDevices {
+			deviceName = ""
+		}
+
+		err = ovnNet.InstanceDevicePortValidateExternalRoutes(p, inst, deviceName, routes)
+		if err != nil {
+			return fmt.Errorf("Device validation failed for %q: %w", name, err)
+		}
 	}
 
 	return nil

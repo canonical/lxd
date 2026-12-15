@@ -41,8 +41,17 @@ test_network_ovn_cross_project() {
   ! lxc config device override c1 eth0 ipv6.routes=fd42:bd85:5f89:6293::/64 --project "${project}" || false
   lxc project set "${project}" restricted=false
   lxc config device override c1 eth0 ipv4.routes=10.24.151.0/24 --project "${project}"
+  lxc snapshot c1 snap-routes --project "${project}"
   lxc config device remove c1 eth0 --project "${project}"
   lxc project set "${project}" restricted=true
+
+  echo "==> Snapshot restores and profile updates can't add internal routes in a restricted project."
+  ! lxc restore c1 snap-routes --project "${project}" || false
+  ! lxc config device get c1 eth0 ipv4.routes --project "${project}" | grep -F '10.24.151.0/24' || false
+  ! ovn-nbctl lr-route-list "${router}" | grep -wF '10.24.151.0/24' || false
+  lxc delete c1/snap-routes --project "${project}"
+  ! lxc profile device set default eth0 ipv4.routes=10.24.151.0/24 --project "${project}" || false
+  [ "$(lxc profile device get default eth0 ipv4.routes --project "${project}" || echo fail)" = "" ]
 
   echo "==> Removing a NIC's routes leaves the router's default route alone."
   lxc init --empty c-route -s "${pool}"
@@ -110,6 +119,23 @@ test_network_ovn_cross_project() {
   echo "==> The router drops uplink traffic spoofing the network's internal addresses."
   [ "$(ovn-nbctl lr-policy-list "${router}" | grep -F 'lrp-ext"' | grep -cF '_ip4')" = "1" ]
   [ "$(ovn-nbctl lr-policy-list "${router}" | grep -F 'lrp-ext"' | grep -cF '_ip6')" = "1" ]
+
+  echo "==> Profile changes and snapshot restores can't claim another instance's external route."
+  lxc init --empty c-ext -n "${ovn_network}" -s "${pool}"
+  lxc config device set c-ext eth0 ipv4.routes.external=198.51.100.192/26
+  lxc profile create xprof
+  lxc profile device add xprof eth0 nic network="${ovn_network}"
+  lxc init --empty c-prof -p default -p xprof -s "${pool}"
+  ! lxc profile device set xprof eth0 ipv4.routes.external=198.51.100.192/26 || false
+  [ "$(lxc profile device get xprof eth0 ipv4.routes.external || echo fail)" = "" ]
+  lxc config device unset c-ext eth0 ipv4.routes.external
+  lxc config device override c-prof eth0 ipv4.routes.external=198.51.100.192/26
+  lxc snapshot c-prof snap0
+  lxc config device remove c-prof eth0
+  lxc config device set c-ext eth0 ipv4.routes.external=198.51.100.192/26
+  ! lxc restore c-prof snap0 || false
+  lxc delete c-prof c-ext
+  lxc profile delete xprof
 
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"

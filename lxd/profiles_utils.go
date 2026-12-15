@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -77,6 +78,13 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 				return err
 			}
 		}
+	}
+
+	// Check the OVN external routes the profile change brings to its instances aren't used elsewhere.
+	// Instance device validation doesn't run for profile changes until after they're saved.
+	err = profileUpdateCheckOVNRoutes(s, insts, projects, profileName, req)
+	if err != nil {
+		return err
 	}
 
 	// Update the database.
@@ -353,4 +361,52 @@ func getProfileInstancesInfo(ctx context.Context, dbCluster *db.Cluster, project
 	}
 
 	return instances, projects, nil
+}
+
+// profileUpdateCheckOVNRoutes checks the routes of OVN NICs changed by a profile update for each of
+// its instances, including those on other cluster members.
+func profileUpdateCheckOVNRoutes(s *state.State, insts map[int]db.InstanceArgs, projects map[string]*api.Project, profileName string, req api.ProfilePut) error {
+	for _, args := range insts {
+		p := projects[args.Project]
+		if p == nil {
+			continue
+		}
+
+		newProfiles := make([]api.Profile, len(args.Profiles))
+		copy(newProfiles, args.Profiles)
+		for i, prof := range newProfiles {
+			if prof.Name == profileName {
+				newProfiles[i].Devices = req.Devices
+				break
+			}
+		}
+
+		oldDevices := instancetype.ExpandInstanceDevices(args.Devices.Clone(), args.Profiles)
+		newDevices := instancetype.ExpandInstanceDevices(args.Devices.Clone(), newProfiles)
+
+		// Only load the instance when a changed NIC has routes.
+		hasRoutes := false
+		for name, dev := range newDevices {
+			if dev["type"] == "nic" && (dev["ipv4.routes"] != "" || dev["ipv6.routes"] != "" || dev["ipv4.routes.external"] != "" || dev["ipv6.routes.external"] != "") && !maps.Equal(oldDevices[name], dev) {
+				hasRoutes = true
+				break
+			}
+		}
+
+		if !hasRoutes {
+			continue
+		}
+
+		inst, err := instance.Load(s, args, *p)
+		if err != nil {
+			return err
+		}
+
+		err = validateOVNExternalRoutes(s, inst, *p, newDevices, oldDevices, false)
+		if err != nil {
+			return fmt.Errorf("Instance %q in project %q: %w", args.Name, args.Project, err)
+		}
+	}
+
+	return nil
 }
