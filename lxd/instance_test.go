@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -382,6 +383,45 @@ func (suite *containerTestSuite) TestContainer_findIdmap_sameNameOtherProject() 
 	host := suite.d.os.IdmapSet.Idmap[0]
 	suite.Req.Equal(host.Hostid+65536, map1.Idmap[0].Hostid)
 	suite.Req.Equal(host.Hostid+65536*2, map2.Idmap[0].Hostid, "same-named container in another project got an overlapping range")
+}
+
+// TestContainer_patchRestrictInstanceDevicesAccess checks that the upgrade patch restricts the directories of an existing container.
+// Changing ownership needs root, for example in a user namespace with `unshare --map-auto --map-root-user`.
+func (suite *containerTestSuite) TestContainer_patchRestrictInstanceDevicesAccess() {
+	if os.Geteuid() != 0 {
+		suite.T().Skip("Needs root to change the ownership of the directories")
+	}
+
+	c, op, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "patched",
+	}, true, nil, revert.New())
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c.Delete(true) }()
+
+	ct, ok := c.(instance.Container)
+	suite.Req.True(ok)
+
+	// Directories left by a container started before the upgrade.
+	dirPaths := []string{ct.DevicesPath(), ct.ShmountsPath()}
+	for _, dirPath := range dirPaths {
+		dirPath := dirPath
+		suite.Req.NoError(os.MkdirAll(dirPath, 0o711))
+		suite.Req.NoError(os.Chmod(dirPath, 0o711))
+		defer func() { _ = os.RemoveAll(dirPath) }()
+	}
+
+	// A second run, as after an interrupted upgrade, gives the same result.
+	for i := 0; i < 2; i++ {
+		suite.Req.NoError(patchRestrictInstanceDevicesAccess("instance_restrict_devices_access", suite.d))
+
+		for _, dirPath := range dirPaths {
+			fi, err := os.Stat(dirPath)
+			suite.Req.NoError(err)
+			suite.Req.Equal(os.FileMode(0o710), fi.Mode().Perm(), dirPath)
+		}
+	}
 }
 
 func (suite *containerTestSuite) TestContainer_findIdmap_mixed() {
