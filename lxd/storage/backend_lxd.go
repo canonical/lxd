@@ -7006,6 +7006,15 @@ func (b *lxdBackend) CreateCustomVolumeSnapshot(projectName, volName string, new
 
 	fullSnapshotName := drivers.GetSnapshotVolumeName(volName, newSnapshotName)
 
+	// Lock this operation to ensure that only one snapshot is made at a time.
+	// Lock before loading the volume as it may be replaced while waiting.
+	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("CreateCustomVolumeSnapshot", b.name, drivers.VolumeTypeCustom, "", project.StorageVolume(projectName, volName)))
+	if err != nil {
+		return nil, err
+	}
+
+	defer unlock()
+
 	// Check snapshot volume doesn't exist already.
 	volume, err := VolumeDBGet(b, projectName, fullSnapshotName, drivers.VolumeTypeCustom)
 	if err != nil && !response.IsNotFoundError(err) {
@@ -7073,15 +7082,6 @@ func (b *lxdBackend) CreateCustomVolumeSnapshot(projectName, volName string, new
 	if newDescription != "" {
 		description = newDescription
 	}
-
-	// Lock this operation to ensure that the only one snapshot is made at the time.
-	// Other operations will wait for this one to finish.
-	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("CreateCustomVolumeSnapshot", b.name, vol.Type(), contentType, volName))
-	if err != nil {
-		return nil, err
-	}
-
-	defer unlock()
 
 	snapshotCreationDate := time.Now().UTC()
 
