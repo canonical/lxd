@@ -2633,19 +2633,19 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 // generateVMConfigDrive generates an ISO containing the cloud init config for a VM.
 // Returns the path to the ISO.
 func (d *disk) generateVMConfigDrive() (string, error) {
-	scratchDir := filepath.Join(d.inst.DevicesPath(), filesystem.PathNameEncode(d.name))
-
 	// Check we have the mkisofs tool available.
 	mkisofsPath, err := exec.LookPath("mkisofs")
 	if err != nil {
 		return "", err
 	}
 
-	// Create config drive dir.
-	err = os.MkdirAll(scratchDir, 0100)
+	// Create a new config drive dir, so that it cannot be the mount path of another device.
+	scratchDir, err := os.MkdirTemp(d.inst.DevicesPath(), "cloud-init.")
 	if err != nil {
 		return "", err
 	}
+
+	defer func() { _ = os.RemoveAll(scratchDir) }()
 
 	instanceConfig := d.inst.ExpandedConfig()
 
@@ -2741,9 +2741,6 @@ func (d *disk) generateVMConfigDrive() (string, error) {
 	if err != nil {
 		return "", err
 	}
-
-	// Remove the config drive folder.
-	_ = os.RemoveAll(scratchDir)
 
 	return isoPath, nil
 }
