@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
@@ -335,6 +336,52 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 	revert.Success()
 
 	return &runConf, nil
+}
+
+// legacyTPMPIDFileName returns the swtpm PID file name used before the name was prefixed.
+func legacyTPMPIDFileName(deviceName string) string {
+	return filesystem.PathNameEncode(deviceName) + ".pid"
+}
+
+// MigrateLegacyTPMPIDFile renames a TPM device's unprefixed swtpm PID file to the prefixed name.
+// An upgrade patch uses it so that Stop can find an swtpm started before the name was prefixed.
+// It acts only when the legacy file exists, is a regular file owned by root and is not a mount point,
+// so a disk mounted at the legacy name is never renamed, which would reintroduce the name collision.
+func MigrateLegacyTPMPIDFile(devicesPath string, deviceName string) error {
+	legacyPath := filepath.Join(devicesPath, legacyTPMPIDFileName(deviceName))
+	currentPath := filepath.Join(devicesPath, tpmPIDFileName(deviceName))
+
+	info, err := os.Lstat(legacyPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	// A symlink, directory or device node is not a swtpm PID file.
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+
+	// The daemon already wrote the prefixed file, so leave the legacy one for device cleanup.
+	if shared.PathExists(currentPath) {
+		return nil
+	}
+
+	// A disk mounted at the legacy name is a mount point, so skip it.
+	if filesystem.IsMountPoint(legacyPath) {
+		return nil
+	}
+
+	// The daemon writes the PID file as root, so a file owned by another user is not ours.
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != 0 {
+		return nil
+	}
+
+	return os.Rename(legacyPath, currentPath)
 }
 
 // tpmPIDFileName returns the name of the swtpm PID file in the instance's devices directory.
