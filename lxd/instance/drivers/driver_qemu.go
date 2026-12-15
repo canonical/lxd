@@ -8311,14 +8311,21 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		return err
 	}
 
-	defer func() {
-		_ = pipeRead.Close()
-		_ = pipeWrite.Close()
-	}()
+	defer func() { _ = pipeRead.Close() }()
 
-	go func() { _, _ = io.Copy(stateConn, pipeRead) }()
+	var stateTransfer errgroup.Group
+	stateTransfer.Go(func() error {
+		_, err := io.Copy(stateConn, pipeRead)
+		if err != nil {
+			_ = pipeRead.Close() // Let QEMU detect a broken state connection.
+			return err
+		}
+
+		return stateConn.Close()
+	})
 
 	err = d.saveStateHandle(monitor, pipeWrite)
+	_ = pipeWrite.Close() // Let the relay see EOF when QEMU closes its copy.
 	if err != nil {
 		return fmt.Errorf("Failed starting state transfer to target: %w", err)
 	}
@@ -8362,6 +8369,12 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	err = monitor.MigrateWait("completed")
 	if err != nil {
 		return fmt.Errorf("Failed waiting for state transfer to reach completed stage: %w", err)
+	}
+
+	// QEMU has finished writing to the pipe. The relay may still be sending the last bytes.
+	err = stateTransfer.Wait()
+	if err != nil {
+		return fmt.Errorf("Failed sending migration checkpoint to target: %w", err)
 	}
 
 	d.logger.Debug("Stateful migration checkpoint send finished")
