@@ -12,6 +12,7 @@ import (
 	"github.com/canonical/lxd/lxd/instance"
 	lxdRequest "github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
+	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/logger"
 )
@@ -109,8 +110,9 @@ func restServer(d *Daemon) *http.Server {
 	})
 
 	return &http.Server{
-		Handler:     &lxdHTTPServer{r: mux, d: d},
-		ConnContext: lxdRequest.SaveConnectionInContext,
+		Handler:        &lxdHTTPServer{r: mux, d: d},
+		ConnContext:    lxdRequest.SaveConnectionInContext,
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
 	}
 }
 
@@ -133,7 +135,10 @@ func hoistReqVM(f func(*Daemon, instance.Instance, http.ResponseWriter, *http.Re
 }
 
 func vSockServer(d *Daemon) *http.Server {
-	return &http.Server{Handler: devLxdAPI(d, hoistReqVM)}
+	return &http.Server{
+		Handler:        devLxdAPI(d, hoistReqVM),
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
+	}
 }
 
 func metricsServer(d *Daemon) *http.Server {
@@ -160,7 +165,10 @@ func metricsServer(d *Daemon) *http.Server {
 		_ = response.NotFound(nil).Render(w)
 	})
 
-	return &http.Server{Handler: &lxdHTTPServer{r: mux, d: d}}
+	return &http.Server{
+		Handler:        &lxdHTTPServer{r: mux, d: d},
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
+	}
 }
 
 type lxdHTTPServer struct {

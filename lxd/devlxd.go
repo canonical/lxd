@@ -23,6 +23,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/ucred"
+	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
@@ -36,9 +37,10 @@ type hoistFunc func(f func(*Daemon, instance.Instance, http.ResponseWriter, *htt
 // /dev/lxd Unix socket endpoint created inside containers.
 func devLxdServer(d *Daemon) *http.Server {
 	return &http.Server{
-		Handler:     devLxdAPI(d, hoistReq),
-		ConnState:   pidMapper.ConnStateHandler,
-		ConnContext: request.SaveConnectionInContext,
+		Handler:        devLxdAPI(d, hoistReq),
+		ConnState:      pidMapper.ConnStateHandler,
+		ConnContext:    request.SaveConnectionInContext,
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
 	}
 }
 
