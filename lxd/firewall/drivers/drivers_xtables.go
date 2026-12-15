@@ -813,7 +813,10 @@ func (d Xtables) instanceDeviceIPTablesComment(projectName string, instanceName 
 func (d Xtables) InstanceSetupBridgeFilter(projectName string, instanceName string, deviceName string, parentName string, hostName string, hwAddr string, IPv4Nets []*net.IPNet, IPv6Nets []*net.IPNet, parentManaged bool) error {
 	comment := d.instanceDeviceIPTablesComment(projectName, instanceName, deviceName)
 
-	rules := d.generateFilterEbtablesRules(hostName, hwAddr, IPv4Nets, IPv6Nets)
+	rules, err := d.generateFilterEbtablesRules(hostName, hwAddr, IPv4Nets, IPv6Nets)
+	if err != nil {
+		return err
+	}
 
 	ebtablesMu.Lock()
 	for _, rule := range rules {
@@ -825,7 +828,7 @@ func (d Xtables) InstanceSetupBridgeFilter(projectName string, instanceName stri
 	}
 	ebtablesMu.Unlock()
 
-	rules, err := d.generateFilterIptablesRules(parentName, hostName, hwAddr, IPv6Nets, parentManaged)
+	rules, err = d.generateFilterIptablesRules(parentName, hostName, hwAddr, IPv6Nets, parentManaged)
 	if err != nil {
 		return err
 	}
@@ -870,7 +873,10 @@ func (d Xtables) InstanceClearBridgeFilter(projectName string, instanceName stri
 	comment := d.instanceDeviceIPTablesComment(projectName, instanceName, deviceName)
 
 	// Get a list of rules that we would have applied on instance start.
-	rules := d.generateFilterEbtablesRules(hostName, hwAddr, IPv4Nets, IPv6Nets)
+	rules, err := d.generateFilterEbtablesRules(hostName, hwAddr, IPv4Nets, IPv6Nets)
+	if err != nil {
+		return err
+	}
 
 	ebtablesMu.Lock()
 
@@ -913,7 +919,7 @@ func (d Xtables) InstanceClearBridgeFilter(projectName string, instanceName stri
 	ebtablesMu.Unlock()
 
 	// Remove any iptables and ip6tables rules added as part of bridge filtering.
-	err := d.iptablesClear(4, []string{comment}, "raw")
+	err = d.iptablesClear(4, []string{comment}, "raw")
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -1029,7 +1035,7 @@ func (d Xtables) InstanceClearProxyNAT(projectName string, instanceName string, 
 }
 
 // generateFilterEbtablesRules returns a customised set of ebtables filter rules based on the device.
-func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv4Nets []*net.IPNet, IPv6Nets []*net.IPNet) [][]string {
+func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv4Nets []*net.IPNet, IPv6Nets []*net.IPNet) ([][]string, error) {
 	// MAC source filtering rules. Block any packet coming from instance with an incorrect Ethernet source MAC.
 	// Drop in nat PREROUTING before the bridge FDB can learn the spoofed source MAC.
 	// This is required for IP filtering too.
@@ -1082,10 +1088,18 @@ func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv
 
 	if IPv6Nets != nil {
 		if len(IPv6Nets) > 0 {
+			linkLocal, err := linkLocalEUI64(hwAddr)
+			if err != nil {
+				return nil, err
+			}
+
+			linkLocalSrc := linkLocal.String() + "/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+
 			rules = append(rules,
-				// Allow DHCPv6 and Router Solicitation to the host only. This must come before the IP source filtering rules below.
-				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-s", hwAddr, "-i", hostName, "--ip6-src", "fe80::/ffc0::", "--ip6-dst", "ff02::1:2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "--ip6-proto", "udp", "--ip6-dport", "547", "-j", "ACCEPT"},
-				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-s", hwAddr, "-i", hostName, "--ip6-src", "fe80::/ffc0::", "--ip6-dst", "ff02::2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "router-solicitation", "-j", "ACCEPT"},
+				// Allow DHCPv6 and Router Solicitation from the instance's link-local address to the host only.
+				// This must come before the IP source filtering rules below.
+				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-s", hwAddr, "-i", hostName, "--ip6-src", linkLocalSrc, "--ip6-dst", "ff02::1:2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "--ip6-proto", "udp", "--ip6-dport", "547", "-j", "ACCEPT"},
+				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-s", hwAddr, "-i", hostName, "--ip6-src", linkLocalSrc, "--ip6-dst", "ff02::2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "router-solicitation", "-j", "ACCEPT"},
 				// Block any IPv6 router advertisement packets from instance.
 				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-i", hostName, "--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "router-advertisement", "-j", "DROP"},
 				[]string{"ebtables", "-t", "filter", "-A", "FORWARD", "-p", "IPv6", "-i", hostName, "--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "router-advertisement", "-j", "DROP"},
@@ -1118,7 +1132,7 @@ func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv
 		rules = append(rules, []string{"ebtables", "-t", "filter", "-A", "FORWARD", "-i", hostName, "-j", "DROP"})
 	}
 
-	return rules
+	return rules, nil
 }
 
 // generateFilterIptablesRules returns a customised set of iptables filter rules based on the device.

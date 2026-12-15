@@ -6,7 +6,19 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+
+	"github.com/mdlayher/netx/eui64"
 )
+
+// linkLocalEUI64 returns the IPv6 link-local address that SLAAC derives from the MAC address.
+func linkLocalEUI64(hwAddr string) (net.IP, error) {
+	mac, err := net.ParseMAC(hwAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	return eui64.ParseMAC(net.ParseIP("fe80::"), mac)
+}
 
 // portRangesFromSlice checks if adjacent indices in the given slice contain consecutive
 // numbers and returns a slice of port ranges ([startNumber, rangeSize]) accordingly.

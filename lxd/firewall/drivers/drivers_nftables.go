@@ -409,6 +409,15 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 		tplFields["ipv6FilterAll"] = true
 	}
 
+	if len(IPv6Nets) > 0 {
+		linkLocal, err := linkLocalEUI64(hwAddr)
+		if err != nil {
+			return err
+		}
+
+		tplFields["ipv6LinkLocal"] = linkLocal.String()
+	}
+
 	ipv6Nets := make([]map[string]string, 0, len(IPv6Nets))
 	for _, ipv6Net := range IPv6Nets {
 		ones, _ := ipv6Net.Mask.Size()
