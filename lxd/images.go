@@ -1454,6 +1454,13 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
+	// Revert handling. Registered before any further error return so the
+	// build directory and request body are always removed on failure.
+	revert := revert.New()
+	defer revert.Fail()
+
+	revert.Add(func() { cleanup(builddir, post) })
+
 	// Possibly set a quota on the amount of disk space this project is
 	// allowed to use.
 	var budget int64
@@ -1464,12 +1471,6 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
-
-	// Revert handling.
-	revert := revert.New()
-	defer revert.Fail()
-
-	revert.Add(func() { cleanup(builddir, post) })
 
 	_, err = io.Copy(shared.NewQuotaWriter(post, budget), r.Body)
 	if err != nil {

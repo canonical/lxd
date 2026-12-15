@@ -120,6 +120,7 @@ readonly test_group_image=(
     "image_import_device_node"
     "image_import_vm_qcow2_external_file"
     "image_list_all_aliases"
+    "image_post_cleanup"
     "image_list_all_projects"
     "image_list_remotes"
     "image_prefer_cached"
