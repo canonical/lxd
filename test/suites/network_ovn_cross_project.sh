@@ -149,6 +149,17 @@ test_network_ovn_cross_project() {
   lxc network delete xmacnet --project xmac
   lxc project delete xmac
 
+  echo "==> Restricted projects can't use the SNAT address of a network from another project."
+  lxc network set "${uplink_network}" ovn.ingress_mode=routed
+  lxc network set "${ovn_network}" ipv4.nat.address=198.51.100.200
+  ! lxc config device override c1 eth0 ipv4.routes.external=198.51.100.200/32 --project "${project}" || false
+  lxc project set "${project}" restricted=false
+  lxc config device override c1 eth0 ipv4.routes.external=198.51.100.200/32 --project "${project}"
+  lxc config device remove c1 eth0 --project "${project}"
+  lxc project set "${project}" restricted=true
+  lxc network unset "${ovn_network}" ipv4.nat.address
+  lxc network unset "${uplink_network}" ovn.ingress_mode
+
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"
   lxc profile device remove default eth0 --project "${project}"
