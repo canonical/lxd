@@ -5308,6 +5308,11 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 		return err
 	}
 
+	// Raises of the vCPUs or memory are applied after every other live change, as they are only
+	// reverted if the guest gives the resources back. See the end of the update.
+	var cpuRaise func() error
+	var memoryRaise func() error
+
 	if isRunning {
 		// Only certain keys can be changed on a running VM.
 		liveUpdateKeys := []string{
@@ -5364,9 +5369,10 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 
 			if key == "limits.cpu" {
 				oldValue := oldExpandedConfig["limits.cpu"]
+				oldLimit := 1
 
 				if oldValue != "" {
-					_, err := strconv.Atoi(oldValue)
+					oldLimit, err = strconv.Atoi(oldValue)
 					if err != nil {
 						return fmt.Errorf("Cannot update key %q when using CPU pinning and the VM is running", key)
 					}
@@ -5382,16 +5388,61 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 					return fmt.Errorf("Cannot change CPU pinning when VM is running")
 				}
 
-				err = d.setCPUs(limit)
+				if limit <= oldLimit {
+					err = d.setCPUs(limit)
+					if err != nil {
+						return fmt.Errorf("Failed updating cpu limit: %w", err)
+					}
+
+					continue
+				}
+
+				// Check the raise can be applied now, and apply it last.
+				err = d.checkCPUsAvailable(limit)
 				if err != nil {
 					return fmt.Errorf("Failed updating cpu limit: %w", err)
 				}
-			} else if key == "limits.memory" {
-				err = d.updateMemoryLimit(value)
-				if err != nil {
+
+				cpuRaise = func() error {
+					// The vCPUs hotplugged before a failure are unplugged by setCPUs itself.
+					err := d.setCPUs(limit)
 					if err != nil {
-						return fmt.Errorf("Failed updating memory limit: %w", err)
+						return fmt.Errorf("Failed updating cpu limit: %w", err)
 					}
+
+					revert.Add(func() {
+						err := d.setCPUs(oldLimit)
+						if err != nil {
+							d.logger.Error("Failed reverting cpu limit", logger.Ctx{"limit": oldLimit, "err": err})
+						}
+					})
+
+					return nil
+				}
+			} else if key == "limits.memory" {
+				apply, undo, raise, err := d.updateMemoryLimit(value)
+				if err != nil {
+					return fmt.Errorf("Failed updating memory limit: %w", err)
+				}
+
+				if apply == nil {
+					continue
+				}
+
+				if raise {
+					memoryRaise = func() error {
+						// The balloon may have been resized even if waiting for the guest failed.
+						revert.Add(undo)
+
+						return apply()
+					}
+
+					continue
+				}
+
+				err = apply()
+				if err != nil {
+					return fmt.Errorf("Failed updating memory limit: %w", err)
 				}
 			} else if key == "security.csm" {
 				// Defer rebuilding nvram until next start.
@@ -5460,7 +5511,24 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 		}
 	}
 
-	// Update the root disk last, as a resize cannot be reverted.
+	// Apply the raised vCPUs and memory. Both depend on the guest, which can make them fail, so they
+	// must run before the root disk update below. On failure, they are reverted.
+	if cpuRaise != nil {
+		err = cpuRaise()
+		if err != nil {
+			return err
+		}
+	}
+
+	if memoryRaise != nil {
+		err = memoryRaise()
+		if err != nil {
+			return fmt.Errorf("Failed updating memory limit: %w", err)
+		}
+	}
+
+	// Update the root disk last, as a resize cannot be reverted. Only the database write may fail
+	// after this point: do not add any step here whose outcome the guest or the user controls.
 	err = rootDiskUpdate()
 	if err != nil {
 		return err
@@ -5572,20 +5640,22 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	return nil
 }
 
-// updateMemoryLimit live updates the VM's memory limit by reszing the balloon device.
-func (d *qemu) updateMemoryLimit(newLimit string) error {
+// updateMemoryLimit checks that the memory limit of the running VM can be set to newLimit by resizing the balloon
+// device. It returns a function that resizes it, or nil if there is nothing to do, a function that sets the balloon
+// back to its current size, and whether this raises the memory.
+func (d *qemu) updateMemoryLimit(newLimit string) (apply func() error, undo func(), raise bool, err error) {
 	if newLimit == "" {
-		return nil
+		return nil, nil, false, nil
 	}
 
 	if shared.IsTrue(d.expandedConfig["limits.memory.hugepages"]) {
-		return fmt.Errorf("Cannot live update memory limit when using huge pages")
+		return nil, nil, false, fmt.Errorf("Cannot live update memory limit when using huge pages")
 	}
 
 	// Check new size string is valid and convert to bytes.
 	newSizeBytes, err := units.ParseByteSizeString(newLimit)
 	if err != nil {
-		return fmt.Errorf("Invalid memory size: %w", err)
+		return nil, nil, false, fmt.Errorf("Invalid memory size: %w", err)
 	}
 
 	newSizeMB := newSizeBytes / 1024 / 1024
@@ -5593,60 +5663,72 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 	// Connect to the monitor.
 	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, d.getMonitorEventHandler())
 	if err != nil {
-		return err // The VM isn't running as no monitor socket available.
+		return nil, nil, false, err // The VM isn't running as no monitor socket available.
 	}
 
 	baseSizeBytes, err := monitor.GetMemorySizeBytes()
 	if err != nil {
-		return err
+		return nil, nil, false, err
 	}
 
 	baseSizeMB := baseSizeBytes / 1024 / 1024
 
 	curSizeBytes, err := monitor.GetMemoryBalloonSizeBytes()
 	if err != nil {
-		return err
+		return nil, nil, false, err
 	}
 
 	curSizeMB := curSizeBytes / 1024 / 1024
 
 	if curSizeMB == newSizeMB {
-		return nil
+		return nil, nil, false, nil
 	} else if baseSizeMB < newSizeMB {
-		return fmt.Errorf("Cannot increase memory size beyond boot time size when VM is running (Boot time size %dMiB, new size %dMiB)", baseSizeMB, newSizeMB)
+		return nil, nil, false, fmt.Errorf("Cannot increase memory size beyond boot time size when VM is running (Boot time size %dMiB, new size %dMiB)", baseSizeMB, newSizeMB)
 	}
 
-	// Set effective memory size.
-	err = monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
-	if err != nil {
-		return err
+	oldSizeBytes := curSizeBytes
+	undo = func() {
+		err := monitor.SetMemoryBalloonSizeBytes(oldSizeBytes)
+		if err != nil {
+			d.logger.Error("Failed reverting memory limit", logger.Ctx{"size": oldSizeBytes, "err": err})
+		}
 	}
 
-	// Changing the memory balloon can take time, so poll the effectice size to check it has shrunk within 1%
-	// of the target size, which we then take as success (it may still continue to shrink closer to target).
-	for i := 0; i < 10; i++ {
-		curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
+	apply = func() error {
+		// Set effective memory size.
+		err := monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
 		if err != nil {
 			return err
 		}
 
-		curSizeMB = curSizeBytes / 1024 / 1024
+		// Changing the memory balloon can take time, so poll the effectice size to check it has shrunk within 1%
+		// of the target size, which we then take as success (it may still continue to shrink closer to target).
+		for i := 0; i < 10; i++ {
+			curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
+			if err != nil {
+				return err
+			}
 
-		var diff int64
-		if curSizeMB < newSizeMB {
-			diff = newSizeMB - curSizeMB
-		} else {
-			diff = curSizeMB - newSizeMB
+			curSizeMB = curSizeBytes / 1024 / 1024
+
+			var diff int64
+			if curSizeMB < newSizeMB {
+				diff = newSizeMB - curSizeMB
+			} else {
+				diff = curSizeMB - newSizeMB
+			}
+
+			if diff <= (newSizeMB / 100) {
+				return nil // We reached to within 1% of our target size.
+			}
+
+			time.Sleep(500 * time.Millisecond)
 		}
 
-		if diff <= (newSizeMB / 100) {
-			return nil // We reached to within 1% of our target size.
-		}
-
-		time.Sleep(500 * time.Millisecond)
+		return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeMB)
 	}
 
-	return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeMB)
+	return apply, undo, newSizeMB > oldSizeBytes/1024/1024, nil
 }
 
 func (d *qemu) removeUnixDevices() error {
@@ -8589,6 +8671,25 @@ func (d *qemu) blockNodeName(name string) string {
 
 	// Apply the lxd_ prefix.
 	return fmt.Sprintf("%s%s", qemuBlockDevIDPrefix, name)
+}
+
+// checkCPUsAvailable checks that the running VM can be given count vCPUs.
+func (d *qemu) checkCPUsAvailable(count int) error {
+	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, d.getMonitorEventHandler())
+	if err != nil {
+		return err
+	}
+
+	cpus, err := monitor.QueryHotpluggableCPUs()
+	if err != nil {
+		return fmt.Errorf("Failed querying hotpluggable CPUs: %w", err)
+	}
+
+	if count > len(cpus) {
+		return fmt.Errorf("Cannot allocate more CPUs than available")
+	}
+
+	return nil
 }
 
 func (d *qemu) setCPUs(count int) error {
