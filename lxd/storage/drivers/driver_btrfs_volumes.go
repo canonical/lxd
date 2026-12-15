@@ -476,8 +476,7 @@ func (d *btrfs) createVolumeFromCopy(vol VolumeCopy, srcVol VolumeCopy, allowInc
 		i = subVolCount - 1 - i
 		subVol := subVols[i]
 		if subVol.Readonly && subVol.Path != string(filepath.Separator) {
-			targetSubVolPath := filepath.Join(target, subVol.Path)
-			err = d.setSubvolumeReadonlyProperty(targetSubVolPath, true)
+			err = d.setNestedSubvolumeReadonlyProperty(target, subVol.Path, true)
 			if err != nil {
 				return err
 			}
@@ -1441,10 +1440,15 @@ func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volS
 	// to avoid toggling readonly state between sends. Toggling clears the received_uuid on
 	// subvolumes that were previously received, causing "cannot find parent subvolume" errors
 	// during btrfs receive on the target.
-	var readonlyRestore []string
+	type nestedSubvolume struct {
+		rootPath string
+		relPath  string
+	}
+
+	var readonlyRestore []nestedSubvolume
 	defer func() {
-		for _, path := range readonlyRestore {
-			_ = d.setSubvolumeReadonlyProperty(path, false)
+		for _, subVol := range readonlyRestore {
+			_ = d.setNestedSubvolumeReadonlyProperty(subVol.rootPath, subVol.relPath, false)
 		}
 	}()
 
@@ -1476,35 +1480,45 @@ func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volS
 				continue // Skip sending subvolumes of volume if subvolumes feature not negotiated.
 			}
 
+			// The subvolume paths were listed from the volume while its user could change it, so reach
+			// them without following symlinks. The prefixes themselves cannot be changed by the user.
 			// Detect if parent subvolume exists, and if so use it for differential.
 			parentPath := ""
-			if parentPrefix != "" && d.isSubvolume(filepath.Join(parentPrefix, subVolume.Path)) {
-				parentPath = filepath.Join(parentPrefix, subVolume.Path)
+			if parentPrefix != "" {
+				parentRelPath, err := checkNestedSubvolume(parentPrefix, subVolume.Path)
+				if err == nil {
+					parentPath = filepath.Join(parentPrefix, parentRelPath)
 
-				// Set parent subvolume readonly if needed so we can send the subvolume.
-				if !btrfsSubVolumeIsRo(parentPath) {
-					err := d.setSubvolumeReadonlyProperty(parentPath, true)
-					if err != nil {
-						return err
+					// Set parent subvolume readonly if needed so we can send the subvolume.
+					if !isNestedSubvolumeReadonly(parentPrefix, parentRelPath) {
+						err := d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, true)
+						if err != nil {
+							return err
+						}
+
+						readonlyRestore = append(readonlyRestore, nestedSubvolume{rootPath: parentPrefix, relPath: parentRelPath})
 					}
-
-					readonlyRestore = append(readonlyRestore, parentPath)
 				}
 			}
 
+			sourceRelPath, err := checkNestedSubvolume(sourcePrefix, subVolume.Path)
+			if err != nil {
+				return fmt.Errorf("Failed sending volume %v:%s: %w", v.name, subVolume.Path, err)
+			}
+
 			// Set subvolume readonly if needed so we can send it.
-			sourcePath := filepath.Join(sourcePrefix, subVolume.Path)
-			if !btrfsSubVolumeIsRo(sourcePath) {
-				err := d.setSubvolumeReadonlyProperty(sourcePath, true)
+			sourcePath := filepath.Join(sourcePrefix, sourceRelPath)
+			if !isNestedSubvolumeReadonly(sourcePrefix, sourceRelPath) {
+				err := d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, true)
 				if err != nil {
 					return err
 				}
 
-				readonlyRestore = append(readonlyRestore, sourcePath)
+				readonlyRestore = append(readonlyRestore, nestedSubvolume{rootPath: sourcePrefix, relPath: sourceRelPath})
 			}
 
 			d.logger.Debug("Sending subvolume", logger.Ctx{"name": v.name, "source": sourcePath, "parent": parentPath, "path": subVolume.Path})
-			err := d.sendSubvolume(sourcePath, parentPath, conn, writerWrapper)
+			err = d.sendSubvolume(sourcePath, parentPath, conn, writerWrapper)
 			if err != nil {
 				return fmt.Errorf("Failed sending volume %v:%s: %w", v.name, subVolume.Path, err)
 			}
@@ -1704,31 +1718,41 @@ func (d *btrfs) BackupVolume(vol VolumeCopy, projectName string, tarWriter *inst
 				continue // Only add subvolumes related to snapshot name (empty for main vol).
 			}
 
+			// The subvolume paths were listed from the volume while its user could change it, so reach
+			// them without following symlinks. The prefixes themselves cannot be changed by the user.
 			// Detect if parent subvolume exists, and if so use it for differential.
 			parentPath := ""
-			if parentPrefix != "" && d.isSubvolume(filepath.Join(parentPrefix, subVolume.Path)) {
-				parentPath = filepath.Join(parentPrefix, subVolume.Path)
+			if parentPrefix != "" {
+				parentRelPath, err := checkNestedSubvolume(parentPrefix, subVolume.Path)
+				if err == nil {
+					parentPath = filepath.Join(parentPrefix, parentRelPath)
 
-				// Set parent subvolume readonly if needed so we can add the subvolume.
-				if !btrfsSubVolumeIsRo(parentPath) {
-					err = d.setSubvolumeReadonlyProperty(parentPath, true)
-					if err != nil {
-						return err
+					// Set parent subvolume readonly if needed so we can add the subvolume.
+					if !isNestedSubvolumeReadonly(parentPrefix, parentRelPath) {
+						err = d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, true)
+						if err != nil {
+							return err
+						}
+
+						defer func() { _ = d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, false) }()
 					}
-
-					defer func() { _ = d.setSubvolumeReadonlyProperty(parentPath, false) }()
 				}
 			}
 
+			sourceRelPath, err := checkNestedSubvolume(sourcePrefix, subVolume.Path)
+			if err != nil {
+				return fmt.Errorf("Failed adding volume %v:%s: %w", v.name, subVolume.Path, err)
+			}
+
 			// Set subvolume readonly if needed so we can add it.
-			sourcePath := filepath.Join(sourcePrefix, subVolume.Path)
-			if !btrfsSubVolumeIsRo(sourcePath) {
-				err = d.setSubvolumeReadonlyProperty(sourcePath, true)
+			sourcePath := filepath.Join(sourcePrefix, sourceRelPath)
+			if !isNestedSubvolumeReadonly(sourcePrefix, sourceRelPath) {
+				err = d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, true)
 				if err != nil {
 					return err
 				}
 
-				defer func() { _ = d.setSubvolumeReadonlyProperty(sourcePath, false) }()
+				defer func() { _ = d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, false) }()
 			}
 
 			// Default to no subvolume name for root subvolume to maintain backwards compatibility
@@ -1882,7 +1906,7 @@ func (d *btrfs) CreateVolumeSnapshot(snapVol Volume, progressReporter ioprogress
 
 	for _, subVol := range subVols {
 		if subVol.Readonly {
-			err = d.setSubvolumeReadonlyProperty(filepath.Join(snapPath, subVol.Path), true)
+			err = d.setNestedSubvolumeReadonlyProperty(snapPath, subVol.Path, true)
 			if err != nil {
 				return err
 			}
@@ -2045,8 +2069,7 @@ func (d *btrfs) RestoreVolume(vol Volume, snapVol Volume, progressReporter iopro
 		i = subVolCount - 1 - i
 		subVol := subVols[i]
 		if subVol.Readonly && subVol.Path != string(filepath.Separator) {
-			targetSubVolPath := filepath.Join(target, subVol.Path)
-			err = d.setSubvolumeReadonlyProperty(targetSubVolPath, true)
+			err = d.setNestedSubvolumeReadonlyProperty(target, subVol.Path, true)
 			if err != nil {
 				return err
 			}
