@@ -131,6 +131,18 @@ func hasMountEntry(name string) int {
 	return 0
 }
 
+// SetMountNoSuidNoDev makes the mount at path, and every mount below it, ignore setuid bits and device nodes.
+func SetMountNoSuidNoDev(path string) error {
+	attr := unix.MountAttr{Attr_set: unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV}
+
+	err := unix.MountSetattr(unix.AT_FDCWD, path, unix.AT_RECURSIVE|unix.AT_SYMLINK_NOFOLLOW, &attr)
+	if err != nil {
+		return fmt.Errorf("Failed setting nosuid and nodev on mount %q: %w", path, err)
+	}
+
+	return nil
+}
+
 // IsMountPoint returns true if path is a mount point.
 func IsMountPoint(path string) bool {
 	// If we find a mount entry, it is obviously a mount point.
