@@ -754,9 +754,12 @@ func (set *IdmapSet) doUidShiftIntoContainer(dir string, testmode bool, how stri
 
 			// Shift capabilities
 			if len(caps) != 0 {
-				rootUID := int64(0)
-				if how == "in" {
-					rootUID, _ = set.ShiftIntoNs(0, 0)
+				rootUID := shiftCapsRootUID(set, caps, how)
+
+				// The owner change above already removed the capabilities.
+				if rootUID == -1 {
+					logger.Warn("Dropping file capabilities restricted to an unmapped user", logger.Ctx{"path": path})
+					return nil
 				}
 
 				if how != "in" || atomic.LoadInt32(&VFS3Fscaps) == VFS3FscapsSupported {
