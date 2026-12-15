@@ -30,42 +30,56 @@ func (nwc *nullWriteCloser) Close() error {
 	return nil
 }
 
-// ExtractWithFds runs extractor process under specifc AppArmor profile.
-// The allowedCmds argument specify commands which are allowed to run by apparmor.
-// The cmd argument is automatically added to allowedCmds slice.
-func ExtractWithFds(cmd string, args []string, allowedCmds []string, stdin io.ReadCloser, sysOS *sys.OS, output *os.File) error {
-	outputPath := output.Name()
-
-	allowedCmds = append(allowedCmds, cmd)
-	allowedCmdPaths := []string{}
-	for _, c := range allowedCmds {
-		cmdPath, err := exec.LookPath(c)
+// archiveProcess prepares a helper and returns the cleanup for its temporary profile.
+func archiveProcess(sysOS *sys.OS, cmd string, args []string, allowedCmds []string, inputPath string, outputPath string, stdin io.ReadCloser, stdout io.WriteCloser, stderr io.WriteCloser) (*subprocess.Process, func(), error) {
+	var cmdPaths []string
+	for _, name := range append(allowedCmds, cmd) {
+		path, err := exec.LookPath(name)
 		if err != nil {
-			return fmt.Errorf("Failed to start extract: Failed to find executable: %w", err)
+			return nil, nil, err
 		}
 
-		allowedCmdPaths = append(allowedCmdPaths, cmdPath)
+		cmdPaths = append(cmdPaths, path)
 	}
 
-	err := apparmor.ArchiveLoad(sysOS, outputPath, allowedCmdPaths)
+	name, cleanup, err := apparmor.ArchiveLoad(sysOS, inputPath, outputPath, cmdPaths)
 	if err != nil {
-		return fmt.Errorf("Failed to start extract: Failed to load profile: %w", err)
+		return nil, nil, err
 	}
 
-	defer func() { _ = apparmor.ArchiveDelete(sysOS, outputPath) }()
-	defer func() { _ = apparmor.ArchiveUnload(sysOS, outputPath) }()
+	if name != "" {
+		args = append([]string{"-p", name, "--", cmd}, args...)
+		cmd = "aa-exec"
+	}
 
+	p := subprocess.NewProcessWithFds(cmd, args, stdin, stdout, stderr)
+	return p, cleanup, nil
+}
+
+// ExtractWithFds runs an archive helper with access to its input and output.
+func ExtractWithFds(sysOS *sys.OS, cmd string, args []string, allowedCmds []string, inputPath string, stdin io.ReadCloser, output *os.File) error {
 	var buffer bytes.Buffer
-	p := subprocess.NewProcessWithFds(cmd, args, stdin, output, &nullWriteCloser{&buffer})
-	p.SetApparmor(apparmor.ArchiveProfileName(outputPath))
+	p, cleanup, err := archiveProcess(sysOS, cmd, args, allowedCmds, inputPath, output.Name(), stdin, output, &nullWriteCloser{&buffer})
+	if err != nil {
+		return fmt.Errorf("Failed preparing archive helper: %w", err)
+	}
+
+	defer cleanup()
 
 	err = p.Start(context.TODO())
 	if err != nil {
-		return fmt.Errorf("Failed to start extract: Failed running: tar: %w", err)
+		return fmt.Errorf("Failed starting extract: Failed running %s: %w", cmd, err)
 	}
 
 	_, err = p.Wait(context.Background())
 	if err != nil {
+		// When the target runs out of space, tar reports a failure for every remaining file which
+		// can produce megabytes of output, so drain it and only keep the cause.
+		if bytes.Contains(buffer.Bytes(), []byte("No space left on device")) {
+			buffer.Reset()
+			buffer.WriteString("No space left on device")
+		}
+
 		return shared.NewRunError(cmd, args, err, nil, &buffer)
 	}
 
@@ -76,7 +90,7 @@ func ExtractWithFds(cmd string, args []string, allowedCmds []string, stdin io.Re
 // The unpacker arguments are those returned by DetectCompressionFile().
 // The returned cancelFunc should be called when finished with reader to clean up any resources used.
 // This can be done before reading to the end of the tarball if desired.
-func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string, sysOS *sys.OS, outputPath string) (*tar.Reader, context.CancelFunc, error) {
+func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string, sysOS *sys.OS, _ string) (*tar.Reader, context.CancelFunc, error) {
 	ctx, cancelFunc := context.WithCancel(ctx)
 
 	_, err := r.Seek(0, io.SeekStart)
@@ -92,16 +106,19 @@ func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string
 			return nil, cancelFunc, fmt.Errorf("Failed to start unpack: Failed to find executable: %w", err)
 		}
 
-		err = apparmor.ArchiveLoad(sysOS, outputPath, []string{cmdPath})
+		profileName, cleanup, err := apparmor.ArchiveLoad(sysOS, "", "", []string{cmdPath})
 		if err != nil {
 			return nil, cancelFunc, fmt.Errorf("Failed to start unpack: Failed to load profile: %w", err)
 		}
 
 		pipeReader, pipeWriter := io.Pipe()
 		p := subprocess.NewProcessWithFds(unpacker[0], unpacker[1:], io.NopCloser(r), pipeWriter, nil)
-		p.SetApparmor(apparmor.ArchiveProfileName(outputPath))
+		if profileName != "" {
+			p.SetApparmor(profileName)
+		}
 		err = p.Start(ctx)
 		if err != nil {
+			cleanup()
 			return nil, cancelFunc, fmt.Errorf("Failed to start unpack: Failed running: %s: %w", unpacker[0], err)
 		}
 
@@ -113,8 +130,7 @@ func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string
 			ctxCancelFunc()
 			_ = pipeWriter.Close()
 			_, _ = p.Wait(ctx)
-			_ = apparmor.ArchiveUnload(sysOS, outputPath)
-			_ = apparmor.ArchiveDelete(sysOS, outputPath)
+			cleanup()
 		}
 
 		tr = tar.NewReader(pipeReader)
@@ -221,7 +237,7 @@ func Unpack(file string, path string, blockBackend bool, sysOS *sys.OS, tracker 
 		readCloser = io.NopCloser(reader)
 	}
 
-	err = ExtractWithFds(command, args, allowedCmds, readCloser, sysOS, outputDir)
+	err = ExtractWithFds(sysOS, command, args, allowedCmds, file, readCloser, outputDir)
 	if err != nil {
 		// We can't create char/block devices in unpriv containers so ignore related errors.
 		if sysOS.RunningInUserNS && command == "unsquashfs" {
