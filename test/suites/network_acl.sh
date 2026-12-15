@@ -125,8 +125,56 @@ EOF
     nft -nn list chain inet lxd "acl.${netName}" | grep -F "oifname \"${netName}\" ip saddr 192.168.1.2 ip daddr ${daddr} tcp dport { 22, 2222-2223 } accept"
   fi
 
+  if [ "$firewallDriver" = "nftables" ]; then
+    sub_test "Check ACL and forwarding policy chains are never left empty while the network is reconfigured"
+    nftMonitorLog="$(mktemp)"
+    nft monitor > "${nftMonitorLog}" &
+    nftMonitorPID=$!
+    for _ in $(seq 50); do
+      nft add table inet "${netName}mon"
+      nft delete table inet "${netName}mon"
+      if grep -qF "add table inet ${netName}mon" "${nftMonitorLog}"; then
+        break
+      fi
+
+      sleep 0.1
+    done
+
+    lxc network set "${netName}" ipv4.dhcp.expiry=2h
+    lxc network unset "${netName}" ipv4.dhcp.expiry
+    kill "${nftMonitorPID}"
+    wait "${nftMonitorPID}" || true
+
+    # Each "# new generation" line ends an nftables transaction. In any transaction, a protected chain that has
+    # rules or itself deleted must also have rules added.
+    awk -v chains="fwd.${netName} acl.${netName} aclin.${netName} aclout.${netName} aclfwd.${netName}" '
+      BEGIN { split(chains, c, " "); for (i in c) protected[c[i]] = 1 }
+      $3 == "inet" && $4 == "lxd" && ($5 in protected) && $1 == "delete" { removed[$5] = 1 }
+      $3 == "inet" && $4 == "lxd" && ($5 in protected) && $1 == "add" && $2 == "rule" { added[$5] = 1 }
+      /^# new generation/ {
+        for (ch in removed) if (!(ch in added)) { print "Chain " ch " left empty or deleted: " $0; bad = 1 }
+        delete removed; delete added
+      }
+      END { exit bad }' "${nftMonitorLog}"
+    rm "${nftMonitorLog}"
+
+    nft -nn list chain inet lxd "acl.${netName}" | grep -F "oifname \"${netName}\" ip saddr 192.168.1.2 ip daddr ${daddr} tcp dport { 22, 2222-2223 } accept"
+    nft -nn list chain inet lxd "fwd.${netName}"
+  fi
+
   echo "Stop applying ACL to test network"
   lxc network unset "${netName}" security.acls
+
+  if [ "$firewallDriver" = "nftables" ]; then
+    echo "Check ACL chains are removed once no ACL applies"
+    for chain in acl aclin aclout aclfwd; do
+      ! nft list chain inet lxd "${chain}.${netName}" || false
+    done
+
+    echo "Check forwarding policy chain is removed once the network firewall is disabled"
+    lxc network set "${netName}" ipv4.firewall=false ipv6.firewall=false
+    ! nft list chain inet lxd "fwd.${netName}" || false
+  fi
 
   echo "Delete test network"
   lxc network delete "${netName}"
