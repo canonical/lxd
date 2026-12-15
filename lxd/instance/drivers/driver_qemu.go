@@ -4772,6 +4772,13 @@ func (d *qemu) Snapshot(name string, expiry time.Time, stateful bool) error {
 
 // Restore restores an instance snapshot.
 func (d *qemu) Restore(source instance.Instance, stateful bool) error {
+	// Check the root disk of the snapshot before stopping the instance, as the update below fails on an
+	// invalid root disk and would leave the instance stopped.
+	err := d.validateRestoreRootDisk(source)
+	if err != nil {
+		return err
+	}
+
 	op, err := operationlock.Create(d.Project().Name, d.Name(), operationlock.ActionRestore, false, false)
 	if err != nil {
 		return fmt.Errorf("Failed to create instance restore operation: %w", err)

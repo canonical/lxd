@@ -730,6 +730,23 @@ func (d *common) updateProgress(progress string) {
 	}
 }
 
+// validateRestoreRootDisk validates the root disk of the snapshot to restore. Unlike other devices, devicesUpdate
+// does not skip an invalid root disk on internal updates.
+func (d *common) validateRestoreRootDisk(source instance.Instance) error {
+	for _, entry := range source.ExpandedDevices().Sorted() {
+		if !instancetype.IsRootDiskDevice(entry.Config) {
+			continue
+		}
+
+		err := device.Validate(source, d.state, entry.Name, entry.Config.Clone())
+		if err != nil {
+			return fmt.Errorf("Failed validation for device %q: %w", entry.Name, err)
+		}
+	}
+
+	return nil
+}
+
 // insertConfigkey function attempts to insert the instance config key into the database. If the insert fails
 // then the database is queried to check whether another query inserted the same key. If the key is still
 // unpopulated then the insert querty is retried until it succeeds or a retry limit is reached.
@@ -1436,7 +1453,9 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
+			// The root disk size is accounted for in the project limits, so its config must never be
+			// recorded without being applied.
+			if userRequested || instancetype.IsRootDiskDevice(entry.Config) {
 				return fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
 			}
 
@@ -1449,7 +1468,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 		err = d.deviceAdd(dev, instanceRunning)
 		if err != nil {
-			if userRequested {
+			if userRequested || instancetype.IsRootDiskDevice(entry.Config) {
 				return fmt.Errorf("Failed to add device %q: %w", dev.Name(), err)
 			}
 
@@ -1483,7 +1502,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
+			if userRequested || instancetype.IsRootDiskDevice(entry.Config) {
 				return fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
 			}
 
