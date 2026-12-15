@@ -1562,8 +1562,14 @@ func (d *lxc) deviceAttachNIC(configCopy map[string]string, netIF []deviceConfig
 		return err
 	}
 
-	// Add the interface to the container.
-	err = cc.AttachInterface(devName, configCopy["name"])
+	// Add the interface to the container, liblxc moves it into the namespace of the PID its LXC monitor reports.
+	running, err := d.monitorQuery(func() error {
+		return cc.AttachInterface(devName, configCopy["name"])
+	})
+	if err == nil && !running {
+		err = errors.New("Instance is not running")
+	}
+
 	if err != nil {
 		return fmt.Errorf("Failed to attach interface: %s to %s: %w", devName, configCopy["name"], err)
 	}
@@ -1651,20 +1657,32 @@ func (d *lxc) deviceDetachNIC(configCopy map[string]string, netIF []deviceConfig
 
 		defer func() { _ = cc.Release() }()
 
-		// Get interfaces inside container.
-		ifaces, err := cc.Interfaces()
-		if err != nil {
-			return fmt.Errorf("Failed to list network interfaces: %w", err)
-		}
+		// Get interfaces inside container and detach under monitorQuery so liblxc
+		// only talks to the container's own LXC monitor.
+		running, err := d.monitorQuery(func() error {
+			ifaces, err := cc.Interfaces()
+			if err != nil {
+				return fmt.Errorf("Failed to list network interfaces: %w", err)
+			}
 
-		// If interface doesn't exist inside container, cannot proceed.
-		if !slices.Contains(ifaces, configCopy["name"]) {
+			// If interface doesn't exist inside container, cannot proceed.
+			if !slices.Contains(ifaces, configCopy["name"]) {
+				return nil
+			}
+
+			err = cc.DetachInterfaceRename(configCopy["name"], devName)
+			if err != nil {
+				return fmt.Errorf("Failed to detach interface: %q to %q: %w", configCopy["name"], devName, err)
+			}
+
 			return nil
+		})
+		if err != nil {
+			return err
 		}
 
-		err = cc.DetachInterfaceRename(configCopy["name"], devName)
-		if err != nil {
-			return fmt.Errorf("Failed to detach interface: %q to %q: %w", configCopy["name"], devName, err)
+		if !running {
+			return errors.New("Container is not running")
 		}
 	} else {
 		// Currently liblxc does not move devices back to the host on stop that were added
@@ -3422,19 +3440,36 @@ func (d *lxc) getLxcState() (liblxc.State, error) {
 		return liblxc.StateMap["STOPPED"], err
 	}
 
-	monitor := make(chan liblxc.State, 1)
+	var lxcState liblxc.State
 
-	go func(c *liblxc.Container) {
-		monitor <- c.State()
-	}(cc)
+	// The container can only be running if its own LXC monitor is the one answering.
+	running, err := d.monitorQuery(func() error {
+		monitor := make(chan liblxc.State, 1)
 
-	select {
-	case state := <-monitor:
-		return state, nil
-	case <-time.After(5 * time.Second):
-		return liblxc.StateMap["FROZEN"], errors.New("Monitor is unresponsive")
+		go func(c *liblxc.Container) {
+			monitor <- c.State()
+		}(cc)
+
+		select {
+		case lxcState = <-monitor:
+			return nil
+		case <-time.After(5 * time.Second):
+			return errMonitorUnresponsive
+		}
+	})
+	if errors.Is(err, errMonitorUnresponsive) {
+		return liblxc.StateMap["FROZEN"], err
 	}
+
+	if err != nil || !running {
+		return liblxc.StateMap["STOPPED"], err
+	}
+
+	return lxcState, nil
 }
+
+// errMonitorUnresponsive is returned when the LXC monitor does not answer a state query in time.
+var errMonitorUnresponsive = errors.New("Monitor is unresponsive")
 
 // Render renders the state of the instance.
 func (d *lxc) Render(options ...func(response any) error) (state any, etag any, err error) {
@@ -7741,19 +7776,68 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		return nil, err
 	}
 
-	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, argsFile}
-	err = cmd.Start()
-	_ = wStatus.Close()
-	_ = argsFile.Close()
+	defer func() { _ = wStatus.Close() }()
+
+	// Setup the PIPE holding the command back until the LXC monitor has been checked.
+	rGate, wGate, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
 
-	attachedPid := linux.ReadPid(rStatus)
+	defer func() { _ = rGate.Close() }()
+	defer func() { _ = wGate.Close() }()
+
+	var attachedPid int
+
+	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, argsFile, rGate}
+
+	// liblxc attaches to the PID reported by the LXC monitor, so that must be the container's own.
+	running, err := d.monitorQuery(func() error {
+		err := cmd.Start()
+		_ = wStatus.Close()
+		_ = argsFile.Close()
+		_ = rGate.Close()
+		if err != nil {
+			return err
+		}
+
+		attachedPid = linux.ReadPid(rStatus)
+
+		return nil
+	})
+	if err == nil && !running {
+		err = errors.New("Instance is not running")
+	}
+
+	if err != nil {
+		// Kill the attached child before closing the gate: once the gate is closed the child exits
+		// without running the command and forkexec reaps it, so its PID could be reused.
+		if attachedPid > 0 {
+			_ = unix.Kill(attachedPid, unix.SIGKILL)
+		}
+
+		_ = wGate.Close()
+
+		if cmd.Process != nil {
+			_ = cmd.Wait()
+		}
+
+		return nil, err
+	}
+
 	if attachedPid <= 0 {
 		_ = cmd.Wait()
 		d.logger.Error("Failed to retrieve PID of executing child process")
 		return nil, errors.New("Failed to retrieve PID of executing child process")
+	}
+
+	// Let the command run.
+	_, err = wGate.Write([]byte{0})
+	_ = wGate.Close()
+	if err != nil {
+		// The attached child is already gone and may have been reaped, so do not signal its PID.
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("Failed starting the command: %w", err)
 	}
 
 	d.logger.Debug("Retrieved PID of executing child process", logger.Ctx{"attachedPid": attachedPid})
@@ -8177,6 +8261,11 @@ func (d *lxc) insertMountLXD(source, target, fstype string, flags int, mntnsPID 
 }
 
 func (d *lxc) insertMountLXC(source, target, fstype string, flags int) error {
+	// liblxc trusts whatever answers on the command socket, so check the monitor first.
+	if d.InitPID() <= 0 {
+		return errors.New("Cannot insert mount into stopped container")
+	}
+
 	cname := project.Instance(d.Project().Name, d.Name())
 	configPath := filepath.Join(d.LogPath(), "lxc.conf")
 	if fstype == "" {
@@ -8187,21 +8276,29 @@ func (d *lxc) insertMountLXC(source, target, fstype string, flags int) error {
 		target = "/" + target
 	}
 
-	_, err := shared.RunCommandContext(
-		context.TODO(),
-		d.state.OS.ExecPath,
-		"forkmount",
-		"lxc-mount",
-		"--",
-		cname,
-		d.state.OS.LxcPath,
-		configPath,
-		source,
-		target,
-		fstype,
-		strconv.Itoa(flags))
+	running, err := d.monitorQuery(func() error {
+		_, err := shared.RunCommandContext(
+			context.TODO(),
+			d.state.OS.ExecPath,
+			"forkmount",
+			"lxc-mount",
+			"--",
+			cname,
+			d.state.OS.LxcPath,
+			configPath,
+			source,
+			target,
+			fstype,
+			strconv.Itoa(flags))
+
+		return err
+	})
 	if err != nil {
 		return err
+	}
+
+	if !running {
+		return errors.New("Cannot insert mount into stopped container")
 	}
 
 	return nil
@@ -8586,6 +8683,35 @@ func (d *lxc) LockExclusive() (*operationlock.InstanceOperation, error) {
 	return op, err
 }
 
+// monitorQuery runs a liblxc query of the container's LXC monitor and returns false if the container is not running.
+func (d *lxc) monitorQuery(query func() error) (bool, error) {
+	return lxcMonitorQuery(d.state.OS.LxcPath, project.Instance(d.Project().Name, d.Name()), query)
+}
+
+// monitorFd runs a liblxc query of the container's LXC monitor returning a file descriptor.
+func (d *lxc) monitorFd(query func() (*os.File, error)) (*os.File, error) {
+	var f *os.File
+
+	running, err := d.monitorQuery(func() error {
+		var err error
+		f, err = query()
+		return err
+	})
+	if err == nil && !running {
+		err = errors.New("Instance is not running")
+	}
+
+	if err != nil {
+		if f != nil {
+			_ = f.Close()
+		}
+
+		return nil, err
+	}
+
+	return f, nil
+}
+
 // InitPID returns PID of init process.
 func (d *lxc) InitPID() int {
 	// Load the go-lxc struct
@@ -8594,7 +8720,21 @@ func (d *lxc) InitPID() int {
 		return -1
 	}
 
-	return cc.InitPid()
+	pid := -1
+	running, err := d.monitorQuery(func() error {
+		pid = cc.InitPid()
+		return nil
+	})
+	if err != nil {
+		d.logger.Warn("Failed getting the init PID from the LXC monitor", logger.Ctx{"err": err})
+		return -1
+	}
+
+	if !running {
+		return -1
+	}
+
+	return pid
 }
 
 // InitPidFd returns pidfd of init process.
@@ -8605,7 +8745,7 @@ func (d *lxc) InitPidFd() (*os.File, error) {
 		return nil, err
 	}
 
-	return cc.InitPidFd()
+	return d.monitorFd(cc.InitPidFd)
 }
 
 // DevptsFd returns dirfd of devpts mount.
@@ -8622,7 +8762,7 @@ func (d *lxc) DevptsFd() (*os.File, error) {
 		return nil, errors.New("Missing devpts_fd extension")
 	}
 
-	return cc.DevptsFd()
+	return d.monitorFd(cc.DevptsFd)
 }
 
 // CurrentIdmap returns current IDMAP.
