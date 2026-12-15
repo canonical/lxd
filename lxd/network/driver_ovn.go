@@ -4199,7 +4199,8 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(instanceProject api.Proje
 				}
 			} else {
 				// Skip our own NIC device.
-				if externalSubnetUser.instanceProject == deviceInstance.Project().Name && externalSubnetUser.instanceName == deviceInstance.Name() && externalSubnetUser.instanceDevice == deviceName {
+				// An empty device name leaves all of the instance's own NICs out of the overlap checks.
+				if externalSubnetUser.instanceProject == deviceInstance.Project().Name && externalSubnetUser.instanceName == deviceInstance.Name() && (deviceName == "" || externalSubnetUser.instanceDevice == deviceName) {
 					continue
 				}
 			}
