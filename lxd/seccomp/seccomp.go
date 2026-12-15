@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/pkg/errors"
@@ -853,19 +854,34 @@ func NewSeccompServer(s *state.State, path string, findPID func(pid int32, state
 					return
 				}
 
+				// Handlers reply on the raw descriptor, so only close it once they are all done.
+				var handlers sync.WaitGroup
+
+				defer func() {
+					_ = c.Close()
+					handlers.Wait()
+					_ = unixFile.Close()
+				}()
+
 				for {
 					siov := NewSeccompIovec(ucred)
 					bytes, err := siov.ReceiveSeccompIovec(int(unixFile.Fd()))
 					if err != nil {
 						logger.Debugf("Disconnected from seccomp socket after failed receive: pid=%v, err=%s", ucred.Pid, err)
-						c.Close()
 						return
 					}
 
+					handlers.Add(1)
 					if siov.IsValidSeccompIovec(bytes) {
-						go server.HandleValid(int(unixFile.Fd()), siov, findPID)
+						go func() {
+							defer handlers.Done()
+							_ = server.HandleValid(int(unixFile.Fd()), siov, findPID)
+						}()
 					} else {
-						go server.HandleInvalid(int(unixFile.Fd()), siov)
+						go func() {
+							defer handlers.Done()
+							server.HandleInvalid(int(unixFile.Fd()), siov)
+						}()
 					}
 				}
 			}()
