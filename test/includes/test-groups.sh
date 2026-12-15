@@ -294,6 +294,7 @@ readonly test_group_standalone_storage=(
     "container_copy_start"
     "container_devices_disk"
     "container_devices_disk_restricted"
+    "container_root_disk_update_revert"
     "container_move"
     "container_recover"
     "container_local_cross_pool_handling"

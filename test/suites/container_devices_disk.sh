@@ -18,6 +18,34 @@ test_container_devices_disk() {
   lxc delete foo
 }
 
+test_container_root_disk_update_revert() {
+  local lxd_backend
+  lxd_backend=$(storage_backend "$LXD_DIR")
+  if [ "${lxd_backend}" != "zfs" ] && [ "${lxd_backend}" != "lvm" ]; then
+    export TEST_UNMET_REQUIREMENT="Requires a storage driver whose root disk size is visible in df (zfs or lvm)"
+    return 0
+  fi
+
+  ensure_import_testimage
+  lxc launch testimage c1 -d "${SMALL_ROOT_DISK}"
+
+  local pool rootSize
+  pool="$(lxc config device get c1 root pool)"
+  rootSize="$(lxc exec c1 -- df -k / | awk 'NR == 2 {print $2}')"
+
+  sub_test "A failed update does not resize the root disk"
+  # Loading a missing kernel module fails after the devices are updated.
+  if lxc query -X PATCH /1.0/instances/c1 --data "{\"config\": {\"linux.kernel_modules\": \"lxd-test-missing-module\"}, \"devices\": {\"root\": {\"type\": \"disk\", \"path\": \"/\", \"pool\": \"${pool}\", \"size\": \"200MiB\"}}}"; then
+    echo "ERROR: Update with a missing kernel module succeeded"
+    exit 1
+  fi
+
+  [ "$(lxc config device get c1 root size)" = "${DEFAULT_VOLUME_SIZE}" ]
+  [ "$(lxc exec c1 -- df -k / | awk 'NR == 2 {print $2}')" = "${rootSize}" ]
+
+  lxc delete --force c1
+}
+
 _container_devices_disk_type_arg() {
   local err
 
