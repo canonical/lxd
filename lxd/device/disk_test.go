@@ -177,3 +177,51 @@ func TestGenerateVMConfigDriveDoesNotUseDeviceMountPath(t *testing.T) {
 		t.Errorf("Devices dir should only hold the share after generating the config drive, got %v", entries)
 	}
 }
+
+type diskRestrictedProjectTestInstance struct {
+	instance.Instance
+	project api.Project
+}
+
+func (i diskRestrictedProjectTestInstance) Project() api.Project {
+	return i.project
+}
+
+func TestValidateEnvironmentSourcePathRestrictedProject(t *testing.T) {
+	allowedDir := t.TempDir()
+	otherDir := t.TempDir()
+
+	for _, projectName := range []string{api.ProjectDefaultName, "p1"} {
+		t.Run(projectName, func(t *testing.T) {
+			inst := diskRestrictedProjectTestInstance{project: api.Project{
+				Name: projectName,
+				Config: map[string]string{
+					"restricted":                    "true",
+					"restricted.devices.disk.paths": allowedDir,
+				},
+			}}
+
+			d := &disk{}
+			d.inst = inst
+			d.config = deviceConfig.Device{"source": allowedDir, "path": "/mnt"}
+
+			err := d.validateEnvironmentSourcePath()
+			if err != nil {
+				t.Fatalf("Failed validating allowed source: %v", err)
+			}
+
+			if d.restrictedParentSourcePath != allowedDir {
+				t.Errorf("Restricted parent source path = %q, want %q", d.restrictedParentSourcePath, allowedDir)
+			}
+
+			d = &disk{}
+			d.inst = inst
+			d.config = deviceConfig.Device{"source": otherDir, "path": "/mnt"}
+
+			err = d.validateEnvironmentSourcePath()
+			if err == nil {
+				t.Error("Expected source outside of the allowed paths to be refused")
+			}
+		})
+	}
+}
