@@ -522,6 +522,21 @@ EOF
   # Specify pool explicitly
   lxc import "${LXD_DIR}/c3.tar.gz" -s pool_2
 
+  # Refuse importing a backup onto an existing instance on another pool.
+  local c3_dir="c3"
+  if [ "${project}" != "default" ]; then
+    c3_dir="${project}_c3"
+  fi
+
+  [ "$(readlink -e "${LXD_DIR}/containers/${c3_dir}")" = "${LXD_DIR}/storage-pools/pool_2/containers/${c3_dir}" ]
+  local import_err
+  import_err="$(! lxc import "${LXD_DIR}/c3.tar.gz" -s "${default_pool}" 2>&1 || echo fail)"
+  echo "${import_err}"
+  # The client prints the error on the line of the last progress message.
+  [[ "$(tail -1 <<< "${import_err}")" == *'Error: Instance "c3" already exists' ]]
+  [ "$(readlink -e "${LXD_DIR}/containers/${c3_dir}")" = "${LXD_DIR}/storage-pools/pool_2/containers/${c3_dir}" ]
+  [ -f "${LXD_DIR}/containers/${c3_dir}/backup.yaml" ]
+
   lxc rm -f c3
 
   # Reset default storage pool
