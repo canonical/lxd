@@ -445,6 +445,41 @@ func (suite *containerTestSuite) TestContainer_findIdmap_mixed() {
 	}
 }
 
+func (suite *containerTestSuite) TestContainer_findIdmap_profile() {
+	c1, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "isol-1",
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c1.Delete(suite.T().Context(), true, "", nil) }()
+
+	// Mark as isolated without allocating, as a profile change does before its instances are updated.
+	err = suite.d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return tx.UpdateInstanceConfig(c1.ID(), map[string]string{"security.idmap.isolated": "true"})
+	})
+	suite.Req.NoError(err)
+
+	c2, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "isol-2",
+		Config: map[string]string{
+			"security.idmap.isolated": "true",
+		},
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c2.Delete(suite.T().Context(), true, "", nil) }()
+
+	map2, err := c2.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+
+	host := suite.d.os.IdmapSet.Idmap[0]
+	for _, entry := range map2.Idmap {
+		suite.Req.Equal(host.Hostid+65536, entry.Hostid, "range is outside of the host's one")
+	}
+}
+
 func (suite *containerTestSuite) TestContainer_findIdmap_raw() {
 	c1, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
