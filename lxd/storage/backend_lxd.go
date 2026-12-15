@@ -6613,12 +6613,16 @@ func (b *lxdBackend) UpdateCustomVolume(ctx context.Context, projectName string,
 		return err
 	}
 
-	revert.Add(func() {
-		// Update the custom volume with its old config.
-		_ = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.UpdateStoragePoolVolume(ctx, projectName, volName, cluster.StoragePoolVolumeTypeCustom, b.ID(), curVol.Description, curVol.Config)
+	// Once the storage has been changed, keep the new config in the database so that it matches the
+	// volume, which the project limits account for.
+	if len(changedConfig) == 0 || userOnly {
+		revert.Add(func() {
+			// Update the custom volume with its old config.
+			_ = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return tx.UpdateStoragePoolVolume(ctx, projectName, volName, cluster.StoragePoolVolumeTypeCustom, b.ID(), curVol.Description, curVol.Config)
+			})
 		})
-	})
+	}
 
 	// Update the instance's backup files.
 	err = b.UpdateCustomVolumeBackupFiles(projectName, volName, true, instances, progressReporter)
