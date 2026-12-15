@@ -1996,7 +1996,7 @@ func (d *common) needsNewInstanceID(changedConfig []string, oldExpandedDevices d
 			configKey := fmt.Sprintf("volatile.%s.name", devName)
 			volatileName := d.localConfig[configKey]
 			if volatileName != "" {
-				names = append(names, dev["name"])
+				names = append(names, volatileName)
 				continue
 			}
 
