@@ -529,6 +529,7 @@ if [ "${1:-"all"}" != "snap" ] && [ "${1:-"all"}" != "cluster" ]; then
     run_test test_remote_url "remote url handling"
     run_test test_remote_url_with_token "remote token handling"
     run_test test_remote_admin "remote administration"
+    run_test test_remote_header_size_limit "remote header size limit"
     run_test test_remote_usage "remote usage"
     run_test test_projects_default "default project"
     run_test test_projects_copy "copy/move between projects"
