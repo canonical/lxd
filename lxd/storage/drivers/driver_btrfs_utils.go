@@ -40,20 +40,14 @@ var errBtrfsNoQGroup = errors.New("Cannot find quota group")
 // btrfsISOVolSuffix suffix used for iso content type volumes.
 const btrfsISOVolSuffix = ".iso"
 
-// setReceivedUUID sets the "Received UUID" field on a subvolume with the given path using ioctl.
-func setReceivedUUID(path string, UUID string) error {
-	type btrfsIoctlReceivedSubvolArgs struct {
-		uuid [16]byte
-		_    [22]uint64 // padding
-	}
+// btrfsIoctlReceivedSubvolArgs matches struct btrfs_ioctl_received_subvol_args.
+type btrfsIoctlReceivedSubvolArgs struct {
+	uuid [16]byte
+	_    [22]uint64 // padding
+}
 
-	f, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("Failed opening %q: %w", path, err)
-	}
-
-	defer func() { _ = f.Close() }()
-
+// setReceivedUUID sets the "Received UUID" field on the open subvolume using ioctl.
+func setReceivedUUID(f *os.File, UUID string) error {
 	args := btrfsIoctlReceivedSubvolArgs{}
 
 	strUUID, err := uuid.Parse(UUID)
@@ -68,7 +62,17 @@ func setReceivedUUID(path string, UUID string) error {
 
 	copy(args.uuid[:], binUUID)
 
-	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), linux.IoctlBtrfsSetReceivedSubvol, uintptr(unsafe.Pointer(&args)))
+	return setReceivedSubvol(f, &args)
+}
+
+// clearReceivedUUID clears the "Received UUID" field on the open subvolume using ioctl.
+func clearReceivedUUID(f *os.File) error {
+	return setReceivedSubvol(f, &btrfsIoctlReceivedSubvolArgs{})
+}
+
+// setReceivedSubvol calls BTRFS_IOC_SET_RECEIVED_SUBVOL on the open subvolume, which must be writable.
+func setReceivedSubvol(f *os.File, args *btrfsIoctlReceivedSubvolArgs) error {
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), linux.IoctlBtrfsSetReceivedSubvol, uintptr(unsafe.Pointer(args)))
 	if errno != 0 {
 		return fmt.Errorf("Failed setting received UUID: %w", unix.Errno(errno))
 	}
@@ -374,15 +378,38 @@ func (d *btrfs) setNestedSubvolumeReadonlyProperty(rootPath string, subPath stri
 
 	defer func() { _ = subVol.Close() }()
 
+	return setSubvolumeFileReadonly(subVol, readonly)
+}
+
+// setSubvolumeFileReadonly sets the readonly property on the open subvolume. Use the ioctls as
+// "btrfs property set" would resolve the path again. Callers must skip this when running in a user namespace
+// (see setSubvolumeReadonlyProperty).
+func setSubvolumeFileReadonly(subVol *os.File, readonly bool) error {
 	var flags uint64
-	if readonly {
-		flags = linux.BtrfsSubvolRdonly
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, subVol.Fd(), linux.IoctlBtrfsSubvolGetflags, uintptr(unsafe.Pointer(&flags)))
+	if errno != 0 {
+		return fmt.Errorf("Failed getting flags of subvolume %q: %w", subVol.Name(), unix.Errno(errno))
 	}
 
-	// Use the ioctl as "btrfs property set" would resolve the path again.
-	_, _, errno := unix.Syscall(unix.SYS_IOCTL, subVol.Fd(), linux.IoctlBtrfsSubvolSetflags, uintptr(unsafe.Pointer(&flags)))
+	wasReadonly := flags&linux.BtrfsSubvolRdonly != 0
+	if wasReadonly == readonly {
+		return nil
+	}
+
+	flags ^= linux.BtrfsSubvolRdonly
+
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, subVol.Fd(), linux.IoctlBtrfsSubvolSetflags, uintptr(unsafe.Pointer(&flags)))
 	if errno != 0 {
 		return fmt.Errorf("Failed setting readonly property on subvolume %q: %w", subVol.Name(), unix.Errno(errno))
+	}
+
+	// Like "btrfs property set -f", clear the received UUID of a subvolume made writable, as it would
+	// otherwise wrongly mark its changed content as matching the sent subvolume for incremental sends.
+	if wasReadonly {
+		err := clearReceivedUUID(subVol)
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -1105,7 +1132,136 @@ func (d *btrfs) receiveSubVolume(r io.ReadCloser, receivePath string, wrapper io
 
 	subVolPath := filepath.Join(receivePath, filename)
 
+	// The stream is only confined to receivePath, so what it left there may not be a subvolume.
+	err = d.checkReceivedSubvolume(subVolPath)
+	if err != nil {
+		return "", err
+	}
+
 	return subVolPath, nil
+}
+
+// openSubvolumeBeneath opens path, which must be beneath rootPath, without following any symlink
+// and checks that it is the root of a btrfs subvolume.
+func openSubvolumeBeneath(rootPath string, path string) (*os.File, error) {
+	relPath, err := filepath.Rel(rootPath, path)
+	if err != nil || relPath == "." || !filepath.IsLocal(relPath) {
+		return nil, fmt.Errorf("Path %q is not beneath %q", path, rootPath)
+	}
+
+	root, err := os.OpenFile(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening %q: %w", rootPath, err)
+	}
+
+	defer func() { _ = root.Close() }()
+
+	fd, err := unix.Openat2(int(root.Fd()), relPath, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening subvolume %q: %w", path, err)
+	}
+
+	f := os.NewFile(uintptr(fd), path)
+
+	var statfs unix.Statfs_t
+	err = unix.Fstatfs(fd, &statfs)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("Failed getting filesystem info of %q: %w", path, err)
+	}
+
+	fsType, err := filesystem.FSTypeToName(int32(statfs.Type))
+	if err != nil || fsType != "btrfs" {
+		_ = f.Close()
+		return nil, fmt.Errorf("Path %q is not on a btrfs filesystem", path)
+	}
+
+	var stat unix.Stat_t
+	err = unix.Fstat(fd, &stat)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("Failed getting info of %q: %w", path, err)
+	}
+
+	// BTRFS_FIRST_FREE_OBJECTID is the inode number of the root directory of every subvolume.
+	if stat.Mode&unix.S_IFMT != unix.S_IFDIR || stat.Ino != 256 {
+		_ = f.Close()
+		return nil, fmt.Errorf("Path %q is not a btrfs subvolume", path)
+	}
+
+	return f, nil
+}
+
+// openReceivedSubvolume opens path, which must be a subvolume of the pool, without following any symlink.
+func (d *btrfs) openReceivedSubvolume(path string) (*os.File, error) {
+	f, err := openSubvolumeBeneath(GetPoolMountPath(d.name), path)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid received subvolume: %w", err)
+	}
+
+	return f, nil
+}
+
+// checkReceivedSubvolume checks that path is a subvolume of the pool reached without following any symlink.
+func (d *btrfs) checkReceivedSubvolume(path string) error {
+	f, err := d.openReceivedSubvolume(path)
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// prepareReceivedSubvolume opens the received subvolume at path and makes it writable before it is moved to
+// its final location. Later streams may have replaced path or a directory leading to it, so it is checked
+// again, and the returned file must be used rather than resolving path again.
+func (d *btrfs) prepareReceivedSubvolume(path string) (*os.File, error) {
+	f, err := d.openReceivedSubvolume(path)
+	if err != nil {
+		return nil, err
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	reverter.Add(func() { _ = f.Close() })
+
+	// Silently ignore requests when running in a user namespace (see setSubvolumeReadonlyProperty).
+	if !d.state.OS.RunningInUserNS {
+		err = setSubvolumeFileReadonly(f, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	reverter.Success()
+
+	return f, nil
+}
+
+// checkMovedSubvolume checks that the subvolume now at dest is the open subvolume f. Every btrfs
+// subvolume has its own device number, so it identifies the subvolume.
+func checkMovedSubvolume(f *os.File, dest string) error {
+	var expected unix.Stat_t
+	err := unix.Fstat(int(f.Fd()), &expected)
+	if err != nil {
+		return fmt.Errorf("Failed getting info of %q: %w", f.Name(), err)
+	}
+
+	var actual unix.Stat_t
+	err = unix.Lstat(dest, &actual)
+	if err != nil {
+		return fmt.Errorf("Failed getting info of %q: %w", dest, err)
+	}
+
+	if actual.Dev != expected.Dev || actual.Ino != expected.Ino {
+		return fmt.Errorf("Subvolume moved to %q is not the received subvolume %q", dest, f.Name())
+	}
+
+	return nil
 }
 
 // getDiskPathFromFSUUID returns the disk hosting the filesystem with the given UUID.
