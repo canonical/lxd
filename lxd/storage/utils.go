@@ -12,6 +12,7 @@ import (
 	"github.com/pkg/errors"
 	log "gopkg.in/inconshreveable/log15.v2"
 
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/db"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/instance"
@@ -24,6 +25,7 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/storage/drivers"
 	"github.com/canonical/lxd/lxd/storage/filesystem"
+	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -404,17 +406,6 @@ func validateVolumeCommonRules(vol drivers.Volume) map[string]func(string) error
 	return rules
 }
 
-// imageUnpackFile unpacks an image file into the destination path and performs a security scan on the result.
-func imageUnpackFile(file string, path string, blockBackend bool, runningInUserns bool, tracker *ioprogress.ProgressTracker) error {
-	err := shared.Unpack(file, path, blockBackend, runningInUserns, tracker)
-	if err != nil {
-		return err
-	}
-
-	// Scan the received tree for any malicious files.
-	return filesystem.SecurityScan(path, true)
-}
-
 // ImageUnpack unpacks a filesystem image into the destination path.
 // There are several formats that images can come in:
 // Container Format A: Separate metadata tarball and root squashfs file.
@@ -425,7 +416,7 @@ func imageUnpackFile(file string, path string, blockBackend bool, runningInUsern
 // VM Format A: Separate metadata tarball and root qcow2 file.
 // 	- Unpack metadata tarball into mountPath.
 //	- Check rootBlockPath is a file and convert qcow2 file into raw format in rootBlockPath.
-func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blockBackend, runningInUserns bool, allowUnsafeResize bool, tracker *ioprogress.ProgressTracker) (int64, error) {
+func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blockBackend bool, sysOS *sys.OS, allowUnsafeResize bool, tracker *ioprogress.ProgressTracker) (int64, error) {
 	logger := logging.AddContext(logger.Log, log.Ctx{"imageFile": imageFile, "vol": vol.Name()})
 
 	// For all formats, first unpack the metadata (or combined) tarball into destPath.
@@ -437,7 +428,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blo
 		rootfsPath := filepath.Join(destPath, "rootfs")
 
 		// Unpack the main image file.
-		err := imageUnpackFile(imageFile, destPath, blockBackend, runningInUserns, tracker)
+		err := archive.UnpackImage(sysOS, imageFile, destPath, blockBackend, tracker)
 		if err != nil {
 			return -1, err
 		}
@@ -467,7 +458,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blo
 				return -1, err
 			}
 
-			err = imageUnpackFile(imageRootfsFile, rootfsPath, blockBackend, runningInUserns, tracker)
+			err = archive.UnpackImage(sysOS, imageRootfsFile, rootfsPath, blockBackend, tracker)
 			if err != nil {
 				return -1, err
 			}
@@ -580,7 +571,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blo
 
 	if shared.PathExists(imageRootfsFile) {
 		// Unpack the main image file.
-		err := imageUnpackFile(imageFile, destPath, blockBackend, runningInUserns, tracker)
+		err := archive.UnpackImage(sysOS, imageFile, destPath, blockBackend, tracker)
 		if err != nil {
 			return -1, err
 		}
@@ -604,7 +595,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blo
 		defer os.RemoveAll(tempDir)
 
 		// Unpack the whole image.
-		err = imageUnpackFile(imageFile, tempDir, blockBackend, runningInUserns, tracker)
+		err = archive.UnpackImage(sysOS, imageFile, tempDir, blockBackend, tracker)
 		if err != nil {
 			return -1, err
 		}
