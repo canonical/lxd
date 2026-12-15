@@ -2,14 +2,19 @@ package drivers
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/linux"
+	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/sys"
+	"github.com/canonical/lxd/shared/logger"
 )
 
 // Test_btrfs_validateSubVolumeHeader asserts that subvolume paths from an optimized backup or
@@ -379,4 +384,147 @@ func Test_btrfs_openVolumeDir(t *testing.T) {
 			require.NoError(t, f.Close())
 		})
 	}
+}
+
+// Test_openSubvolumeBeneath asserts that only a btrfs subvolume reached without following any
+// symlink is accepted as a received subvolume. The subvolume cases need TMPDIR on btrfs and
+// permission to create subvolumes, and are skipped otherwise.
+func Test_openSubvolumeBeneath(t *testing.T) {
+	root := t.TempDir()
+
+	var statfs unix.Statfs_t
+	err := unix.Statfs(root, &statfs)
+	require.NoError(t, err)
+
+	hasSubvolume := false
+	if statfs.Type == unix.BTRFS_SUPER_MAGIC {
+		err = exec.Command("btrfs", "subvolume", "create", filepath.Join(root, "subvol")).Run()
+		hasSubvolume = err == nil
+		if hasSubvolume {
+			t.Cleanup(func() { _ = exec.Command("btrfs", "subvolume", "delete", filepath.Join(root, "subvol")).Run() })
+		}
+	}
+
+	require.NoError(t, os.Mkdir(filepath.Join(root, "dir"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "file"), nil, 0600))
+	require.NoError(t, os.Symlink("subvol", filepath.Join(root, "link")))
+	require.NoError(t, os.Symlink("/", filepath.Join(root, "abslink")))
+	require.NoError(t, os.Symlink(".", filepath.Join(root, "dirlink")))
+
+	tests := []struct {
+		name         string
+		path         string
+		needsSubvol  bool
+		wantAccepted bool
+	}{
+		{name: "Subvolume", path: "subvol", needsSubvol: true, wantAccepted: true},
+		{name: "Plain directory", path: "dir"},
+		{name: "Regular file", path: "file"},
+		{name: "Symlink to subvolume", path: "link"},
+		{name: "Symlink to host root", path: "abslink"},
+		{name: "Subvolume through symlinked directory", path: "dirlink/subvol"},
+		{name: "Missing", path: "missing"},
+		{name: "Root itself", path: "."},
+		{name: "Outside root", path: ".."},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.needsSubvol && !hasSubvolume {
+				t.Skip("Cannot create btrfs subvolumes in TMPDIR")
+			}
+
+			f, err := openSubvolumeBeneath(root, filepath.Join(root, tt.path))
+			if !tt.wantAccepted {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+		})
+	}
+}
+
+// Test_btrfs_deleteReceivedSubvolume asserts that the cleanup of received subvolumes does not follow a
+// symlink that a later stream left in place of a received subvolume or of a directory leading to it. The
+// subvolume case needs TMPDIR on btrfs and permission to create subvolumes, and is skipped otherwise.
+func Test_btrfs_deleteReceivedSubvolume(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "migration")
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "snap0"), 0700))
+	require.NoError(t, os.MkdirAll(outside, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "victim"), nil, 0640))
+
+	require.NoError(t, os.Symlink(filepath.Join(outside, "victim"), filepath.Join(root, "snap0", "victim")))
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "snap1")))
+
+	driver := &btrfs{common{state: &state.State{OS: &sys.OS{}}, logger: logger.AddContext(logger.Ctx{})}}
+
+	for _, path := range []string{filepath.Join(root, "snap0", "victim"), filepath.Join(root, "snap1", "victim")} {
+		require.Error(t, driver.deleteReceivedSubvolume(root, path))
+
+		info, err := os.Stat(filepath.Join(outside, "victim"))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0640), info.Mode().Perm())
+	}
+
+	var statfs unix.Statfs_t
+	require.NoError(t, unix.Statfs(root, &statfs))
+	if statfs.Type != unix.BTRFS_SUPER_MAGIC {
+		t.Skip("TMPDIR is not on btrfs")
+	}
+
+	subVol := filepath.Join(root, "snap0", "subvol")
+	err := exec.Command("btrfs", "subvolume", "create", subVol).Run()
+	if err != nil {
+		t.Skip("Cannot create btrfs subvolumes in TMPDIR")
+	}
+
+	t.Cleanup(func() { _ = exec.Command("btrfs", "subvolume", "delete", subVol).Run() })
+
+	require.NoError(t, exec.Command("btrfs", "property", "set", "-ts", subVol, "ro", "true").Run())
+	require.NoError(t, driver.deleteReceivedSubvolume(root, subVol))
+	require.NoFileExists(t, subVol)
+}
+
+// Test_btrfs_deleteReceivedSubvolumes asserts that every subvolume left beneath the receive directory is
+// deleted, including nested ones that are not recorded, and that a symlink to a subvolume outside it is not
+// followed. It walks the tree as when running in a user namespace, needs TMPDIR on btrfs and permission to
+// create subvolumes, and is skipped otherwise.
+func Test_btrfs_deleteReceivedSubvolumes(t *testing.T) {
+	lxdDir := t.TempDir()
+	t.Setenv("LXD_DIR", lxdDir)
+
+	var statfs unix.Statfs_t
+	require.NoError(t, unix.Statfs(lxdDir, &statfs))
+	if statfs.Type != unix.BTRFS_SUPER_MAGIC {
+		t.Skip("TMPDIR is not on btrfs")
+	}
+
+	root := filepath.Join(lxdDir, "storage-pools", "pool", "containers", "migration.1")
+	outside := filepath.Join(lxdDir, "outside")
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "snap0", "dir"), 0700))
+
+	subVols := []string{outside, filepath.Join(root, "a"), filepath.Join(root, "a", "nested"), filepath.Join(root, "snap0", "dir", "b")}
+	for _, subVol := range subVols {
+		err := exec.Command("btrfs", "subvolume", "create", subVol).Run()
+		if err != nil {
+			t.Skip("Cannot create btrfs subvolumes in TMPDIR")
+		}
+
+		t.Cleanup(func() { _ = exec.Command("btrfs", "subvolume", "delete", subVol).Run() })
+	}
+
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "snap0", "link")))
+
+	driver := &btrfs{common{name: "pool", state: &state.State{OS: &sys.OS{RunningInUserNS: true}}, logger: logger.AddContext(logger.Ctx{})}}
+	driver.deleteReceivedSubvolumes(root)
+
+	for _, subVol := range subVols[1:] {
+		require.NoDirExists(t, subVol)
+	}
+
+	require.DirExists(t, outside)
 }
