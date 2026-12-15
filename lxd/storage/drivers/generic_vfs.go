@@ -858,7 +858,7 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 
 			srcFile := srcPrefix + "." + genericVolumeBlockExtension
 
-			tr, cancelFunc, err := archive.CompressedTarReader(s, context.Background(), r, unpacker, mountPath)
+			tr, cancelFunc, err := archive.CompressedTarReader(s, context.Background(), r, unpacker, "")
 			if err != nil {
 				return err
 			}

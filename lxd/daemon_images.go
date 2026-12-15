@@ -537,7 +537,7 @@ func ImageDownload(ctx context.Context, s *state.State, op *operations.Operation
 		}
 
 		// Parse the image
-		imageMeta, imageType, err := getImageMetadata(destFile.Name())
+		imageMeta, imageType, err := getImageMetadata(ctx, s, destFile.Name())
 		if err != nil {
 			return nil, err
 		}

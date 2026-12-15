@@ -7,6 +7,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/sys"
 )
 
 func TestTarExtractArgs(t *testing.T) {
@@ -94,4 +97,40 @@ func TestCleanImageDevDirs(t *testing.T) {
 		assert.ErrorContains(t, err, `Image "rootfs/dev" entry is not a directory`)
 		assert.FileExists(t, outsideFile)
 	})
+}
+
+// A converter can emit a complete tar stream and still report an input error.
+func TestExtractSquashfsChecksConverterExit(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "unsquashfs"), []byte("#!/bin/sh\necho 'unsquashfs version 4.5 (2021/07/22)'\nexit 1\n"), 0o755))
+	sqfsScript := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'sqfs2tar (squashfs-tools-ng) 1.3.2'\n  exit 0\nfi\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--no-xattr\" ]; then\n    echo 'unexpected --no-xattr' >&2\n    exit 99\n  fi\ndone\ncat \"$4\"\nexit 17\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sqfs2tar"), []byte(sqfsScript), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Two zero blocks form an empty tar archive that GNU tar accepts.
+	input := filepath.Join(dir, "input")
+	require.NoError(t, os.WriteFile(input, make([]byte, 1024), 0o600))
+	output, err := os.Open(t.TempDir())
+	require.NoError(t, err)
+	defer func() { _ = output.Close() }()
+
+	err = extractSquashfs(&state.State{OS: &sys.OS{}}, input, output, imageRootfs)
+	assert.ErrorContains(t, err, "sqfs2tar")
+	assert.ErrorContains(t, err, "17")
+}
+
+func TestExtractSquashfsLegacySqfs2tarOmitsXattrs(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "unsquashfs"), []byte("#!/bin/sh\necho 'unsquashfs version 4.4 (2019/08/29)'\nexit 1\n"), 0o755))
+	sqfsScript := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'sqfs2tar (squashfs-tools-ng) 0.8'\n  exit 0\nfi\nif [ \"$2\" != \"--no-xattr\" ]; then\n  echo \"expected --no-xattr, got: $*\" >&2\n  exit 98\nfi\ncat \"$5\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sqfs2tar"), []byte(sqfsScript), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	input := filepath.Join(dir, "input")
+	require.NoError(t, os.WriteFile(input, make([]byte, 1024), 0o600))
+	output, err := os.Open(t.TempDir())
+	require.NoError(t, err)
+	defer func() { _ = output.Close() }()
+
+	require.NoError(t, extractSquashfs(&state.State{OS: &sys.OS{}}, input, output, imageRootfs))
 }
