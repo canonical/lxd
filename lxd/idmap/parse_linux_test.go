@@ -59,9 +59,9 @@ both 2000-2009 100-109`,
 		},
 		{
 			name:    "size mismatch input",
-			input:   "uid 1000-999 1-999",
+			input:   "uid 1000-1999 1-999",
 			wantErr: true,
-			errMsg:  `The ID map ranges are of different sizes "uid 1000-999 1-999"`,
+			errMsg:  `The ID map ranges are of different sizes "uid 1000-1999 1-999"`,
 		},
 		{
 			name:    "invalid input",

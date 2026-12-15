@@ -129,6 +129,11 @@ func (e *IdmapEntry) HostIDsCoveredBy(allowedHostUIDs []IdmapEntry, allowedHostG
 		return false // This is an invalid idmap entry.
 	}
 
+	// Negative, empty or wrapping ranges cannot be covered by anything.
+	if e.Hostid < 0 || e.Maprange <= 0 || e.Hostid+e.Maprange < e.Hostid {
+		return false
+	}
+
 	isUIDAllowed := false
 
 	if e.Isuid {
