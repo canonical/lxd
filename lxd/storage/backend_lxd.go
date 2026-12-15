@@ -1148,6 +1148,14 @@ func (b *lxdBackend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.
 		sourceSnapshots = append(sourceSnapshots, b.GetVolume(volType, contentType, snapshotStorageName, volSnap.Config))
 	}
 
+	// Refuse to take over the path of an existing instance whose volume lives elsewhere, such as on
+	// another pool. A dangling symlink is a leftover and may be replaced.
+	symlinkPath := InstancePath(instanceType, srcBackup.Project, srcBackup.Name, false)
+	symlinkTarget, err := os.Readlink(symlinkPath)
+	if err == nil && symlinkTarget != vol.MountPath() && shared.PathExists(symlinkTarget) {
+		return nil, nil, api.StatusErrorf(http.StatusConflict, "Cannot restore instance %q, it already exists on another storage pool", srcBackup.Name)
+	}
+
 	importRevert := revert.New()
 	defer importRevert.Fail()
 
