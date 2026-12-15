@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/pkg/errors"
@@ -578,24 +580,37 @@ func (set *IdmapSet) doUidshiftIntoContainer(dir string, testmode bool, how stri
 			return filepath.SkipDir
 		}
 
-		intUid, intGid, _, _, inode, nlink, err := shared.GetFileStat(path)
+		// Pin the entry, as the tree may be changing under us, and act on it through its file descriptor only.
+		f, err := openShiftEntry(dir, path)
 		if err != nil {
 			return err
 		}
 
-		if nlink >= 2 {
+		defer func() { _ = f.Close() }()
+
+		fd := int(f.Fd())
+		fdPath := fmt.Sprintf("/proc/self/fd/%d", fd)
+
+		var stat unix.Stat_t
+		err = unix.Fstat(fd, &stat)
+		if err != nil {
+			return fmt.Errorf("Failed getting file info of %q: %w", path, err)
+		}
+
+		if stat.Nlink >= 2 {
 			for _, linkInode := range hardLinks {
 				// File was already shifted through hardlink
-				if linkInode == inode {
+				if linkInode == stat.Ino {
 					return nil
 				}
 			}
 
-			hardLinks = append(hardLinks, inode)
+			hardLinks = append(hardLinks, stat.Ino)
 		}
 
-		uid := int64(intUid)
-		gid := int64(intGid)
+		isSymlink := stat.Mode&unix.S_IFMT == unix.S_IFLNK
+		uid := int64(stat.Uid)
+		gid := int64(stat.Gid)
 		caps := []byte{}
 
 		var newuid, newgid int64
@@ -608,40 +623,47 @@ func (set *IdmapSet) doUidshiftIntoContainer(dir string, testmode bool, how stri
 
 		if testmode {
 			fmt.Printf("I would shift %q to %d %d\n", path, newuid, newgid)
-		} else {
-			// Dump capabilities
-			if fi.Mode()&os.ModeSymlink == 0 {
-				caps, err = GetCaps(path)
-				if err != nil {
-					return err
-				}
-			}
+			return nil
+		}
 
-			// Shift owner
-			err = ShiftOwner(dir, path, int(newuid), int(newgid))
+		// Dump capabilities
+		if !isSymlink {
+			caps, err = GetCaps(fdPath)
 			if err != nil {
-				return err
+				return fmt.Errorf("Failed getting file capabilities of %q: %w", path, err)
+			}
+		}
+
+		// Shift owner
+		err = unix.Fchownat(fd, "", int(newuid), int(newgid), unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW)
+		if err != nil {
+			return fmt.Errorf("Failed changing ownership of %q: %w", path, err)
+		}
+
+		if !isSymlink {
+			// Restore the mode, as changing the owner clears the setuid and setgid bits.
+			err = unix.Chmod(fdPath, stat.Mode&0o7777)
+			if err != nil {
+				return fmt.Errorf("Failed changing mode of %q: %w", path, err)
 			}
 
-			if fi.Mode()&os.ModeSymlink == 0 {
-				// Shift POSIX ACLs
-				err = ShiftACL(path, func(uid int64, gid int64) (int64, int64) { return set.doShiftIntoNs(uid, gid, how) })
-				if err != nil {
-					return err
+			// Shift POSIX ACLs
+			err = ShiftACL(fdPath, func(uid int64, gid int64) (int64, int64) { return set.doShiftIntoNs(uid, gid, how) })
+			if err != nil {
+				return fmt.Errorf("Failed shifting ACLs of %q: %w", path, err)
+			}
+
+			// Shift capabilities
+			if len(caps) != 0 {
+				rootUid := int64(0)
+				if how == "in" {
+					rootUid, _ = set.ShiftIntoNs(0, 0)
 				}
 
-				// Shift capabilities
-				if len(caps) != 0 {
-					rootUid := int64(0)
-					if how == "in" {
-						rootUid, _ = set.ShiftIntoNs(0, 0)
-					}
-
-					if how != "in" || atomic.LoadInt32(&VFS3Fscaps) == VFS3FscapsSupported {
-						err = SetCaps(path, caps, rootUid)
-						if err != nil {
-							logger.Warnf("Unable to set file capabilities on %s", path)
-						}
+				if how != "in" || atomic.LoadInt32(&VFS3Fscaps) == VFS3FscapsSupported {
+					err = SetCaps(fdPath, caps, rootUid)
+					if err != nil {
+						logger.Warnf("Unable to set file capabilities on %s", path)
 					}
 				}
 			}
@@ -655,6 +677,30 @@ func (set *IdmapSet) doUidshiftIntoContainer(dir string, testmode bool, how stri
 	}
 
 	return filepath.Walk(dir, convert)
+}
+
+// openShiftEntry opens path without following symlinks and checks that it is inside of dir.
+func openShiftEntry(dir string, path string) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening %q: %w", path, err)
+	}
+
+	f := os.NewFile(uintptr(fd), path)
+
+	// A parent directory may have been replaced by a symlink since the entry was listed.
+	realPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("Failed resolving %q: %w", path, err)
+	}
+
+	if realPath != dir && !strings.HasPrefix(realPath, dir+"/") {
+		_ = f.Close()
+		return nil, fmt.Errorf("Path %q resolves to %q outside of %q", path, realPath, dir)
+	}
+
+	return f, nil
 }
 
 func (set *IdmapSet) UidshiftIntoContainer(dir string, testmode bool) error {

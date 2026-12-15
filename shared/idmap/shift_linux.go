@@ -4,6 +4,7 @@
 package idmap
 
 import (
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
@@ -356,19 +357,20 @@ func ShiftOwner(basepath string, path string, uid int, gid int) error {
 	return nil
 }
 
-// GetCaps extracts the list of capabilities effective on the file
+// GetCaps extracts the list of capabilities effective on the file, following symlinks.
 func GetCaps(path string) ([]byte, error) {
-	xattrs, err := shared.GetAllXattr(path)
+	// Large enough for any revision of the capability xattr.
+	buf := make([]byte, 64)
+	n, err := unix.Getxattr(path, "security.capability", buf)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.EOPNOTSUPP) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("Failed getting file capabilities from %q: %w", path, err)
 	}
 
-	valueStr, ok := xattrs["security.capability"]
-	if !ok {
-		return nil, nil
-	}
-
-	return []byte(valueStr), nil
+	return buf[:n], nil
 }
 
 // SetCaps applies the caps for a particular root uid
@@ -478,15 +480,27 @@ func SupportsVFS3Fscaps(prefix string) bool {
 	if err != nil {
 		return false
 	}
-	tmpfile.Close()
 	defer os.Remove(tmpfile.Name())
 
-	err = os.Chmod(tmpfile.Name(), 0001)
+	// Only go through file descriptors, as the file may get replaced in a tree that is in use.
+	err = tmpfile.Chmod(0001)
+	if err != nil {
+		_ = tmpfile.Close()
+		return false
+	}
+
+	// The file cannot be run while open for writing, so pin it with an O_PATH descriptor instead.
+	pathFd, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", tmpfile.Fd()), unix.O_PATH|unix.O_CLOEXEC, 0)
+	_ = tmpfile.Close()
 	if err != nil {
 		return false
 	}
 
-	cpath := C.CString(tmpfile.Name())
+	defer func() { _ = unix.Close(pathFd) }()
+
+	fdPath := fmt.Sprintf("/proc/self/fd/%d", pathFd)
+
+	cpath := C.CString(fdPath)
 	defer C.free(unsafe.Pointer(cpath))
 
 	r := C.spoof_fs_ns_caps(cpath)
@@ -494,7 +508,7 @@ func SupportsVFS3Fscaps(prefix string) bool {
 		return false
 	}
 
-	cmd := exec.Command(tmpfile.Name())
+	cmd := exec.Command(fdPath)
 	err = cmd.Run()
 	if err != nil {
 		errno, isErrno := shared.GetErrno(err)
