@@ -309,6 +309,8 @@ SELinux
 SEV
 SFTP
 SHA
+sideloaded
+sideloading
 SIGHUP
 SIGTERM
 simplestreams
