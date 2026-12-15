@@ -1396,11 +1396,19 @@ func (r *ProtocolLXD) ExecInstance(instanceName string, exec api.InstanceExecPos
 		go func() {
 			for {
 				select {
-				case <-dones[0]: //nolint:errcheck
+				case err, ok := <-dones[0]:
 					// Handle stdin finish, but don't wait for it if output channels
 					// have all finished.
 					dones[0] = nil
-					_ = conns[0].Close()
+
+					// MirrorRead sends EOF on success. Closing the socket with an
+					// unread ping can reset the connection and discard queued input.
+					if !ok || err != nil {
+						// No reader or an error: close the socket in case EOF wasn't sent.
+						_ = conns[0].Close()
+						delete(conns, 0)
+					}
+
 				case <-dones[1]: //nolint:errcheck
 					dones[1] = nil
 					_ = conns[1].Close()
@@ -1413,7 +1421,7 @@ func (r *ProtocolLXD) ExecInstance(instanceName string, exec api.InstanceExecPos
 
 				if waitConns <= 0 {
 					// Close stdin websocket if defined and not already closed.
-					if dones[0] != nil {
+					if conns[0] != nil {
 						conns[0].Close()
 					}
 
