@@ -1,6 +1,8 @@
 package device
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
@@ -71,5 +73,107 @@ func TestIsSameInstance(t *testing.T) {
 				t.Errorf("isSameInstance() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+type diskConfigDriveTestInstance struct {
+	diskTestInstance
+	path        string
+	devicesPath string
+}
+
+func (i diskConfigDriveTestInstance) Path() string {
+	return i.path
+}
+
+func (i diskConfigDriveTestInstance) DevicesPath() string {
+	return i.devicesPath
+}
+
+func (i diskConfigDriveTestInstance) ExpandedConfig() map[string]string {
+	return map[string]string{"cloud-init.user-data": "#cloud-config\n{}"}
+}
+
+func (i diskConfigDriveTestInstance) CloudInitID() string {
+	return "test"
+}
+
+func (i diskConfigDriveTestInstance) OpenRoot() (*os.Root, error) {
+	return os.OpenRoot(i.path)
+}
+
+func TestGenerateVMConfigDriveDoesNotUseDeviceMountPath(t *testing.T) {
+	// Stand in for mkisofs, the test only checks the scratch dir handling.
+	binDir := t.TempDir()
+	err := os.WriteFile(filepath.Join(binDir, "mkisofs"), []byte("#!/bin/sh\nexit 0\n"), 0700)
+	if err != nil {
+		t.Fatalf("Failed creating fake mkisofs: %v", err)
+	}
+
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	root := t.TempDir()
+	instPath := filepath.Join(root, "instance")
+	devicesPath := filepath.Join(root, "devices")
+	for _, dir := range []string{instPath, devicesPath} {
+		err = os.Mkdir(dir, 0700)
+		if err != nil {
+			t.Fatalf("Failed creating %q: %v", dir, err)
+		}
+	}
+
+	// A directory share named "share" with path "/mnt" is mounted at "disk.share.mnt" and
+	// holds a symlink planted by the guest.
+	hostFile := filepath.Join(root, "host-file")
+	err = os.WriteFile(hostFile, []byte("keep"), 0600)
+	if err != nil {
+		t.Fatalf("Failed creating host file: %v", err)
+	}
+
+	shareDir := filepath.Join(devicesPath, "disk.share.mnt")
+	err = os.Mkdir(shareDir, 0700)
+	if err != nil {
+		t.Fatalf("Failed creating share dir: %v", err)
+	}
+
+	err = os.Symlink(hostFile, filepath.Join(shareDir, "user-data"))
+	if err != nil {
+		t.Fatalf("Failed creating symlink: %v", err)
+	}
+
+	d := &disk{}
+	d.name = "disk.share.mnt"
+	d.inst = diskConfigDriveTestInstance{
+		diskTestInstance: diskTestInstance{name: "v1", project: "default"},
+		path:             instPath,
+		devicesPath:      devicesPath,
+	}
+
+	_, err = d.generateVMConfigDrive()
+	if err != nil {
+		t.Fatalf("Failed generating config drive: %v", err)
+	}
+
+	content, err := os.ReadFile(hostFile)
+	if err != nil {
+		t.Fatalf("Failed reading host file: %v", err)
+	}
+
+	if string(content) != "keep" {
+		t.Errorf("Host file was written through the share: %q", content)
+	}
+
+	_, err = os.Lstat(filepath.Join(shareDir, "user-data"))
+	if err != nil {
+		t.Errorf("Share content was removed: %v", err)
+	}
+
+	entries, err := os.ReadDir(devicesPath)
+	if err != nil {
+		t.Fatalf("Failed reading devices dir: %v", err)
+	}
+
+	if len(entries) != 1 || entries[0].Name() != "disk.share.mnt" {
+		t.Errorf("Devices dir should only hold the share after generating the config drive, got %v", entries)
 	}
 }
