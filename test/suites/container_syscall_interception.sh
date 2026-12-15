@@ -77,5 +77,10 @@ EOF
   lxc exec c1 -- /bin/syscallmount ext4 none /tmp/fuse-target
   [ "$(lxc exec c1 -- cat /tmp/fuse.log)" = "0 $(lxc exec c1 -- readlink /proc/self/ns/pid)" ]
 
+  echo "==> Intercepted FUSE mount from a nested user namespace stays in the container PID namespace"
+  lxc exec c1 -- rm /tmp/fuse.log
+  lxc exec c1 -- /bin/syscallmount --userns-mntns ext4 none /tmp/fuse-target
+  [ "$(lxc exec c1 -- cat /tmp/fuse.log)" = "0 $(lxc exec c1 -- readlink /proc/self/ns/pid)" ]
+
   lxc delete -f c1
 }
