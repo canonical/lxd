@@ -253,3 +253,22 @@ func Example_complementRangesIP4() {
 	// Range2: 10.1.1.1-10.1.1.9, 10.1.1.101-10.1.1.199, 10.1.1.231-10.1.1.255
 	// Range3: 10.1.1.1-10.1.1.9, 10.1.1.26-10.1.1.255
 }
+
+func TestInterfaceExists(t *testing.T) {
+	tests := []struct {
+		nic      string
+		expected bool
+	}{
+		{"", false},
+		{".", false},
+		{"..", false},
+		{"../lo", false},
+		{"lo/..", false},
+		{"a/b", false},
+		{"lo", shared.PathExists("/sys/class/net/lo")},
+	}
+
+	for _, tt := range tests {
+		assert.Equal(t, tt.expected, InterfaceExists(tt.nic), "nic=%q", tt.nic)
+	}
+}
