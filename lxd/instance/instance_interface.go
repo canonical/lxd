@@ -252,6 +252,7 @@ type Container interface {
 	ConsoleLog(ctx context.Context, opts liblxc.ConsoleLogOptions) (string, error)
 	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
 	DevptsFd() (*os.File, error)
+	InitPidFd() (*os.File, error)
 	FileSFTPNoLock() (*sftp.Client, error)
 	IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
 	StopForkFile(force bool)
