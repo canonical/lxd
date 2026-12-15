@@ -70,6 +70,11 @@ LXD itself also uses a number of (usually packaged) C libraries:
 Make sure you have all these libraries themselves and their development
 headers (`-dev` packages) installed.
 
+## SquashFS images
+
+Extracting SquashFS images requires `squashfs-tools` 4.6 or later for the
+`unsquashfs -xattrs-exclude` option.
+
 ## Related topics
 
 {{getting_started_tut}}
