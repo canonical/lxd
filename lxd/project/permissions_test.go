@@ -259,7 +259,7 @@ func TestAllowVolumeUpdate_NilConfigFallsBackToCurrentConfig(t *testing.T) {
 	require.NoError(t, err)
 
 	err = c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeUpdate(tx, "p1", "vol1", api.StorageVolumePut{}, currentConfig)
+		return project.AllowVolumeUpdate(tx, "p1", "pool1", "vol1", api.StorageVolumePut{}, currentConfig)
 	})
 	assert.NoError(t, err)
 }
@@ -292,7 +292,45 @@ func TestAllowVolumeUpdate_NilConfigStillEnforcesLimit(t *testing.T) {
 	require.NoError(t, err)
 
 	err = c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeUpdate(tx, "p1", "vol1", api.StorageVolumePut{}, currentConfig)
+		return project.AllowVolumeUpdate(tx, "p1", "pool1", "vol1", api.StorageVolumePut{}, currentConfig)
+	})
+	assert.EqualError(t, err, `Failed checking if volume update allowed: Reached maximum aggregate value "10MiB" for "limits.disk" in project "p1"`)
+}
+
+// Updating a custom volume in one pool must not overwrite the config of a same-named
+// custom volume in another pool when computing aggregate disk limits.
+func TestAllowVolumeUpdate_SameNameDifferentPool(t *testing.T) {
+	c, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	err := c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+		if err != nil {
+			return err
+		}
+
+		return cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"limits.disk": "10MiB"})
+	})
+	require.NoError(t, err)
+
+	pool1ID, err := c.CreateStoragePool("pool1", "", "dir", nil)
+	require.NoError(t, err)
+
+	pool2ID, err := c.CreateStoragePool("pool2", "", "dir", nil)
+	require.NoError(t, err)
+
+	_, err = c.CreateStoragePoolVolume("p1", "shared", "", db.StoragePoolVolumeTypeCustom, pool1ID, map[string]string{"size": "8MiB"}, db.StoragePoolVolumeContentTypeFS)
+	require.NoError(t, err)
+
+	pool2Config := map[string]string{"size": "1MiB"}
+	_, err = c.CreateStoragePoolVolume("p1", "shared", "", db.StoragePoolVolumeTypeCustom, pool2ID, pool2Config, db.StoragePoolVolumeContentTypeFS)
+	require.NoError(t, err)
+
+	// Shrinking pool2/shared to 3MiB would leave 8MiB + 3MiB = 11MiB > 10MiB.
+	// If pool1/shared were also overwritten to 3MiB, the sum would falsely drop to 6MiB and pass.
+	err = c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowVolumeUpdate(tx, "p1", "pool2", "shared", api.StorageVolumePut{Config: map[string]string{"size": "3MiB"}}, pool2Config)
 	})
 	assert.EqualError(t, err, `Failed checking if volume update allowed: Reached maximum aggregate value "10MiB" for "limits.disk" in project "p1"`)
 }
