@@ -1610,10 +1610,12 @@ func projectValidateConfig(s *state.State, config map[string]string, defaultNetw
 		// Specify a comma-delimited list of CIDR network routes from the uplink network's {config:option}`network-physical-network-conf:ipv4.routes` {config:option}`network-physical-network-conf:ipv6.routes` that are allowed for use in this project.
 		// Use the form `<uplink>:<subnet>`.
 		//
+		// If not set, all routes defined on the uplink network are allowed.
+		//
 		// Example value: `lxdbr0:192.0.168.0/24,lxdbr0:10.1.19.5/32`
 		// ---
 		//  type: string
-		//  defaultdesc: `block`
+		//  defaultdesc: all uplink routes
 		//  shortdesc: Which network subnets are allocated for use in this project
 		"restricted.networks.subnets": validate.Optional(func(value string) error {
 			return projectValidateRestrictedSubnets(s, value)
