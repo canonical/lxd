@@ -530,6 +530,53 @@ func (suite *containerTestSuite) TestContainer_findIdmap_maxed() {
 	}
 }
 
+func (suite *containerTestSuite) TestContainer_Rebuild_keepsNextIdmap() {
+	c, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "rebuild-idmap",
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c.Delete(suite.T().Context(), true, "", nil) }()
+
+	// Record the shared ID map as the one of an earlier start.
+	sharedIdmap, err := c.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+
+	jsonShared, err := idmap.JSONMarshal(sharedIdmap)
+	suite.Req.NoError(err)
+
+	err = c.VolatileSet(map[string]string{"volatile.idmap.current": jsonShared})
+	suite.Req.NoError(err)
+
+	// Make the stopped container isolated, which allocates its ID map for the next start.
+	config := c.LocalConfig()
+	config["security.idmap.isolated"] = "true"
+	err = c.Update(suite.T().Context(), db.InstanceArgs{
+		Type:         c.Type(),
+		Architecture: c.Architecture(),
+		Config:       config,
+		Devices:      c.LocalDevices(),
+		Profiles:     c.Profiles(),
+		Project:      c.Project().Name,
+	}, instance.UpdateActionInternal)
+	suite.Req.NoError(err)
+
+	isolatedIdmap, err := c.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+	suite.Req.False(isolatedIdmap.Equals(sharedIdmap), "Isolated ID map should differ from the shared one")
+
+	err = c.Rebuild(suite.T().Context(), nil, nil)
+	suite.Req.NoError(err)
+
+	c, err = instance.LoadByProjectAndName(suite.d.State(), "default", "rebuild-idmap")
+	suite.Req.NoError(err)
+
+	nextIdmap, err := c.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+	suite.Req.True(nextIdmap.Equals(isolatedIdmap), "Rebuild should keep the isolated ID map, got %v", nextIdmap)
+}
+
 func TestContainerTestSuite(t *testing.T) {
 	suite.Run(t, new(containerTestSuite))
 }
