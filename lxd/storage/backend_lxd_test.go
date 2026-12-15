@@ -3,6 +3,7 @@ package storage
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared/logger"
+	"github.com/canonical/lxd/shared/osroot"
 )
 
 // TestRenameCustomVolumeSnapshotInvalidName checks that the backend refuses a new snapshot name that
@@ -110,5 +112,70 @@ func TestCheckMetadata(t *testing.T) {
 			_, err = os.Lstat(filepath.Join(dir, name))
 			require.NoError(t, err, name)
 		}
+	})
+	t.Run("strips entries past an over-long path", func(t *testing.T) {
+		dir := t.TempDir()
+
+		root, err := osroot.OpenRoot(dir)
+		require.NoError(t, err)
+
+		defer func() { _ = root.Close() }()
+
+		// A directory tree whose absolute path exceeds PATH_MAX, sorted before everything else.
+		deep := strings.TrimSuffix(strings.Repeat(strings.Repeat("a", 243)+"/", 17), "/")
+		require.NoError(t, root.MkdirAll(deep, 0o755))
+		require.Greater(t, len(filepath.Join(dir, deep)), syscall.PathMax)
+		require.NoError(t, root.Symlink("/", filepath.Join(deep, "link")))
+		f, err := root.Create(filepath.Join(deep, "file"))
+		require.NoError(t, err)
+		_, err = f.Write([]byte("a"))
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		// Entries that must be removed, sorted after the deep tree.
+		require.NoError(t, root.Symlink("/", "rootfs"))
+		require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o644))
+		require.NoError(t, root.Mkdir("templates", 0o755))
+		require.NoError(t, root.Symlink("/etc/shadow", filepath.Join("templates", "shadow.tpl")))
+
+		disallowed, err := filesystem.CheckInstanceMetadata(dir, true)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{
+			filepath.Join(deep, "link"),
+			"rootfs",
+			"pipe",
+			filepath.Join("templates", "shadow.tpl"),
+		}, disallowed)
+
+		for _, name := range disallowed {
+			_, err = root.Lstat(name)
+			require.ErrorIs(t, err, os.ErrNotExist, name)
+		}
+
+		for _, name := range []string{filepath.Join(deep, "file"), "templates"} {
+			_, err = root.Lstat(name)
+			require.NoError(t, err, name)
+		}
+	})
+
+	t.Run("keeps stripping past an unreadable directory", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("Directory permissions do not apply to root")
+		}
+
+		dir := t.TempDir()
+
+		// An unreadable directory sorted before an entry that must be removed.
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "a"), 0o755))
+		require.NoError(t, os.Symlink("/", filepath.Join(dir, "rootfs")))
+		require.NoError(t, os.Chmod(filepath.Join(dir, "a"), 0))
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "a"), 0o755) })
+
+		disallowed, err := filesystem.CheckInstanceMetadata(dir, true)
+		require.ErrorIs(t, err, os.ErrPermission)
+		require.Equal(t, []string{"rootfs"}, disallowed)
+
+		_, err = os.Lstat(filepath.Join(dir, "rootfs"))
+		require.ErrorIs(t, err, os.ErrNotExist)
 	})
 }
