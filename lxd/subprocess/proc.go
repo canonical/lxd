@@ -32,6 +32,8 @@ type Process struct {
 	Stdout   io.WriteCloser `yaml:"-"`
 	Stderr   io.WriteCloser `yaml:"-"`
 
+	env []string
+
 	UID       uint32 `yaml:"uid"`
 	GID       uint32 `yaml:"gid"`
 	SetGroups bool   `yaml:"set_groups"`
@@ -82,6 +84,11 @@ func (p *Process) GetPid() (int64, error) {
 // SetApparmor allows setting the AppArmor profile.
 func (p *Process) SetApparmor(profile string) {
 	p.Apparmor = profile
+}
+
+// SetEnv sets the environment variables for the spawned process.
+func (p *Process) SetEnv(env []string) {
+	p.env = env
 }
 
 // SetCreds allows setting process credentials.
@@ -152,6 +159,7 @@ func (p *Process) start(ctx context.Context, fds []*os.File) error {
 	cmd.Stdout = p.Stdout
 	cmd.Stderr = p.Stderr
 	cmd.Stdin = p.Stdin
+	cmd.Env = p.env
 	cmd.SysProcAttr = p.SysProcAttr
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
