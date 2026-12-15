@@ -1008,6 +1008,11 @@ func IsValidCPUSet(value string) error {
 				return fmt.Errorf("Invalid cpuset value: %s", value)
 			}
 
+			// Reject reversed ranges as they would result in an empty CPU set.
+			if low > high {
+				return fmt.Errorf("Invalid cpuset range: %s", chunk)
+			}
+
 			for i := low; i <= high; i++ {
 				cpus[i]++
 			}
