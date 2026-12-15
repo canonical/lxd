@@ -17,9 +17,9 @@ test_shutdown() {
   echo "test" > "${TEST_DIR}/forkfile-test"
   lxc file push "${TEST_DIR}/forkfile-test" i1/root/forkfile-test
 
-  forkfile_pid_file="${LXD_DIR}/logs/i1/forkfile.pid"
+  forkfile_pid_file="${LXD_DIR}/logs/i1/forkfile.yaml"
   [ -f "${forkfile_pid_file}" ]
-  forkfile_pid=$(cat "${forkfile_pid_file}")
+  forkfile_pid=$(sed -n 's/^pid: //p' "${forkfile_pid_file}")
   kill -0 "${forkfile_pid}"
 
   # A full daemon shutdown must stop any lingering forkfile daemon left behind by a stopped
