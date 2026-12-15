@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
@@ -202,6 +203,65 @@ func Test_instanceRootfsSubvolumePath(t *testing.T) {
 			path, inRootfs := instanceRootfsSubvolumePath(tt.subVolPath)
 			require.Equal(t, tt.wantInRootfs, inRootfs)
 			require.Equal(t, tt.wantPath, path)
+		})
+	}
+}
+
+// Test_btrfs_ioctlVolArgsSize asserts that the ioctl argument structures match the size encoded in the
+// ioctl numbers they are passed to.
+func Test_btrfs_ioctlVolArgsSize(t *testing.T) {
+	ioctlSize := func(nr uint64) uintptr {
+		return uintptr((nr >> 16) & 0x3fff)
+	}
+
+	require.Equal(t, ioctlSize(ioctlBtrfsSnapCreateV2), unsafe.Sizeof(btrfsIoctlVolArgsV2{}))
+	require.Equal(t, ioctlSize(ioctlBtrfsSnapDestroy), unsafe.Sizeof(btrfsIoctlVolArgs{}))
+}
+
+// Test_btrfs_openVolumeDir asserts that nested subvolume paths are opened without following symlinks or
+// leaving the volume, so that a symlink swapped in after listing cannot redirect an operation.
+func Test_btrfs_openVolumeDir(t *testing.T) {
+	base := t.TempDir()
+	volRoot := filepath.Join(base, "vol")
+	require.NoError(t, os.MkdirAll(filepath.Join(volRoot, "a", "b"), 0700))
+
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(filepath.Join(outside, "b"), 0700))
+
+	require.NoError(t, os.Symlink(outside, filepath.Join(volRoot, "abs")))
+	require.NoError(t, os.Symlink("../outside", filepath.Join(volRoot, "rel")))
+	require.NoError(t, os.Symlink("b", filepath.Join(volRoot, "a", "inside")))
+
+	tests := []struct {
+		name    string
+		subPath string
+		wantErr bool
+	}{
+		{name: "Volume itself", subPath: "."},
+		{name: "Nested directory", subPath: "a/b"},
+		{name: "Absolute symlink leaving the volume", subPath: "abs/b", wantErr: true},
+		{name: "Relative symlink leaving the volume", subPath: "rel/b", wantErr: true},
+		{name: "Symlink as last component", subPath: "rel", wantErr: true},
+		{name: "Symlink staying inside the volume", subPath: "a/inside", wantErr: true},
+		{name: "Parent directory", subPath: "../outside", wantErr: true},
+		{name: "Absolute path", subPath: outside, wantErr: true},
+		{name: "Empty path", subPath: "", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, err := openVolumeDir(volRoot, tt.subPath)
+			if tt.wantErr {
+				require.Error(t, err)
+				require.False(t, isNestedSubvolumeReadonly(volRoot, tt.subPath))
+				_, err = checkNestedSubvolume(volRoot, "/"+tt.subPath)
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, filepath.Join(volRoot, tt.subPath), f.Name())
+			require.NoError(t, f.Close())
 		})
 	}
 }
