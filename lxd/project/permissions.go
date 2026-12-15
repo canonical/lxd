@@ -319,6 +319,26 @@ func GetImageSpaceBudget(tx *db.ClusterTx, projectName string) (int64, error) {
 		return -1, nil
 	}
 
+	return getSpaceBudget(info)
+}
+
+// GetSpaceBudget returns how much disk space is left in the given project under "limits.disk".
+//
+// If no limit is in place, return -1.
+func GetSpaceBudget(tx *db.ClusterTx, projectName string) (int64, error) {
+	info, err := FetchProject(tx, projectName, true)
+	if err != nil {
+		return -1, err
+	}
+
+	if info == nil {
+		return -1, nil
+	}
+
+	return getSpaceBudget(info)
+}
+
+func getSpaceBudget(info *ProjectInfo) (int64, error) {
 	// If "limits.disk" is not set, the budget is unlimited.
 	if info.Project.Config["limits.disk"] == "" {
 		return -1, nil
@@ -342,11 +362,7 @@ func GetImageSpaceBudget(tx *db.ClusterTx, projectName string) (int64, error) {
 		return -1, err
 	}
 
-	if totals["limits.disk"] < quota {
-		return quota - totals["limits.disk"], nil
-	}
-
-	return 0, nil
+	return max(quota-totals["limits.disk"], 0), nil
 }
 
 // Check that we would not violate the project limits or restrictions if we
