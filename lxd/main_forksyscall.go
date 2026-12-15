@@ -483,12 +483,14 @@ static void mount_emulate(void)
 		if (!lxd_cap_is_set(caps, CAP_SYS_ADMIN, CAP_EFFECTIVE))
 			_exit(EXIT_FAILURE);
 
-		attach_userns_fd(ns_fd);
-
 		// Attach to pid namespace so that if we spawn a fuse daemon
 		// it'll belong to the correct pid namespace and dies with the
-		// container.
-		change_namespaces(pidfd, ns_fd, CLONE_NEWPID);
+		// container. This must come first as a nested user namespace
+		// does not own it.
+		if (!change_namespaces(pidfd, ns_fd, CLONE_NEWPID))
+			_exit(EXIT_FAILURE);
+
+		attach_userns_fd(ns_fd);
 	}
 
 	if (!acquire_basic_creds(pid, pidfd, ns_fd, &root_fd, &cwd_fd))
