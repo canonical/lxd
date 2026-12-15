@@ -776,13 +776,18 @@ parts:
   squashfs-tools-ng:
     source: https://github.com/AgentD/squashfs-tools-ng
     source-type: git
-    source-tag: v1.1.4
+    source-tag: v1.3.2
     source-depth: 1
     plugin: autotools
     autotools-configure-parameters:
       - --prefix=
     build-packages:
+      - liblz4-dev
       - liblzma-dev
+      - liblzo2-dev
+      - libzstd-dev
+      - pkg-config
+      - zlib1g-dev
     prime:
       - bin/sqfs2tar
       - bin/tar2sqfs

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -80,14 +81,120 @@ func ExtractWithFds(sysOS *sys.OS, cmd string, args []string, allowedCmds []stri
 	return nil
 }
 
+// unpackerStream starts a confined unpacker. After consuming its output, call finish
+// to close the pipe, collect the exit status and unload the profile. Cancel ctx
+// first if the consumer stops early.
+func unpackerStream(sysOS *sys.OS, ctx context.Context, unpacker []string, inputPath string, stdin io.ReadCloser) (*os.File, func() error, error) {
+	args := unpacker[1:]
+	if inputPath != "" {
+		args = append(args, inputPath)
+		stdin = nil
+	}
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	defer func() { _ = writer.Close() }()
+
+	p, cleanup, err := archiveProcess(ctx, sysOS, unpacker[0], args, nil, inputPath, "", stdin, writer, nil)
+	if err != nil {
+		_ = reader.Close()
+		return nil, nil, err
+	}
+
+	err = p.Start()
+	if err != nil {
+		_ = reader.Close()
+		cleanup()
+		return nil, nil, fmt.Errorf("Failed starting %s: %w", unpacker[0], err)
+	}
+
+	return reader, func() error {
+		defer cleanup()
+		_ = reader.Close()
+		err := p.Wait()
+		if err != nil {
+			return fmt.Errorf("Failed running %s: %w", unpacker[0], err)
+		}
+
+		return nil
+	}, nil
+}
+
+// extractSquashfs uses native path exclusions when available. On core20,
+// sqfs2tar reads the image and GNU tar excludes device entries before writing.
+func extractSquashfs(sysOS *sys.OS, file string, outputDir *os.File, target unpackTarget) error {
+	major, minor, err := unsquashfsVersion()
+	if err != nil {
+		return err
+	}
+
+	if major > 4 || (major == 4 && minor >= 5) {
+		args := []string{"-f", "-d", outputDir.Name(), "-n"}
+		if major > 4 || (major == 4 && minor >= 6) {
+			args = append(args, "-xattrs-exclude", `^security\.selinux$`)
+		} else {
+			args = append(args, "-user-xattrs")
+		}
+
+		// Exclude /dev. The arguments below cover both split and unified images,
+		// including dotfiles (unsquashfs globbing uses FNM_PERIOD).
+		args = append(args, "-ex", "dev/*", "dev/.*")
+		if target == imageVolume {
+			args = append(args, "rootfs/dev/*", "rootfs/dev/.*")
+		}
+
+		args = append(args, ";")
+
+		// Limit unsquashfs chunk size to 10% of memory and up to 256MiB (default)
+		// When running on a low memory system, also disable multi-processing
+		mem, err := shared.DeviceTotalMemory()
+		mem = mem / 1024 / 1024 / 10
+		if err == nil && mem < 256 {
+			memString := strconv.FormatInt(mem, 10)
+			args = append(args, "-da", memString, "-fr", memString, "-p", "1")
+		}
+
+		args = append(args, file)
+		return ExtractWithFds(sysOS, "unsquashfs", args, nil, file, nil, outputDir)
+	}
+
+	// Include the guest root inode. The bundled sqfs2tar cannot decode all
+	// out-of-line xattr values, so omit xattrs before producing the tar stream.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reader, finish, err := unpackerStream(sysOS, ctx, []string{"sqfs2tar", "--no-skip", "--no-xattr", "--root-becomes", "."}, file, nil)
+	if err != nil {
+		return err
+	}
+
+	args := tarExtractArgs(outputDir.Name(), target, []string{"-xf"})
+	extractErr := ExtractWithFds(sysOS, "tar", args, nil, "", reader, outputDir)
+	if extractErr != nil {
+		cancel()
+	}
+
+	streamErr := finish()
+	if extractErr != nil {
+		return extractErr
+	}
+
+	return streamErr
+}
+
 // CommonTarExtractArgs returns the base GNU tar arguments shared across image
 // and backup extractions into targetDir.
 func CommonTarExtractArgs(targetDir string) []string {
 	return []string{
 		"--restrict",
 		"--force-local",
+		"--no-selinux",
 		"--numeric-owner",
 		"--xattrs-include=*",
+		"--xattrs-exclude=security.selinux",
 		"-C", targetDir,
 	}
 }
@@ -127,6 +234,22 @@ func tarExtractArgs(targetDir string, target unpackTarget, extractArgs []string)
 	args = append(args, "-")
 
 	return args
+}
+
+// unsquashfsVersion reads the version without opening the image. Older
+// unsquashfs releases print the version but return a nonzero exit status.
+func unsquashfsVersion() (int, int, error) {
+	out, err := exec.Command("unsquashfs", "-version").CombinedOutput()
+	var major, minor int
+	_, parseErr := fmt.Sscanf(string(out), "unsquashfs version %d.%d", &major, &minor)
+	if parseErr != nil {
+		if err != nil {
+			return 0, 0, fmt.Errorf("Failed getting unsquashfs version: %w", err)
+		}
+		return 0, 0, fmt.Errorf("Invalid unsquashfs version: %w", parseErr)
+	}
+
+	return major, minor, nil
 }
 
 // doUnpack unpacks the specified file to the given path.
@@ -178,7 +301,7 @@ func doUnpack(sysOS *sys.OS, file string, path string, blockBackend bool, target
 		args := tarExtractArgs(path, target, extractArgs)
 		err = ExtractWithFds(sysOS, "tar", args, allowedCmds, file, reader, outputDir)
 	case strings.HasPrefix(extension, ".squashfs"):
-		err = shared.Unpack(file, path, blockBackend, sysOS.RunningInUserNS, tracker)
+		err = extractSquashfs(sysOS, file, outputDir, target)
 	default:
 		return fmt.Errorf("Unsupported image format: %s", extension)
 	}

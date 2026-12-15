@@ -205,6 +205,7 @@ jobs:
             socat \
             sqlite3 \
             squashfs-tools \
+            squashfs-tools-ng \
             tar \
             tcl \
             thin-provisioning-tools \
