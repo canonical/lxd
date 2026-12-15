@@ -889,8 +889,9 @@ connect=tcp:[2001:db8::1]:80
 You can specify that the connect address should be the IP of the instance by setting the connect IP to the wildcard
 address (`0.0.0.0` for IPv4 and `[::]` for IPv6).
 
-The listen address can also use wildcard addresses when using non-NAT mode. However when using `nat` mode you must
-specify an IP address on the LXD host.
+The listen address can also use wildcard addresses when using non-NAT mode.
+`0.0.0.0` listens on IPv4 only; use `[::]` to listen on both IPv4 and IPv6.
+However when using `nat` mode you must specify an IP address on the LXD host.
 
 Key             | Type      | Default       | Required  | Description
 :--             | :--       | :--           | :--       | :--
