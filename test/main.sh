@@ -112,7 +112,7 @@ if ! check_dependencies minio mc; then
 fi
 
 echo "==> Checking test dependencies"
-if ! check_dependencies devlxd-client lxd-client fuidshift mini-oidc mini-acme sysinfo threadmknod syscallmount; then
+if ! check_dependencies devlxd-client lxd-client fuidshift mini-oidc mini-acme sysinfo threadmknod setxattr syscallmount; then
   make -C "${MAIN_DIR}/.." test-binaries
 fi
 
@@ -573,6 +573,7 @@ if [ "${1:-"all"}" != "snap" ] && [ "${1:-"all"}" != "cluster" ]; then
     run_test test_container_devices_tpm "container devices - tpm"
     run_test test_container_move "container server-side move"
     run_test test_container_syscall_interception "container syscall interception"
+    run_test test_container_syscall_interception_caller_rights "container syscall interception caller rights"
     run_test test_container_syscall_interception_fuse "container syscall interception fuse"
     run_test test_security "security features"
     run_test test_security_protection "container protection"

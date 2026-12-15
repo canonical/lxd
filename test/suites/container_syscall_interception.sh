@@ -70,3 +70,84 @@ test_container_syscall_interception_fuse() {
 
   lxc delete -f c1
 }
+
+test_container_syscall_interception_caller_rights() {
+  ensure_import_testimage
+
+  # A host root owned directory that container root cannot write to,
+  # plus a world-writable child beneath a 0700 host-owned ancestor.
+  local host_dir="${TEST_DIR}/intercept-host"
+  mkdir -p "${host_dir}/secret/open"
+  chmod 0755 "${host_dir}"
+  chmod 0700 "${host_dir}/secret"
+  chmod 0777 "${host_dir}/secret/open"
+
+  lxc launch testimage c1 -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true -c security.syscalls.intercept.mount=true -c security.syscalls.intercept.mount.allowed=tmpfs
+  lxc config device add c1 host disk source="${host_dir}" path=/mnt/host
+  lxc file push --quiet --mode=0755 "$(command -v setxattr)" c1/bin/setxattr
+  lxc file push --quiet --mode=0755 "$(command -v syscallmount)" c1/bin/syscallmount
+
+  sub_test "Intercepted mknod is refused in a directory the caller cannot write to"
+  if lxc exec c1 -- mknod /mnt/host/null c 1 3; then
+    echo "ERROR: Intercepted mknod succeeded in a host owned directory" >&2
+    exit 1
+  fi
+
+  [ ! -e "${host_dir}/null" ]
+
+  sub_test "Intercepted mknod still works where the caller can write"
+  lxc exec c1 -- mknod /root/null c 1 3
+  lxc exec c1 -- test -c /root/null
+
+  sub_test "Intercepted mknod creates the node in the directory it checked"
+  lxc exec c1 -- mkdir /root/sub
+  lxc exec c1 --cwd /root -- mknod sub/null c 1 3
+  lxc exec c1 -- test -c /root/sub/null
+
+  sub_test "Intercepted mknod is refused beneath a 0700 host-owned ancestor"
+  if lxc exec c1 -- mknod /mnt/host/secret/open/null c 1 3; then
+    echo "ERROR: Intercepted mknod traversed a 0700 host-owned ancestor" >&2
+    exit 1
+  fi
+
+  [ ! -e "${host_dir}/secret/open/null" ]
+
+  sub_test "Intercepted whiteout setxattr is refused on a path the caller cannot write to"
+  if lxc exec c1 -- /bin/setxattr /mnt/host; then
+    echo "ERROR: Intercepted setxattr succeeded on a host owned directory" >&2
+    exit 1
+  fi
+
+  if setxattr "${host_dir}" get; then
+    echo "ERROR: Whiteout xattr was set on a host owned directory" >&2
+    exit 1
+  fi
+
+  sub_test "Intercepted whiteout setxattr is refused beneath a 0700 host-owned ancestor"
+  if lxc exec c1 -- /bin/setxattr /mnt/host/secret/open; then
+    echo "ERROR: Intercepted setxattr traversed a 0700 host-owned ancestor" >&2
+    exit 1
+  fi
+
+  if setxattr "${host_dir}/secret/open" get; then
+    echo "ERROR: Whiteout xattr was set beneath a 0700 host-owned ancestor" >&2
+    exit 1
+  fi
+
+  sub_test "Intercepted whiteout setxattr still works where the caller can write"
+  lxc exec c1 -- mkdir /root/opaque
+  lxc exec c1 -- /bin/setxattr /root/opaque
+
+  sub_test "Intercepted mount is refused from a user namespace that does not own the mount namespace"
+  lxc exec c1 -- mkdir -p /root/mnt
+  if lxc exec c1 -- /bin/syscallmount --userns tmpfs none /root/mnt; then
+    echo "ERROR: Intercepted mount succeeded from a nested user namespace" >&2
+    exit 1
+  fi
+
+  sub_test "Intercepted mount still works for container root"
+  lxc exec c1 -- /bin/syscallmount tmpfs none /root/mnt
+
+  lxc delete -f c1
+  rm -rf "${host_dir}"
+}
