@@ -2904,15 +2904,25 @@ func createStoragePoolVolumeFromISO(s *state.State, r *http.Request, requestProj
 	revert.Add(func() { _ = isoFile.Close() })
 
 	// Stream uploaded ISO data into temporary file.
-	size, err := io.Copy(isoFile, data)
+	writer, uploadRes, err := uploadQuotaWriter(r.Context(), s, projectName, pool, isoFile)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	revert.Add(uploadRes.Release)
+
+	size, err := io.Copy(writer, data)
 	if err != nil {
 		return response.InternalError(err)
 	}
+
+	uploadRes.Shrink(size)
 
 	// Copy reverter so far so we can use it inside run after this function has finished.
 	runRevert := revert.Clone()
 
 	run := func(ctx context.Context, op *operations.Operation) error {
+		defer uploadRes.Release()
 		defer func() { _ = isoFile.Close() }()
 		defer runRevert.Fail()
 
@@ -2973,12 +2983,22 @@ func createStoragePoolVolumeFromTarball(s *state.State, r *http.Request, request
 	revert.Add(func() { _ = os.Remove(tarFile.Name()) })
 
 	// Stream uploaded backup data into temporary file.
-	_, err = io.Copy(tarFile, data)
+	writer, uploadRes, err := uploadQuotaWriter(r.Context(), s, projectName, poolName, tarFile)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	revert.Add(uploadRes.Release)
+
+	written, err := io.Copy(writer, data)
 	if err != nil {
 		return response.InternalError(err)
 	}
 
+	uploadRes.Shrink(written)
+
 	run := func(ctx context.Context, op *operations.Operation) error {
+		defer uploadRes.Release()
 		defer func() { _ = os.Remove(tarFile.Name()) }()
 
 		pool, err := storagePools.LoadByName(s, poolName)
@@ -3030,7 +3050,14 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	revert.Add(func() { _ = backupFile.Close() })
 
 	// Stream uploaded backup data into temporary file.
-	_, err = io.Copy(backupFile, data)
+	uploadRes, err := reserveUploadSpace(r.Context(), s, projectName, pool)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	revert.Add(uploadRes.Release)
+
+	written, err := io.Copy(shared.NewQuotaWriter(backupFile, uploadRes.Budget()), data)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -3058,8 +3085,14 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 
 		defer func() { _ = os.Remove(tarFile.Name()) }()
 
-		// Decompress to tarFile temporary file.
-		err = archive.ExtractWithFds(s, decomArgs[0], decomArgs[1:], nil, backupFile.Name(), nil, tarFile)
+		// Decompress to tarFile temporary file, bounded by the remaining upload budget while
+		// backupFile is still on disk.
+		decomBudget := uploadRes.Budget()
+		if decomBudget >= 0 {
+			decomBudget = max(decomBudget-written, 0)
+		}
+
+		err = archive.DecompressFile(s, decomArgs[0], decomArgs[1:], backupFile.Name(), tarFile, decomBudget)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -3070,6 +3103,13 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 
 		// Replace the backup file handle with the handle to the tar file.
 		backupFile = tarFile
+
+		tarInfo, statErr := tarFile.Stat()
+		if statErr == nil {
+			uploadRes.Shrink(tarInfo.Size())
+		}
+	} else {
+		uploadRes.Shrink(written)
 	}
 
 	// Parse the backup information.
@@ -3147,6 +3187,7 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	runRevert := revert.Clone()
 
 	run := func(ctx context.Context, op *operations.Operation) error {
+		defer uploadRes.Release()
 		defer func() { _ = backupFile.Close() }()
 		defer runRevert.Fail()
 

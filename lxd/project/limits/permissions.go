@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -401,11 +402,6 @@ func AllowVolumeMove(ctx context.Context, globalConfig *clusterConfig.Config, tx
 //
 // If no limit is in place, return -1.
 func GetImageSpaceBudget(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName string) (int64, error) {
-	var globalConfigDump map[string]string
-	if globalConfig != nil {
-		globalConfigDump = globalConfig.Dump()
-	}
-
 	info, err := FetchProject(ctx, tx, projectName, true)
 	if err != nil {
 		return -1, err
@@ -420,15 +416,78 @@ func GetImageSpaceBudget(ctx context.Context, globalConfig *clusterConfig.Config
 		return -1, nil
 	}
 
-	// If "limits.disk" is not set, the budget is unlimited.
-	if info.Project.Config["limits.disk"] == "" {
+	return getSpaceBudget(globalConfig, info, "")
+}
+
+// GetSpaceBudget returns how much disk space is left in the given project on the given
+// storage pool, taking both "limits.disk" and "limits.disk.pool.<pool>" into account.
+//
+// If no pool is given, the data may end up on any pool the project can use. In that case,
+// the pool limits only apply if every such pool has one, and the pool with the most space
+// left is used.
+//
+// If no limit is in place, return -1.
+func GetSpaceBudget(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName string, poolName string) (int64, error) {
+	info, err := FetchProject(ctx, tx, projectName, true)
+	if err != nil {
+		return -1, err
+	}
+
+	if info == nil {
 		return -1, nil
 	}
 
-	parser := aggregateLimitConfigValueParsers["limits.disk"]
-	quota, err := parser(info.Project.Config["limits.disk"])
-	if err != nil {
-		return -1, err
+	return getSpaceBudget(globalConfig, info, poolName)
+}
+
+func getSpaceBudget(globalConfig *clusterConfig.Config, info *ProjectInfo, poolName string) (int64, error) {
+	poolNames := []string{poolName}
+	if poolName == "" {
+		poolNames = slices.Collect(maps.Keys(info.StoragePoolDrivers))
+	} else {
+		// An unknown pool has no limit set, so it must not get an unlimited budget.
+		_, ok := info.StoragePoolDrivers[poolName]
+		if !ok {
+			return -1, api.StatusErrorf(http.StatusNotFound, "Storage pool %q not found", poolName)
+		}
+	}
+
+	// The pool limits only apply if all the pools the data can end up on have one.
+	poolLimited := len(poolNames) > 0
+	poolKeys := []string{}
+	for _, name := range poolNames {
+		key := projectLimitDiskPool + name
+		value := info.Project.Config[key]
+		if value == "" {
+			poolLimited = false
+			break
+		}
+
+		// Pools with a limit of "0" are hidden from the project.
+		if poolName == "" && value == "0" {
+			continue
+		}
+
+		poolKeys = append(poolKeys, key)
+	}
+
+	keys := []string{}
+	if info.Project.Config["limits.disk"] != "" {
+		keys = append(keys, "limits.disk")
+	}
+
+	if poolLimited {
+		keys = append(keys, poolKeys...)
+	}
+
+	// If neither "limits.disk" nor the pool limits apply, the budget is unlimited.
+	if len(keys) == 0 && !poolLimited {
+		return -1, nil
+	}
+
+	var globalConfigDump map[string]string
+	if globalConfig != nil {
+		globalConfigDump = globalConfig.Dump()
 	}
 
 	instances, err := expandInstancesConfigAndDevices(globalConfigDump, info.Instances, info.Profiles)
@@ -438,16 +497,49 @@ func GetImageSpaceBudget(ctx context.Context, globalConfig *clusterConfig.Config
 
 	info.Instances = instances
 
-	totals, err := getTotalsAcrossProjectEntities(info, []string{"limits.disk"}, false)
+	totals, err := getTotalsAcrossProjectEntities(info, keys, false)
 	if err != nil {
 		return -1, err
 	}
 
-	if totals["limits.disk"] < quota {
-		return quota - totals["limits.disk"], nil
+	parser := aggregateLimitConfigValueParsers["limits.disk"]
+	spaceLeft := func(key string) (int64, error) {
+		quota, err := parser(info.Project.Config[key])
+		if err != nil {
+			return -1, err
+		}
+
+		return max(quota-totals[key], 0), nil
 	}
 
-	return 0, nil
+	budget := int64(-1)
+	if info.Project.Config["limits.disk"] != "" {
+		budget, err = spaceLeft("limits.disk")
+		if err != nil {
+			return -1, err
+		}
+	}
+
+	if !poolLimited {
+		return budget, nil
+	}
+
+	// Use the pool with the most space left, unless "limits.disk" leaves less than that.
+	poolBudget := int64(0)
+	for _, key := range poolKeys {
+		left, err := spaceLeft(key)
+		if err != nil {
+			return -1, err
+		}
+
+		poolBudget = max(poolBudget, left)
+	}
+
+	if budget < 0 || poolBudget < budget {
+		budget = poolBudget
+	}
+
+	return budget, nil
 }
 
 // Check that we would not violate the project limits or restrictions if we
