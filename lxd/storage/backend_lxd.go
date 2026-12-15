@@ -511,15 +511,11 @@ func (b *lxdBackend) ApplyPatch(name string) error {
 // stripImageMetadata strips disallowed entries from an unpacked image directory and errors if any were found.
 func stripImageMetadata(path string) error {
 	disallowed, err := filesystem.CheckInstanceMetadata(path, false, true)
-	if err != nil {
-		return err
-	}
-
 	if len(disallowed) > 0 {
-		return fmt.Errorf("Image metadata contained disallowed entries: %v", disallowed)
+		err = errors.Join(fmt.Errorf("Image metadata contained disallowed entries: %v", disallowed), err)
 	}
 
-	return nil
+	return err
 }
 
 // stripVolumeMetadata mounts the instance volume (or snapshot), checks and (for writable volumes)
@@ -538,16 +534,12 @@ func (b *lxdBackend) stripVolumeMetadata(vol drivers.Volume, op *operations.Oper
 
 	return vol.MountTask(func(mountPath string, _ *operations.Operation) error {
 		disallowed, err := filesystem.CheckInstanceMetadata(mountPath, isVM, remove)
-		if err != nil {
-			return err
-		}
-
 		if len(disallowed) > 0 {
 			b.logger.Warn("Disallowed entries found in instance metadata", logger.Ctx{"volume": vol.Name(), "paths": disallowed})
-			return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
+			err = errors.Join(fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed), err)
 		}
 
-		return nil
+		return err
 	}, op)
 }
 
@@ -1925,6 +1917,14 @@ func (b *lxdBackend) RefreshInstance(inst instance.Instance, src instance.Instan
 		volCopy := drivers.NewVolumeCopy(vol, targetSnapshots...)
 		srcVolCopy := drivers.NewVolumeCopy(srcVol, sourceSnapshots...)
 
+		// A failed refresh cannot be reverted, so strip whatever it left behind in the instance volume.
+		revert.Add(func() {
+			err := b.stripVolumeMetadata(vol, op)
+			if err != nil {
+				l.Warn("Failed stripping instance metadata after failed refresh", logger.Ctx{"err": err})
+			}
+		})
+
 		err = b.driver.RefreshVolume(volCopy, srcVolCopy, snapshotNames, allowInconsistent, op)
 		if err != nil {
 			return err
@@ -2691,6 +2691,16 @@ func (b *lxdBackend) CreateInstanceFromMigration(inst instance.Instance, conn io
 				newSnapshots = append(newSnapshots, snapVol)
 			}
 		}
+	}
+
+	// A failed refresh cannot be reverted, so strip whatever it left behind in the instance volume.
+	if args.Refresh && !isRemoteClusterMove {
+		revert.Add(func() {
+			err := b.stripVolumeMetadata(vol, op)
+			if err != nil {
+				l.Warn("Failed stripping instance metadata after failed refresh", logger.Ctx{"err": err})
+			}
+		})
 	}
 
 	err = b.driver.CreateVolumeFromMigration(volCopy, conn, args, &preFiller, op)
@@ -4232,6 +4242,14 @@ func (b *lxdBackend) RestoreInstanceSnapshot(inst instance.Instance, src instanc
 
 	snapshotStorageName := project.StorageVolume(src.Project().Name, dbSnapVol.Name)
 	snapVol := b.GetVolume(volType, contentType, snapshotStorageName, dbSnapVol.Config)
+
+	// A failed restore cannot be reverted, so strip whatever it left behind in the instance volume.
+	revert.Add(func() {
+		err := b.stripVolumeMetadata(vol, op)
+		if err != nil {
+			l.Warn("Failed stripping instance metadata after failed restore", logger.Ctx{"err": err})
+		}
+	})
 
 	err = b.driver.RestoreVolume(vol, snapVol, op)
 	if err != nil {

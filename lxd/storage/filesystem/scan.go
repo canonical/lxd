@@ -181,72 +181,84 @@ func CheckMetadataFilesAreRegular(root string) error {
 // known EDK2 firmware vars file. When remove is true, disallowed entries are unlinked so they are
 // neutralized even if the caller cannot cleanly revert. Relative paths of disallowed entries are
 // returned.
+// The volume is accessed through an os.Root with paths relative to instPath, so an over-long
+// absolute path cannot get in the way and nothing outside the volume is touched. An entry that
+// cannot be inspected or removed is reported in the returned error, but does not stop the others
+// from being checked and removed.
 func CheckInstanceMetadata(instPath string, isVM bool, remove bool) ([]string, error) {
-	rootfsPath := filepath.Join(instPath, "rootfs")
-
-	var disallowed []string
-
-	err := filepath.WalkDir(instPath, func(path string, _ fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-
-		// Do not descend into the guest's own root filesystem.
-		if path == rootfsPath && info.IsDir() {
-			return filepath.SkipDir
-		}
-
-		// Keep directories.
-		if info.IsDir() {
-			return nil
-		}
-
-		// Keep regular files only if they have no extra hard links (fail closed if Stat_t is unavailable).
-		if info.Mode().IsRegular() {
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if ok && stat.Nlink <= 1 {
-				return nil
-			}
-		}
-
-		relPath, err := filepath.Rel(instPath, path)
-		if err != nil {
-			return err
-		}
-
-		// Keep the NVRAM symlink LXD maintains for VMs, provided it targets a known firmware vars file.
-		if isVM && info.Mode()&fs.ModeSymlink != 0 && relPath == "qemu.nvram" {
-			target, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-
-			if edk2.IsFirmwareVarsCandidate(target) {
-				return nil
-			}
-		}
-
-		if remove {
-			err = os.Remove(path)
-			if err != nil {
-				return err
-			}
-		}
-
-		disallowed = append(disallowed, relPath)
-
-		return nil
-	})
+	root, err := os.OpenRoot(instPath)
 	if err != nil {
 		return nil, err
 	}
 
-	return disallowed, nil
+	defer func() { _ = root.Close() }()
+
+	var disallowed []string
+	var errs []error
+
+	var walk func(dir string)
+	walk = func(dir string) {
+		f, err := root.Open(dir)
+		if err != nil {
+			errs = append(errs, err)
+			return
+		}
+
+		// Go through whatever could be listed, even on error.
+		entries, err := f.ReadDir(-1)
+		_ = f.Close()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed listing %q: %w", dir, err))
+		}
+
+		for _, entry := range entries {
+			relPath := filepath.Join(dir, entry.Name())
+
+			info, err := root.Lstat(relPath)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+
+			// Keep directories, but do not descend into the guest's own root filesystem.
+			if info.IsDir() {
+				if relPath != "rootfs" {
+					walk(relPath)
+				}
+
+				continue
+			}
+
+			// Keep regular files only if they have no extra hard links (fail closed if Stat_t is unavailable).
+			if info.Mode().IsRegular() {
+				stat, ok := info.Sys().(*syscall.Stat_t)
+				if ok && stat.Nlink <= 1 {
+					continue
+				}
+			}
+
+			// Keep the NVRAM symlink LXD maintains for VMs, provided it targets a known firmware vars file.
+			if isVM && info.Mode()&fs.ModeSymlink != 0 && relPath == "qemu.nvram" {
+				target, err := root.Readlink(relPath)
+				if err == nil && edk2.IsFirmwareVarsCandidate(target) {
+					continue
+				}
+			}
+
+			disallowed = append(disallowed, relPath)
+
+			if remove {
+				err = root.Remove(relPath)
+				if err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
+
+	walk(".")
+
+	return disallowed, errors.Join(errs...)
 }
 
 // SanitizeReceivedVolume restores root ownership and 0100 permissions on instance volume
@@ -284,12 +296,12 @@ func sanitizeReceivedVolume(volMountPath string, isInstance bool, isVM bool, uid
 
 	if isInstance {
 		disallowed, err := CheckInstanceMetadata(volMountPath, isVM, true)
-		if err != nil {
-			return err
+		if len(disallowed) > 0 {
+			err = errors.Join(fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed), err)
 		}
 
-		if len(disallowed) > 0 {
-			return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
+		if err != nil {
+			return err
 		}
 	}
 
