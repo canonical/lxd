@@ -579,7 +579,7 @@ func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotPanics(t, func() {
-		err = project.AllowInstanceUpdate(tx, "p1", "c1", int(renamedID), api.InstancePut{}, map[string]string{})
+		err = project.AllowInstanceUpdate(tx, "p1", "c1", int(renamedID), api.InstancePut{})
 	})
 
 	require.Error(t, err)
@@ -617,11 +617,11 @@ func TestAllowInstanceUpdate_NameReused(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(containerID), api.InstancePut{}, map[string]string{})
+	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(containerID), api.InstancePut{})
 	require.NoError(t, err)
 
 	// The VM is being updated, but the name it was loaded with now belongs to the container.
-	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(vmID), api.InstancePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd=/bin/sh"}}, map[string]string{})
+	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(vmID), api.InstancePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd=/bin/sh"}})
 	require.Error(t, err)
 	require.True(t, api.StatusErrorCheck(err, http.StatusConflict))
 }

@@ -924,8 +924,9 @@ func isVMLowLevelOptionForbidden(key string) bool {
 
 // AllowInstanceUpdate returns an error if any project-specific limit or
 // restriction is violated when updating an existing instance.
-func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, instanceID int, req api.InstancePut, currentConfig map[string]string) error {
+func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, instanceID int, req api.InstancePut) error {
 	var updatedInstance *api.Instance
+	var currentConfig map[string]string
 
 	// The checks below use the type of the named instance, so it must be the instance being updated.
 	currentID, err := cluster.GetInstanceID(context.TODO(), tx.Tx(), projectName, instanceName)
@@ -951,6 +952,9 @@ func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, ins
 		if instance.Name != instanceName {
 			continue
 		}
+
+		// Compare the volatile.* keys against the recorded config rather than a copy loaded earlier.
+		currentConfig = instance.Config
 
 		info.Instances[i].Profiles = req.Profiles
 		info.Instances[i].Config = req.Config

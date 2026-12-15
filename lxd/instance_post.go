@@ -621,7 +621,7 @@ func checkTargetProjectRestrictions(s *state.State, inst instance.Instance, targ
 		}
 
 		return s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return project.AllowInstanceUpdate(tx, sourceProject, inst.Name(), inst.ID(), updateReq, inst.LocalConfig())
+			return project.AllowInstanceUpdate(tx, sourceProject, inst.Name(), inst.ID(), updateReq)
 		})
 	}
 
