@@ -796,15 +796,9 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 		if !vol.IsCustomBlock() {
 			// Prepare tar arguments.
 			srcParts := strings.Split(srcPrefix, string(os.PathSeparator))
-			args := append(tarArgs, []string{
-				"-",
-				"--xattrs-include=*",
-				"--restrict",
-				"--force-local",
-				"--no-unquote",
-				"--numeric-owner",
-				"-C", mountPath,
-			}...)
+			args := append(slices.Clone(tarArgs), "-")
+			args = append(args, archive.CommonTarExtractArgs(mountPath)...)
+			args = append(args, "--no-unquote")
 
 			if vol.Type() == VolumeTypeCustom {
 				// If the volume type is custom, then we need to ensure that we restore the top level
@@ -815,7 +809,7 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 			} else {
 				// For instance volumes, the user created files are stored in the rootfs sub-directory
 				// and so strip-components flag works fine.
-				args = append(args, "--strip-components="+strconv.Itoa(len(srcParts)))
+				args = append(args, "--no-overwrite-dir", "--strip-components="+strconv.Itoa(len(srcParts)))
 			}
 
 			// Pass the directory to unpack after the end-of-options marker.
