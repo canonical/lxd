@@ -71,6 +71,7 @@ func restServer(d *Daemon) *http.Server {
 		ConnContext:       request.SaveConnectionInContext,
 		IdleTimeout:       30 * time.Second,
 		ReadHeaderTimeout: util.HTTPServerReadTimeout,
+		MaxHeaderBytes:    util.HTTPServerMaxHeaderBytes,
 	}
 }
 
@@ -111,6 +112,7 @@ func metricsServer(d *Daemon) *http.Server {
 		ReadHeaderTimeout: util.HTTPServerReadTimeout,
 		ReadTimeout:       util.HTTPServerReadTimeout,
 		WriteTimeout:      30 * time.Second,
+		MaxHeaderBytes:    util.HTTPServerMaxHeaderBytes,
 	}
 }
 

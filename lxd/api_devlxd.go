@@ -33,6 +33,7 @@ func devLXDServer(d *Daemon) *http.Server {
 		IdleTimeout:       30 * time.Second,
 		ReadHeaderTimeout: util.HTTPServerReadTimeout,
 		ReadTimeout:       util.HTTPServerReadTimeout,
+		MaxHeaderBytes:    util.HTTPServerMaxHeaderBytes,
 		ConnState:         pidMapper.ConnStateHandler,
 		ConnContext:       request.SaveConnectionInContext,
 	}
