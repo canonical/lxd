@@ -205,6 +205,7 @@ readonly test_group_standalone=(
     "image_metadata_confined"
     "image_metadata_template_target_confined"
     "kernel_limits"
+    "container_limits_update_revert"
     "loki"
     "loki_security_forwarding"
     "loki_security_types"
