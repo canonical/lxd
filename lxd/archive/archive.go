@@ -19,6 +19,7 @@ import (
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/ioprogress"
 	"github.com/canonical/lxd/shared/logger"
+	"github.com/canonical/lxd/shared/osroot"
 )
 
 // archiveProcess prepares a helper and returns the cleanup for its temporary profile.
@@ -123,21 +124,146 @@ func unpackerStream(sysOS *sys.OS, ctx context.Context, unpacker []string, input
 	}, nil
 }
 
-// extractSquashfs uses native path exclusions when available. On core20,
-// sqfs2tar reads the image and GNU tar excludes device entries before writing.
+var (
+	unsquashfsVersionCache sync.Map
+	sqfs2tarVersionCache   sync.Map
+)
+
+// parseLeadingVersion parses up to three dot-separated numeric version components from token.
+func parseLeadingVersion(token string) (major int, minor int, patch int, ok bool) {
+	parts := strings.SplitN(token, ".", 3)
+	if len(parts) < 2 {
+		return 0, 0, 0, false
+	}
+
+	trimDigits := func(s string) string {
+		for i, r := range s {
+			if r < '0' || r > '9' {
+				return s[:i]
+			}
+		}
+
+		return s
+	}
+
+	var err error
+	major, err = strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, 0, 0, false
+	}
+
+	minor, err = strconv.Atoi(trimDigits(parts[1]))
+	if err != nil {
+		return 0, 0, 0, false
+	}
+
+	if len(parts) == 3 {
+		patchStr := trimDigits(parts[2])
+		if patchStr != "" {
+			patch, err = strconv.Atoi(patchStr)
+			if err != nil {
+				return 0, 0, 0, false
+			}
+		}
+	}
+
+	return major, minor, patch, true
+}
+
+// unsquashfsSupportsXattrsExclude reports whether an installed unsquashfs supports -xattrs-exclude (4.6+).
+// Older unsquashfs releases print the version and exit with status 1.
+func unsquashfsSupportsXattrsExclude() (bool, error) {
+	binPath, err := exec.LookPath("unsquashfs")
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	cached, ok := unsquashfsVersionCache.Load(binPath)
+	if ok {
+		supported, valid := cached.(bool)
+		if valid {
+			return supported, nil
+		}
+	}
+
+	cmd := exec.Command(binPath, "-version")
+	cmd.Env = shared.CleanTarEnv(os.Environ())
+	out, err := cmd.CombinedOutput()
+
+	_, rest, found := strings.Cut(string(out), "unsquashfs version ")
+	if found {
+		fields := strings.Fields(rest)
+		if len(fields) > 0 {
+			major, minor, _, parsed := parseLeadingVersion(fields[0])
+			if parsed {
+				supported := major > 4 || (major == 4 && minor >= 6)
+				unsquashfsVersionCache.Store(binPath, supported)
+				return supported, nil
+			}
+		}
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("Failed getting unsquashfs version: %w", err)
+	}
+
+	return false, errors.New("Invalid unsquashfs version output")
+}
+
+// sqfs2tarSupportsXattrs reports whether sqfs2tar is new enough (1.0.2+) to decode out-of-line xattrs.
+func sqfs2tarSupportsXattrs() (bool, error) {
+	binPath, err := exec.LookPath("sqfs2tar")
+	if err != nil {
+		return false, err
+	}
+
+	cached, ok := sqfs2tarVersionCache.Load(binPath)
+	if ok {
+		supported, valid := cached.(bool)
+		if valid {
+			return supported, nil
+		}
+	}
+
+	cmd := exec.Command(binPath, "--version")
+	cmd.Env = shared.CleanTarEnv(os.Environ())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return false, fmt.Errorf("Failed getting sqfs2tar version: %w", err)
+	}
+
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "sqfs2tar" {
+			continue
+		}
+
+		major, minor, patch, parsed := parseLeadingVersion(fields[len(fields)-1])
+		if parsed {
+			supported := major > 1 || (major == 1 && (minor > 0 || patch >= 2))
+			sqfs2tarVersionCache.Store(binPath, supported)
+			return supported, nil
+		}
+	}
+
+	return false, errors.New("Invalid sqfs2tar version output")
+}
+
+// extractSquashfs uses unsquashfs directly when -xattrs-exclude is available (4.6+).
+// Otherwise it streams the SquashFS image through sqfs2tar into GNU tar so device entries
+// and security.selinux labels are excluded while preserving other supported xattrs.
 func extractSquashfs(sysOS *sys.OS, file string, outputDir *os.File, target unpackTarget) error {
-	major, minor, err := unsquashfsVersion()
+	useUnsquashfs, err := unsquashfsSupportsXattrsExclude()
 	if err != nil {
 		return err
 	}
 
-	if major > 4 || (major == 4 && minor >= 5) {
-		args := []string{"-f", "-d", outputDir.Name(), "-n"}
-		if major > 4 || (major == 4 && minor >= 6) {
-			args = append(args, "-xattrs-exclude", `^security\.selinux$`)
-		} else {
-			args = append(args, "-user-xattrs")
-		}
+	if useUnsquashfs {
+		args := []string{"-f", "-d", outputDir.Name(), "-n", "-xattrs-exclude", `^security\.selinux$`}
 
 		// Exclude /dev. The arguments below cover both split and unified images,
 		// including dotfiles (unsquashfs globbing uses FNM_PERIOD).
@@ -148,8 +274,8 @@ func extractSquashfs(sysOS *sys.OS, file string, outputDir *os.File, target unpa
 
 		args = append(args, ";")
 
-		// Limit unsquashfs chunk size to 10% of memory and up to 256MiB (default)
-		// When running on a low memory system, also disable multi-processing
+		// Limit unsquashfs chunk size to 10% of memory and up to 256MiB (default).
+		// When running on a low memory system, also disable multi-processing.
 		mem, err := shared.DeviceTotalMemory()
 		mem = mem / 1024 / 1024 / 10
 		if err == nil && mem < 256 {
@@ -161,12 +287,23 @@ func extractSquashfs(sysOS *sys.OS, file string, outputDir *os.File, target unpa
 		return ExtractWithFds(sysOS, "unsquashfs", args, nil, file, nil, outputDir)
 	}
 
-	// Include the guest root inode. The bundled sqfs2tar cannot decode all
-	// out-of-line xattr values, so omit xattrs before producing the tar stream.
+	unpacker := []string{"sqfs2tar", "--no-skip"}
+	supportsXattrs, err := sqfs2tarSupportsXattrs()
+	if err != nil {
+		return err
+	}
+
+	if !supportsXattrs {
+		// squashfs-tools-ng before 1.0.2 cannot decode out-of-line xattr values.
+		unpacker = append(unpacker, "--no-xattr")
+	}
+
+	unpacker = append(unpacker, "--root-becomes", ".")
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	reader, finish, err := unpackerStream(sysOS, ctx, []string{"sqfs2tar", "--no-skip", "--no-xattr", "--root-becomes", "."}, file, nil)
+	reader, finish, err := unpackerStream(sysOS, ctx, unpacker, file, nil)
 	if err != nil {
 		return err
 	}
@@ -234,22 +371,6 @@ func tarExtractArgs(targetDir string, target unpackTarget, extractArgs []string)
 	args = append(args, "-")
 
 	return args
-}
-
-// unsquashfsVersion reads the version without opening the image. Older
-// unsquashfs releases print the version but return a nonzero exit status.
-func unsquashfsVersion() (int, int, error) {
-	out, err := exec.Command("unsquashfs", "-version").CombinedOutput()
-	var major, minor int
-	_, parseErr := fmt.Sscanf(string(out), "unsquashfs version %d.%d", &major, &minor)
-	if parseErr != nil {
-		if err != nil {
-			return 0, 0, fmt.Errorf("Failed getting unsquashfs version: %w", err)
-		}
-		return 0, 0, fmt.Errorf("Invalid unsquashfs version: %w", parseErr)
-	}
-
-	return major, minor, nil
 }
 
 // doUnpack unpacks the specified file to the given path.
@@ -328,6 +449,11 @@ func doUnpack(sysOS *sys.OS, file string, path string, blockBackend bool, target
 		return fmt.Errorf("Unpack failed: %w", err)
 	}
 
+	err = cleanImageDevDirs(path, target)
+	if err != nil {
+		return err
+	}
+
 	// Scan the received tree for any malicious files.
 	err = filesystem.SecurityScan(path, target == imageVolume)
 	if err != nil {
@@ -337,7 +463,98 @@ func doUnpack(sysOS *sys.OS, file string, path string, blockBackend bool, target
 	return nil
 }
 
+// cleanImageDevDirs removes any entries extracted under dev/ or rootfs/dev/ in an unpacked image
+// and rejects a non-directory entry at either location. GNU tar evaluates --exclude patterns before
+// normalizing member names, so non-canonical paths such as "././dev/foo" can bypass --anchored
+// --exclude rules while still landing inside dev/.
+func cleanImageDevDirs(path string, target unpackTarget) error {
+	root, err := osroot.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	err = cleanDevDirInRoot(root, "dev", "dev")
+	if err != nil {
+		return err
+	}
+
+	if target == imageRootfs {
+		return nil
+	}
+
+	rootfsInfo, err := root.Lstat("rootfs")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if !rootfsInfo.IsDir() {
+		return nil
+	}
+
+	rootfsRoot, err := root.OpenRoot("rootfs")
+	if err != nil {
+		return fmt.Errorf("Failed opening image rootfs directory: %w", err)
+	}
+
+	defer func() { _ = rootfsRoot.Close() }()
+
+	return cleanDevDirInRoot(rootfsRoot, "dev", "rootfs/dev")
+}
+
+func cleanDevDirInRoot(parent *osroot.Root, name string, displayPath string) error {
+	info, err := parent.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	if !info.IsDir() {
+		return fmt.Errorf("Image %q entry is not a directory", displayPath)
+	}
+
+	devRoot, err := parent.OpenRoot(name)
+	if err != nil {
+		return fmt.Errorf("Failed opening image %q directory: %w", displayPath, err)
+	}
+
+	defer func() { _ = devRoot.Close() }()
+
+	dirFile, err := devRoot.Open(".")
+	if err != nil {
+		return err
+	}
+
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		err = devRoot.RemoveAll(entry.Name())
+		if err != nil {
+			return fmt.Errorf("Failed removing image %q entry %q: %w", displayPath, entry.Name(), err)
+		}
+	}
+
+	return nil
+}
+
 // UnpackImage extracts image from archive.
 func UnpackImage(sysOS *sys.OS, file string, path string, blockBackend bool, tracker *ioprogress.ProgressTracker) error {
 	return doUnpack(sysOS, file, path, blockBackend, imageVolume, tracker)
+}
+
+// UnpackImageRootfs extracts a split image's guest filesystem, including its root metadata.
+func UnpackImageRootfs(sysOS *sys.OS, file string, path string, blockBackend bool, tracker *ioprogress.ProgressTracker) error {
+	return doUnpack(sysOS, file, path, blockBackend, imageRootfs, tracker)
 }

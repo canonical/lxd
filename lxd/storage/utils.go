@@ -458,7 +458,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, blo
 				return -1, err
 			}
 
-			err = archive.UnpackImage(sysOS, imageRootfsFile, rootfsPath, blockBackend, tracker)
+			err = archive.UnpackImageRootfs(sysOS, imageRootfsFile, rootfsPath, blockBackend, tracker)
 			if err != nil {
 				return -1, err
 			}

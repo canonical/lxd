@@ -46,13 +46,62 @@ func TestTarExtractArgs(t *testing.T) {
 	}
 }
 
+func TestCleanImageDevDirs(t *testing.T) {
+	t.Run("empties dev and rootfs/dev while preserving directories", func(t *testing.T) {
+		imgDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(imgDir, "dev", "pts"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(imgDir, "rootfs", "dev", "shm"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(imgDir, "rootfs", "etc"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(imgDir, "dev", "sneaky"), []byte("x"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(imgDir, "dev", ".hidden"), []byte("x"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(imgDir, "rootfs", "dev", "sneaky-rootfs"), []byte("x"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(imgDir, "rootfs", "etc", "hostname"), []byte("c1\n"), 0o644))
+
+		require.NoError(t, cleanImageDevDirs(imgDir, imageVolume))
+
+		assert.DirExists(t, filepath.Join(imgDir, "dev"))
+		assert.DirExists(t, filepath.Join(imgDir, "rootfs", "dev"))
+		assert.NoFileExists(t, filepath.Join(imgDir, "dev", "sneaky"))
+		assert.NoFileExists(t, filepath.Join(imgDir, "dev", ".hidden"))
+		assert.NoDirExists(t, filepath.Join(imgDir, "dev", "pts"))
+		assert.NoFileExists(t, filepath.Join(imgDir, "rootfs", "dev", "sneaky-rootfs"))
+		assert.NoDirExists(t, filepath.Join(imgDir, "rootfs", "dev", "shm"))
+		assert.FileExists(t, filepath.Join(imgDir, "rootfs", "etc", "hostname"))
+	})
+
+	t.Run("missing dev and rootfs are allowed", func(t *testing.T) {
+		require.NoError(t, cleanImageDevDirs(t.TempDir(), imageVolume))
+	})
+
+	t.Run("rejects symlink at dev or rootfs/dev without following target", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "keep")
+		require.NoError(t, os.WriteFile(outsideFile, []byte("untouched"), 0o644))
+
+		badDevDir := t.TempDir()
+		require.NoError(t, os.Symlink(outsideDir, filepath.Join(badDevDir, "dev")))
+		err := cleanImageDevDirs(badDevDir, imageVolume)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `Image "dev" entry is not a directory`)
+		assert.FileExists(t, outsideFile)
+
+		badRootfsDevDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(badRootfsDevDir, "rootfs"), 0o755))
+		require.NoError(t, os.Symlink(outsideDir, filepath.Join(badRootfsDevDir, "rootfs", "dev")))
+		require.NoError(t, cleanImageDevDirs(badRootfsDevDir, imageRootfs))
+		err = cleanImageDevDirs(badRootfsDevDir, imageVolume)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `Image "rootfs/dev" entry is not a directory`)
+		assert.FileExists(t, outsideFile)
+	})
+}
+
 // A converter can emit a complete tar stream and still report an input error.
 func TestExtractSquashfsChecksConverterExit(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "unsquashfs"), []byte("#!/bin/sh\necho unsquashfs version 4.4\nexit 1\n"), 0755))
-	path := filepath.Join(dir, "sqfs2tar")
-	err := os.WriteFile(path, []byte("#!/bin/sh\ncat \"$5\"\nexit 17\n"), 0755)
-	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "unsquashfs"), []byte("#!/bin/sh\necho 'unsquashfs version 4.5 (2021/07/22)'\nexit 1\n"), 0755))
+	sqfsScript := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'sqfs2tar (squashfs-tools-ng) 1.3.2'\n  exit 0\nfi\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--no-xattr\" ]; then\n    echo 'unexpected --no-xattr' >&2\n    exit 99\n  fi\ndone\ncat \"$4\"\nexit 17\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sqfs2tar"), []byte(sqfsScript), 0755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	// Two zero blocks form an empty tar archive that GNU tar accepts.
@@ -66,4 +115,20 @@ func TestExtractSquashfsChecksConverterExit(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sqfs2tar")
 	assert.Contains(t, err.Error(), "exit status 17")
+}
+
+func TestExtractSquashfsLegacySqfs2tarOmitsXattrs(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "unsquashfs"), []byte("#!/bin/sh\necho 'unsquashfs version 4.4 (2019/08/29)'\nexit 1\n"), 0755))
+	sqfsScript := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'sqfs2tar (squashfs-tools-ng) 0.8'\n  exit 0\nfi\nif [ \"$2\" != \"--no-xattr\" ]; then\n  echo \"expected --no-xattr, got: $*\" >&2\n  exit 98\nfi\ncat \"$5\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sqfs2tar"), []byte(sqfsScript), 0755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	input := filepath.Join(dir, "input")
+	require.NoError(t, os.WriteFile(input, make([]byte, 1024), 0600))
+	output, err := os.Open(t.TempDir())
+	require.NoError(t, err)
+	defer func() { _ = output.Close() }()
+
+	require.NoError(t, extractSquashfs(&sys.OS{}, input, output, imageRootfs))
 }
