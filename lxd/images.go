@@ -33,6 +33,7 @@ import (
 
 	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/apparmor"
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/config"
@@ -923,7 +924,7 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, req api.ImagesPost, 
 	return info, nil
 }
 
-func getImgPostInfo(s *state.State, r *http.Request, builddir string, project string, post *os.File, metadata map[string]any) (*api.Image, error) {
+func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, builddir string, project string, post *os.File, metadata map[string]any) (*api.Image, error) {
 	info := api.Image{}
 	var imageMeta *api.ImageMetadata
 	l := logger.AddContext(logger.Ctx{"function": "getImgPostInfo"})
@@ -1057,7 +1058,7 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 
 	defer unlock()
 
-	imageMeta, imageType, err := getImageMetadata(imageTmpFilename)
+	imageMeta, imageType, err := getImageMetadata(ctx, s, imageTmpFilename)
 	if err != nil {
 		l.Error("Failed getting image metadata", logger.Ctx{"err": err})
 		return nil, err
@@ -1631,7 +1632,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 		if imageUpload {
 			/* Processing image upload */
-			info, err = getImgPostInfo(s, r, builddir, dbProject.Name, post, imageMetadata)
+			info, err = getImgPostInfo(ctx, s, r, builddir, dbProject.Name, post, imageMetadata)
 		} else {
 			// Project to associate profiles with.
 			profileProject := dbProject.Name
@@ -1765,8 +1766,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	return response.OperationResponse(imageOp)
 }
 
-func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
-	var tr *tar.Reader
+func getImageMetadata(ctx context.Context, s *state.State, fname string) (*api.ImageMetadata, string, error) {
 	var result api.ImageMetadata
 
 	// Open the file
@@ -1783,46 +1783,18 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 		return nil, "unknown", err
 	}
 
-	_, err = r.Seek(0, io.SeekStart)
+	inputPath := ""
+	if algo == ".squashfs" {
+		// sqfs2tar needs a named input file.
+		inputPath = fname
+	}
+
+	tr, cleanup, err := archive.CompressedTarReader(s, ctx, r, unpacker, inputPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "unknown", err
 	}
 
-	if unpacker == nil {
-		return nil, "unknown", errors.New("Unsupported backup compression")
-	}
-
-	// Open the tarball
-	if len(unpacker) > 0 {
-		if algo == ".squashfs" {
-			// sqfs2tar can only read from a file
-			unpacker = append(unpacker, fname)
-		}
-
-		cmd := exec.Command(unpacker[0], unpacker[1:]...)
-		cmd.Stdin = r
-
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, "unknown", err
-		}
-
-		defer func() { _ = stdout.Close() }()
-
-		err = cmd.Start()
-		if err != nil {
-			return nil, "unknown", err
-		}
-
-		defer func() { _ = cmd.Wait() }()
-
-		// Double close stdout, this is to avoid blocks in Wait()
-		defer func() { _ = stdout.Close() }()
-
-		tr = tar.NewReader(stdout)
-	} else {
-		tr = tar.NewReader(r)
-	}
+	defer cleanup()
 
 	// Parse the content
 	hasMeta := false
