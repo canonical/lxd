@@ -679,6 +679,7 @@ if [ "${1:-"all"}" != "snap" ] && [ "${1:-"all"}" != "cluster" ]; then
     run_test test_backup_export "backup export"
     run_test test_backup_rename "backup rename"
     run_test test_backup_volume_export "backup volume export"
+    run_test test_backup_volume_import_optimized_size "backup volume import optimized size"
     run_test test_backup_export_import_instance_only "backup export and import instance only"
     run_test test_backup_metadata "backup metadata checks for containers and custom storage volumes"
     run_test test_backup_inconsistent_config "backup config inconsistency checks"
