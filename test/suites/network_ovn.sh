@@ -245,7 +245,7 @@ test_network_ovn() {
   tables["HA_Chassis"]=1
   tables["HA_Chassis_Group"]=1
   tables["Logical_Router"]=1
-  tables["Logical_Router_Policy"]=3
+  tables["Logical_Router_Policy"]=5 # Includes the 2 uplink anti-spoofing drop policies.
   tables["Logical_Router_Port"]=2
   tables["Logical_Router_Static_Route"]=2
   tables["Logical_Switch"]=2

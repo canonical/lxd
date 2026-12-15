@@ -112,6 +112,7 @@ var patches = []patch{
 	{name: "instance_reattach_shared_devlxd_shmounts", stage: patchPostInstancesLoaded, run: patchReattachSharedDevLXDMounts},
 	{name: "instance_restrict_devices_access", stage: patchPostInstancesLoaded, run: patchRestrictInstanceDevicesAccess},
 	{name: "instance_migrate_legacy_swtpm_pid_files", stage: patchPostInstancesLoaded, run: patchMigrateLegacyTPMPIDFiles},
+	{name: "network_ovn_router_policy_uplink_spoofing", stage: patchPostNetworks, run: patchNetworkOVNRouterPolicy},
 }
 
 type patch struct {
@@ -1880,6 +1881,65 @@ func patchMigrateLegacyTPMPIDFiles(name string, d *Daemon) error {
 				logger.Warn("Failed migrating legacy swtpm PID file", logger.Ctx{"name": name, "project": inst.Project().Name, "instance": inst.Name(), "device": devName, "err": err})
 			}
 		}
+	}
+
+	return nil
+}
+
+// patchNetworkOVNRouterPolicy re-applies the OVN logical router policies of all OVN networks.
+func patchNetworkOVNRouterPolicy(_ string, d *Daemon) error {
+	s := d.State()
+
+	// Only run on a single cluster member as the OVN northbound database is shared.
+	isSelectedMember, err := selectedPatchClusterMember(s)
+	if err != nil {
+		return err
+	}
+
+	if !isSelectedMember {
+		return nil
+	}
+
+	var projectNetworks map[string]map[int64]api.Network
+	err = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		projectNetworks, err = tx.GetCreatedNetworks(ctx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	// Networks whose router policy can't be applied (e.g. as OVN isn't reachable yet) are retried on the next
+	// startup, as normal startups don't re-apply router policies. This doesn't prevent the daemon from starting.
+	retry := false
+	for projectName, networks := range projectNetworks {
+		for _, netInfo := range networks {
+			if netInfo.Type != "ovn" {
+				continue
+			}
+
+			n, err := network.LoadByName(s, projectName, netInfo.Name)
+			if err != nil {
+				logger.Warn("Failed loading OVN network, skipping router policy update", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				continue
+			}
+
+			ovnNet, ok := n.(interface{ RouterPolicySetup() error })
+			if !ok {
+				continue
+			}
+
+			err = ovnNet.RouterPolicySetup()
+			if err != nil {
+				logger.Warn("Failed applying OVN router policy, retrying on next startup", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				retry = true
+				continue
+			}
+		}
+	}
+
+	if retry {
+		return errRetryNextTime
 	}
 
 	return nil

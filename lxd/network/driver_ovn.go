@@ -2966,6 +2966,19 @@ func (n *ovn) logicalRouterPolicySetup(client *openvswitch.OVN, excludePeers ...
 			Action:   "allow",
 		},
 		{
+			// Drop IPv6 packets arriving on external uplink port with an internal source address.
+			// This prevents spoofing of the internal address set that ACL rules (@internal/@external) rely on.
+			Priority: ovnRouterPolicyPeerDropPriority,
+			Match:    fmt.Sprintf(`(inport == "%s" && ip6 && ip6.src == $%s_ip6)`, extRouterPort, addrSetPrefix),
+			Action:   "drop",
+		},
+		{
+			// Drop IPv4 packets arriving on external uplink port with an internal source address.
+			Priority: ovnRouterPolicyPeerDropPriority,
+			Match:    fmt.Sprintf(`(inport == "%s" && ip4 && ip4.src == $%s_ip4)`, extRouterPort, addrSetPrefix),
+			Action:   "drop",
+		},
+		{
 			// Drop all other traffic arriving from internal router port.
 			// This prevents packets with a source address that is not valid to be dropped, and ensures
 			// that we can use the internal address set in ACL rules and trust that this represents all
@@ -3005,6 +3018,16 @@ func (n *ovn) logicalRouterPolicySetup(client *openvswitch.OVN, excludePeers ...
 	}
 
 	return client.LogicalRouterPolicyApply(n.getRouterName(), policies...)
+}
+
+// RouterPolicySetup re-applies the security policies of the network's logical router.
+func (n *ovn) RouterPolicySetup() error {
+	client, err := openvswitch.NewOVN(n.state.GlobalConfig.NetworkOVNNorthboundConnection(), n.state.GlobalConfig.NetworkOVNSSL)
+	if err != nil {
+		return fmt.Errorf("Failed getting OVN client: %w", err)
+	}
+
+	return n.logicalRouterPolicySetup(client)
 }
 
 // ensureNetworkPortGroup ensures that the network level port group (used for classifying NICs connected to this

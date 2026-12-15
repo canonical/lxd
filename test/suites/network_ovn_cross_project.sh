@@ -107,6 +107,10 @@ test_network_ovn_cross_project() {
   lxc network acl delete xacl$$
   lxc delete c-dyn
 
+  echo "==> The router drops uplink traffic spoofing the network's internal addresses."
+  [ "$(ovn-nbctl lr-policy-list "${router}" | grep -F 'lrp-ext"' | grep -cF '_ip4')" = "1" ]
+  [ "$(ovn-nbctl lr-policy-list "${router}" | grep -F 'lrp-ext"' | grep -cF '_ip6')" = "1" ]
+
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"
   lxc profile device remove default eth0 --project "${project}"
