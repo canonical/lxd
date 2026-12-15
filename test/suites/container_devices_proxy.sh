@@ -1,8 +1,35 @@
+# Wait for an IPv4 TCP or UDP listener to bind inside a container's network namespace.
+# Reads /proc/<pid>/net/{tcp,udp} passively so single-shot socat TCP listeners are not consumed.
+wait_container_port() {
+  local pid="${1}"
+  local proto="${2}"
+  local port="${3}"
+  local hex_port state
+
+  hex_port="$(printf '%04X' "${port}")"
+  if [ "${proto}" = "tcp" ]; then
+    state="0A" # TCP_LISTEN
+  else
+    state="07" # TCP_CLOSE (unconnected bound UDP socket)
+  fi
+
+  for _ in $(seq 100); do
+    if awk -v port=":${hex_port}" -v state="${state}" 'NR>1 && substr($2, length($2)-4) == port && $3 ~ /:0000$/ && $4 == state { found=1; exit } END { exit !found }' "/proc/${pid}/net/${proto}"; then
+      return 0
+    fi
+    sleep 0.05
+  done
+
+  echo "Timed out waiting for ${proto} port ${port} in container pid ${pid}"
+  return 1
+}
+
 test_container_devices_proxy() {
   ensure_import_testimage
 
   container_devices_proxy_validation
   container_devices_proxy_tcp
+  container_devices_proxy_tcp_proxy_protocol
   container_devices_proxy_tcp_unix
   container_devices_proxy_tcp_udp
   container_devices_proxy_udp
@@ -78,6 +105,35 @@ container_devices_proxy_validation() {
 
   # Check that the forkproxy process is gone so the same listen address can be used again.
   lxc config device add proxyTester proxyDev proxy "listen=tcp:127.0.0.1:$HOST_TCP_PORT" connect=tcp:127.0.0.1:4321 bind=host
+
+  lxc delete -f proxyTester
+}
+
+container_devices_proxy_tcp_proxy_protocol() {
+  echo "====> Testing tcp proxying with proxy_protocol"
+
+  MESSAGE="Proxy device test string: proxy_protocol"
+  HOST_TCP_PORT=$(local_tcp_port)
+  lxc launch testimage proxyTester
+  PID="$(lxc query /1.0/instances/proxyTester/state | jq --exit-status .pid)"
+
+  # Any boolean value accepted by the validator must enable the PROXY header.
+  for value in true yes 1 on; do
+    nsenter -n -U -t "${PID}" -- socat tcp4-listen:4321 exec:/bin/cat &
+    NSENTER_PID=$!
+    wait_container_port "${PID}" tcp 4321
+    lxc config device add proxyTester proxyDev proxy "listen=tcp:127.0.0.1:$HOST_TCP_PORT" connect=tcp:127.0.0.1:4321 bind=host proxy_protocol="${value}"
+
+    ECHO=$( echo "${MESSAGE}" | socat - tcp4:127.0.0.1:"${HOST_TCP_PORT}",shut-down)
+    kill "${NSENTER_PID}" 2>/dev/null || true
+    wait "${NSENTER_PID}" 2>/dev/null || true
+    lxc config device remove proxyTester proxyDev
+
+    if [[ "${ECHO%%$'\n'*}" != "PROXY TCP4 "* ]]; then
+      echo "Proxy device did not send the PROXY header with proxy_protocol=${value}"
+      false
+    fi
+  done
 
   lxc delete -f proxyTester
 }
