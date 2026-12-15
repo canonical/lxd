@@ -92,7 +92,11 @@ var patches = []patch{
 	{name: "storage_unset_invalid_block_settings_v2", stage: patchPostDaemonStorage, run: patchStorageUnsetInvalidBlockSettingsV2},
 	{name: "pool_fix_default_permissions", stage: patchPostDaemonStorage, run: patchDefaultStoragePermissions},
 	{name: "instance_reattach_shared_devlxd_shmounts", stage: patchPostInstancesLoaded, run: patchReattachSharedDevLXDMounts},
+	{name: "network_ovn_router_policy_uplink_spoofing", stage: patchPostNetworks, run: patchNetworkOVNRouterPolicy},
 }
+
+// errRetryNextTime can be returned by a patch to skip marking it applied so it runs again on next startup.
+var errRetryNextTime = errors.New("Retry patch on next startup")
 
 type patch struct {
 	name  string
@@ -102,6 +106,10 @@ type patch struct {
 
 func (p *patch) apply(d *Daemon) error {
 	err := p.run(p.name, d)
+	if errors.Is(err, errRetryNextTime) {
+		return nil
+	}
+
 	if err != nil {
 		return fmt.Errorf("Failed applying patch %q: %w", p.name, err)
 	}
@@ -1421,6 +1429,65 @@ func patchReattachSharedDevLXDMounts(name string, d *Daemon) error {
 		logger.Warn("Patch finished re-attaching devLXD mounts with failures", logger.Ctx{"name": name, "attempted": attempted, "failedInstanceIDs": failedIDs})
 	} else {
 		logger.Info("Patch finished re-attaching devLXD mounts", logger.Ctx{"name": name, "attempted": attempted})
+	}
+
+	return nil
+}
+
+// patchNetworkOVNRouterPolicy re-applies the OVN logical router policies of all OVN networks.
+func patchNetworkOVNRouterPolicy(_ string, d *Daemon) error {
+	s := d.State()
+
+	// Only run on a single cluster member as the OVN northbound database is shared.
+	isSelectedMember, err := selectedPatchClusterMember(d)
+	if err != nil {
+		return err
+	}
+
+	if !isSelectedMember {
+		return nil
+	}
+
+	var projectNetworks map[string]map[int64]api.Network
+	err = s.DB.Cluster.Transaction(d.shutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		projectNetworks, err = tx.GetCreatedNetworks(ctx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	// Networks whose router policy can't be applied (e.g. as OVN isn't reachable yet) are retried on the next
+	// startup, as normal startups don't re-apply router policies. This doesn't prevent the daemon from starting.
+	retry := false
+	for projectName, networks := range projectNetworks {
+		for _, netInfo := range networks {
+			if netInfo.Type != "ovn" {
+				continue
+			}
+
+			n, err := network.LoadByName(s, projectName, netInfo.Name)
+			if err != nil {
+				logger.Warn("Failed loading OVN network, skipping router policy update", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				continue
+			}
+
+			ovnNet, ok := n.(interface{ RouterPolicySetup() error })
+			if !ok {
+				continue
+			}
+
+			err = ovnNet.RouterPolicySetup()
+			if err != nil {
+				logger.Warn("Failed applying OVN router policy, retrying on next startup", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				retry = true
+				continue
+			}
+		}
+	}
+
+	if retry {
+		return errRetryNextTime
 	}
 
 	return nil
