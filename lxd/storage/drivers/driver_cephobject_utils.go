@@ -3,11 +3,14 @@ package drivers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -16,6 +19,42 @@ import (
 
 // radosgwadmin wrapper around radosgw-admin command.
 func (d *cephobject) radosgwadmin(ctx context.Context, args ...string) (string, error) {
+	return d.radosgwadminWithSecrets(ctx, nil, args...)
+}
+
+// radosgwadminCommand returns the command line and environment (nil for the default one) to run radosgw-admin
+// with, keeping secretArgs off the command line.
+func (d *cephobject) radosgwadminCommand(secretArgs []string, args ...string) (cmd []string, env []string, err error) {
+	cmd = make([]string, 0, 5+len(args))
+	cmd = append(cmd, "radosgw-admin", "--cluster", d.config["cephobject.cluster_name"], "--id", d.config["cephobject.user.name"])
+	cmd = append(cmd, args...)
+
+	if len(secretArgs) == 0 {
+		return cmd, nil, nil
+	}
+
+	// Ceph tools split CEPH_ARGS on whitespace and cannot quote it.
+	for _, arg := range secretArgs {
+		if strings.ContainsFunc(arg, unicode.IsSpace) {
+			return nil, nil, errors.New("Secret radosgw-admin arguments cannot contain whitespace")
+		}
+	}
+
+	// Any local user can read a command line, but not the environment.
+	cephArgs := strings.Join(secretArgs, " ")
+
+	curCephArgs := os.Getenv("CEPH_ARGS")
+	if curCephArgs != "" {
+		cephArgs += " " + curCephArgs
+	}
+
+	env = append(os.Environ(), "CEPH_ARGS="+cephArgs)
+
+	return cmd, env, nil
+}
+
+// radosgwadminWithSecrets runs radosgw-admin with secretArgs kept off its command line.
+func (d *cephobject) radosgwadminWithSecrets(ctx context.Context, secretArgs []string, args ...string) (string, error) {
 	_, ok := ctx.Deadline()
 	if !ok {
 		// Set default timeout of 30s if no deadline context provided.
@@ -24,10 +63,14 @@ func (d *cephobject) radosgwadmin(ctx context.Context, args ...string) (string, 
 		defer cancel()
 	}
 
-	cmd := []string{"radosgw-admin", "--cluster", d.config["cephobject.cluster_name"], "--id", d.config["cephobject.user.name"]}
-	cmd = append(cmd, args...)
+	cmd, env, err := d.radosgwadminCommand(secretArgs, args...)
+	if err != nil {
+		return "", err
+	}
 
-	return shared.RunCommandContext(ctx, cmd[0], cmd[1:]...)
+	stdout, _, err := shared.RunCommandSplit(ctx, env, nil, cmd[0], cmd[1:]...)
+
+	return stdout, err
 }
 
 // radosgwadminGetUser returns credentials for an existing radosgw user (and its sub users).
@@ -136,26 +179,34 @@ func (d *cephobject) radosgwadminUserDelete(ctx context.Context, user string) er
 	return err
 }
 
-// radosgwadminSubUserAdd adds a radosgw sub user.
-func (d *cephobject) radosgwadminSubUserAdd(ctx context.Context, user string, subuser string, accessRole string, accessKey string, secretKey string) (*S3Credentials, error) {
-	revert := revert.New()
-	defer revert.Fail()
+// radosgwadminSubUserAddArgs returns the radosgw-admin arguments to add a sub user, and the secret ones apart.
+func radosgwadminSubUserAddArgs(user string, subuser string, accessRole string, accessKey string, secretKey string) (args []string, secretArgs []string) {
+	args = []string{"subuser", "create", "--uid", user, "--key-type", "s3", "--subuser", subuser, "--access", accessRole}
 
-	args := []string{"subuser", "create", "--uid", user, "--key-type", "s3", "--subuser", subuser, "--access", accessRole}
-
+	// Supplied credentials must not show up in the process list.
 	if accessKey == "" {
 		args = append(args, "--gen-access-key")
 	} else {
-		args = append(args, "--access-key", accessKey)
+		secretArgs = append(secretArgs, "--access-key="+accessKey)
 	}
 
 	if secretKey == "" {
 		args = append(args, "--gen-secret")
 	} else {
-		args = append(args, "--secret", secretKey)
+		secretArgs = append(secretArgs, "--secret="+secretKey)
 	}
 
-	out, err := d.radosgwadmin(ctx, args...)
+	return args, secretArgs
+}
+
+// radosgwadminSubUserAdd adds a radosgw sub user.
+func (d *cephobject) radosgwadminSubUserAdd(ctx context.Context, user string, subuser string, accessRole string, accessKey string, secretKey string) (*S3Credentials, error) {
+	revert := revert.New()
+	defer revert.Fail()
+
+	args, secretArgs := radosgwadminSubUserAddArgs(user, subuser, accessRole, accessKey, secretKey)
+
+	out, err := d.radosgwadminWithSecrets(ctx, secretArgs, args...)
 	if err != nil {
 		return nil, err
 	}
