@@ -4692,6 +4692,10 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 
 	cpuLimitWasChanged := false
 
+	// Restore the live limits if a later step fails, so they never exceed what is on record.
+	limitsReverter := revert.New()
+	defer limitsReverter.Fail()
+
 	// Apply the live changes
 	if isRunning {
 		cc, err := d.initLXC(false)
@@ -4778,6 +4782,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					priority = 10
 				}
 
+				oldPriorityInt := 5
+				if oldExpandedConfig["limits.disk.priority"] != "" {
+					oldPriorityInt, err = strconv.Atoi(oldExpandedConfig["limits.disk.priority"])
+					if err != nil {
+						return err
+					}
+				}
+
+				limitsReverter.Add(func() { _ = cg.SetBlkioWeight(max(int64(oldPriorityInt*100), 10)) })
+
 				err = cg.SetBlkioWeight(priority)
 				if err != nil {
 					return err
@@ -4804,37 +4818,42 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					}
 				}
 
-				// Store the old values for revert
+				// Store the old values for revert, where -1 is no limit. Fail if they cannot be read, as
+				// they could then not be restored. The swap limit of cgroup v2 reads as the total swap
+				// when there is none, which restores an equivalent limit.
 				oldMemswLimit := int64(-1)
 				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
 					oldMemswLimit, err = cg.GetMemorySwapLimit()
 					if err != nil {
-						oldMemswLimit = -1
+						return fmt.Errorf("Failed getting the swap limit: %w", err)
 					}
 				}
+
 				oldLimit, err := cg.GetMemoryLimit()
 				if err != nil {
-					oldLimit = -1
+					return fmt.Errorf("Failed getting the memory limit: %w", err)
 				}
 
 				oldSoftLimit, err := cg.GetMemorySoftLimit()
 				if err != nil {
-					oldSoftLimit = -1
+					return fmt.Errorf("Failed getting the memory soft limit: %w", err)
 				}
 
 				revertMemory := func() {
-					if oldSoftLimit != -1 {
-						_ = cg.SetMemorySoftLimit(oldSoftLimit)
+					// Lift the swap limit first, cgroup v1 refuses a memory limit above it.
+					if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
+						_ = cg.SetMemorySwapLimit(-1)
 					}
 
-					if oldLimit != -1 {
-						_ = cg.SetMemoryLimit(oldLimit)
-					}
+					_ = cg.SetMemorySoftLimit(oldSoftLimit)
+					_ = cg.SetMemoryLimit(oldLimit)
 
-					if oldMemswLimit != -1 {
+					if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
 						_ = cg.SetMemorySwapLimit(oldMemswLimit)
 					}
 				}
+
+				limitsReverter.Add(revertMemory)
 
 				// Reset everything
 				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
@@ -4910,6 +4929,21 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 
 				// Configure the swappiness
 				if key == "limits.memory.swap" || key == "limits.memory.swap.priority" {
+					oldPriority := 10
+					if oldExpandedConfig["limits.memory.swap.priority"] != "" {
+						oldPriority, err = strconv.Atoi(oldExpandedConfig["limits.memory.swap.priority"])
+						if err != nil {
+							return err
+						}
+					}
+
+					oldSwappiness := int64(70 - oldPriority)
+					if shared.IsFalse(oldExpandedConfig["limits.memory.swap"]) {
+						oldSwappiness = 0
+					}
+
+					limitsReverter.Add(func() { _ = cg.SetMemorySwappiness(oldSwappiness) })
+
 					memorySwap := d.expandedConfig["limits.memory.swap"]
 					memorySwapPriority := d.expandedConfig["limits.memory.swap.priority"]
 					if shared.IsFalse(memorySwap) {
@@ -4947,6 +4981,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					return err
 				}
 
+				oldCPUShares, oldCPUCfsQuota, oldCPUCfsPeriod, err := cgroup.ParseCPU(oldExpandedConfig["limits.cpu.allowance"], oldExpandedConfig["limits.cpu.priority"])
+				if err != nil {
+					return err
+				}
+
+				limitsReverter.Add(func() {
+					_ = cg.SetCPUShare(oldCPUShares)
+					_ = cg.SetCPUCfsLimit(oldCPUCfsPeriod, oldCPUCfsQuota)
+				})
+
 				err = cg.SetCPUShare(cpuShares)
 				if err != nil {
 					return err
@@ -4960,6 +5004,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 				if !d.state.OS.CGInfo.Supports(cgroup.Pids, cg) {
 					continue
 				}
+
+				oldValueInt := int64(-1)
+				if oldExpandedConfig[key] != "" {
+					oldValueInt, err = strconv.ParseInt(oldExpandedConfig[key], 10, 64)
+					if err != nil {
+						return err
+					}
+				}
+
+				limitsReverter.Add(func() { _ = cg.SetMaxProcesses(oldValueInt) })
 
 				if value == "" {
 					err = cg.SetMaxProcesses(-1)
@@ -5002,6 +5056,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 						return err
 					}
 				}
+
+				oldValueInt := int64(-1)
+				if oldExpandedConfig[key] != "" {
+					oldValueInt, err = units.ParseByteSizeString(oldExpandedConfig[key])
+					if err != nil {
+						return err
+					}
+				}
+
+				limitsReverter.Add(func() { _ = cg.SetHugepagesLimit(pageType, oldValueInt) })
 
 				err = cg.SetHugepagesLimit(pageType, valueInt)
 				if err != nil {
@@ -5066,6 +5130,9 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	if err != nil {
 		return fmt.Errorf("Failed to update database: %w", err)
 	}
+
+	// The new limits are on record from here.
+	limitsReverter.Success()
 
 	err = d.UpdateBackupFile()
 	if err != nil && !os.IsNotExist(err) {
