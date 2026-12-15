@@ -167,7 +167,7 @@ func genericVFSMigrateVolume(d Driver, s *state.State, vol VolumeCopy, conn io.R
 		}
 
 		rsyncArgs = []string{"--exclude", genericVolumeDiskFile}
-	} else if vol.contentType == ContentTypeBlock {
+	} else if IsContentBlock(vol.contentType) {
 		if volSrcArgs.MigrationType.FSType != migration.MigrationFSType_BLOCK_AND_RSYNC {
 			return ErrNotSupported
 		}
@@ -261,14 +261,14 @@ func genericVFSMigrateVolume(d Driver, s *state.State, vol VolumeCopy, conn io.R
 
 		// Send snapshot to target (ensure local snapshot volume is mounted if needed).
 		err := snapVol.MountTask(func(mountPath string, op *operations.Operation) error {
-			if vol.contentType != ContentTypeBlock || vol.volType != VolumeTypeCustom {
+			if !IsContentBlock(vol.contentType) || vol.volType != VolumeTypeCustom {
 				err := sendFSVol(snapVol, conn, mountPath)
 				if err != nil {
 					return err
 				}
 			}
 
-			if vol.IsVMBlock() || (vol.contentType == ContentTypeBlock && vol.volType == VolumeTypeCustom) {
+			if vol.IsVMBlock() || (IsContentBlock(vol.contentType) && vol.volType == VolumeTypeCustom) {
 				err := sendBlockVol(snapVol, conn)
 				if err != nil {
 					return err
@@ -480,7 +480,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 				return fmt.Errorf("Snapshot %q missing in volume's list", snapName)
 			}
 
-			if snapVol.contentType != ContentTypeBlock || snapVol.volType != VolumeTypeCustom { // Receive the filesystem snapshot first (as it is sent first).
+			if !IsContentBlock(snapVol.contentType) || snapVol.volType != VolumeTypeCustom { // Receive the filesystem snapshot first (as it is sent first).
 				err = recvFSVol(snapVol.name, conn, mountPath)
 				if err != nil {
 					return err
@@ -488,7 +488,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 			}
 
 			// Receive the block snapshot next (if needed).
-			if vol.IsVMBlock() || (vol.contentType == ContentTypeBlock && vol.volType == VolumeTypeCustom) {
+			if vol.IsVMBlock() || (IsContentBlock(vol.contentType) && vol.volType == VolumeTypeCustom) {
 				err = recvBlockVol(snapVol.name, conn, pathBlock, diskIsImageFile)
 				if err != nil {
 					return err
