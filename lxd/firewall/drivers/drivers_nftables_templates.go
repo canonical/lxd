@@ -201,7 +201,9 @@ table {{.family}} {{.namespace}} {
 // another instance's link-local address to the host.
 // Nftables doesn't support the equivalent of "arp saddr" and "arp saddr ether" at this time so in order to filter
 // NDP advertisements that come from the genuine Ethernet MAC address but have a spoofed NDP source MAC/IP address
-// we need to use manual header offset extraction. This also drops IPv6 router advertisements from instance.
+// we need to use manual header offset extraction. The NDP fields are read relative to the ICMPv6 header, so that
+// IPv6 extension headers cannot shift them. Neighbour advertisements for targets outside the allowed subnets are
+// dropped before the allowed source addresses are accepted. This also drops IPv6 router advertisements from instance.
 // A DHCP client packet whose BOOTP chaddr is not the instance MAC is also dropped, so an instance
 // cannot release or alter another instance's DHCP lease or DNS name by forging the chaddr.
 // If IP filtering is enabled, this also drops unwanted ethernet frames.
@@ -216,7 +218,7 @@ chain in{{.chainSeparator}}{{.deviceLabel}} {
 	type filter hook input priority -200; policy accept;
 	iifname "{{.hostName}}" ether saddr != {{.hwAddr}} drop
 	iifname "{{.hostName}}" ether type arp arp saddr ether != {{.hwAddr}} drop
-	iifname "{{.hostName}}" ether type ip6 icmpv6 type 136 @nh,528,48 != {{.hwAddrHex}} drop
+	iifname "{{.hostName}}" ether type ip6 icmpv6 type 136 @th,208,48 != {{.hwAddrHex}} drop
 	iifname "{{.hostName}}" ether type ip udp dport 67 @th,288,48 != {{.hwAddrHex}} drop
 	{{if .ipv4Nets -}}
 	iifname "{{.hostName}}" ether type ip ip saddr 0.0.0.0 ip daddr 255.255.255.255 udp dport 67 accept
@@ -235,8 +237,11 @@ chain in{{.chainSeparator}}{{.deviceLabel}} {
 	iifname "{{.hostName}}" ether type ip6 ip6 saddr {{.ipv6LinkLocal}} ip6 daddr ff02::1:2 udp dport 547 accept
 	iifname "{{.hostName}}" ether type ip6 ip6 saddr {{.ipv6LinkLocal}} ip6 daddr ff02::2 icmpv6 type 133 accept
 	iifname "{{.hostName}}" ether type ip6 icmpv6 type 134 drop
-	{{ range .ipv6Nets -}}
-	iifname "{{$.hostName}}" ether type ip6 icmpv6 type 136 @nh,384,{{.nBits}} {{.hexPrefix}} accept
+	{{range .ipv6Nets -}}
+	iifname "{{$.hostName}}" ether type ip6 icmpv6 type 136 @th,64,{{.nBits}} {{.hexPrefix}} accept
+	{{end}}
+	iifname "{{.hostName}}" ether type ip6 icmpv6 type 136 drop
+	{{range .ipv6Nets -}}
 	iifname "{{$.hostName}}" ether type ip6 ip6 saddr {{.net}} accept
 	{{end}}
 	iifname "{{.hostName}}" ether type ip6 drop
@@ -252,7 +257,7 @@ chain in{{.chainSeparator}}{{.deviceLabel}} {
 chain fwd{{.chainSeparator}}{{.deviceLabel}} {
 	type filter hook forward priority -200; policy accept;
 	iifname "{{.hostName}}" ether type arp arp saddr ether != {{.hwAddr}} drop
-	iifname "{{.hostName}}" ether type ip6 icmpv6 type 136 @nh,528,48 != {{.hwAddrHex}} drop
+	iifname "{{.hostName}}" ether type ip6 icmpv6 type 136 @th,208,48 != {{.hwAddrHex}} drop
 	iifname "{{.hostName}}" ether type ip udp dport 67 @th,288,48 != {{.hwAddrHex}} drop
 	{{if .ipv4Nets -}}
 	{{range .ipv4Nets -}}
@@ -268,9 +273,12 @@ chain fwd{{.chainSeparator}}{{.deviceLabel}} {
 	{{- end}}
 	{{if .ipv6Nets -}}
 	iifname "{{.hostName}}" ether type ip6 icmpv6 type 134 drop
-	{{range .ipv6Nets}}
+	{{range .ipv6Nets -}}
+	iifname "{{$.hostName}}" ether type ip6 icmpv6 type 136 @th,64,{{.nBits}} {{.hexPrefix}} accept
+	{{end}}
+	iifname "{{.hostName}}" ether type ip6 icmpv6 type 136 drop
+	{{range .ipv6Nets -}}
 	iifname "{{$.hostName}}" ether type ip6 ip6 saddr {{.net}} accept
-	iifname "{{$.hostName}}" ether type ip6 icmpv6 type 136 @nh,384,{{.nBits}} {{.hexPrefix}} accept
 	{{end}}
 	iifname "{{.hostName}}" ether type ip6 drop
 	{{- end}}

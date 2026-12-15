@@ -1194,6 +1194,9 @@ func (d Xtables) generateFilterIptablesRules(parentName string, hostName string,
 				rules = append(rules,
 					// Prevent Neighbor Advertisement MAC spoofing (prevents the instance poisoning the NDP cache of its neighbours with a MAC address that isn't its own).
 					[]string{"6", chain, "-i", parentName, "-p", "ipv6-icmp", "-m", "physdev", "--physdev-in", hostName, "-m", "icmp6", "--icmpv6-type", "136", "-m", "string", "!", "--hex-string", "|" + macHex + "|", "--algo", "bm", "--from", "66", "--to", "72", "-j", "DROP"},
+					// The fixed offsets above assume the ICMPv6 header directly follows the IPv6 header, so drop
+					// Neighbor Advertisements with extension headers that would shift the checked fields.
+					[]string{"6", chain, "-i", parentName, "-p", "ipv6-icmp", "-m", "physdev", "--physdev-in", hostName, "-m", "icmp6", "--icmpv6-type", "136", "-m", "ipv6header", "--soft", "--header", "hop,dst,route,frag,auth,esp", "-j", "DROP"},
 				)
 			}
 		}
