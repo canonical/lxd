@@ -3515,6 +3515,10 @@ func (d *qemu) addCPUMemoryConfig(cfg *[]cfgSection, cpuInfo *cpuTopology) error
 
 	// Determine per-node memory limit.
 	memSizeMB := memSizeBytes / 1024 / 1024
+	if len(hostNodes) == 0 {
+		return errors.New("No NUMA nodes available for the requested CPUs")
+	}
+
 	nodeMemory := int64(memSizeMB / int64(len(hostNodes)))
 	cpuOpts.memory = nodeMemory
 
@@ -7992,14 +7996,19 @@ func (d *qemu) cpuTopology(limit string) (*cpuTopology, error) {
 		return topology, nil
 	}
 
-	// Get CPU topology.
-	cpus, err := resources.GetCPU()
+	// Expand the pins.
+	pins, err := resources.ParseCpuset(limit)
 	if err != nil {
 		return nil, err
 	}
 
-	// Expand the pins.
-	pins, err := resources.ParseCpuset(limit)
+	// An empty set (e.g. a reversed range such as "3-1") would result in an invalid topology.
+	if len(pins) == 0 {
+		return nil, fmt.Errorf("No CPUs requested: %s", limit)
+	}
+
+	// Get CPU topology.
+	cpus, err := resources.GetCPU()
 	if err != nil {
 		return nil, err
 	}
