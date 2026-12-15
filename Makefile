@@ -139,8 +139,13 @@ sched_setscheduler:
 	go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/sched_setscheduler
 	@echo "$@ built successfully"
 
+.PHONY: syscallmount
+syscallmount:
+	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/syscallmount
+	@echo "$@ built successfully"
+
 .PHONY: test-binaries
-test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr sched_setscheduler
+test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr sched_setscheduler syscallmount
 	@echo "$@ built successfully"
 
 .PHONY: dqlite
