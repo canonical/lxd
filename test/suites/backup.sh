@@ -284,7 +284,84 @@ test_backup_import_with_project() {
 
     ! lxc info c1 || false
 
-    rm -rf "${LXD_DIR}/backup-tamper" "${LXD_DIR}/c1-repacked-optimized.tar.gz" "${LXD_DIR}/c1-traversal-optimized.tar.gz"
+    # A send stream is a list of filesystem operations chosen by its author. Craft one that creates
+    # a subvolume and also a symlink next to it, pointing at another instance. The symlink must not
+    # be taken as the received subvolume.
+    vol_prefix=""
+    if [ "${project}" != "default" ]; then
+      vol_prefix="${project}_"
+    fi
+
+    pool_name="$(lxc profile device get default root pool)"
+    symlink_target="${LXD_DIR}/storage-pools/${pool_name}/containers/${vol_prefix}c2"
+    [ -d "${symlink_target}" ]
+    sed -i 's|^- path: ../../../../etc/cron.d$|- path: /|' "${LXD_DIR}/backup-tamper/backup/optimized_header.yaml"
+    python3 - "${symlink_target}" > "${LXD_DIR}/backup-tamper/backup/container.bin" << 'EOF'
+import struct
+import sys
+import uuid
+
+
+def crc32c(data):
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc
+
+
+def tlv(attr, value):
+    return struct.pack("<HH", attr, len(value)) + value
+
+
+def cmd(kind, attrs):
+    payload = b"".join(attrs)
+    crc = crc32c(struct.pack("<IHI", len(payload), kind, 0) + payload)
+    return struct.pack("<IHI", len(payload), kind, crc) + payload
+
+
+stream = b"btrfs-stream\0" + struct.pack("<I", 1)
+# BTRFS_SEND_C_SUBVOL with PATH, UUID and CTRANSID.
+stream += cmd(1, [tlv(15, b"subvol"), tlv(1, uuid.uuid4().bytes), tlv(2, struct.pack("<Q", 1))])
+# BTRFS_SEND_C_SYMLINK with PATH, INO and PATH_LINK, placed next to the subvolume.
+stream += cmd(8, [tlv(15, b"../a"), tlv(3, struct.pack("<Q", 257)), tlv(17, sys.argv[1].encode())])
+# BTRFS_SEND_C_END.
+stream += cmd(21, [])
+sys.stdout.buffer.write(stream)
+EOF
+    tar -czf "${LXD_DIR}/c1-symlink-optimized.tar.gz" -C "${LXD_DIR}/backup-tamper" backup
+
+    # The receive directory check can reject the stream before the subvolume check does.
+    OUTPUT="$(! lxc import "${LXD_DIR}/c1-symlink-optimized.tar.gz" 2>&1 || false)"
+    if ! echo "${OUTPUT}" | grep -qE 'Invalid received subvolume|Unpack target path contains 2 files' ; then
+      echo "crafted stream leaving a symlink was not rejected on import"
+      false
+    fi
+
+    ! lxc info c1 || false
+    [ ! -L "${LXD_DIR}/storage-pools/${pool_name}/containers/${vol_prefix}c1" ]
+    [ ! -e "${LXD_DIR}/storage-pools/${pool_name}/containers/${vol_prefix}c1" ]
+
+    rm -rf "${LXD_DIR}/backup-tamper" "${LXD_DIR}/c1-repacked-optimized.tar.gz" "${LXD_DIR}/c1-traversal-optimized.tar.gz" "${LXD_DIR}/c1-symlink-optimized.tar.gz"
+
+    # The send stream carries the owner and mode of the subvolume root. An imported instance must
+    # not keep them, as the instance directory would then be reachable by host users.
+    lxc init testimage cowned
+    cowned_path="${LXD_DIR}/storage-pools/${pool_name}/containers/${vol_prefix}cowned"
+    cowned_snap_path="${LXD_DIR}/storage-pools/${pool_name}/containers-snapshots/${vol_prefix}cowned/snap0"
+    chown 1000:1000 "${cowned_path}"
+    chmod 0755 "${cowned_path}"
+    lxc snapshot cowned snap0
+    [ "$(stat -c %u:%g "${cowned_snap_path}")" = "1000:1000" ]
+    lxc export cowned "${LXD_DIR}/cowned-optimized.tar.gz" --optimized-storage
+    lxc delete cowned
+
+    lxc import "${LXD_DIR}/cowned-optimized.tar.gz"
+    [ "$(stat -c %u:%g:%a "${cowned_path}")" = "0:0:100" ]
+    [ "$(stat -c %u:%g:%a "${cowned_snap_path}")" = "0:0:100" ]
+    lxc delete cowned
+    rm "${LXD_DIR}/cowned-optimized.tar.gz"
   fi
 
   # A crafted index.yaml name containing ../ must be rejected before it becomes the volume path.
