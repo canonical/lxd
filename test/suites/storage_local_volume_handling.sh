@@ -67,6 +67,17 @@ test_storage_local_volume_handling() {
     lxc storage volume set "${pool}" vol1 user.foo=snap0
     lxc storage volume set "${pool}" vol1 snapshots.expiry=1H
 
+    lxc storage volume create "${pool}" blockVol --type=block size=8MiB
+
+    sub_test "Verify block volumes with snapshots are copied between pools"
+    lxc storage volume snapshot "${pool}" blockVol
+    lxc storage volume copy "${pool}/blockVol" "${pool}1/blockVol"
+    lxc storage volume show "${pool}1" blockVol | grep -xF 'content_type: block'
+    lxc storage volume show "${pool}1" blockVol/snap0
+    lxc storage volume delete "${pool}1" blockVol
+
+    lxc storage volume delete "${pool}" blockVol
+
     # This will create the snapshot vol1/snap0
     lxc storage volume snapshot "${pool}" vol1
 
