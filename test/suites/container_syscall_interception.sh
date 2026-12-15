@@ -33,6 +33,24 @@ test_container_syscall_interception() {
   lxc delete -f c1
 }
 
+test_container_syscall_interception_bpf() {
+  ensure_import_testimage
+
+  lxc launch testimage c1 -c security.syscalls.intercept.bpf=true -c security.syscalls.intercept.bpf.devices=true
+  lxc file push --quiet --mode=0755 "$(command -v bpfload)" c1/bin/bpfload
+
+  sub_test "Intercepted bpf loads a device program"
+  lxc exec c1 -- /bin/bpfload plain
+
+  sub_test "Intercepted bpf refuses a device program reading kernel memory"
+  if lxc exec c1 -- /bin/bpfload probe; then
+    echo "ERROR: Intercepted bpf loaded a program calling bpf_probe_read_kernel" >&2
+    exit 1
+  fi
+
+  lxc delete -f c1
+}
+
 test_container_syscall_interception_fuse() {
   ensure_import_testimage
 

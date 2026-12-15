@@ -239,6 +239,7 @@ jobs:
             /home/runner/go/bin/threadmknod
             /home/runner/go/bin/setxattr
             /home/runner/go/bin/syscallmount
+            /home/runner/go/bin/bpfload
           retention-days: 1
 
   system-tests:
