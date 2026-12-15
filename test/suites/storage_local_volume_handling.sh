@@ -76,6 +76,28 @@ test_storage_local_volume_handling() {
     ! lxc storage volume set "${pool}" isoVol security.shared true || false
     lxc storage volume set "${pool}" blockVol security.shared true
 
+    sub_test "Verify block volumes with snapshots are copied between pools"
+    lxc storage volume snapshot "${pool}" blockVol
+    lxc storage volume copy "${pool}/blockVol" "${pool}1/blockVol"
+    lxc storage volume show "${pool}1" blockVol | grep -xF 'content_type: block'
+    lxc storage volume show "${pool}1" blockVol/snap0
+    lxc storage volume delete "${pool}1" blockVol
+
+    sub_test "Verify ISO volume snapshots are refused when migrating between pools"
+    # ISO volumes do not support snapshots, so add a snapshot record behind the API's back.
+    lxd sql global "INSERT INTO storage_volumes_snapshots (id, storage_volume_id, name, description) SELECT (SELECT MAX(id) + 1 FROM storage_volumes_all), id, 'snap0', '' FROM storage_volumes WHERE name = 'isoVol' AND storage_pool_id = (SELECT id FROM storage_pools WHERE name = '${pool}')" | grep -xF "Rows affected: 1"
+    if out="$(lxc storage volume copy "${pool}/isoVol" "${pool}1/isoVol" 2>&1)"; then
+      echo "ERROR: ISO volume snapshots were accepted by the migration target"
+      exit 1
+    fi
+
+    echo "${out}" | grep -F 'Volume of content type "iso" does not support snapshots'
+    ! lxc storage volume show "${pool}1" isoVol || false
+    lxc storage volume copy --volume-only "${pool}/isoVol" "${pool}1/isoVol"
+    lxc storage volume show "${pool}1" isoVol | grep -xF 'content_type: iso'
+    lxc storage volume delete "${pool}1" isoVol
+    lxd sql global "DELETE FROM storage_volumes_snapshots WHERE name = 'snap0' AND storage_volume_id = (SELECT id FROM storage_volumes WHERE name = 'isoVol' AND storage_pool_id = (SELECT id FROM storage_pools WHERE name = '${pool}'))" | grep -xF "Rows affected: 1"
+
     lxc storage volume delete "${pool}" blockVol
     lxc storage volume delete "${pool}" isoVol
 
