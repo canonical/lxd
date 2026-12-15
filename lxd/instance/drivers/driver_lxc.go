@@ -65,6 +65,7 @@ import (
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
 	"github.com/canonical/lxd/lxd/storage/filesystem"
+	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -6287,10 +6288,12 @@ func (d *lxc) fileSFTPConnNoLock() (net.Conn, error) {
 			return
 		}
 
-		// Write PID file.
-		pidFile := filepath.Join(d.LogPath(), "forkfile.pid")
-		err = os.WriteFile(pidFile, fmt.Append(nil, forkfile.Process.Pid, "\n"), 0600)
+		// Record the process identity and not just its PID, which may be reused once forkfile exits.
+		pidFile := filepath.Join(d.LogPath(), "forkfile.yaml")
+		err = subprocess.NewProcessFromPID(forkfile.Path, forkfile.Args[1:], forkfile.Process.Pid).Save(pidFile)
 		if err != nil {
+			_ = forkfile.Process.Kill()
+			_ = forkfile.Wait()
 			chReady <- fmt.Errorf("Failed writing forkfile PID: %w", err)
 			return
 		}
@@ -6399,41 +6402,28 @@ func (d *lxc) StopForkFile(force bool) {
 		return true
 	}
 
-	// readPID returns the PID recorded for the running forkfile. The spawner removes the PID file as soon
-	// as it has reaped forkfile, before unmounting the rootfs and releasing the lock.
-	readPID := func() (int, bool) {
-		content, err := os.ReadFile(filepath.Join(d.LogPath(), "forkfile.pid"))
-		if err != nil {
-			return 0, false
-		}
-
-		pid, err := strconv.ParseUint(strings.TrimSpace(string(content)), 10, 32)
-		if err != nil || pid > math.MaxInt {
-			return 0, false
-		}
-
-		return int(pid), true
-	}
-
-	validPID, ok := readPID()
-	if !ok {
+	// Import the process record. It only refers to the forkfile process that was recorded, through a pidfd,
+	// so a PID reused after forkfile exited is never signaled. The spawner removes the record as soon as it
+	// has reaped forkfile, before unmounting the rootfs and releasing the lock.
+	p, err := subprocess.ImportProcess(filepath.Join(d.LogPath(), "forkfile.yaml"))
+	if err != nil {
 		waitStopped(context.TODO())
 		return
 	}
 
-	d.logger.Debug("Stopping forkfile", logger.Ctx{"pid": validPID, "force": force})
+	d.logger.Debug("Stopping forkfile", logger.Ctx{"pid": p.PID, "force": force})
 
 	if force {
 		// Forcefully kill the running process.
-		_ = unix.Kill(validPID, unix.SIGTERM)
+		_ = p.Signal(int64(unix.SIGTERM))
 		waitStopped(context.TODO())
 		return
 	}
 
 	// Send SIGINT to indicate that forkfile should not accept any new connection and exit once the
 	// current ones are done. If it has already exited, only wait for the spawner to finish cleaning up.
-	err := unix.Kill(validPID, unix.SIGINT)
-	if errors.Is(err, unix.ESRCH) {
+	err = p.Signal(int64(unix.SIGINT))
+	if errors.Is(err, subprocess.ErrNotRunning) {
 		waitStopped(context.TODO())
 		return
 	}
@@ -6445,14 +6435,8 @@ func (d *lxc) StopForkFile(force bool) {
 		return
 	}
 
-	// Only kill forkfile if it is still recorded as running. Once its PID file is gone it has been reaped
-	// and the spawner is still cleaning up (for example unmounting the rootfs), and its PID may have been
-	// reused.
-	currentPID, ok := readPID()
-	if ok && currentPID == validPID {
-		d.logger.Warn("Forkfile did not stop in time, killing it", logger.Ctx{"pid": validPID, "timeout": forkfileStopTimeout})
-		_ = unix.Kill(validPID, unix.SIGKILL)
-	}
+	d.logger.Warn("Forkfile did not stop in time, killing it", logger.Ctx{"pid": p.PID, "timeout": forkfileStopTimeout})
+	_ = p.Signal(int64(unix.SIGKILL))
 
 	waitStopped(context.TODO())
 }
