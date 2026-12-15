@@ -398,8 +398,7 @@ func (d *btrfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bo
 		i = subVolCount - 1 - i
 		subVol := subVols[i]
 		if subVol.Readonly && subVol.Path != string(filepath.Separator) {
-			targetSubVolPath := filepath.Join(target, subVol.Path)
-			err = d.setSubvolumeReadonlyProperty(targetSubVolPath, true)
+			err = d.setNestedSubvolumeReadonlyProperty(target, subVol.Path, true)
 			if err != nil {
 				return err
 			}
@@ -1121,29 +1120,41 @@ func (d *btrfs) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *m
 				continue // Skip sending subvolumes of volume if subvolumes feature not negotiated.
 			}
 
+			// The subvolume paths were listed from the volume while its user could change it, so reach
+			// them without following symlinks. The prefixes themselves cannot be changed by the user.
 			// Detect if parent subvolume exists, and if so use it for differential.
 			parentPath := ""
-			if parentPrefix != "" && btrfsIsSubVolume(filepath.Join(parentPrefix, subVolume.Path)) {
-				parentPath = filepath.Join(parentPrefix, subVolume.Path)
+			if parentPrefix != "" {
+				parentRelPath, err := checkNestedSubvolume(parentPrefix, subVolume.Path)
+				if err == nil {
+					parentPath = filepath.Join(parentPrefix, parentRelPath)
 
-				// Set parent subvolume readonly if needed so we can send the subvolume.
-				if !BTRFSSubVolumeIsRo(parentPath) {
-					err = d.setSubvolumeReadonlyProperty(parentPath, true)
-					if err != nil {
-						return err
+					// Set parent subvolume readonly if needed so we can send the subvolume.
+					if !isNestedSubvolumeReadonly(parentPrefix, parentRelPath) {
+						err = d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, true)
+						if err != nil {
+							return err
+						}
+
+						defer d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, false)
 					}
-					defer d.setSubvolumeReadonlyProperty(parentPath, false)
 				}
 			}
 
+			sourceRelPath, err := checkNestedSubvolume(sourcePrefix, subVolume.Path)
+			if err != nil {
+				return errors.Wrapf(err, "Failed sending volume %v:%s", v.name, subVolume.Path)
+			}
+
 			// Set subvolume readonly if needed so we can send it.
-			sourcePath := filepath.Join(sourcePrefix, subVolume.Path)
-			if !BTRFSSubVolumeIsRo(sourcePath) {
-				err = d.setSubvolumeReadonlyProperty(sourcePath, true)
+			sourcePath := filepath.Join(sourcePrefix, sourceRelPath)
+			if !isNestedSubvolumeReadonly(sourcePrefix, sourceRelPath) {
+				err = d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, true)
 				if err != nil {
 					return err
 				}
-				defer d.setSubvolumeReadonlyProperty(sourcePath, false)
+
+				defer d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, false)
 			}
 
 			d.logger.Debug("Sending subvolume", log.Ctx{"name": v.name, "source": sourcePath, "parent": parentPath, "path": subVolume.Path})
@@ -1312,29 +1323,41 @@ func (d *btrfs) BackupVolume(vol Volume, tarWriter *instancewriter.InstanceTarWr
 				continue // Only add subvolumes related to snapshot name (empty for main vol).
 			}
 
+			// The subvolume paths were listed from the volume while its user could change it, so reach
+			// them without following symlinks. The prefixes themselves cannot be changed by the user.
 			// Detect if parent subvolume exists, and if so use it for differential.
 			parentPath := ""
-			if parentPrefix != "" && btrfsIsSubVolume(filepath.Join(parentPrefix, subVolume.Path)) {
-				parentPath = filepath.Join(parentPrefix, subVolume.Path)
+			if parentPrefix != "" {
+				parentRelPath, err := checkNestedSubvolume(parentPrefix, subVolume.Path)
+				if err == nil {
+					parentPath = filepath.Join(parentPrefix, parentRelPath)
 
-				// Set parent subvolume readonly if needed so we can add the subvolume.
-				if !BTRFSSubVolumeIsRo(parentPath) {
-					err = d.setSubvolumeReadonlyProperty(parentPath, true)
-					if err != nil {
-						return err
+					// Set parent subvolume readonly if needed so we can add the subvolume.
+					if !isNestedSubvolumeReadonly(parentPrefix, parentRelPath) {
+						err = d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, true)
+						if err != nil {
+							return err
+						}
+
+						defer d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, false)
 					}
-					defer d.setSubvolumeReadonlyProperty(parentPath, false)
 				}
 			}
 
+			sourceRelPath, err := checkNestedSubvolume(sourcePrefix, subVolume.Path)
+			if err != nil {
+				return errors.Wrapf(err, "Failed adding volume %v:%s", v.name, subVolume.Path)
+			}
+
 			// Set subvolume readonly if needed so we can add it.
-			sourcePath := filepath.Join(sourcePrefix, subVolume.Path)
-			if !BTRFSSubVolumeIsRo(sourcePath) {
-				err = d.setSubvolumeReadonlyProperty(sourcePath, true)
+			sourcePath := filepath.Join(sourcePrefix, sourceRelPath)
+			if !isNestedSubvolumeReadonly(sourcePrefix, sourceRelPath) {
+				err = d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, true)
 				if err != nil {
 					return err
 				}
-				defer d.setSubvolumeReadonlyProperty(sourcePath, false)
+
+				defer d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, false)
 			}
 
 			// Default to no subvolume name for root subvolume to maintain backwards compatibility
@@ -1475,7 +1498,7 @@ func (d *btrfs) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) e
 
 	for _, subVol := range subVols {
 		if subVol.Readonly {
-			err = d.setSubvolumeReadonlyProperty(filepath.Join(snapPath, subVol.Path), true)
+			err = d.setNestedSubvolumeReadonlyProperty(snapPath, subVol.Path, true)
 			if err != nil {
 				return err
 			}
@@ -1575,8 +1598,7 @@ func (d *btrfs) RestoreVolume(vol Volume, snapshotName string, op *operations.Op
 		i = subVolCount - 1 - i
 		subVol := subVols[i]
 		if subVol.Readonly && subVol.Path != string(filepath.Separator) {
-			targetSubVolPath := filepath.Join(target, subVol.Path)
-			err = d.setSubvolumeReadonlyProperty(targetSubVolPath, true)
+			err = d.setNestedSubvolumeReadonlyProperty(target, subVol.Path, true)
 			if err != nil {
 				return err
 			}
