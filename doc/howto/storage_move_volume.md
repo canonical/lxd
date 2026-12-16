@@ -104,6 +104,7 @@ In the {guilabel}`Copy volume` modal, select the target cluster member from the 
 ````{group-tab} CLI
 
 Add the `--target-project` to copy or move a custom storage volume to a different project.
+Before you can move a custom storage volume to a different project, it must be detached from all instances and profiles that use it.
 
 ````
 ````{group-tab} UI
