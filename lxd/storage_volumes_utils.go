@@ -257,8 +257,9 @@ func storagePoolVolumeUpdateInstanceUser(ctx context.Context, s *state.State, pr
 	return nil
 }
 
-// storagePoolVolumeUsedByGet returns a list of URL resources that use the volume.
-func storagePoolVolumeUsedByGet(s *state.State, requestProjectName string, vol *db.StorageVolume) ([]string, error) {
+// storagePoolVolumeUsedByGet returns a list of URL resources that use the volume. A volume list shares
+// volumeUsers across its volumes so that the volume users are only loaded once.
+func storagePoolVolumeUsedByGet(ctx context.Context, requestProjectName string, vol *db.StorageVolume, volumeUsers *storagePools.VolumeUsers) ([]string, error) {
 	if vol.Type == cluster.StoragePoolVolumeTypeNameContainer {
 		volName, snapName, isSnap := api.GetParentAndSnapshotName(vol.Name)
 		if isSnap {
@@ -274,7 +275,7 @@ func storagePoolVolumeUsedByGet(s *state.State, requestProjectName string, vol *
 	}
 
 	// Check if the daemon itself is using it.
-	used, err := storagePools.VolumeUsedByDaemon(s, vol.Pool, vol.Name)
+	used, err := volumeUsers.UsedByDaemon(ctx, vol.Pool, vol.Name)
 	if err != nil {
 		return []string{}, err
 	}
@@ -288,7 +289,7 @@ func storagePoolVolumeUsedByGet(s *state.State, requestProjectName string, vol *
 
 	// Pass false to expandDevices, as we only want to see instances directly using a volume, rather than their
 	// profiles using a volume.
-	err = storagePools.VolumeUsedByInstanceDevices(s, vol.Pool, vol.Project, &vol.StorageVolume, false, func(inst db.InstanceArgs, _ api.Project, _ []string) error {
+	err = volumeUsers.InstancesUsing(ctx, vol.Project, &vol.StorageVolume, func(inst db.InstanceArgs, _ api.Project, _ []string) error {
 		volumeUsedBy = append(volumeUsedBy, api.NewURL().Path(version.APIVersion, "instances", inst.Name).Project(inst.Project).String())
 		return nil
 	})
@@ -296,7 +297,7 @@ func storagePoolVolumeUsedByGet(s *state.State, requestProjectName string, vol *
 		return []string{}, err
 	}
 
-	err = storagePools.VolumeUsedByProfileDevices(s, vol.Pool, requestProjectName, &vol.StorageVolume, func(_ int64, profile api.Profile, p api.Project, _ []string) error {
+	err = volumeUsers.ProfilesUsing(ctx, requestProjectName, &vol.StorageVolume, func(_ int64, profile api.Profile, p api.Project, _ []string) error {
 		volumeUsedBy = append(volumeUsedBy, api.NewURL().Path(version.APIVersion, "profiles", profile.Name).Project(p.Name).String())
 		return nil
 	})
@@ -327,8 +328,8 @@ func storagePoolVolumeUsedByGet(s *state.State, requestProjectName string, vol *
 
 // storagePoolVolumeCheckNotUsed returns an error if instances or profiles use the custom volume. Devices only refer
 // to volumes of their own storage project, so a volume in use cannot move to another project.
-func storagePoolVolumeCheckNotUsed(s *state.State, effectiveProjectName string, vol *db.StorageVolume) error {
-	volumeUsedBy, err := storagePoolVolumeUsedByGet(s, effectiveProjectName, vol)
+func storagePoolVolumeCheckNotUsed(ctx context.Context, s *state.State, effectiveProjectName string, vol *db.StorageVolume) error {
+	volumeUsedBy, err := storagePoolVolumeUsedByGet(ctx, effectiveProjectName, vol, storagePools.NewVolumeUsers(s))
 	if err != nil {
 		return err
 	}
