@@ -1216,6 +1216,20 @@ auth_project_features() {
   lxc delete hidden-instance --project blah-hidden
   lxc project delete blah-hidden
 
+  sub_test "Verify can_create_images in the default project only publishes instances the caller can view"
+  lxc init "${test_image_fingerprint}" blah-instance --project blah
+  publish_fingerprint="$(lxc_remote query -X POST --wait "${remote}:/1.0/images?project=blah" --data '{"source":{"type":"instance","name":"blah-instance"}}' | jq --exit-status --raw-output '.metadata.fingerprint')"
+  lxc image delete "${publish_fingerprint}" --project default
+  lxc delete blah-instance --project blah
+
+  lxc project create blah-hidden -c features.images=false -c features.profiles=false
+  lxc init "${test_image_fingerprint}" hidden-instance --project blah-hidden
+  [ "$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"instance","name":"hidden-instance"}}' 2>&1 || true)" = "Error: Not Found" ]
+  lxc snapshot hidden-instance snap0 --project blah-hidden
+  [ "$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"snapshot","name":"hidden-instance/snap0"}}' 2>&1 || true)" = "Error: Not Found" ]
+  lxc delete hidden-instance --project blah-hidden
+  lxc project delete blah-hidden
+
   # Members of test-group cannot create image aliases unless they have can_create_image_aliases in the default project.
   ! lxc_remote image alias create "${remote}:testimage" "${test_image_fingerprint}" --project blah || false
   lxc auth group permission add test-group project default can_create_image_aliases
