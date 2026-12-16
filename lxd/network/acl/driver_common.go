@@ -16,7 +16,6 @@ import (
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/config"
 	"github.com/canonical/lxd/lxd/db"
-	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/state"
@@ -26,7 +25,6 @@ import (
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/validate"
-	"github.com/canonical/lxd/shared/version"
 )
 
 // Define type for rule directions.
@@ -127,18 +125,12 @@ func (d *common) usedBy(ctx context.Context, firstOnly bool) ([]string, error) {
 
 	// Find all networks, profiles and instance NICs that use this Network ACL.
 	err := UsedBy(ctx, d.state, d.projectName, func(ctx context.Context, tx *db.ClusterTx, _ []string, usageType any, _ string, _ map[string]string) error {
-		switch u := usageType.(type) {
-		case db.InstanceArgs:
-			usedBy = append(usedBy, api.NewURL().Path(version.APIVersion, "instances", u.Name).Project(u.Project).String())
-		case *api.Network:
-			usedBy = append(usedBy, api.NewURL().Path(version.APIVersion, "networks", u.Name).Project(d.projectName).String())
-		case dbCluster.Profile:
-			usedBy = append(usedBy, api.NewURL().Path(version.APIVersion, "profiles", u.Name).Project(u.Project).String())
-		case *api.NetworkACL:
-			usedBy = append(usedBy, api.NewURL().Path(version.APIVersion, "network-acls", u.Name).Project(d.projectName).String())
-		default:
-			return fmt.Errorf("Unrecognised usage type %T", u)
+		usageURL, err := usedByURL(d.projectName, usageType)
+		if err != nil {
+			return err
 		}
+
+		usedBy = append(usedBy, usageURL)
 
 		if firstOnly {
 			return db.ErrListStop
