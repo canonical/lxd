@@ -1,16 +1,13 @@
 package apparmor
 
 import (
-	"debug/elf"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"text/template"
-	"unicode"
 
 	"github.com/google/uuid"
 
@@ -18,7 +15,6 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared"
-	"github.com/canonical/lxd/shared/logger"
 )
 
 var archiveProfileTpl = template.Must(template.New("archiveProfile").Parse(`#include <tunables/global>
@@ -105,100 +101,6 @@ func ArchiveLoad(sysOS *sys.OS, inputPath string, outputPath string, allowedComm
 
 	revert.Success()
 	return name, cleanup, nil
-}
-
-var rulePathEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`, `{`, `\{`, `}`, `\}`, `"`, `\"`)
-
-// escapeRulePaths returns the given paths escaped for use inside a quoted AppArmor rule.
-func escapeRulePaths(paths []string) []string {
-	escaped := make([]string, 0, len(paths))
-	for _, path := range paths {
-		escaped = append(escaped, rulePathEscaper.Replace(path))
-	}
-
-	return escaped
-}
-
-// validateRulePath rejects control characters in quoted AppArmor rules.
-func validateRulePath(path string) error {
-	if strings.IndexFunc(path, unicode.IsControl) >= 0 {
-		return fmt.Errorf("Path %q contains control characters", path)
-	}
-
-	return nil
-}
-
-// originToken matches $ORIGIN like the dynamic loader, which ignores it when followed by an identifier character.
-var originToken = regexp.MustCompile(`\$(ORIGIN\b|\{ORIGIN\})`)
-
-// libraryPathEntries returns the entries of a dynamic loader search path that
-// are safe to render as profile rules: absolute, not the root directory and
-// without a dynamic loader token.
-func libraryPathEntries(value string, origin string) []string {
-	entries := []string{}
-	for _, entry := range strings.Split(value, ":") {
-		if origin != "" {
-			entry = originToken.ReplaceAllLiteralString(entry, origin)
-		}
-
-		entry = filepath.Clean(entry)
-		if !filepath.IsAbs(entry) || entry == "/" || strings.Contains(entry, "$") {
-			continue
-		}
-
-		if shared.StringInSlice(entry, entries) {
-			continue
-		}
-
-		entries = append(entries, entry)
-	}
-
-	return entries
-}
-
-// ldLibraryPaths returns the absolute entries of LD_LIBRARY_PATH, except the root directory.
-func ldLibraryPaths() []string {
-	return libraryPathEntries(os.Getenv("LD_LIBRARY_PATH"), "")
-}
-
-// execLibraryPaths returns the entries of the given binary's DT_RPATH and
-// DT_RUNPATH, except the root directory and with $ORIGIN expanded.
-func execLibraryPaths(exe string) []string {
-	resolved, err := filepath.EvalSymlinks(exe)
-	if err != nil {
-		logger.Warnf("Failed resolving executable %q for AppArmor library rules: %v", exe, err)
-		return nil
-	}
-
-	paths, err := exeLibraryPaths(resolved)
-	if err != nil {
-		logger.Warnf("Failed reading library paths of executable %q for AppArmor profiles: %v", resolved, err)
-		return nil
-	}
-
-	return paths
-}
-
-// exeLibraryPaths returns the DT_RPATH and DT_RUNPATH entries of the given binary.
-func exeLibraryPaths(exe string) ([]string, error) {
-	f, err := elf.Open(exe)
-	if err != nil {
-		return nil, fmt.Errorf("Failed opening %q: %w", exe, err)
-	}
-
-	defer func() { _ = f.Close() }()
-
-	values := []string{}
-	for _, tag := range []elf.DynTag{elf.DT_RPATH, elf.DT_RUNPATH} {
-		tagValues, err := f.DynString(tag)
-		if err != nil {
-			continue
-		}
-
-		values = append(values, tagValues...)
-	}
-
-	return libraryPathEntries(strings.Join(values, ":"), filepath.Dir(exe)), nil
 }
 
 // archiveProfile generates the AppArmor profile template from the given input, output, and command paths.
