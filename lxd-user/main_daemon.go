@@ -15,8 +15,12 @@ import (
 	"github.com/canonical/lxd/lxd/util"
 )
 
+// maxConnectionsPerUID is the number of concurrent connections proxied for a single user.
+const maxConnectionsPerUID = 512
+
 var mu sync.RWMutex
 var connections uint64
+var connectionsPerUID = map[uint32]uint64{}
 var transactions uint64
 
 type cmdDaemon struct{}
