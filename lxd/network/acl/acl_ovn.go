@@ -1497,7 +1497,7 @@ func addPortGroupFromLportAllow(portGroupName openvswitch.OVNPortGroup, portGrou
 			Direction: "from-lport",
 			Action:    "allow",
 			Priority:  ovnACLPriorityPortGroupFromLportAllow,
-			Match:     fmt.Sprintf("inport == @%s && (arp || nd || nd_rs)", portGroupName), // Neighbor discovery and IPv6 router solicitation.
+			Match:     fmt.Sprintf("inport == @%s && (arp || nd || (nd_rs && ip6.dst == ff02::2))", portGroupName), // Neighbor discovery and IPv6 router solicitation.
 		},
 		openvswitch.OVNACLRule{
 			Direction: "from-lport",
