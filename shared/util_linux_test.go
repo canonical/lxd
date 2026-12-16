@@ -55,7 +55,7 @@ func TestGetAllXattr(t *testing.T) {
 	}
 
 	// Test retrieval of extended attributes for regular files.
-	h, err := GetAllXattr(xattrFile.Name())
+	h, err := GetAllXattr(xattrFile.Name(), 1024*1024)
 	if err != nil {
 		t.Error(err)
 		return
@@ -75,7 +75,7 @@ func TestGetAllXattr(t *testing.T) {
 	}
 
 	// Test retrieval of extended attributes for directories.
-	h, err = GetAllXattr(xattrDir)
+	h, err = GetAllXattr(xattrDir, 1024*1024)
 	if err != nil {
 		t.Error(err)
 		return
@@ -92,6 +92,13 @@ func TestGetAllXattr(t *testing.T) {
 			t.Errorf("Expected to find extended attribute %s with a value of %s on directory but did not find it.", k, v)
 			return
 		}
+	}
+
+	// Test that retrieval fails once the extended attributes exceed the size limit.
+	_, err = GetAllXattr(xattrFile.Name(), len("user.checksum")+len(testxattr["user.checksum"]))
+	if err == nil {
+		t.Errorf("Expected an error for extended attributes exceeding the size limit.")
+		return
 	}
 }
 
