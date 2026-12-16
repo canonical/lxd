@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -117,6 +118,9 @@ const qemuDeviceNameMaxLength = 31
 
 // qemuMigrationNBDExportName is the name of the disk device export by the migration NBD server.
 const qemuMigrationNBDExportName = "lxd_root"
+
+// qemuAgentCertMaxSize is the maximum size of an agent certificate or key file.
+const qemuAgentCertMaxSize = 64 * 1024
 
 // guestShutdownTargets maps an instance to the target of a guest initiated shutdown whose QEMU
 // process LXD ends after persisting the bitmaps.
@@ -582,10 +586,36 @@ func (d *qemu) readAgentCert() (agentCert string, clientCert string, clientKey s
 			return "", "", "", fmt.Errorf("Failed reading agent TLS material %q (the instance's config volume may not be mounted in this mount namespace): %w", f.name, err)
 		}
 
+		if len(contents) > qemuAgentCertMaxSize {
+			return "", "", "", fmt.Errorf("Agent TLS material %q is larger than %d bytes", f.name, qemuAgentCertMaxSize)
+		}
+
 		*f.out = string(contents)
 	}
 
+	// The files can come with an image or a backup, and signing with a large RSA key costs a lot of CPU on
+	// each agent connection. LXD only generates EC keys.
+	err = validateAgentClientKey([]byte(clientKey))
+	if err != nil {
+		return "", "", "", err
+	}
+
 	return agentCert, clientCert, clientKey, nil
+}
+
+// validateAgentClientKey checks that the agent client key is an EC private key.
+func validateAgentClientKey(key []byte) error {
+	block, _ := pem.Decode(key)
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		return errors.New("Agent client key is not an EC private key")
+	}
+
+	_, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("Failed parsing agent client key: %w", err)
+	}
+
+	return nil
 }
 
 // findOrGenCertRoot generates the certificate and key files inside root unless both already exist.
