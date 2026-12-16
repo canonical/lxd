@@ -12,6 +12,13 @@ import (
 // It is returned by Authorizer.GetPermissionChecker.
 type PermissionChecker func(entityURL *api.URL) bool
 
+// AccessCheck is the entitlement on an entity that the access handler of a request checked.
+// An operation keeps the AccessCheck of the request that started it, so that the caller's access can be checked again.
+type AccessCheck struct {
+	EntityURL   *api.URL
+	Entitlement Entitlement
+}
+
 // EntitlementReporter is an interface for adding entitlements to an entity.
 type EntitlementReporter interface {
 	// ReportEntitlements adds entitlements to the entity.
