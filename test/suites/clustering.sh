@@ -6926,7 +6926,14 @@ test_clustering_replicator_metrics() {
   # cluster is unreachable) must still be recorded. Otherwise the replicator would keep
   # reporting the status of its last successful run while every new run silently fails.
   LXD_DIR="${LXD_ONE_DIR}" lxc warning delete --all
-  shutdown_lxd "${LXD_TWO_DIR}"
+
+  # Clean up the target while it is online, then tear it down so the next run cannot
+  # connect. This avoids respawning the target daemon just for cleanup.
+  # Delete c1 explicitly on each cluster because removing its snapshots on Ceph can
+  # exceed kill_lxd's 10-second wait and leave the pool in use during teardown.
+  LXD_DIR="${LXD_TWO_DIR}" lxc delete c1 --project replicator-project
+  LXD_DIR="${LXD_TWO_DIR}" lxc profile device remove default root --project replicator-project
+  kill_lxd "${LXD_TWO_DIR}"
 
   if LXD_DIR="${LXD_ONE_DIR}" lxc replicator run metrics-replicator --project replicator-project; then
     echo "ERROR: replicator run unexpectedly succeeded with the target cluster down" >&2
@@ -6939,13 +6946,10 @@ test_clustering_replicator_metrics() {
   LXD_DIR="${LXD_ONE_DIR}" lxc query "/1.0/warnings?recursion=1&project=replicator-project" \
     | jq --exit-status 'map(select(.type == "Replicator run failed" and .status != "resolved")) | length == 1'
 
-  respawn_lxd "${LXD_TWO_DIR}" true
-
   # Cleanup
   rm -f "${monfile}"
-  LXD_DIR="${LXD_TWO_DIR}" lxc profile device remove default root --project replicator-project
+  LXD_DIR="${LXD_ONE_DIR}" lxc delete c1 --force --project replicator-project
   LXD_DIR="${LXD_ONE_DIR}" lxc profile device remove default root --project replicator-project
-  kill_lxd "${LXD_TWO_DIR}"
   kill_lxd "${LXD_ONE_DIR}"
 }
 
