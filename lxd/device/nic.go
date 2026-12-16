@@ -1,9 +1,13 @@
 package device
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/network/acl"
@@ -521,16 +525,18 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		"ipv6.host_address": validate.Optional(validate.IsNetworkAddressV6),
 		// lxdmeta:generate(entities=device-nic-{ipvlan+routed}; group=device-conf; key=ipv4.host_table)
 		// The custom policy routing table is in addition to the main routing table.
+		// The `unspec` (0) and `local` (255) routing tables cannot be used.
 		// ---
 		//  type: integer
 		//  shortdesc: Custom policy routing table ID to add IPv4 static routes to
-		"ipv4.host_table": validate.Optional(validate.IsUint32),
+		"ipv4.host_table": validate.Optional(validate.IsUint32, nicValidHostTable),
 		// lxdmeta:generate(entities=device-nic-{ipvlan+routed}; group=device-conf; key=ipv6.host_table)
 		// The custom policy routing table is in addition to the main routing table.
+		// The `unspec` (0) and `local` (255) routing tables cannot be used.
 		// ---
 		//  type: integer
 		//  shortdesc: Custom policy routing table ID to add IPv6 static routes to
-		"ipv6.host_table": validate.Optional(validate.IsUint32),
+		"ipv6.host_table": validate.Optional(validate.IsUint32, nicValidHostTable),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=queue.tx.length)
 		//
 		// ---
@@ -696,4 +702,25 @@ func nicCheckNamesUnique(instConf instance.ConfigReader) error {
 // nicCheckDNSNameConflict returns if instNameA matches instNameB (case insensitive).
 func nicCheckDNSNameConflict(instNameA string, instNameB string) bool {
 	return strings.EqualFold(instNameA, instNameB)
+}
+
+// nicValidHostTable validates a host routing table ID.
+// The kernel's unspecified table (0) is rejected as it maps to the main table.
+// The kernel's local table is rejected as routes in it take precedence over all other tables
+// and would allow taking over addresses of the host or other instances.
+func nicValidHostTable(value string) error {
+	table, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return fmt.Errorf("Invalid routing table ID %q: %w", value, err)
+	}
+
+	if table == unix.RT_TABLE_UNSPEC {
+		return errors.New("The unspecified routing table cannot be used")
+	}
+
+	if table == unix.RT_TABLE_LOCAL {
+		return errors.New("The local routing table cannot be used")
+	}
+
+	return nil
 }
