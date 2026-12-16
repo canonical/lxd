@@ -19,7 +19,6 @@ import (
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/request"
-	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
@@ -95,33 +94,15 @@ func (d *zone) networkUsesZone(netConfig map[string]string) bool {
 // usedBy returns a list of API endpoints referencing this zone.
 // If firstOnly is true then search stops at first result.
 func (d *zone) usedBy(ctx context.Context, firstOnly bool) ([]string, error) {
-	usedBy := []string{}
+	var projectNetworks map[string]map[int64]api.Network
 
-	var networkNames []string
-
+	// Networks of any project can use the zone, so all of them are checked.
 	err := d.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 
-		// Find networks using the zone.
-		networkNames, err = tx.GetCreatedNetworkNamesByProject(ctx, d.projectName)
-		if err != nil && !response.IsNotFoundError(err) {
-			return fmt.Errorf("Failed loading networks for project %q: %w", d.projectName, err)
-		}
-
-		for _, networkName := range networkNames {
-			_, network, _, err := tx.GetNetworkInAnyState(ctx, d.projectName, networkName)
-			if err != nil {
-				return fmt.Errorf("Failed getting network config for %q: %w", networkName, err)
-			}
-
-			// Check if the network is using this zone.
-			if d.networkUsesZone(network.Config) {
-				u := api.NewURL().Path(version.APIVersion, "networks", networkName)
-				usedBy = append(usedBy, u.String())
-				if firstOnly {
-					return nil
-				}
-			}
+		projectNetworks, err = tx.GetCreatedNetworks(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed loading all networks: %w", err)
 		}
 
 		return nil
@@ -129,6 +110,23 @@ func (d *zone) usedBy(ctx context.Context, firstOnly bool) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	usedBy := []string{}
+	for netProjectName, networks := range projectNetworks {
+		for _, network := range networks {
+			if !d.networkUsesZone(network.Config) {
+				continue
+			}
+
+			u := api.NewURL().Path(version.APIVersion, "networks", network.Name).Project(netProjectName)
+			usedBy = append(usedBy, u.String())
+			if firstOnly {
+				return usedBy, nil
+			}
+		}
+	}
+
+	slices.Sort(usedBy)
 
 	return usedBy, nil
 }
