@@ -74,7 +74,7 @@ func networkACLAccessHandler(entitlement auth.Entitlement) func(d *Daemon, r *ht
 			u = entity.NetworkACLURL(effectiveProject, r.PathValue("name"))
 		}
 
-		err = s.Authorizer.CheckPermission(r.Context(), u, entitlement)
+		err = checkRequestPermission(s, r, u, entitlement)
 		if err != nil {
 			return response.SmartError(err)
 		}

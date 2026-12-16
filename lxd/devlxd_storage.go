@@ -81,7 +81,7 @@ func devLXDStoragePoolVolumePostAccessHandler(d *Daemon, r *http.Request) respon
 	// The effective project name is set in the request context even though it cannot differ from the request (instance) project.
 	// This is because the main API handler expects this to be set, and the devlxd handler calls it directly with a constructed http.Request.
 	request.SetContextValue(r, request.CtxEffectiveProjectName, effectiveProjectName)
-	err = s.Authorizer.CheckPermission(r.Context(), entity.ProjectURL(effectiveProjectName), auth.EntitlementCanCreateStorageVolumes)
+	err = checkRequestPermission(s, r, entity.ProjectURL(effectiveProjectName), auth.EntitlementCanCreateStorageVolumes)
 	if err != nil {
 		return response.DevLXDErrorResponse(err)
 	}

@@ -376,13 +376,28 @@ func allowPermission(entityType entity.Type, entitlement auth.Entitlement, muxVa
 		}
 
 		// Validate whether the user has the needed permission
-		err = s.Authorizer.CheckPermission(r.Context(), entityURL, entitlement)
+		err = checkRequestPermission(s, r, entityURL, entitlement)
 		if err != nil {
 			return response.SmartError(err)
 		}
 
 		return response.EmptySyncResponse
 	}
+}
+
+// checkRequestPermission checks that the caller of the request has the entitlement on the entity. On success, it adds
+// the check to the checks of the request, so that the operations that the request starts can check them again.
+func checkRequestPermission(s *state.State, r *http.Request, entityURL *api.URL, entitlement auth.Entitlement) error {
+	err := s.Authorizer.CheckPermission(r.Context(), entityURL, entitlement)
+	if err != nil {
+		return err
+	}
+
+	checks, _ := request.GetContextValue[[]auth.AccessCheck](r.Context(), request.CtxAccessChecks)
+	checks = append(slices.Clone(checks), auth.AccessCheck{EntityURL: entityURL, Entitlement: entitlement})
+	request.SetContextValue(r, request.CtxAccessChecks, checks)
+
+	return nil
 }
 
 // reportEntitlements takes a map of entity URLs to EntitlementReporters (in practice, API types that implement the ReportEntitlements method), and

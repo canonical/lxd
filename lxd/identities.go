@@ -274,12 +274,12 @@ func identityAccessHandler(authenticationMethod string, entitlement auth.Entitle
 		// Otherwise, use an identity URL.
 		_, err = identityType.LegacyCertificateType()
 		if err == nil {
-			err = s.Authorizer.CheckPermission(r.Context(), entity.CertificateURL(id.Identifier), entitlement)
+			err = checkRequestPermission(s, r, entity.CertificateURL(id.Identifier), entitlement)
 			if err != nil {
 				return response.SmartError(err)
 			}
 		} else {
-			err = s.Authorizer.CheckPermission(r.Context(), entity.IdentityURL(authenticationMethod, id.Identifier), entitlement)
+			err = checkRequestPermission(s, r, entity.IdentityURL(authenticationMethod, id.Identifier), entitlement)
 			if err != nil {
 				return response.SmartError(err)
 			}

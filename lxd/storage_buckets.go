@@ -106,7 +106,7 @@ func storageBucketAccessHandler(entitlement auth.Entitlement) func(d *Daemon, r 
 			})
 		}
 
-		err = s.Authorizer.CheckPermission(r.Context(), u, entitlement)
+		err = checkRequestPermission(s, r, u, entitlement)
 		if err != nil {
 			return response.SmartError(err)
 		}

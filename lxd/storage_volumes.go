@@ -103,7 +103,7 @@ func storagePoolVolumeTypePostAccessHandler(d *Daemon, r *http.Request) response
 	}
 
 	request.SetContextValue(r, request.CtxEffectiveProjectName, effectiveProject)
-	err = s.Authorizer.CheckPermission(r.Context(), entity.ProjectURL(effectiveProject), auth.EntitlementCanCreateStorageVolumes)
+	err = checkRequestPermission(s, r, entity.ProjectURL(effectiveProject), auth.EntitlementCanCreateStorageVolumes)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -156,7 +156,7 @@ func checkStoragePoolVolumeTypeAccess(s *state.State, r *http.Request, entitleme
 		u = entity.StorageVolumeURL(effectiveProjectName, details.location, details.pool.Name(), details.volumeTypeName, details.volumeName)
 	}
 
-	err = s.Authorizer.CheckPermission(r.Context(), u, entitlement)
+	err = checkRequestPermission(s, r, u, entitlement)
 	if err != nil {
 		return err
 	}
@@ -174,7 +174,7 @@ func checkStoragePoolVolumeTypeAccess(s *state.State, r *http.Request, entitleme
 		// Anyone who can view a daemon volume may see that it exists, but its backups and snapshots
 		// and any other action require server administrator permissions.
 		if usedByDaemon && (entitlement != auth.EntitlementCanView || isBackupOrSnapshot) {
-			err = s.Authorizer.CheckPermission(r.Context(), entity.ServerURL(), auth.EntitlementCanEdit)
+			err = checkRequestPermission(s, r, entity.ServerURL(), auth.EntitlementCanEdit)
 			if err != nil {
 				return err
 			}
@@ -1155,7 +1155,7 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		// A refresh overwrites an existing volume, so require permission to edit it.
 		targetURL := entity.StorageVolumeURL(dbVolume.Project, dbVolume.Location, dbVolume.Pool, dbVolume.Type, dbVolume.Name)
 
-		err = s.Authorizer.CheckPermission(r.Context(), targetURL, auth.EntitlementCanEdit)
+		err = checkRequestPermission(s, r, targetURL, auth.EntitlementCanEdit)
 		if err != nil {
 			return response.SmartError(err)
 		}

@@ -1732,7 +1732,7 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	var targetMemberInfo *db.NodeInfo
 	var targetGroupName string
 	var placementGroupName string
-	var imageAuthorizationChecker func(ctx context.Context) error
+	var imageAuthorizationChecker func() error
 	var imageRegistry *api.ImageRegistry
 	var remoteServer lxd.ImageServer
 
@@ -2086,7 +2086,7 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	// Verify the caller has access to the image if it's from a different project, and to retrieve the image's metadata
 	// (such as profiles) so they can be applied to the instance.
 	if imageAuthorizationChecker != nil {
-		err = imageAuthorizationChecker(r.Context())
+		err = imageAuthorizationChecker()
 		if err != nil {
 			return response.SmartError(err)
 		}

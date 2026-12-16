@@ -733,7 +733,7 @@ func allowDevLXDPermission(entityType entity.Type, entitlement auth.Entitlement,
 		}
 
 		// Validate whether the user has the needed permission.
-		err = s.Authorizer.CheckPermission(r.Context(), entityURL, entitlement)
+		err = checkRequestPermission(s, r, entityURL, entitlement)
 		if err != nil {
 			return response.DevLXDErrorResponse(err)
 		}

@@ -433,7 +433,7 @@ func imageAccessHandler(entitlement auth.Entitlement) func(d *Daemon, r *http.Re
 			return response.SmartError(err)
 		}
 
-		err = s.Authorizer.CheckPermission(r.Context(), entity.ImageURL(effectiveProjectName, details.image.Fingerprint), entitlement)
+		err = checkRequestPermission(s, r, entity.ImageURL(effectiveProjectName, details.image.Fingerprint), entitlement)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -467,7 +467,7 @@ func imageAliasAccessHandler(entitlement auth.Entitlement) func(d *Daemon, r *ht
 		}
 
 		request.SetContextValue(r, request.CtxEffectiveProjectName, effectiveProjectName)
-		err = s.Authorizer.CheckPermission(r.Context(), u, entitlement)
+		err = checkRequestPermission(s, r, u, entitlement)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -1429,7 +1429,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 	// If the client is not authenticated, CheckPermission will return a http.StatusForbidden api.StatusError.
 	var userCanCreateImages bool
-	err = s.Authorizer.CheckPermission(r.Context(), entity.ProjectURL(imageProject), auth.EntitlementCanCreateImages)
+	err = checkRequestPermission(s, r, entity.ProjectURL(imageProject), auth.EntitlementCanCreateImages)
 	if err != nil && !auth.IsDeniedError(err) {
 		return response.SmartError(err)
 	} else if err == nil {
@@ -1598,7 +1598,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	// instance from an image. Public images and same-project sources need no additional check.
 	// Cluster-internal requests (member-to-member replication) are already trusted and skipped.
 	if !imageUpload && req.Source.Type == api.SourceTypeImage && req.Source.ImageRegistry == "" && !isClusterNotification {
-		var imageAuthorizationChecker func(ctx context.Context) error
+		var imageAuthorizationChecker func() error
 		var sourceImageRef string
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 			instSource := api.InstanceSource{
@@ -1616,7 +1616,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		if imageAuthorizationChecker != nil {
-			err = imageAuthorizationChecker(r.Context())
+			err = imageAuthorizationChecker()
 			if err != nil {
 				return response.SmartError(err)
 			}
