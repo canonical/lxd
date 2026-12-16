@@ -524,7 +524,7 @@ func (r *forwardedResponse) Render(w http.ResponseWriter) error {
 	}
 
 	url := fmt.Sprintf("%s%s", info.Addresses[0], r.request.URL.RequestURI())
-	forwarded, err := http.NewRequest(r.request.Method, url, r.request.Body)
+	forwarded, err := http.NewRequestWithContext(r.request.Context(), r.request.Method, url, r.request.Body)
 	if err != nil {
 		return err
 	}
@@ -542,6 +542,8 @@ func (r *forwardedResponse) Render(w http.ResponseWriter) error {
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = response.Body.Close() }()
 
 	for key := range response.Header {
 		w.Header().Set(key, response.Header.Get(key))
