@@ -1352,6 +1352,10 @@ func ParsePortRange(r string) (base int64, size int64, err error) {
 		return -1, -1, err
 	}
 
+	if base > 65535 {
+		return -1, -1, fmt.Errorf("Invalid port range %q, ports must be between 0 and 65535", r)
+	}
+
 	size = int64(1)
 	if found {
 		if strings.Contains(endStr, "-") {
@@ -1365,6 +1369,10 @@ func ParsePortRange(r string) (base int64, size int64, err error) {
 
 		if size <= base {
 			return -1, -1, errors.New("End port should be higher than start port")
+		}
+
+		if size > 65535 {
+			return -1, -1, fmt.Errorf("Invalid port range %q, ports must be between 0 and 65535", r)
 		}
 
 		size -= base

@@ -300,3 +300,34 @@ func TestSubnetContains(t *testing.T) {
 		assert.Equal(t, tt.expected, SubnetContains(outer, inner), "outer=%q inner=%q", tt.outer, tt.inner)
 	}
 }
+
+func TestParsePortRange(t *testing.T) {
+	tests := []struct {
+		value    string
+		wantBase int64
+		wantSize int64
+		wantErr  bool
+	}{
+		{value: "80", wantBase: 80, wantSize: 1},
+		{value: "0-65535", wantBase: 0, wantSize: 65536},
+		{value: "65536", wantErr: true},
+		{value: "1-65536", wantErr: true},
+		{value: "1-9223372036854775806", wantErr: true},
+		{value: "0-9223372036854775807", wantErr: true},
+		{value: "81-80", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			base, size, err := ParsePortRange(tt.value)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantBase, base)
+			assert.Equal(t, tt.wantSize, size)
+		})
+	}
+}
