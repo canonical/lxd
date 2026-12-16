@@ -261,7 +261,7 @@ static bool change_creds(int pidfd, int ns_fd, cap_t caps, uid_t nsuid, gid_t ns
 	if (prctl(PR_SET_KEEPCAPS, 1))
 		return false;
 
-	for (int i = 0; ARRAY_SIZE(ns_flags); i++) {
+	for (int i = 0; i < ARRAY_SIZE(ns_flags); i++) {
 		if (!change_namespaces(pidfd, ns_fd, ns_flags[i]))
 			return false;
 	}
