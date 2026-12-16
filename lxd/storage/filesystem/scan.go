@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/canonical/lxd/lxd/instance/drivers/edk2"
@@ -237,6 +238,104 @@ func sanitizeReceivedVolume(volMountPath string, isInstance bool, isVM bool, uid
 		if len(disallowed) > 0 {
 			return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
 		}
+	}
+
+	return nil
+}
+
+// isValidCRIUParentSymlink reports whether path (at relPath inside imagesDir) is a CRIU incremental
+// pre-dump "parent" symlink ("<dumpDir>/parent" -> "../<prevDumpDir>") targeting a sibling dump directory.
+func isValidCRIUParentSymlink(imagesDir string, path string, relPath string) bool {
+	dir, base := filepath.Split(relPath)
+	dir = strings.TrimSuffix(dir, string(filepath.Separator))
+	if base != "parent" || dir == "" || strings.Contains(dir, string(filepath.Separator)) {
+		return false
+	}
+
+	target, err := os.Readlink(path)
+	if err != nil {
+		return false
+	}
+
+	prevDir, ok := strings.CutPrefix(target, "../")
+	if !ok || prevDir == "" || prevDir == "." || prevDir == ".." || prevDir == dir || strings.Contains(prevDir, "/") {
+		return false
+	}
+
+	prevInfo, err := os.Lstat(filepath.Join(imagesDir, prevDir))
+	if err != nil {
+		return false
+	}
+
+	return prevInfo.IsDir()
+}
+
+// SanitizeReceivedCRIUDir restores root ownership and 0700 permissions on a received CRIU state
+// directory and rejects disallowed entries (device nodes, special files, multi-link files, and
+// symlinks other than a dump subdirectory's relative "parent" link to a sibling dump directory)
+// after an rsync receive.
+func SanitizeReceivedCRIUDir(imagesDir string) error {
+	return sanitizeReceivedCRIUDir(imagesDir, 0, 0, 0o700)
+}
+
+func sanitizeReceivedCRIUDir(imagesDir string, uid int, gid int, dirPerm os.FileMode) error {
+	err := os.Chown(imagesDir, uid, gid)
+	if err != nil {
+		return fmt.Errorf("Failed restoring ownership of CRIU state directory %q: %w", imagesDir, err)
+	}
+
+	err = os.Chmod(imagesDir, dirPerm)
+	if err != nil {
+		return fmt.Errorf("Failed restoring permissions of CRIU state directory %q: %w", imagesDir, err)
+	}
+
+	var disallowed []string
+
+	err = filepath.WalkDir(imagesDir, func(path string, _ fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+
+		if info.IsDir() {
+			return nil
+		}
+
+		if info.Mode().IsRegular() {
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if ok && stat.Nlink <= 1 {
+				return nil
+			}
+		}
+
+		relPath, err := filepath.Rel(imagesDir, path)
+		if err != nil {
+			return err
+		}
+
+		if info.Mode()&fs.ModeSymlink != 0 && isValidCRIUParentSymlink(imagesDir, path, relPath) {
+			return nil
+		}
+
+		err = os.Remove(path)
+		if err != nil {
+			return err
+		}
+
+		disallowed = append(disallowed, relPath)
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if len(disallowed) > 0 {
+		return fmt.Errorf("CRIU state directory contained disallowed entries: %v", disallowed)
 	}
 
 	return nil

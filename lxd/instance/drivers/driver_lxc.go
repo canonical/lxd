@@ -6338,6 +6338,11 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 						return fmt.Errorf("Failed receiving pre-dump rsync: %w", err)
 					}
 
+					err = filesystem.SanitizeReceivedCRIUDir(imagesDir)
+					if err != nil {
+						return fmt.Errorf("Failed sanitizing pre-dump directory: %w", err)
+					}
+
 					d.logger.Debug("Done receiving pre-dump rsync")
 
 					d.logger.Debug("Waiting to receive pre-dump header")
@@ -6366,6 +6371,11 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			err = rsync.Recv(shared.AddSlash(imagesDir), stateConn, nil, rsyncFeatures)
 			if err != nil {
 				return fmt.Errorf("Failed receiving final dump rsync: %w", err)
+			}
+
+			err = filesystem.SanitizeReceivedCRIUDir(imagesDir)
+			if err != nil {
+				return fmt.Errorf("Failed sanitizing final dump directory: %w", err)
 			}
 
 			d.logger.Debug("Done receiving final dump rsync")
