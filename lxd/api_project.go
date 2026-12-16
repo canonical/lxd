@@ -767,24 +767,51 @@ func isProjectInUse(projectUsedBy []string, skipURLs ...string) bool {
 	return usedByLen > 1 || (usedByLen == 1 && !strings.Contains(filtered[0], "/profiles/default"))
 }
 
-// Common logic between PUT and PATCH.
-func projectChange(ctx context.Context, s *state.State, project *api.Project, req api.ProjectPut) response.Response {
-	// Make a list of config keys that have changed.
+// projectCheckFeatureChanges checks that the changed features can be changed on a project used by the entities in usedBy.
+func projectCheckFeatureChanges(project *api.Project, usedBy []string, featuresChanged []string) error {
+	// Consider the project empty if it is only used by the default profile.
+	if !isProjectInUse(usedBy) {
+		return nil
+	}
+
+	for _, featureChanged := range featuresChanged {
+		// If feature is currently enabled, and it is being changed in the request, it
+		// must be being disabled. So prevent it on non-empty projects.
+		if shared.IsTrue(project.Config[featureChanged]) {
+			return api.StatusErrorf(http.StatusBadRequest, "Project feature %q cannot be disabled on non-empty projects", featureChanged)
+		}
+
+		// If feature is currently disabled, and it is being changed in the request, it
+		// must be being enabled. So check if feature can be enabled on non-empty projects.
+		if shared.IsFalse(project.Config[featureChanged]) && !dbCluster.ProjectFeatures[featureChanged].CanEnableNonEmpty {
+			return api.StatusErrorf(http.StatusBadRequest, "Project feature %q cannot be enabled on non-empty projects", featureChanged)
+		}
+	}
+
+	return nil
+}
+
+// projectConfigChanged returns the config keys that differ between the current and the requested project config.
+func projectConfigChanged(currentConfig map[string]string, reqConfig map[string]string) []string {
 	configChanged := []string{}
-	for key := range project.Config {
-		if req.Config[key] != project.Config[key] {
+	for key := range currentConfig {
+		if reqConfig[key] != currentConfig[key] {
 			configChanged = append(configChanged, key)
 		}
 	}
 
-	for key := range req.Config {
-		_, ok := project.Config[key]
+	for key := range reqConfig {
+		_, ok := currentConfig[key]
 		if !ok {
 			configChanged = append(configChanged, key)
 		}
 	}
 
-	// Record which features have been changed.
+	return configChanged
+}
+
+// projectFeaturesChanged returns the project features among the changed config keys.
+func projectFeaturesChanged(configChanged []string) []string {
 	var featuresChanged []string
 	for _, configKeyChanged := range configChanged {
 		_, isFeature := dbCluster.ProjectFeatures[configKeyChanged]
@@ -793,28 +820,26 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 		}
 	}
 
+	return featuresChanged
+}
+
+// Common logic between PUT and PATCH.
+func projectChange(ctx context.Context, s *state.State, project *api.Project, req api.ProjectPut) response.Response {
+	// Make a list of config keys that have changed.
+	configChanged := projectConfigChanged(project.Config, req.Config)
+
+	// Record which features have been changed.
+	featuresChanged := projectFeaturesChanged(configChanged)
+
 	// Quick checks.
 	if len(featuresChanged) > 0 {
 		if project.Name == api.ProjectDefaultName {
 			return response.BadRequest(errors.New("You cannot change the features of the default project"))
 		}
 
-		// Consider the project empty if it is only used by the default profile.
-		if isProjectInUse(project.UsedBy) {
-			// Check if feature is allowed to be changed.
-			for _, featureChanged := range featuresChanged {
-				// If feature is currently enabled, and it is being changed in the request, it
-				// must be being disabled. So prevent it on non-empty projects.
-				if shared.IsTrue(project.Config[featureChanged]) {
-					return response.BadRequest(fmt.Errorf("Project feature %q cannot be disabled on non-empty projects", featureChanged))
-				}
-
-				// If feature is currently disabled, and it is being changed in the request, it
-				// must be being enabled. So check if feature can be enabled on non-empty projects.
-				if shared.IsFalse(project.Config[featureChanged]) && !dbCluster.ProjectFeatures[featureChanged].CanEnableNonEmpty {
-					return response.BadRequest(fmt.Errorf("Project feature %q cannot be enabled on non-empty projects", featureChanged))
-				}
-			}
+		err := projectCheckFeatureChanges(project, project.UsedBy, featuresChanged)
+		if err != nil {
+			return response.SmartError(err)
 		}
 	}
 
@@ -832,7 +857,37 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 
 	// Update the database entry.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		err := limits.AllowProjectUpdate(ctx, s.GlobalConfig, tx, project.Name, req.Config, configChanged)
+		// Check the changes again against the project as it is now, as its config or entities may have changed
+		// since it was loaded.
+		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), project.Name)
+		if err != nil {
+			return err
+		}
+
+		currentProject, err := dbProject.ToAPI(ctx, tx.Tx())
+		if err != nil {
+			return err
+		}
+
+		currentConfigChanged := projectConfigChanged(currentProject.Config, req.Config)
+		currentFeaturesChanged := projectFeaturesChanged(currentConfigChanged)
+		if len(currentFeaturesChanged) > 0 {
+			if project.Name == api.ProjectDefaultName {
+				return api.StatusErrorf(http.StatusBadRequest, "You cannot change the features of the default project")
+			}
+
+			usedBy, err := projectUsedBy(ctx, tx, dbProject)
+			if err != nil {
+				return err
+			}
+
+			err = projectCheckFeatureChanges(currentProject, usedBy, currentFeaturesChanged)
+			if err != nil {
+				return err
+			}
+		}
+
+		err = limits.AllowProjectUpdate(ctx, s.GlobalConfig, tx, project.Name, req.Config, currentConfigChanged)
 		if err != nil {
 			return err
 		}
@@ -842,7 +897,7 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 			return fmt.Errorf("Persist project changes: %w", err)
 		}
 
-		if slices.Contains(configChanged, "features.profiles") {
+		if slices.Contains(currentConfigChanged, "features.profiles") {
 			if shared.IsTrue(req.Config["features.profiles"]) {
 				err = projectCreateDefaultProfile(ctx, tx, project.Name, "", "")
 				if err != nil {
@@ -857,7 +912,7 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 			}
 		}
 
-		if slices.Contains(configChanged, "features.images") && shared.IsFalseOrEmpty(req.Config["features.images"]) && shared.IsTrue(req.Config["features.profiles"]) {
+		if slices.Contains(currentConfigChanged, "features.images") && shared.IsFalseOrEmpty(req.Config["features.images"]) && shared.IsTrue(req.Config["features.profiles"]) {
 			err = dbCluster.InitProjectWithoutImages(ctx, tx.Tx(), project.Name)
 			if err != nil {
 				return err
