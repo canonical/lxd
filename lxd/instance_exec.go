@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strconv"
@@ -266,6 +267,11 @@ func (s *execWs) Do(ctx context.Context, op *operations.Operation) error {
 			return err
 		}
 
+		// Report the cancel when the command ended because the operation was cancelled.
+		if cmdErr == nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+
 		return cmdErr
 	}
 
@@ -286,6 +292,23 @@ func (s *execWs) Do(ctx context.Context, op *operations.Operation) error {
 		}
 	})
 
+	// Kill the command when the operation is cancelled, with or without a control connection. Close the data websockets
+	// first, because a mirror that waits for client input does not end otherwise, and a VM signal can wait on the guest.
+	stopKillOnCancel := context.AfterFunc(ctx, func() {
+		s.connsLock.Lock()
+		conns := maps.Clone(s.conns)
+		s.connsLock.Unlock()
+
+		for fd, conn := range conns {
+			if fd != execWSControl && conn != nil {
+				_ = conn.Close()
+			}
+		}
+
+		cmdKill()
+	})
+	defer stopKillOnCancel()
+
 	// Now that process has started, we can start the control handler.
 	wgEOF.Go(func() {
 		<-s.waitControlConnected.Done() // Indicates control connection has started or command has ended.
@@ -300,18 +323,6 @@ func (s *execWs) Do(ctx context.Context, op *operations.Operation) error {
 
 		l.Debug("Exec control handler started")
 		defer l.Debug("Exec control handler finished")
-
-		done := make(chan struct{}, 1)
-		defer close(done)
-		go func() {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				// If the websocket operation is deleted, abruptly kill the command.
-				// Note that this goroutine is required otherwise we block on conn.NextReader in the for loop below.
-				cmdKill()
-			}
-		}()
 
 		for {
 			mt, r, err := conn.NextReader()
@@ -730,6 +741,15 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 		l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": instName, "PID": cmd.PID(), "recordOutput": post.RecordOutput})
 		l.Debug("Instance process started")
 
+		// Kill the command when the operation is cancelled.
+		stopKillOnCancel := context.AfterFunc(ctx, func() {
+			err := cmd.Signal(unix.SIGKILL)
+			if err != nil {
+				l.Debug("Failed sending SIGKILL signal", logger.Ctx{"err": err})
+			}
+		})
+		defer stopKillOnCancel()
+
 		exitStatus, cmdErr := cmd.Wait()
 		l.Debug("Instance process stopped", logger.Ctx{"err": cmdErr, "exitStatus": exitStatus})
 
@@ -741,6 +761,11 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 
 		if cmdErr != nil {
 			return cmdErr
+		}
+
+		// Report the cancel when the command ended because the operation was cancelled.
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 
 		return nil
