@@ -425,6 +425,70 @@ migration() {
   lxc_remote storage volume delete l1:dir vol1
   lxc_remote storage delete l1:dir
 
+  echo "==> Rsync migration rejects device nodes while allowing whiteouts and FIFOs"
+  lxc_remote storage create l1:dir dir
+  lxc_remote storage create l2:dir dir
+  lxc_remote storage volume create l1:dir vol-dev
+  lxc_remote init testimage l1:c-dev -s dir -c security.privileged=true
+  lxc_remote storage volume attach l1:dir vol-dev c-dev /mnt
+  lxc_remote start l1:c-dev
+  lxc_remote exec l1:c-dev -- mknod /root/devnode c 1 3
+  lxc_remote exec l1:c-dev -- mknod /mnt/devnode c 1 3
+  lxc_remote stop -f l1:c-dev
+
+  if lxc_remote storage volume copy l1:dir/vol-dev l2:dir/vol-dev; then
+    echo "ERROR: Rsync custom volume migration with a device node unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if lxc_remote storage volume show l2:dir vol-dev > /dev/null 2>&1; then
+    echo "ERROR: Target custom volume vol-dev unexpectedly exists after rejected migration" >&2
+    exit 1
+  fi
+
+  lxc_remote storage volume detach l1:dir vol-dev c-dev
+  if lxc_remote copy l1:c-dev l2:c-dev -s dir; then
+    echo "ERROR: Rsync instance migration with a device node unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if lxc_remote info l2:c-dev > /dev/null 2>&1; then
+    echo "ERROR: Target instance c-dev unexpectedly exists after rejected migration" >&2
+    exit 1
+  fi
+
+  lxc_remote storage volume attach l1:dir vol-dev c-dev /mnt
+  lxc_remote start l1:c-dev
+  lxc_remote exec l1:c-dev -- rm /root/devnode /mnt/devnode
+  lxc_remote exec l1:c-dev -- mknod /root/whiteout c 0 0
+  lxc_remote exec l1:c-dev -- mkfifo /root/pipe
+  lxc_remote exec l1:c-dev -- ln -s /proc/self/mounts /root/abs-sym
+  lxc_remote exec l1:c-dev -- mknod /mnt/whiteout c 0 0
+  lxc_remote exec l1:c-dev -- mkfifo /mnt/pipe
+  lxc_remote exec l1:c-dev -- ln -s /proc/self/mounts /mnt/abs-sym
+  lxc_remote stop -f l1:c-dev
+  lxc_remote storage volume detach l1:dir vol-dev c-dev
+
+  # Also verify a non-root owner on the source instance volume directory is reset to 0:0 (mode 0100) on receive.
+  chown 1000:1000 "${LXD_DIR}/storage-pools/dir/containers/c-dev"
+
+  lxc_remote storage volume copy l1:dir/vol-dev l2:dir/vol-dev
+  lxc_remote copy l1:c-dev l2:c-dev -s dir
+  [ "$(stat -c '%u:%g %a' "${lxd2_dir}/storage-pools/dir/containers/c-dev")" = "0:0 100" ]
+
+  lxc_remote storage volume attach l2:dir vol-dev c-dev /mnt
+  lxc_remote start l2:c-dev
+  lxc_remote query "l2:/1.0/instances/c-dev/files?path=/root" | jq --exit-status 'any(. == "whiteout") and any(. == "pipe") and any(. == "abs-sym")'
+  [ "$(lxc_remote exec l2:c-dev -- stat -c '%F %t:%T' /mnt/whiteout)" = "character special file 0:0" ]
+  [ "$(lxc_remote exec l2:c-dev -- stat -c '%F' /mnt/pipe)" = "fifo" ]
+  [ "$(lxc_remote exec l2:c-dev -- readlink /mnt/abs-sym)" = "/proc/self/mounts" ]
+  [ "$(lxc_remote exec l2:c-dev -- readlink /root/abs-sym)" = "/proc/self/mounts" ]
+  lxc_remote delete -f l1:c-dev l2:c-dev
+  lxc_remote storage volume delete l1:dir vol-dev
+  lxc_remote storage volume delete l2:dir vol-dev
+  lxc_remote storage delete l1:dir
+  lxc_remote storage delete l2:dir
+
   echo "==> Migration refuses an oversized control message"
 
   (
