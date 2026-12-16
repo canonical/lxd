@@ -1122,16 +1122,17 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 
 		// Load profiles.
 		if len(req.Profiles) > 0 {
-			profileFilters := make([]dbCluster.ProfileFilter, 0, len(req.Profiles))
+			seen := make(map[string]bool, len(req.Profiles))
 			for _, profileName := range req.Profiles {
-				profileName := profileName
-				profileFilters = append(profileFilters, dbCluster.ProfileFilter{
-					Project: &profileProject,
-					Name:    &profileName,
-				})
+				if seen[profileName] {
+					return api.StatusErrorf(http.StatusBadRequest, "Duplicate profile found in request")
+				}
+
+				seen[profileName] = true
 			}
 
-			dbProfiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), profileFilters...)
+			// Load all profiles of the project rather than building a query from the client provided list.
+			dbProfiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), dbCluster.ProfileFilter{Project: &profileProject})
 			if err != nil {
 				return err
 			}
