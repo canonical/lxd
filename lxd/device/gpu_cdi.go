@@ -58,7 +58,7 @@ func startCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *
 		}
 
 		// Remove the CDI device files (both unix-char and disk devices as long as JSON CDI metadata files).
-		if strings.HasPrefix(e.Name(), filesystem.PathNameEncode(cdi.CDIUnixPrefix+"."+d.name+".")) ||
+		if unixDeviceIsOurFile(e.Name(), cdi.CDIUnixPrefix, d.name, "") ||
 			strings.HasPrefix(e.Name(), filesystem.PathNameEncode(cdi.CDIDiskPrefix+"."+d.name+".")) ||
 			path == hooksFilePath || path == deviceConfigFilePath {
 			err = os.Remove(path)
