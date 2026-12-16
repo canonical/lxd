@@ -7218,10 +7218,13 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) (err error) {
 		return errors.New("Stateful migration requires migration.stateful to be set to true")
 	}
 
-	// Setup a new operation.
-	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), operationlock.ActionMigrate, nil, false, true)
-	if err != nil {
-		return err
+	// Setup a new operation, unless the caller already holds the instance operation and releases it itself.
+	var op *operationlock.InstanceOperation
+	if args.InstanceOperation == nil {
+		op, err = operationlock.CreateWaitGet(d.Project().Name, d.Name(), operationlock.ActionMigrate, nil, false, true)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Wait for essential migration connections before negotiation.
