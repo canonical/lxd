@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
@@ -55,7 +56,7 @@ func TestServeDNS_AXFRLargeZone(t *testing.T) {
 		return zone, nil
 	}}
 
-	h := dnsHandler{server: s}
+	h := &dnsHandler{server: s}
 
 	r := new(dns.Msg)
 	r.SetQuestion("example.net.", dns.TypeAXFR)
@@ -88,4 +89,54 @@ func TestServeDNS_AXFRLargeZone(t *testing.T) {
 	require.Len(t, w.messages, 1)
 	assert.True(t, w.messages[0].Truncated)
 	assert.Empty(t, w.messages[0].Answer)
+}
+
+// blockingResponseWriter is a mockResponseWriter whose WriteMsg waits until unblock is closed.
+type blockingResponseWriter struct {
+	mockResponseWriter
+	writing chan struct{}
+	unblock chan struct{}
+}
+
+func (m *blockingResponseWriter) WriteMsg(msg *dns.Msg) error {
+	close(m.writing)
+	<-m.unblock
+	return m.mockResponseWriter.WriteMsg(msg)
+}
+
+func TestServeDNS_BlockedWriteDoesNotBlockOtherQueries(t *testing.T) {
+	h := &dnsHandler{server: &Server{}}
+
+	r := new(dns.Msg)
+	r.SetQuestion("example.net.", dns.TypeSOA)
+
+	addr, err := net.ResolveTCPAddr("tcp", "127.0.0.1:12345")
+	require.NoError(t, err)
+
+	blocked := &blockingResponseWriter{
+		mockResponseWriter: mockResponseWriter{remoteAddr: addr},
+		writing:            make(chan struct{}),
+		unblock:            make(chan struct{}),
+	}
+
+	defer close(blocked.unblock)
+
+	go h.ServeDNS(blocked, r)
+	<-blocked.writing
+
+	done := make(chan struct{})
+	w := &mockResponseWriter{remoteAddr: addr}
+
+	go func() {
+		h.ServeDNS(w, r)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Query blocked by a client that does not read its answer")
+	}
+
+	require.Len(t, w.messages, 1)
 }
