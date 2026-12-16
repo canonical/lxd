@@ -6527,7 +6527,9 @@ func (n *ovn) poolHealthCheckSupported() error {
 // checkLoadBalancerPoolInstances check if any of the load balancer ports reference a pool of instances.
 // It checks the instances in the pool and returns port maps for the respective parent load balancer.
 // Instances which are stopped are filtered out and not included in the port maps.
-func (n *ovn) checkLoadBalancerPoolInstances(listenAddress net.IP, forward api.NetworkLoadBalancerPut) ([]*loadBalancerPortMap, error) {
+// The targetCount is the number of targets in the port maps of the other port specifications, and
+// the pool instance targets are added to it to enforce the load balancer target limit.
+func (n *ovn) checkLoadBalancerPoolInstances(listenAddress net.IP, forward api.NetworkLoadBalancerPut, targetCount int64) ([]*loadBalancerPortMap, error) {
 	healthCheckSupportedErr := n.poolHealthCheckSupported()
 	var portMaps []*loadBalancerPortMap
 
@@ -6542,7 +6544,7 @@ func (n *ovn) checkLoadBalancerPoolInstances(listenAddress net.IP, forward api.N
 		return nil, fmt.Errorf("Failed getting OVN client: %w", err)
 	}
 
-	for _, portSpec := range forward.Ports {
+	for portSpecID, portSpec := range forward.Ports {
 		if portSpec.TargetPool != "" {
 			var pool *api.NetworkLoadBalancerPool
 
@@ -6654,6 +6656,12 @@ func (n *ovn) checkLoadBalancerPoolInstances(listenAddress net.IP, forward api.N
 							continue
 						}
 
+						// Each pool port specification has a single listen port, so each address is one target.
+						targetCount++
+						if targetCount > loadBalancerMaxTargets {
+							return nil, fmt.Errorf("Too many targets in port specification %d, a load balancer can have at most %d targets", portSpecID, loadBalancerMaxTargets)
+						}
+
 						portMap.targets = append(portMap.targets, forwardTarget{
 							address: ip,
 							instance: &forwardTargetInstance{
@@ -6705,7 +6713,12 @@ func (n *ovn) loadBalancerValidate(listenAddress net.IP, forward api.NetworkLoad
 		return nil, err
 	}
 
-	portMapsPools, err := n.checkLoadBalancerPoolInstances(listenAddress, forward)
+	var targetCount int64
+	for _, portMap := range portMaps {
+		targetCount += int64(len(portMap.listenPorts)) * int64(len(portMap.targets))
+	}
+
+	portMapsPools, err := n.checkLoadBalancerPoolInstances(listenAddress, forward, targetCount)
 	if err != nil {
 		return nil, err
 	}

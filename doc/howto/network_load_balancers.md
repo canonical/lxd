@@ -204,6 +204,9 @@ Example:
 lxc network load-balancer port add my-ovn-network 192.0.2.178 tcp 443 target_pool=https
 ```
 
+A port specification with a target pool is load balanced to every address of the running pool instances in the network.
+Each of these addresses counts as one combination toward the limit of 1048576.
+
 ### Port properties
 
 Network load balancer ports have the following properties:
