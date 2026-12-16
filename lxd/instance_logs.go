@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -25,6 +26,9 @@ import (
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/version"
 )
+
+// instanceDirMaxEntries is the maximum number of entries listed from a directory of an instance volume.
+const instanceDirMaxEntries = 50000
 
 var instanceLogCmd = APIEndpoint{
 	Name:        "instanceLog",
@@ -459,25 +463,14 @@ func instanceExecOutputsGet(d *Daemon, r *http.Request) response.Response {
 	defer func() { _ = execOutputRoot.Close() }()
 
 	// Read exec record-output files
-	execOutputDir, err := execOutputRoot.Open(".")
+	fileNames, err := instanceDirNames(execOutputRoot, func(f fs.DirEntry) bool { return validExecOutputFileName(f.Name()) })
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer func() { _ = execOutputDir.Close() }()
-
-	dents, err := execOutputDir.ReadDir(-1)
-	if err != nil {
-		return response.SmartError(err)
-	}
-
-	result := []string{}
-	for _, f := range dents {
-		if !validExecOutputFileName(f.Name()) {
-			continue
-		}
-
-		result = append(result, api.NewURL().Path(version.APIVersion, "instances", name, "logs", "exec-output", f.Name()).String())
+	result := make([]string, 0, len(fileNames))
+	for _, fileName := range fileNames {
+		result = append(result, api.NewURL().Path(version.APIVersion, "instances", name, "logs", "exec-output", fileName).String())
 	}
 
 	return response.SyncResponse(true, result)
@@ -741,4 +734,43 @@ func validExecOutputFileName(fName string) bool {
 
 	return (strings.HasSuffix(fName, ".stdout") || strings.HasSuffix(fName, ".stderr")) &&
 		strings.HasPrefix(fName, "exec_")
+}
+
+// instanceDirNames returns the sorted names of the matching entries of the directory opened as root, failing past instanceDirMaxEntries.
+func instanceDirNames(root *os.Root, match func(entry fs.DirEntry) bool) ([]string, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = dir.Close() }()
+
+	// Read in batches so that memory use does not follow the size of the directory.
+	names := []string{}
+	for {
+		entries, err := dir.ReadDir(1000)
+		for _, entry := range entries {
+			if !match(entry) {
+				continue
+			}
+
+			if len(names) >= instanceDirMaxEntries {
+				return nil, api.StatusErrorf(http.StatusBadRequest, "Too many entries to list (limit is %d)", instanceDirMaxEntries)
+			}
+
+			names = append(names, entry.Name())
+		}
+
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	slices.Sort(names)
+
+	return names, nil
 }
