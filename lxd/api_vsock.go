@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net/http"
+	"sync"
 
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
@@ -12,7 +13,38 @@ import (
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/util"
+	"github.com/canonical/lxd/shared/api"
 )
+
+// agentAuthMax is the number of requests a VM can have going through authentication at once.
+const agentAuthMax = 64
+
+var (
+	agentAuths   = map[int]int{}
+	agentAuthsMu sync.Mutex
+)
+
+// agentAuthStart registers an authentication attempt for the vsock ID and returns a function to call once it is over.
+func agentAuthStart(vsockID int) (func(), error) {
+	agentAuthsMu.Lock()
+	defer agentAuthsMu.Unlock()
+
+	if agentAuths[vsockID] >= agentAuthMax {
+		return nil, api.NewStatusError(http.StatusTooManyRequests, "Too many concurrent requests")
+	}
+
+	agentAuths[vsockID]++
+
+	return func() {
+		agentAuthsMu.Lock()
+		defer agentAuthsMu.Unlock()
+
+		agentAuths[vsockID]--
+		if agentAuths[vsockID] <= 0 {
+			delete(agentAuths, vsockID)
+		}
+	}, nil
+}
 
 func authenticateAgentCert(s *state.State, r *http.Request) (bool, instance.Instance, error) {
 	var vsockID int
@@ -23,9 +55,23 @@ func authenticateAgentCert(s *state.State, r *http.Request) (bool, instance.Inst
 		return false, nil, err
 	}
 
+	// The vsock listener only requests a client certificate, so a guest can send requests without one.
+	peerCertificate, err := request.GetPeerCertificate(r)
+	if err != nil {
+		return false, nil, nil
+	}
+
+	// The lookups below run before the guest is trusted, so bound how many a single VM can have in flight.
+	authDone, err := agentAuthStart(vsockID)
+	if err != nil {
+		return false, nil, err
+	}
+
+	defer authDone()
+
 	var clusterInst *cluster.Instance
 
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 
 		clusterInst, err = tx.GetLocalInstanceWithVsockID(ctx, vsockID)
@@ -45,11 +91,6 @@ func authenticateAgentCert(s *state.State, r *http.Request) (bool, instance.Inst
 	}
 
 	agentCert := inst.(instance.VM).AgentCertificate()
-
-	peerCertificate, err := request.GetPeerCertificate(r)
-	if err != nil {
-		return false, nil, err
-	}
 
 	trusted, _ = util.CheckMutualTLS(*peerCertificate, map[string]x509.Certificate{"0": *agentCert})
 	if trusted {

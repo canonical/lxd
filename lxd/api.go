@@ -14,6 +14,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
+	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
 )
 
@@ -120,6 +121,11 @@ func hoistReqVM(f func(*Daemon, instance.Instance, http.ResponseWriter, *http.Re
 	return func(w http.ResponseWriter, r *http.Request) {
 		trusted, inst, err := authenticateAgentCert(d.State(), r)
 		if err != nil {
+			if api.StatusErrorCheck(err, http.StatusTooManyRequests) {
+				http.Error(w, err.Error(), http.StatusTooManyRequests)
+				return
+			}
+
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
