@@ -904,6 +904,15 @@ test_basic_usage() {
   ! lxc start c1 || false
   lxc delete c1
 
+  # The saved runtime state is on the volume a rebuild replaces, so a rebuilt instance must not be stateful.
+  lxc init testimage c1
+  lxd sql global "UPDATE instances SET stateful=1 WHERE name='c1'"
+  lxc query /1.0/instances/c1 | jq --exit-status '.stateful == true'
+  lxc rebuild testimage c1
+  lxc query /1.0/instances/c1 | jq --exit-status '.stateful == false'
+  lxc start c1
+  lxc delete -f c1
+
   # Test rebuilding an instance with an empty file system.
   lxc init testimage c1
   [ "$(lxc config get c1 image.os)" = "BusyBox" ]
