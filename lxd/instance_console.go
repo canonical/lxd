@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -44,7 +45,10 @@ type consoleWs struct {
 	// map dynamic websocket connections to their associated console file
 	dynamic map[*websocket.Conn]*os.File
 
-	// locks needed to access the "conns" member
+	// set when the session ends, after which no websocket can connect
+	closed bool
+
+	// locks needed to access the "conns", "dynamic" and "closed" members
 	connsLock sync.Mutex
 
 	// channel to wait until all websockets are properly connected
@@ -68,6 +72,12 @@ type consoleWs struct {
 	// track either server or client disconnected
 	consoleDone cancel.Canceller
 }
+
+// errConsoleEnded is returned to a websocket that connects after its console session ended.
+var errConsoleEnded = errors.New("Console session has ended")
+
+// errConsoleConnected is returned to a websocket that connects again for a channel that is already connected.
+var errConsoleConnected = errors.New("Console channel is already connected")
 
 // Metadata returns a map of metadata.
 func (s *consoleWs) Metadata() map[string]any {
@@ -118,15 +128,26 @@ func (s *consoleWs) connectConsole(r *http.Request, w http.ResponseWriter) error
 			ws.StartKeepAlive(conn)
 
 			s.connsLock.Lock()
+			if s.closed {
+				s.connsLock.Unlock()
+				_ = conn.Close()
+				return errConsoleEnded
+			}
+
+			if s.conns[fd] != nil {
+				s.connsLock.Unlock()
+				_ = conn.Close()
+				return errConsoleConnected
+			}
+
 			s.conns[fd] = conn
-			s.connsLock.Unlock()
 
 			if fd == -1 {
-				s.controlConnected <- true
+				s.signalControlConnected()
+				s.connsLock.Unlock()
 				return nil
 			}
 
-			s.connsLock.Lock()
 			for i, c := range s.conns {
 				if i != -1 && c == nil {
 					s.connsLock.Unlock()
@@ -169,10 +190,22 @@ func (s *consoleWs) connectVGA(r *http.Request, w http.ResponseWriter) error {
 			logger.Debug("VGA control websocket connected")
 
 			s.connsLock.Lock()
+			if s.closed {
+				s.connsLock.Unlock()
+				_ = conn.Close()
+				return errConsoleEnded
+			}
+
+			if s.conns[fd] != nil {
+				s.connsLock.Unlock()
+				_ = conn.Close()
+				return errConsoleConnected
+			}
+
 			s.conns[fd] = conn
+			s.signalControlConnected()
 			s.connsLock.Unlock()
 
-			s.controlConnected <- true
 			return nil
 		}
 
@@ -183,6 +216,18 @@ func (s *consoleWs) connectVGA(r *http.Request, w http.ResponseWriter) error {
 			_ = conn.Close()
 			return err
 		}
+
+		// Record the channel before the mirror starts, so that the session teardown closes it.
+		s.connsLock.Lock()
+		if s.closed {
+			s.connsLock.Unlock()
+			_ = conn.Close()
+			_ = console.Close()
+			return errConsoleEnded
+		}
+
+		s.dynamic[conn] = console
+		s.connsLock.Unlock()
 
 		// Mirror the console and websocket.
 		go func() {
@@ -207,10 +252,6 @@ func (s *consoleWs) connectVGA(r *http.Request, w http.ResponseWriter) error {
 			}
 		}()
 
-		s.connsLock.Lock()
-		s.dynamic[conn] = console
-		s.connsLock.Unlock()
-
 		return nil
 	}
 
@@ -233,11 +274,23 @@ func (s *consoleWs) Do(ctx context.Context, _ *operations.Operation) error {
 
 func (s *consoleWs) doConsole(ctx context.Context) error {
 	defer logger.Debug("Console websocket finished")
-	<-s.allConnected
+
+	// Wait for the websockets, or end the session when the operation is cancelled first.
+	select {
+	case <-s.allConnected:
+	case <-ctx.Done():
+		conns, _ := s.endSession()
+		closeConsoleWebsockets(conns)
+
+		return ctx.Err()
+	}
 
 	// Get console from instance.
 	console, consoleDisconnectCh, err := s.instance.Console(ctx, s.protocol)
 	if err != nil {
+		conns, _ := s.endSession()
+		closeConsoleWebsockets(conns)
+
 		return err
 	}
 
@@ -334,16 +387,9 @@ func (s *consoleWs) doConsole(ctx context.Context) error {
 
 	close(consoleDisconnectCh)
 
-	// Get the console and control websockets.
-	s.connsLock.Lock()
-	consoleConn := s.conns[0]
-	ctrlConn := s.conns[-1]
-	s.connsLock.Unlock()
-
-	defer func() {
-		_ = consoleConn.Close()
-		_ = ctrlConn.Close()
-	}()
+	// Get the console and control websockets, and refuse the websockets that connect after this point.
+	conns, _ := s.endSession()
+	defer closeConsoleWebsockets(conns)
 
 	// Write a reset escape sequence to the console to cancel any ongoing reads to the handle
 	// and then close it. This ordering is important, close the console before closing the
@@ -359,9 +405,8 @@ func (s *consoleWs) doConsole(ctx context.Context) error {
 		return err
 	}
 
-	// Indicate to the control socket go routine to end if not already.
-	close(s.controlConnected)
-	return nil
+	// Report the cancel when the session ended because the operation was cancelled.
+	return ctx.Err()
 }
 
 func (s *consoleWs) doVGA(ctx context.Context) error {
@@ -395,21 +440,60 @@ func (s *consoleWs) doVGA(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 
-	s.connsLock.Lock()
-	control := s.conns[-1]
-	s.connsLock.Unlock()
-	err := control.Close()
+	// Get the control websocket and the dynamic channels, and refuse the websockets that connect after this point.
+	conns, dynamic := s.endSession()
+
+	var err error
+	control := conns[-1]
+	if control != nil {
+		err = control.Close()
+	}
 
 	// Close all dynamic connections.
-	for conn, console := range s.dynamic {
+	for conn, console := range dynamic {
 		_ = conn.Close()
 		_ = console.Close()
 	}
 
-	// Indicate to the control socket go routine to end if not already.
-	close(s.controlConnected)
+	// Report the cancel when the session ended because the operation was cancelled.
+	if err == nil {
+		err = ctx.Err()
+	}
 
 	return err
+}
+
+// signalControlConnected tells the control handler that the control websocket connected. The caller must hold
+// connsLock and must have checked that the session has not ended.
+func (s *consoleWs) signalControlConnected() {
+	select {
+	case s.controlConnected <- true:
+	default:
+		// The control handler was already told.
+	}
+}
+
+// endSession marks the session as ended, so that no websocket can connect anymore, tells the control handler to end,
+// and returns the websockets and the dynamic channels of the session.
+func (s *consoleWs) endSession() (map[int]*websocket.Conn, map[*websocket.Conn]*os.File) {
+	s.connsLock.Lock()
+	defer s.connsLock.Unlock()
+
+	if !s.closed {
+		s.closed = true
+		close(s.controlConnected)
+	}
+
+	return maps.Clone(s.conns), maps.Clone(s.dynamic)
+}
+
+// closeConsoleWebsockets closes each websocket that connected.
+func closeConsoleWebsockets(conns map[int]*websocket.Conn) {
+	for _, conn := range conns {
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
 }
 
 // swagger:operation POST /1.0/instances/{name}/console instances instance_console_post
