@@ -40,6 +40,7 @@ func connect(ctx context.Context, address string, networkCert *shared.CertInfo, 
 		requestor, err := request.GetRequestorAuditor(ctx)
 		if err == nil {
 			request.SetRequestorHeaders(requestor, req)
+			request.SetCredentialExpiryHeader(ctx, req)
 		}
 
 		return nil, nil

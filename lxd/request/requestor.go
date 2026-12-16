@@ -224,6 +224,17 @@ func SetRequestorHeaders(r *RequestorAuditor, req *http.Request) {
 	}
 }
 
+// SetCredentialExpiryHeader sets the expiry of the credential of the caller in the context, if the context holds a
+// [Requestor] whose credential expires, so that the cluster member that receives a forwarded request can keep it.
+func SetCredentialExpiryHeader(ctx context.Context, req *http.Request) {
+	requestor, err := GetRequestor(ctx)
+	if err != nil || requestor.expiresAt == nil {
+		return
+	}
+
+	req.Header.Set(headerForwardedExpiresAt, requestor.expiresAt.UTC().Format(time.RFC3339Nano))
+}
+
 // ClusterMemberTLSCertificateFingerprint returns the TLS certificate fingerprint of the cluster member that
 // sent the request. It returns an error if the request was not sent by another cluster member.
 func (r *Requestor) ClusterMemberTLSCertificateFingerprint() (string, error) {
@@ -239,11 +250,12 @@ func (r *Requestor) setForwardingDetails(req *http.Request) error {
 	forwardedAddress := req.Header.Get(headerForwardedAddress)
 	forwardedUsername := req.Header.Get(headerForwardedUsername)
 	forwardedProtocol := req.Header.Get(headerForwardedProtocol)
+	forwardedExpiresAt := req.Header.Get(headerForwardedExpiresAt)
 
 	// Requests can only be forwarded from other cluster members.
 	if r.Protocol != ProtocolCluster {
 		// No forwarding headers may be set if the protocol is not ProtocolCluster.
-		if forwardedAddress != "" || forwardedUsername != "" || forwardedProtocol != "" {
+		if forwardedAddress != "" || forwardedUsername != "" || forwardedProtocol != "" || forwardedExpiresAt != "" {
 			return errors.New("Received forwarded request information from non-cluster member")
 		}
 
@@ -282,6 +294,18 @@ func (r *Requestor) setForwardingDetails(req *http.Request) error {
 	r.OriginAddress = forwardedAddress
 	r.Username = forwardedUsername
 	r.Protocol = forwardedProtocol
+
+	// The expiry is that of the forwarded caller's credential, not of the forwarding member's certificate. A member
+	// that does not send it gives no expiry.
+	r.expiresAt = nil
+	if forwardedExpiresAt != "" {
+		expiresAt, err := time.Parse(time.RFC3339Nano, forwardedExpiresAt)
+		if err != nil {
+			return fmt.Errorf("Received forwarded request with invalid credential expiry: %w", err)
+		}
+
+		r.expiresAt = &expiresAt
+	}
 
 	return nil
 }
