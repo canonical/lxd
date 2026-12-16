@@ -66,6 +66,10 @@ import (
 	"github.com/canonical/lxd/shared/version"
 )
 
+// imageMaxAliases is the maximum number of aliases a request can apply to an image, as they are created in a
+// single transaction.
+const imageMaxAliases = 100
+
 var imagesCmd = APIEndpoint{
 	Path:            "images",
 	MetricsType:     entity.TypeImage,
@@ -890,6 +894,10 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, req api.ImagesPost, 
 			}
 		}
 
+		if len(aliasesToApply) > imageMaxAliases {
+			return fmt.Errorf("Too many aliases (%d), the limit is %d", len(aliasesToApply), imageMaxAliases)
+		}
+
 		// Apply the aliases, reassigning any that already exist to the newly copied image. This mirrors
 		// the client-side "ensureImageAliases" behavior used for "lxc image copy --copy-aliases", where an
 		// existing alias is moved to the new image (e.g. copying both the container and VM variants of an
@@ -1498,6 +1506,11 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		imageUpload = true
+	}
+
+	// The upload token metadata holds the aliases of the request that created it, so this also limits them.
+	if len(req.Aliases) > imageMaxAliases {
+		return response.BadRequest(fmt.Errorf("Too many aliases (%d), the limit is %d", len(req.Aliases), imageMaxAliases))
 	}
 
 	// Enforce that if the caller sent an image upload secret, then it must be an image upload
