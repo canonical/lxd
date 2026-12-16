@@ -132,11 +132,26 @@ func UnixDeviceCreate(s *state.State, idmapSet *idmap.IdmapSet, devicesPath stri
 	}
 
 	srcPath := unixDeviceSourcePath(m)
+	srcDevPath := srcPath
+	srcType := ""
+
+	// When nested, the source is bind-mounted into the instance. Hold on to it so that the file that is checked
+	// is the file that gets bind-mounted. O_PATH avoids opening the device itself.
+	if s.OS.RunningInUserNS {
+		srcFile, err := os.OpenFile(srcPath, unix.O_PATH|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, fmt.Errorf("Failed opening source path %q: %w", srcPath, err)
+		}
+
+		defer func() { _ = srcFile.Close() }()
+
+		srcDevPath = fmt.Sprintf("/proc/self/fd/%d", srcFile.Fd())
+	}
 
 	// Get the major/minor of the device we want to create.
 	if m["major"] == "" && m["minor"] == "" {
 		// If no major and minor are set, use those from the device on the host.
-		_, d.Major, d.Minor, err = unixDeviceAttributes(srcPath)
+		srcType, d.Major, d.Minor, err = unixDeviceAttributes(srcDevPath)
 		if err != nil {
 			return nil, fmt.Errorf("Failed to get device attributes for %q: %w", srcPath, err)
 		}
@@ -171,7 +186,7 @@ func UnixDeviceCreate(s *state.State, idmapSet *idmap.IdmapSet, devicesPath stri
 	} else if !defaultMode {
 		// If not specified mode in device config, and default mode is false, then try and
 		// read the source device's mode and use that inside the instance.
-		d.Mode, err = shared.GetPathMode(srcPath)
+		d.Mode, err = shared.GetPathMode(srcDevPath)
 		if err != nil {
 			errno, isErrno := shared.GetErrno(err)
 			if !isErrno || errno != unix.ENOENT {
@@ -193,7 +208,7 @@ func UnixDeviceCreate(s *state.State, idmapSet *idmap.IdmapSet, devicesPath stri
 	// Get the device owner.
 	if shared.IsTrue(m["ownership.inherit"]) {
 		if m["uid"] == "" {
-			_, uid, err := unixDeviceOwnership(srcPath)
+			_, uid, err := unixDeviceOwnership(srcDevPath)
 			if err != nil {
 				return nil, fmt.Errorf("Failed to retrieve host UID of device %q: %w", srcPath, err)
 			}
@@ -202,7 +217,7 @@ func UnixDeviceCreate(s *state.State, idmapSet *idmap.IdmapSet, devicesPath stri
 		}
 
 		if m["gid"] == "" {
-			gid, _, err := unixDeviceOwnership(srcPath)
+			gid, _, err := unixDeviceOwnership(srcDevPath)
 			if err != nil {
 				return nil, fmt.Errorf("Failed to retrieve host GID of device %q: %w", srcPath, err)
 			}
@@ -267,6 +282,11 @@ func UnixDeviceCreate(s *state.State, idmapSet *idmap.IdmapSet, devicesPath stri
 			}
 		}
 	} else {
+		// The source itself is bind-mounted into the instance, so it must be a device of the expected type.
+		if srcType != d.Type {
+			return nil, fmt.Errorf("Source path %q is not a device of the expected type", srcPath)
+		}
+
 		f, err := os.Create(devPath)
 		if err != nil {
 			return nil, err
@@ -274,7 +294,7 @@ func UnixDeviceCreate(s *state.State, idmapSet *idmap.IdmapSet, devicesPath stri
 
 		_ = f.Close()
 
-		err = DiskMount(srcPath, devPath, false, "", nil, "none")
+		err = DiskMount(srcDevPath, devPath, false, "", nil, "none")
 		if err != nil {
 			return nil, err
 		}
