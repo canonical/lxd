@@ -928,6 +928,12 @@ func (d *nicBridged) PostMigrateSend(clusterMoveSourceName string) error {
 	return nil
 }
 
+// isValidBridgeName returns true if name can be used as a bridge interface name.
+// Path-like names are rejected as the name is used to build file paths.
+func isValidBridgeName(name string) bool {
+	return validate.IsInterfaceName(name) == nil
+}
+
 // Remove is run when the device is removed from the instance or the instance is deleted.
 func (d *nicBridged) Remove() error {
 	// Handle the case where validation fails but the device still must be removed.
@@ -938,7 +944,9 @@ func (d *nicBridged) Remove() error {
 
 	// Only act on names that can be a bridge, as the name is used to build paths for dnsmasq
 	// files and to look up the dnsmasq process that gets signalled.
-	if validate.IsInterfaceName(bridgeName) == nil {
+	if bridgeName != "" && !isValidBridgeName(bridgeName) {
+		d.logger.Debug("Skipping dnsmasq cleanup for invalid bridge name", logger.Ctx{"parent": bridgeName})
+	} else if bridgeName != "" {
 		dnsmasq.ConfigMutex.Lock()
 		defer dnsmasq.ConfigMutex.Unlock()
 
@@ -1091,7 +1099,8 @@ func (d *nicBridged) removeFilters(m deviceConfig.Device) {
 	// Read current static DHCP IP allocation configured from dnsmasq host config (if exists).
 	// This covers the case when IPs are not defined in config, but have been assigned in managed DHCP.
 	// The parent name is used to build the dnsmasq config path, so skip invalid names.
-	if validate.IsInterfaceName(m["parent"]) != nil {
+	if !isValidBridgeName(m["parent"]) {
+		d.logger.Debug("Skipping dynamic filter cleanup for invalid bridge name", logger.Ctx{"parent": m["parent"]})
 		return
 	}
 
@@ -1299,6 +1308,11 @@ const (
 
 // networkClearLease clears leases from a running dnsmasq process.
 func (d *nicBridged) networkClearLease(name string, network string, hwaddr string, mode int) error {
+	// The network name is used to build the leases file path, so skip names that can't be a bridge.
+	if !isValidBridgeName(network) {
+		return nil
+	}
+
 	leaseFile := shared.VarPath("networks", network, "dnsmasq.leases")
 
 	// Check that we are in fact running a dnsmasq for the network
