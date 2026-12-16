@@ -239,6 +239,30 @@ test_image_import_dir() {
 test_image_import_existing_alias() {
     ensure_import_testimage
     lxc init testimage c
+
+    sub_test "Verify a request with more aliases than the limit is rejected"
+    curl --silent --unix-socket "${LXD_DIR}/unix.socket" -X POST "lxd/1.0/images" \
+        -H "Content-Type: application/json" \
+        --data "$(jq --null-input --compact-output --exit-status '{source: {type: "instance", name: "c"}, aliases: [range(101) | {name: "alias-limit-\(.)"}]}')" \
+        | jq --exit-status '.error_code == 400 and .error == "Too many aliases (101), the limit is 100"'
+
+    sub_test "Verify copying an image with more aliases than the limit is rejected"
+    local fingerprint
+    fingerprint="$(lxc image info testimage | awk '/^Fingerprint/ {print $2}')"
+    for i in $(seq 100); do
+        lxc image alias create "alias-limit-${i}" "${fingerprint}"
+    done
+
+    lxc project create alias-limit -c features.images=true
+    output="$(! lxc query -X POST --wait "/1.0/images?project=alias-limit" --data "{\"source\":{\"type\":\"image\",\"mode\":\"pull\",\"fingerprint\":\"${fingerprint}\",\"project\":\"default\",\"copy_aliases\":true}}" 2>&1 || false)"
+    echo "${output}" | grep -F "Too many aliases (101), the limit is 100"
+    [ "$(lxc image alias list --project alias-limit --format csv || echo fail)" = "" ]
+    lxc image delete --project alias-limit "${fingerprint}"
+    lxc project delete alias-limit
+    for i in $(seq 100); do
+        lxc image alias delete "alias-limit-${i}"
+    done
+
     lxc publish c --alias newimage --alias image2
     lxc delete c
     lxc image export testimage testimage.file
