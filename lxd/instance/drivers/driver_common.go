@@ -772,6 +772,17 @@ func (d *common) rebuildCommon(ctx context.Context, inst instance.Instance, img 
 		return err
 	}
 
+	// Any saved runtime state was on the deleted volume, and the new volume must not be restored from a state
+	// file supplied by the image.
+	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return tx.UpdateInstanceStatefulFlag(ctx, d.id, false)
+	})
+	if err != nil {
+		return fmt.Errorf("Failed clearing instance stateful flag: %w", err)
+	}
+
+	d.stateful = false
+
 	// Rebuild as empty if there is no image provided.
 	if img == nil {
 		err = pool.CreateInstance(inst, nil)
