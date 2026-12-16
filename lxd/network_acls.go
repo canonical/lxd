@@ -157,24 +157,27 @@ func networkACLsGet(d *Daemon, r *http.Request) response.Response {
 
 	resultString := []string{}
 	resultMap := []api.NetworkACL{}
-	for _, aclName := range aclNames {
-		if !recursion {
+	if !recursion {
+		for _, aclName := range aclNames {
 			resultString = append(resultString, fmt.Sprintf("/%s/network-acls/%s", version.APIVersion, aclName))
-		} else {
-			netACL, err := acl.LoadByName(s, projectName, aclName)
-			if err != nil {
-				continue
-			}
-
-			netACLInfo := netACL.Info()
-			netACLInfo.UsedBy, _ = netACL.UsedBy() // Ignore errors in UsedBy, will return nil.
-
-			resultMap = append(resultMap, *netACLInfo)
 		}
+
+		return response.SyncResponse(true, resultString)
 	}
 
-	if !recursion {
-		return response.SyncResponse(true, resultString)
+	// Find the users of all the ACLs in a single pass.
+	usedBy, _ := acl.UsedByNames(s, projectName, aclNames...) // Ignore errors in UsedBy, will return nil.
+
+	for _, aclName := range aclNames {
+		netACL, err := acl.LoadByName(s, projectName, aclName)
+		if err != nil {
+			continue
+		}
+
+		netACLInfo := netACL.Info()
+		netACLInfo.UsedBy = usedBy[aclName]
+
+		resultMap = append(resultMap, *netACLInfo)
 	}
 
 	return response.SyncResponse(true, resultMap)
