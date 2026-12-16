@@ -3,7 +3,6 @@ package device
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -51,7 +50,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		//  type: string
 		//  defaultdesc: kernel assigned
 		//  shortdesc: Name of the interface inside the instance
-		"name": validate.Optional(validate.IsInterfaceName, func(_ string) error { return nicCheckNamesUnique(instConf) }),
+		"name": validate.Optional(validate.IsInterfaceName, func(value string) error { return nicCheckNameUnique(instConf, value) }),
 		// lxdmeta:generate(entities=device-nic-{bridged+macvlan+sriov+physical}; group=device-conf; key=parent)
 		//
 		// ---
@@ -678,20 +677,21 @@ func nicHasAutoGateway(value string) bool {
 	return false
 }
 
-// nicCheckNamesUnique checks that all the NICs in the instConf's expanded devices have a unique (or unset) name.
-func nicCheckNamesUnique(instConf instance.ConfigReader) error {
-	seenNICNames := []string{}
+// nicCheckNameUnique checks that no other NIC in the instConf's expanded devices uses the name.
+// Each NIC validates its own name, so checking only that name keeps validating all NICs linear per NIC.
+func nicCheckNameUnique(instConf instance.ConfigReader, name string) error {
+	found := false
 
 	for _, devConfig := range instConf.ExpandedDevices() {
-		if devConfig["type"] != "nic" || devConfig["name"] == "" {
+		if devConfig["type"] != "nic" || devConfig["name"] != name {
 			continue
 		}
 
-		if slices.Contains(seenNICNames, devConfig["name"]) {
-			return fmt.Errorf("Duplicate NIC name detected %q", devConfig["name"])
+		if found {
+			return fmt.Errorf("Duplicate NIC name detected %q", name)
 		}
 
-		seenNICNames = append(seenNICNames, devConfig["name"])
+		found = true
 	}
 
 	return nil
