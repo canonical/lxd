@@ -2462,10 +2462,11 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 			strconv.FormatInt(int64(args.pid), 10),
 			strconv.FormatInt(int64(pidFdNr), 10),
 			"1",
-			strconv.FormatInt(args.uid, 10),
-			strconv.FormatInt(args.gid, 10),
-			strconv.FormatInt(args.fsuid, 10),
-			strconv.FormatInt(args.fsgid, 10),
+			// forksyscall switches to these IDs inside the container's user namespace.
+			strconv.FormatInt(args.nsuid, 10),
+			strconv.FormatInt(args.nsgid, 10),
+			strconv.FormatInt(args.nsfsuid, 10),
+			strconv.FormatInt(args.nsfsgid, 10),
 			fuseSource,
 			args.target,
 			fuseOpts)
