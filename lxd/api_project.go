@@ -335,6 +335,10 @@ func projectsPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	err = dbCluster.CheckConfigCount(0, project.Config)
+	if err != nil {
+		return response.SmartError(err)
+	}
 	requestor, err := request.GetRequestor(r.Context())
 	if err != nil {
 		return response.SmartError(err)
