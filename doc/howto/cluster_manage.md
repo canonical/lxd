@@ -144,6 +144,8 @@ When the evacuated cluster member is available again, use the [`lxc cluster rest
     lxc cluster restore <member_name>
 
 This command removes the cluster member's "evacuated" state, migrates the evacuated instances back from the cluster members that were temporarily holding them (using live migration if applicable), then restarts any instances that were shut down.
+If some instances cannot be restored, the command reports them, but the cluster member still returns to a normal running state.
+Run the command again after resolving the issue to restore the remaining instances.
 
 (cluster-evacuation-mode)=
 ### Evacuation mode and live migration
