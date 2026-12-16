@@ -959,6 +959,14 @@ test_projects_restrictions() {
   deps/import-busybox --project p1 --alias testimage
   fingerprint="$(lxc image list -c f --format json | jq -r .[0].fingerprint)"
 
+  # An empty restriction value is the same as an unset key, so enabling restrictions must still refuse the
+  # host path disk of an existing instance.
+  lxc init --empty c-disk
+  lxc config device add c-disk host-path disk source="${TEST_DIR}" path=/mnt
+  ! lxc query --request PATCH /1.0/projects/p1 --data '{\"config\": {\"restricted\": \"true\", \"restricted.devices.disk\": \"\"}}' || false
+  [ "$(lxc project get p1 restricted)" = "false" ]
+  lxc delete c-disk
+
   # Add a volume.
   lxc storage volume create "${pool}" "v-proj$$"
 
