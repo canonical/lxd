@@ -47,8 +47,8 @@ func (d *tpm) validateConfig(instConf instance.ConfigReader) error {
 	rules := map[string]func(string) error{}
 
 	if instConf.Type() == instancetype.Container {
-		rules["path"] = validate.Required(validate.IsNotEmpty, validate.IsNoParentPathComponent)
-		rules["pathrm"] = validate.Required(validate.IsNotEmpty, validate.IsNoParentPathComponent)
+		rules["path"] = validate.Required(validate.IsNotEmpty, validate.IsNoParentPathComponent, unixValidDestPath)
+		rules["pathrm"] = validate.Required(validate.IsNotEmpty, validate.IsNoParentPathComponent, unixValidDestPath)
 	} else {
 		rules["path"] = validate.Optional(validate.IsNotEmpty)
 		rules["pathrm"] = validate.Optional(validate.IsNotEmpty)

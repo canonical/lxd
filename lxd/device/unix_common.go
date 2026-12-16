@@ -80,6 +80,12 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 		return fmt.Errorf("Unix device entry is missing the required \"source\" or \"path\" property")
 	}
 
+	destPath := unixDeviceDestPath(d.config)
+	err = unixValidDestPath(destPath)
+	if err != nil {
+		return fmt.Errorf("Invalid device path %q: %w", destPath, err)
+	}
+
 	return nil
 }
 
@@ -105,7 +111,7 @@ func (d *unixCommon) Register() error {
 		}
 
 		// Derive the host side path for the instance device file.
-		ourPrefix := deviceJoinPath("unix", deviceName)
+		ourPrefix := unixDeviceFilePrefix("unix", deviceName)
 		relativeDestPath := strings.TrimPrefix(unixDeviceDestPath(devConfig), "/")
 		devName := filesystem.PathNameEncode(deviceJoinPath(ourPrefix, relativeDestPath))
 		devPath := filepath.Join(devicesPath, devName)
