@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/canonical/lxd/lxd/ucred"
@@ -25,9 +26,46 @@ import (
 var Debug bool
 
 // RunWrapper is an optional function that's used to wrap rsync, useful for confinement like AppArmor.
-// The socket is the one rsync connects to when sending, if any.
+// The socket is the one rsync connects to when sending, if any, and xattrs reports whether extended
+// attributes are being transferred.
 // It returns a cleanup function that will close the wrapper's environment, and should be called after the command has completed.
-var RunWrapper func(cmd *exec.Cmd, source string, destination string, socket string) (func(), error)
+var RunWrapper func(cmd *exec.Cmd, source string, destination string, socket string, xattrs bool) (func(), error)
+
+// socketBaseDir is the base directory where Send creates private transfer sockets.
+var socketBaseDir = "/run"
+
+// CleanEnv returns a copy of environ with all RSYNC_* variables removed so
+// inherited settings (such as RSYNC_RSH, RSYNC_CONNECT_PROG, RSYNC_PROXY, or
+// RSYNC_OLD_ARGS) cannot alter rsync behavior.
+func CleanEnv(environ []string) []string {
+	cleaned := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "RSYNC_") {
+			continue
+		}
+
+		cleaned = append(cleaned, entry)
+	}
+
+	return cleaned
+}
+
+func hasConfineRootFlag(helpOutput string) bool {
+	return strings.Contains(helpOutput, "--confine-root")
+}
+
+// supportsConfineRoot reports whether the local rsync binary supports --confine-root.
+var supportsConfineRoot = sync.OnceValue(func() bool {
+	cmd := exec.Command("rsync", "--help")
+	cmd.Env = CleanEnv(os.Environ())
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+
+	return hasConfineRootFlag(string(out))
+})
 
 // rsync is a wrapper for the rsync command which will respect RunWrapper.
 func rsync(args ...string) (string, error) {
@@ -37,6 +75,7 @@ func rsync(args ...string) (string, error) {
 
 	// Setup the command.
 	cmd := exec.Command("rsync", args...)
+	cmd.Env = CleanEnv(os.Environ())
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	var stdout bytes.Buffer
@@ -47,7 +86,7 @@ func rsync(args ...string) (string, error) {
 		source := args[len(args)-2]
 		destination := args[len(args)-1]
 
-		cleanup, err := RunWrapper(cmd, source, destination, "")
+		cleanup, err := RunWrapper(cmd, source, destination, "", slices.Contains(args, "--xattrs"))
 		if err != nil {
 			return "", err
 		}
@@ -134,9 +173,9 @@ func CopyFile(source string, dest string, bwlimit string, xattrs bool, rsyncArgs
 	return runRsync(strings.TrimSuffix(source, "/"), dest, bwlimit, xattrs, rsyncArgs...)
 }
 
-// listenPrivate listens on a unix socket in a new directory of dir that only its owner can enter.
+// ListenPrivate listens on a unix socket in a new directory of dir that only its owner can enter.
 // The returned function closes the listener and removes the directory.
-func listenPrivate(dir string) (*net.UnixListener, func(), error) {
+func ListenPrivate(dir string) (*net.UnixListener, func(), error) {
 	// MkdirTemp creates the directory with mode 0700.
 	socketDir, err := os.MkdirTemp(dir, "lxd_rsync_")
 	if err != nil {
@@ -158,8 +197,8 @@ func listenPrivate(dir string) (*net.UnixListener, func(), error) {
 	return l, closeListener, nil
 }
 
-// acceptRoot returns the first connection to l made by a root process.
-func acceptRoot(l *net.UnixListener) (net.Conn, error) {
+// AcceptRoot returns the first connection to l made by a root process.
+func AcceptRoot(l *net.UnixListener) (net.Conn, error) {
 	for {
 		conn, err := l.AcceptUnix()
 		if err != nil {
@@ -200,7 +239,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, tracker *ioprogress
 	 */
 	// Any local user can connect to an abstract socket, so use one that only root can reach.
 	// It lives in /run as socket paths are limited to 108 bytes.
-	l, closeListener, err := listenPrivate("/run")
+	l, closeListener, err := ListenPrivate(socketBaseDir)
 	if err != nil {
 		return err
 	}
@@ -244,10 +283,11 @@ func Send(name string, path string, conn io.ReadWriteCloser, tracker *ioprogress
 		rsyncCmd}...)
 
 	cmd := exec.Command("rsync", args...)
+	cmd.Env = CleanEnv(os.Environ())
 
 	// Call the wrapper if defined.
 	if RunWrapper != nil {
-		cleanup, err := RunWrapper(cmd, path, "", socketPath)
+		cleanup, err := RunWrapper(cmd, path, "", socketPath, slices.Contains(args, "--xattrs"))
 		if err != nil {
 			return err
 		}
@@ -269,7 +309,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, tracker *ioprogress
 	chConn := make(chan *net.Conn, 1)
 
 	go func() {
-		ncConn, err := acceptRoot(l)
+		ncConn, err := AcceptRoot(l)
 		if err != nil {
 			chConn <- nil
 			return
@@ -375,13 +415,18 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
 		args = append(args, rsyncFeatureArgs(features)...)
 	}
 
+	if supportsConfineRoot() {
+		args = append(args, "--confine-root="+path)
+	}
+
 	args = append(args, []string{".", path}...)
 
 	cmd := exec.Command("rsync", args...)
+	cmd.Env = CleanEnv(os.Environ())
 
 	// Call the wrapper if defined.
 	if RunWrapper != nil {
-		cleanup, err := RunWrapper(cmd, "", path, "")
+		cleanup, err := RunWrapper(cmd, "", path, "", slices.Contains(args, "--xattrs"))
 		if err != nil {
 			return err
 		}

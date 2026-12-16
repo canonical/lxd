@@ -18,7 +18,7 @@ lxc_remote() {
         if [ "${arg}" = "--" ] && [ "${injected}" = "0" ]; then
             injected=1
             [ -n "${CLIENT_DEBUG:-}" ] && cmd_args+=("${CLIENT_DEBUG}")
-            [ -n "${LXC_LOCAL}" ] && cmd_args+=('--force-local')
+            [ -n "${LXC_LOCAL:-}" ] && cmd_args+=('--force-local')
             cmd_args+=('--')
         elif [ "${arg}" = "--force-local" ]; then
             continue

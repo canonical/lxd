@@ -2,6 +2,13 @@ package drivers
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func Example_lvm_parseLogicalVolumeName() {
@@ -65,4 +72,45 @@ func Example_lvm_parseLogicalVolumeName() {
 	// virtual-machines_proj_testvm--with--hyphens-snap1--with--hyphens.block.block: snap1-with-hyphens.block
 	// custom_proj_testvol--with--hyphens.block: Unrecognised
 	// custom_proj_testvol--with--hyphens.block-snap1--with--hyphens.block: snap1-with-hyphens.block
+}
+
+func TestLVMRsyncRefreshSnapshotName(t *testing.T) {
+	const id = "abcdef01-2345-4678-9012-abcdef012345"
+	d := &lvm{}
+	d.config = map[string]string{"lvm.use_thinpool": "false"}
+	vol := NewVolume(d, "pool", VolumeTypeCustom, ContentTypeFS, "v-v", nil, nil)
+
+	// Report an existing snapshot named "0" when the shortened UUID is already in use.
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "lvs"), []byte("#!/bin/sh\necho custom_v--v-0\n"), 0o755))
+	t.Setenv("PATH", bin)
+
+	d.config["lvm.vg_name"] = "lxdtest-KGL-non-thinpool-lvm-migration"
+	name, err := d.rsyncRefreshSnapshotName(vol, nil, id)
+	require.NoError(t, err)
+	require.Equal(t, strings.ReplaceAll(id, "-", ""), name)
+
+	// Leave exactly one byte between the escaped LV name and the classic snapshot's -cow suffix.
+	vgLen := unix.DM_NAME_LEN - 1 - len("-custom_v----v--a-cow")
+	d.config["lvm.vg_name"] = strings.Repeat("v", vgLen)
+	name, err = d.rsyncRefreshSnapshotName(vol, []string{"a"}, id)
+	require.NoError(t, err)
+	require.Equal(t, "1", name)
+
+	d.config["lvm.vg_name"] += "v"
+	_, err = d.rsyncRefreshSnapshotName(vol, nil, id)
+	require.ErrorContains(t, err, "No room for a recovery snapshot name")
+}
+
+func TestLVMCreateVolumeSnapshotNameInUse(t *testing.T) {
+	t.Setenv("LXD_DIR", t.TempDir())
+	d := &lvm{common: common{name: "pool"}}
+	vol := NewVolume(d, d.name, VolumeTypeCustom, ContentTypeFS, "target", nil, nil)
+	snap, err := vol.NewSnapshot("a")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(snap.MountPath(), 0o711))
+
+	err = d.CreateVolumeSnapshot(snap, nil)
+	require.ErrorIs(t, err, os.ErrExist)
+	require.DirExists(t, snap.MountPath())
 }
