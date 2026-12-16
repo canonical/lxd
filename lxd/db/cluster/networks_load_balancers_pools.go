@@ -176,12 +176,8 @@ func GetNetworksLoadBalancersByPool(ctx context.Context, tx *sql.Tx, networkID i
 
 // UpdateNetworksLoadBalancerPool updates a single NetworksLoadBalancerPool, replacing its config with the given config.
 func UpdateNetworksLoadBalancerPool(ctx context.Context, tx *sql.Tx, pool *NetworksLoadBalancerPoolRow, config map[string]string) error {
-	_, err := tx.ExecContext(ctx, "DELETE FROM networks_load_balancer_pools_config WHERE network_load_balancer_pool_id=?", pool.ID)
-	if err != nil {
-		return err
-	}
-
-	err = CreateNetworksLoadBalancerPoolConfig(ctx, tx, pool.ID, config)
+	// The config store replaces the existing config and compares the key count with it.
+	err := NetworksLoadBalancerPoolsConfigStore().Set(ctx, tx, pool.ID, config)
 	if err != nil {
 		return err
 	}
