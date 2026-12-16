@@ -37,6 +37,7 @@ import (
 type ovnNet interface {
 	network.Network
 
+	InstanceDevicePortValidateACLDefaults(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, devConfig deviceConfig.Device) error
 	InstanceDevicePortValidateExternalRoutes(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, externalRoutes []*net.IPNet) error
 	InstanceDevicePortAdd(instanceUUID string, deviceName string, deviceConfig deviceConfig.Device) error
 	InstanceDevicePortStart(opts *network.OVNInstanceNICSetupOpts, securityACLsRemove []string) (openvswitch.OVNSwitchPort, error)
@@ -297,6 +298,12 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	// Check the default ACL actions don't change those of a network with ACLs.
+	err = d.network.InstanceDevicePortValidateACLDefaults(instConf.Project(), d.inst, d.name, d.config)
+	if err != nil {
+		return err
 	}
 
 	// Check Security ACLs exist and can be applied to the network.
