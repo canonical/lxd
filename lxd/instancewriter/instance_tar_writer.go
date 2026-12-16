@@ -16,6 +16,9 @@ import (
 	"github.com/canonical/lxd/shared/logger"
 )
 
+// maxXattrSize matches the archive/tar limit for the PAX header holding the extended attributes.
+const maxXattrSize = 1024 * 1024
+
 // InstanceTarWriter provides a TarWriter implementation that handles ID shifting and hardlink tracking.
 type InstanceTarWriter struct {
 	tarWriter *tar.Writer
@@ -141,7 +144,7 @@ func (ctw *InstanceTarWriter) WriteFileInRoot(name string, root *os.Root, srcPat
 
 	// Handle xattrs (for real files only).
 	if link == "" {
-		xattrs, err := shared.GetAllXattr(fdPath)
+		xattrs, err := shared.GetAllXattr(fdPath, maxXattrSize)
 		if err != nil {
 			return fmt.Errorf("Failed reading xattr for %q: %w", srcPath, err)
 		}

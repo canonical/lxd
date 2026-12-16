@@ -84,7 +84,8 @@ func SetSize(fd int, width int, height int) (err error) {
 }
 
 // GetAllXattr retrieves all extended attributes associated with a file, directory or symbolic link.
-func GetAllXattr(path string) (map[string]string, error) {
+// It fails once the names and values add up to more than maxSize bytes.
+func GetAllXattr(path string, maxSize int) (map[string]string, error) {
 	xattrNames, err := xattr.LList(path)
 	if err != nil {
 		// Some filesystems don't support llistxattr() for various reasons.
@@ -96,11 +97,17 @@ func GetAllXattr(path string) (map[string]string, error) {
 		return nil, fmt.Errorf("Failed getting extended attributes from %q: %w", path, err)
 	}
 
+	size := 0
 	var xattrs = make(map[string]string, len(xattrNames))
 	for _, xattrName := range xattrNames {
 		value, err := xattr.LGet(path, xattrName)
 		if err != nil {
 			return nil, fmt.Errorf("Failed getting %q extended attribute from %q: %w", xattrName, path, err)
+		}
+
+		size += len(xattrName) + len(value)
+		if size > maxSize {
+			return nil, fmt.Errorf("Extended attributes of %q exceed %d bytes", path, maxSize)
 		}
 
 		xattrs[xattrName] = string(value)
