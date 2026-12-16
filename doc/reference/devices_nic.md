@@ -95,9 +95,9 @@ Key                      | Type    | Default           | Managed | Description
 `name`                   | string  | kernel assigned   | no      | The name of the interface inside the instance
 `network`                | string  | -                 | no      | The managed network to link the device to (instead of specifying the `nictype` directly)
 `parent`                 | string  | -                 | yes     | The name of the host device (required if specifying the `nictype` directly)
-`security.ipv4_filtering`| bool    | `false`           | no      | Prevent the instance from spoofing another instance's IPv4 address (enables `security.mac_filtering`)
-`security.ipv6_filtering`| bool    | `false`           | no      | Prevent the instance from spoofing another instance's IPv6 address (enables `security.mac_filtering`)
-`security.mac_filtering` | bool    | `false`           | no      | Prevent the instance from spoofing another instance's MAC address
+`security.ipv4_filtering`| bool    | `false`           | no      | Prevent the instance from spoofing another instance's IPv4 address (enables `security.mac_filtering`, requires a native Linux bridge)
+`security.ipv6_filtering`| bool    | `false`           | no      | Prevent the instance from spoofing another instance's IPv6 address (enables `security.mac_filtering`, requires a native Linux bridge)
+`security.mac_filtering` | bool    | `false`           | no      | Prevent the instance from spoofing another instance's MAC address (on an Open vSwitch bridge, only the source MAC address is enforced and the `nftables` firewall driver is required)
 `security.port_isolation`| bool    | `false`           | no      | Prevent the NIC from communicating with other NICs in the network that have port isolation enabled
 `vlan`                   | integer | -                 | no      | The VLAN ID to use for non-tagged traffic (can be `none` to remove port from default VLAN)
 `vlan.tagged`            | integer | -                 | no      | Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic
