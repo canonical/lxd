@@ -418,3 +418,29 @@ func GetRequestorAuditor(ctx context.Context) (*RequestorAuditor, error) {
 func WithRequestorAuditor(ctx context.Context, requestor *RequestorAuditor) context.Context {
 	return context.WithValue(ctx, ctxRequestor, requestor)
 }
+
+// NewRequestorFromAuditor returns a trusted [Requestor] for the caller of the given [RequestorAuditor], with the
+// current identity details from the hook. It returns an error if the hook cannot get the identity of the caller.
+func NewRequestorFromAuditor(ctx context.Context, auditor *RequestorAuditor, hook RequestorHook) (*Requestor, error) {
+	if auditor == nil {
+		return nil, errors.New("Requestor auditor must be set")
+	}
+
+	r := &Requestor{
+		RequestorAuditor: *auditor,
+		clientType:       ClientTypeNormal,
+		isTrusted:        true,
+	}
+
+	err := r.setIdentity(ctx, hook)
+	if err != nil {
+		return nil, err
+	}
+
+	return r, nil
+}
+
+// WithRequestor returns a copy of the context that holds the given [Requestor] for permission checks.
+func WithRequestor(ctx context.Context, requestor *Requestor) context.Context {
+	return context.WithValue(ctx, ctxRequestor, requestor)
+}
