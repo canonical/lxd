@@ -874,6 +874,17 @@ func (r *ProtocolLXD) CopyImage(source ImageServer, image api.Image, args *Image
 				return nil, err
 			}
 
+			// Drop anything a failed download attempt left past the verified data.
+			err = metaFile.Truncate(resp.MetaSize)
+			if err != nil {
+				return nil, err
+			}
+
+			err = rootfsFile.Truncate(resp.RootfsSize)
+			if err != nil {
+				return nil, err
+			}
+
 			// Export image
 			_, err = metaFile.Seek(0, io.SeekStart)
 			if err != nil {
