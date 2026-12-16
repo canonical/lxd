@@ -573,6 +573,7 @@ Set this option to `none` to restrict all IPv4 traffic when {config:option}`devi
 :shortdesc: "IPv4 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv4.routes.external device-nic-bridged-device-conf
@@ -580,6 +581,7 @@ Specify a comma-delimited list of IPv4 static routes for this NIC to add on the 
 :shortdesc: "IPv4 static routes to route to NIC"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network (BGP).
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.address device-nic-bridged-device-conf
@@ -594,6 +596,7 @@ Set this option to `none` to restrict all IPv6 traffic when {config:option}`devi
 :shortdesc: "IPv6 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.routes.external device-nic-bridged-device-conf
@@ -601,6 +604,7 @@ Specify a comma-delimited list of IPv6 static routes for this NIC to add on the 
 :shortdesc: "IPv6 static routes to route to NIC"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network (BGP).
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} limits.egress device-nic-bridged-device-conf
@@ -754,6 +758,7 @@ This option specifies whether to register the VLAN using the GARP VLAN Registrat
 :type: "string"
 Specify a comma-delimited list of IPv4 static addresses to add to the instance.
 In `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/24`.
+In restricted projects, at most 256 addresses can be set.
 ```
 
 ```{config:option} ipv4.gateway device-nic-ipvlan-device-conf
@@ -778,6 +783,7 @@ The `unspec` (0) and `local` (255) routing tables cannot be used.
 :type: "string"
 Specify a comma-delimited list of IPv6 static addresses to add to the instance.
 In `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/64`.
+In restricted projects, at most 256 addresses can be set.
 ```
 
 ```{config:option} ipv6.gateway device-nic-ipvlan-device-conf
@@ -964,6 +970,7 @@ A higher value for this option means that the VM boots first.
 :shortdesc: "IPv4 static routes to route for the NIC"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes to route for this NIC.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv4.routes.external device-nic-ovn-device-conf
@@ -971,6 +978,7 @@ Specify a comma-delimited list of IPv4 static routes to route for this NIC.
 :shortdesc: "IPv4 static routes to route to NIC"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.address device-nic-ovn-device-conf
@@ -985,6 +993,7 @@ Specify a comma-delimited list of IPv4 static routes to route to the NIC and pub
 :shortdesc: "IPv6 static routes to route to the NIC"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes to route to the NIC.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.routes.external device-nic-ovn-device-conf
@@ -992,6 +1001,7 @@ Specify a comma-delimited list of IPv6 static routes to route to the NIC.
 :shortdesc: "IPv6 static routes to route to NIC"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} name device-nic-ovn-device-conf
@@ -1096,12 +1106,14 @@ A higher value for this option means that the VM boots first.
 :shortdesc: "IPv4 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.routes device-nic-p2p-device-conf
 :shortdesc: "IPv6 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} limits.egress device-nic-p2p-device-conf
@@ -1283,6 +1295,7 @@ This option specifies whether to register the VLAN using the GARP VLAN Registrat
 :shortdesc: "IPv4 static addresses to add to the instance"
 :type: "string"
 Specify a comma-delimited list of IPv4 static addresses to add to the instance.
+In restricted projects, at most 256 addresses can be set.
 ```
 
 ```{config:option} ipv4.gateway device-nic-routed-device-conf
@@ -1317,12 +1330,14 @@ The `unspec` (0) and `local` (255) routing tables cannot be used.
 :shortdesc: "IPv4 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.address device-nic-routed-device-conf
 :shortdesc: "IPv6 static addresses to add to the instance"
 :type: "string"
 Specify a comma-delimited list of IPv6 static addresses to add to the instance.
+In restricted projects, at most 256 addresses can be set.
 ```
 
 ```{config:option} ipv6.gateway device-nic-routed-device-conf
@@ -1357,6 +1372,7 @@ The `unspec` (0) and `local` (255) routing tables cannot be used.
 :shortdesc: "IPv6 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} limits.egress device-nic-routed-device-conf

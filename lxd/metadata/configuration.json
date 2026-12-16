@@ -643,7 +643,7 @@
 					},
 					{
 						"ipv4.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv4 static routes for the NIC to add on the host",
 							"type": "string"
@@ -651,7 +651,7 @@
 					},
 					{
 						"ipv4.routes.external": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network (BGP).",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network (BGP).\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv4 static routes to route to NIC",
 							"type": "string"
@@ -667,7 +667,7 @@
 					},
 					{
 						"ipv6.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv6 static routes for the NIC to add on the host",
 							"type": "string"
@@ -675,7 +675,7 @@
 					},
 					{
 						"ipv6.routes.external": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network (BGP).",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network (BGP).\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv6 static routes to route to NIC",
 							"type": "string"
@@ -840,7 +840,7 @@
 					},
 					{
 						"ipv4.address": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static addresses to add to the instance.\nIn `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/24`.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static addresses to add to the instance.\nIn `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/24`.\nIn restricted projects, at most 256 addresses can be set.",
 							"shortdesc": "IPv4 static addresses to add to the instance",
 							"type": "string"
 						}
@@ -862,7 +862,7 @@
 					},
 					{
 						"ipv6.address": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static addresses to add to the instance.\nIn `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/64`.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static addresses to add to the instance.\nIn `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/64`.\nIn restricted projects, at most 256 addresses can be set.",
 							"shortdesc": "IPv6 static addresses to add to the instance",
 							"type": "string"
 						}
@@ -1071,7 +1071,7 @@
 					},
 					{
 						"ipv4.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route for this NIC.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route for this NIC.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv4 static routes to route for the NIC",
 							"type": "string"
@@ -1079,7 +1079,7 @@
 					},
 					{
 						"ipv4.routes.external": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv4 static routes to route to NIC",
 							"type": "string"
@@ -1095,7 +1095,7 @@
 					},
 					{
 						"ipv6.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv6 static routes to route to the NIC",
 							"type": "string"
@@ -1103,7 +1103,7 @@
 					},
 					{
 						"ipv6.routes.external": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv6 static routes to route to NIC",
 							"type": "string"
@@ -1226,14 +1226,14 @@
 					},
 					{
 						"ipv4.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.\nIn restricted projects, at most 256 routes can be set.",
 							"shortdesc": "IPv4 static routes for the NIC to add on the host",
 							"type": "string"
 						}
 					},
 					{
 						"ipv6.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.\nIn restricted projects, at most 256 routes can be set.",
 							"shortdesc": "IPv6 static routes for the NIC to add on the host",
 							"type": "string"
 						}
@@ -1431,7 +1431,7 @@
 					},
 					{
 						"ipv4.address": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static addresses to add to the instance.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static addresses to add to the instance.\nIn restricted projects, at most 256 addresses can be set.",
 							"shortdesc": "IPv4 static addresses to add to the instance",
 							"type": "string"
 						}
@@ -1469,14 +1469,14 @@
 					},
 					{
 						"ipv4.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).\nIn restricted projects, at most 256 routes can be set.",
 							"shortdesc": "IPv4 static routes for the NIC to add on the host",
 							"type": "string"
 						}
 					},
 					{
 						"ipv6.address": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static addresses to add to the instance.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static addresses to add to the instance.\nIn restricted projects, at most 256 addresses can be set.",
 							"shortdesc": "IPv6 static addresses to add to the instance",
 							"type": "string"
 						}
@@ -1514,7 +1514,7 @@
 					},
 					{
 						"ipv6.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).\nIn restricted projects, at most 256 routes can be set.",
 							"shortdesc": "IPv6 static routes for the NIC to add on the host",
 							"type": "string"
 						}
