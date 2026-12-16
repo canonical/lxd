@@ -236,20 +236,24 @@ func Test_IsNoParentPathComponent(t *testing.T) {
 
 func ExampleIsValidCPUSet() {
 	tests := []string{
-		"1",       // valid
-		"1,2,3",   // valid
-		"1-3",     // valid
-		"1-3,4-6", // valid
-		"1-3,4",   // valid
-		"abc",     // invalid syntax
-		"1-",      // invalid syntax
-		"1,",      // invalid syntax
-		"-1",      // invalid syntax
-		",1",      // invalid syntax
-		"1,2,3,3", // invalid: Duplicate CPU
-		"1-2,2",   // invalid: Duplicate CPU
-		"1-2,2-3", // invalid: Duplicate CPU
-		"3-1",     // invalid: Reversed range
+		"1",             // valid
+		"1,2,3",         // valid
+		"1-3",           // valid
+		"1-3,4-6",       // valid
+		"1-3,4",         // valid
+		"abc",           // invalid syntax
+		"1-",            // invalid syntax
+		"1,",            // invalid syntax
+		"-1",            // invalid syntax
+		",1",            // invalid syntax
+		"1,2,3,3",       // invalid: Duplicate CPU
+		"1-2,2",         // invalid: Duplicate CPU
+		"1-2,2-3",       // invalid: Duplicate CPU
+		"3-1",           // invalid: Reversed range
+		"8191",          // valid
+		"8192",          // invalid: Too large
+		"0-8192",        // invalid: Too large
+		"0-99999999999", // invalid: Too large
 	}
 
 	for _, t := range tests {
@@ -271,4 +275,8 @@ func ExampleIsValidCPUSet() {
 	// Cannot define CPU multiple times
 	// Cannot define CPU multiple times
 	// Invalid cpuset range: 3-1
+	// <nil>
+	// CPU value too large in "8192" (must be lower than 8192)
+	// CPU value too large in "0-8192" (must be lower than 8192)
+	// CPU value too large in "0-99999999999" (must be lower than 8192)
 }
