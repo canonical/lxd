@@ -218,3 +218,54 @@ func (s *operationsSuite) Test_RenderTokenSecret() {
 	// The operation keeps its secrets for token validation.
 	s.Equal(metadata, op.Metadata())
 }
+
+func (s *operationsSuite) Test_CancelKeepsFinalStatus() {
+	op := newTestOp(s.Require())
+	op.onRun = func(ctx context.Context, op *Operation) error { return nil }
+
+	// The run hook already ended and stored its final status, but has not cancelled the running context yet.
+	op.status.Store(int64(api.Success))
+
+	s.NoError(op.Cancel())
+	s.Equal(api.Success, op.Status())
+}
+
+func (s *operationsSuite) Test_CancelMarksRunningOperationCancelling() {
+	op := newTestOp(s.Require())
+	op.onRun = func(ctx context.Context, op *Operation) error { return nil }
+
+	s.NoError(op.Cancel())
+	s.Equal(api.Cancelling, op.Status())
+	s.ErrorIs(op.running.Err(), context.Canceled)
+}
+
+func (s *operationsSuite) Test_CancelImmediateKeepsFinalStatus() {
+	op := newTestOp(s.Require())
+
+	// The operation finished and its finalizer cleared the run hook, but the running context is not cancelled yet.
+	op.status.Store(int64(api.Success))
+
+	s.NoError(op.Cancel())
+	s.Equal(api.Success, op.Status())
+	s.Empty(op.Err())
+}
+
+func (s *operationsSuite) Test_CancelImmediateCancelsPendingOperation() {
+	op := newTestOp(s.Require())
+	op.status.Store(int64(api.Pending))
+
+	s.NoError(op.Cancel())
+	s.Equal(api.Cancelled, op.Status())
+	s.Equal(context.Canceled.Error(), op.Err())
+}
+
+func (s *operationsSuite) Test_ConnectAfterFinishReturnsError() {
+	op := newTestOp(s.Require())
+	op.class = operationtype.OperationClassWebsocket
+
+	// The finalizer cleared the connect hook, but the running context is not cancelled yet.
+	op.onConnect = nil
+
+	_, err := op.Connect(nil, nil)
+	s.ErrorContains(err, "Only running operations can be connected")
+}
