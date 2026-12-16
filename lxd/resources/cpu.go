@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/shared/api"
+	"github.com/canonical/lxd/shared/validate"
 )
 
 var sysDevicesCPU = "/sys/devices/system/cpu"
@@ -73,6 +74,11 @@ func parseRangedListToInt64Slice(input string) ([]int64, error) {
 				return nil, fmt.Errorf("Invalid CPU/NUMA set range: %q", chunk)
 			}
 
+			// Bound the range to avoid unbounded loops and allocations.
+			if low < 0 || high >= validate.MaxCPUSetValue {
+				return nil, fmt.Errorf("CPU/NUMA set value too large in %q (must be lower than %d)", chunk, validate.MaxCPUSetValue)
+			}
+
 			for i := low; i <= high; i++ {
 				res = append(res, i)
 			}
@@ -81,6 +87,10 @@ func parseRangedListToInt64Slice(input string) ([]int64, error) {
 			nr, err := strconv.ParseInt(chunk, 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("Invalid CPU/NUMA set value: %w", err)
+			}
+
+			if nr < 0 || nr >= validate.MaxCPUSetValue {
+				return nil, fmt.Errorf("CPU/NUMA set value too large in %q (must be lower than %d)", chunk, validate.MaxCPUSetValue)
 			}
 
 			res = append(res, nr)
