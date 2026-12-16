@@ -360,6 +360,18 @@ static void setxattr_emulate(void)
 	}
 }
 
+static bool lxd_cap_is_set(cap_t caps, cap_value_t cap, cap_flag_t flag)
+{
+	int ret;
+	cap_flag_value_t flagval;
+
+	ret = cap_get_flag(caps, cap, flag, &flagval);
+	if (ret < 0)
+		return false;
+
+	return flagval == CAP_SET;
+}
+
 static void mount_emulate(void)
 {
 	__do_close int fd_mntns = -EBADF, fd_userns = -EBADF, pidfd = -EBADF,
@@ -372,6 +384,7 @@ static void mount_emulate(void)
 	pid_t pid = -1;
 	unsigned long flags = 0;
 	const void *data;
+	cap_t caps;
 
 	pid = atoi(advance_arg(true));
 	pidfd = atoi(advance_arg(true));
@@ -413,6 +426,14 @@ static void mount_emulate(void)
 		_exit(EXIT_FAILURE);
 
 	if (use_fuse) {
+		// The kernel never sees this mount, so check the caller here.
+		caps = cap_get_pid(pid);
+		if (!caps)
+			_exit(EXIT_FAILURE);
+
+		if (!lxd_cap_is_set(caps, CAP_SYS_ADMIN, CAP_EFFECTIVE))
+			_exit(EXIT_FAILURE);
+
 		attach_userns_fd(ns_fd);
 
 		// Attach to pid namespace so that if we spawn a fuse daemon
@@ -441,6 +462,11 @@ static void mount_emulate(void)
 			fuse_source = advance_arg(true);
 			fuse_target = advance_arg(true);
 			fuse_opts = advance_arg(true);
+
+			// Drop the real and saved IDs too: execve() grants full
+			// capabilities to a process whose real UID is 0.
+			if (setresgid(gid, gid, gid) || setresuid(uid, uid, uid))
+				_exit(EXIT_FAILURE);
 
 			if (strcmp(fuse_opts, "") == 0)
 				execlp("mount.fuse", "mount.fuse", fuse_source, fuse_target, (char *) NULL);
@@ -503,18 +529,6 @@ static void mount_emulate(void)
 		if (mount(source, target, fstype, flags, data) < 0)
 			_exit(EXIT_FAILURE);
 	}
-}
-
-static bool lxd_cap_is_set(cap_t caps, cap_value_t cap, cap_flag_t flag)
-{
-	int ret;
-	cap_flag_value_t flagval;
-
-	ret = cap_get_flag(caps, cap, flag, &flagval);
-	if (ret < 0)
-		return false;
-
-	return flagval == CAP_SET;
 }
 
 static void sched_setscheduler_emulate(void)
