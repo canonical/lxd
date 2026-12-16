@@ -15,6 +15,7 @@ import (
 	clusterConfig "github.com/canonical/lxd/lxd/cluster/config"
 	"github.com/canonical/lxd/lxd/db"
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
+	"github.com/canonical/lxd/lxd/network/acl"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
@@ -210,4 +211,108 @@ func Test_patchOIDCGroupsClaimScope(t *testing.T) {
 
 	case1()
 	case2()
+}
+
+func Test_runNetworkOVNACLMigration(t *testing.T) {
+	targets := []ovnACLMigrationTarget{
+		{
+			projectName: "default",
+			aclName:     "acl-a",
+			aclID:       1,
+			aclOVNNets: map[string]acl.NetworkACLUsage{
+				"ovn1": {ID: 10, Name: "ovn1", Type: "ovn"},
+			},
+		},
+		{
+			projectName: "default",
+			aclName:     "acl-b",
+			aclID:       2,
+			aclOVNNets: map[string]acl.NetworkACLUsage{
+				"ovn1": {ID: 10, Name: "ovn1", Type: "ovn"},
+			},
+		},
+	}
+
+	legacyNetworks := map[int64]string{
+		10: "ovn1",
+	}
+
+	t.Run("syncs all memberships before moving defaults and removing legacy rules", func(t *testing.T) {
+		var steps []string
+		reverted := false
+
+		reverter := revert.New()
+		defer reverter.Fail()
+
+		err := runNetworkOVNACLMigration(reverter, targets, legacyNetworks, ovnACLMigrationOps{
+			ensureACL: func(target ovnACLMigrationTarget, transitional bool) (revert.Hook, error) {
+				mode := "final"
+				if transitional {
+					mode = "transitional"
+				}
+
+				steps = append(steps, fmt.Sprintf("ensure:%s:%s", mode, target.aclName))
+				return func() { reverted = true }, nil
+			},
+			syncACLNetworkMembers: func(target ovnACLMigrationTarget, aclNet acl.NetworkACLUsage) error {
+				steps = append(steps, fmt.Sprintf("sync:%s:%s", target.aclName, aclNet.Name))
+				return nil
+			},
+			upgradeNICDefaultRules: func(netID int64, netName string) error {
+				steps = append(steps, "upgrade-defaults:"+netName)
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		require.False(t, reverted)
+		require.Equal(t, []string{
+			"ensure:transitional:acl-a",
+			"ensure:transitional:acl-b",
+			"sync:acl-a:ovn1",
+			"sync:acl-b:ovn1",
+			"upgrade-defaults:ovn1",
+			"ensure:final:acl-a",
+			"ensure:final:acl-b",
+		}, steps)
+	})
+
+	t.Run("retries next startup and preserves completed updates when membership sync fails", func(t *testing.T) {
+		var steps []string
+		reverted := false
+
+		reverter := revert.New()
+		defer reverter.Fail()
+
+		err := runNetworkOVNACLMigration(reverter, targets, legacyNetworks, ovnACLMigrationOps{
+			ensureACL: func(target ovnACLMigrationTarget, transitional bool) (revert.Hook, error) {
+				mode := "final"
+				if transitional {
+					mode = "transitional"
+				}
+
+				steps = append(steps, fmt.Sprintf("ensure:%s:%s", mode, target.aclName))
+				return func() { reverted = true }, nil
+			},
+			syncACLNetworkMembers: func(target ovnACLMigrationTarget, aclNet acl.NetworkACLUsage) error {
+				steps = append(steps, fmt.Sprintf("sync:%s:%s", target.aclName, aclNet.Name))
+				if target.aclName == "acl-b" {
+					return errors.New("transient OVN error")
+				}
+
+				return nil
+			},
+			upgradeNICDefaultRules: func(netID int64, netName string) error {
+				steps = append(steps, "upgrade-defaults:"+netName)
+				return nil
+			},
+		})
+		require.ErrorIs(t, err, errRetryNextTime)
+		require.False(t, reverted, "completed transitional updates must be preserved on retry")
+		require.Equal(t, []string{
+			"ensure:transitional:acl-a",
+			"ensure:transitional:acl-b",
+			"sync:acl-a:ovn1",
+			"sync:acl-b:ovn1",
+		}, steps)
+	})
 }

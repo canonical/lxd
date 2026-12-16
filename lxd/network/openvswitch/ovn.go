@@ -1809,6 +1809,24 @@ func (o *OVN) PortGroupListByProject(projectID int64) ([]OVNPortGroup, error) {
 	return portGroups, nil
 }
 
+// PortGroupMemberUUIDs returns the logical switch port UUIDs belonging to the specified port group.
+func (o *OVN) PortGroupMemberUUIDs(portGroupName OVNPortGroup) ([]OVNSwitchPortUUID, error) {
+	output, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=ports", "find", "port_group",
+		"name="+string(portGroupName),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	fields := strings.Fields(output)
+	ports := make([]OVNSwitchPortUUID, 0, len(fields))
+	for _, field := range fields {
+		ports = append(ports, OVNSwitchPortUUID(field))
+	}
+
+	return ports, nil
+}
+
 // PortGroupMemberChange adds/removes logical switch ports (by UUID) to/from existing port groups.
 func (o *OVN) PortGroupMemberChange(addMembers map[OVNPortGroup][]OVNSwitchPortUUID, removeMembers map[OVNPortGroup][]OVNSwitchPortUUID) error {
 	args := []string{}

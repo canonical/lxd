@@ -111,6 +111,23 @@ func OVNEnsureACLsTransitional(ctx context.Context, s *state.State, l logger.Log
 	return ovnEnsureACLs(ctx, s, l, client, aclProjectName, aclNameIDs, aclNets, aclNames, true, true)
 }
 
+// ovnACLStatus tracks port group creation and rule-application state for an ACL in ovnEnsureACLs.
+type ovnACLStatus struct {
+	name       string
+	uuid       openvswitch.OVNPortGroupUUID
+	aclInfo    *api.NetworkACL
+	addACLNets map[string]NetworkACLUsage
+}
+
+// ovnRemovePendingACLNet removes a per-network port group from pending creation maps once it has already been created.
+func ovnRemovePendingACLNet(statuses []ovnACLStatus, aclName string, netName string) {
+	for _, status := range statuses {
+		if status.name == aclName {
+			delete(status.addACLNets, netName)
+		}
+	}
+}
+
 // ovnEnsureACLs is OVNEnsureACLs with an option to keep pre-split to-lport egress rules next to the from-lport ones.
 func ovnEnsureACLs(ctx context.Context, s *state.State, l logger.Logger, client *openvswitch.OVN, aclProjectName string, aclNameIDs map[string]int64, aclNets map[string]NetworkACLUsage, aclNames []string, reapplyRules bool, legacyEgress bool) (revert.Hook, error) {
 	revert := revert.New()
@@ -144,15 +161,8 @@ func ovnEnsureACLs(ctx context.Context, s *state.State, l logger.Logger, client 
 	}
 
 	// Next check which OVN port groups need creating and which exist already.
-	type aclStatus struct {
-		name       string
-		uuid       openvswitch.OVNPortGroupUUID
-		aclInfo    *api.NetworkACL
-		addACLNets map[string]NetworkACLUsage
-	}
-
-	existingACLPortGroups := []aclStatus{}
-	createACLPortGroups := []aclStatus{}
+	existingACLPortGroups := []ovnACLStatus{}
+	createACLPortGroups := []ovnACLStatus{}
 
 	for _, aclName := range aclNames {
 		portGroupName := OVNACLPortGroupName(aclNameIDs[aclName])
@@ -176,7 +186,7 @@ func ovnEnsureACLs(ctx context.Context, s *state.State, l logger.Logger, client 
 				return nil, fmt.Errorf("Failed loading Network ACL %q: %w", aclName, err)
 			}
 
-			createACLPortGroups = append(createACLPortGroups, aclStatus{name: aclName, aclInfo: aclInfo})
+			createACLPortGroups = append(createACLPortGroups, ovnACLStatus{name: aclName, aclInfo: aclInfo})
 		} else {
 			var aclInfo *api.NetworkACL
 			addACLNets := make(map[string]NetworkACLUsage)
@@ -211,8 +221,8 @@ func ovnEnsureACLs(ctx context.Context, s *state.State, l logger.Logger, client 
 				}
 			}
 
-			// Storing non-nil aclInfo in the aclStatus struct will trigger rule applying.
-			existingACLPortGroups = append(existingACLPortGroups, aclStatus{name: aclName, uuid: portGroupUUID, aclInfo: aclInfo, addACLNets: addACLNets})
+			// Storing non-nil aclInfo in the ovnACLStatus struct will trigger rule applying.
+			existingACLPortGroups = append(existingACLPortGroups, ovnACLStatus{name: aclName, uuid: portGroupUUID, aclInfo: aclInfo, addACLNets: addACLNets})
 		}
 	}
 
@@ -221,8 +231,10 @@ func ovnEnsureACLs(ctx context.Context, s *state.State, l logger.Logger, client 
 	// when we add the rules for the new ACL port groups this doesn't trigger an OVN log error about missing
 	// port groups.
 	referencedACLs := make(map[string]struct{}, 0)
+	referencedEgressDstACLs := make(map[string]struct{}, 0)
 	for _, aclStatus := range createACLPortGroups {
 		ovnAddReferencedACLs(aclStatus.aclInfo, referencedACLs)
+		ovnAddReferencedEgressDstACLs(aclStatus.aclInfo, referencedEgressDstACLs)
 	}
 
 	// Also add referenced ACLs in existing ACL rulesets that are about to have their rules applied.
@@ -232,11 +244,13 @@ func ovnEnsureACLs(ctx context.Context, s *state.State, l logger.Logger, client 
 		}
 
 		ovnAddReferencedACLs(aclStatus.aclInfo, referencedACLs)
+		ovnAddReferencedEgressDstACLs(aclStatus.aclInfo, referencedEgressDstACLs)
 	}
 
 	// Remove any references for our creation ACLs as we don't want to try and create them twice.
 	for _, aclStatus := range createACLPortGroups {
 		delete(referencedACLs, aclStatus.name)
+		delete(referencedEgressDstACLs, aclStatus.name)
 	}
 
 	// Create any missing port groups for the referenced ACLs before creating the requested ACL port groups.
@@ -244,7 +258,12 @@ func ovnEnsureACLs(ctx context.Context, s *state.State, l logger.Logger, client 
 	// Note: We only create the empty port group, we do not add the ACL rules, so it is expected that any
 	// future direct assignment of these referenced ACLs will trigger the ACL rules being added if needed.
 	for aclName := range referencedACLs {
-		portGroupName := OVNACLPortGroupName(aclNameIDs[aclName])
+		aclID, found := aclNameIDs[aclName]
+		if !found {
+			continue
+		}
+
+		portGroupName := OVNACLPortGroupName(aclID)
 
 		// Check if port group exists.
 		portGroupUUID, _, err := client.PortGroupInfo(portGroupName)
@@ -261,6 +280,30 @@ func ovnEnsureACLs(ctx context.Context, s *state.State, l logger.Logger, client 
 			}
 
 			revert.Add(func() { _ = client.PortGroupDelete(portGroupName) })
+		}
+
+		// Egress destination ACL references use per-network port-group address sets to preserve network identity.
+		_, isEgressDst := referencedEgressDstACLs[aclName]
+		if isEgressDst {
+			for _, aclNet := range aclNets {
+				netPortGroupName := OVNACLNetworkPortGroupName(aclID, aclNet.ID)
+				netPortGroupUUID, _, err := client.PortGroupInfo(netPortGroupName)
+				if err != nil {
+					return nil, fmt.Errorf("Failed getting port group UUID for referenced security ACL %q setup: %w", aclName, err)
+				}
+
+				if netPortGroupUUID == "" {
+					l.Debug("Creating empty referenced ACL OVN network port group", logger.Ctx{"networkACL": aclName, "portGroup": netPortGroupName})
+
+					err := client.PortGroupAdd(projectID, netPortGroupName, portGroupName, OVNIntSwitchName(aclNet.ID), OVNIntSwitchRouterPortName(aclNet.ID))
+					if err != nil {
+						return nil, fmt.Errorf("Failed creating port group %q for referenced security ACL %q and network %q setup: %w", netPortGroupName, aclName, aclNet.Name, err)
+					}
+
+					revert.Add(func() { _ = client.PortGroupDelete(netPortGroupName) })
+					ovnRemovePendingACLNet(existingACLPortGroups, aclName, aclNet.Name)
+				}
+			}
 		}
 	}
 
@@ -387,12 +430,12 @@ func ovnAddReferencedACLs(info *api.NetworkACL, referencedACLNames map[string]st
 				continue // Skip subjects already seen.
 			}
 
-			if slices.Contains(append(ruleSubjectInternalAliases, ruleSubjectExternalAliases...), subject) {
-				continue // Skip special reserved subjects that are not ACL names.
+			if strings.HasPrefix(subject, "@") || slices.Contains(append(ruleSubjectInternalAliases, ruleSubjectExternalAliases...), subject) {
+				continue // Skip special reserved subjects and network peers that are not ACL names.
 			}
 
-			if validate.IsNetworkAddressCIDR(subject) == nil || validate.IsNetworkRange(subject) == nil {
-				continue // Skip if the subject is an IP CIDR or IP range.
+			if net.ParseIP(subject) != nil || validate.IsNetworkAddressCIDR(subject) == nil || validate.IsNetworkRange(subject) == nil {
+				continue // Skip if the subject is an IP, IP CIDR, or IP range.
 			}
 
 			// Anything else must be a referenced ACL name.
@@ -407,6 +450,32 @@ func ovnAddReferencedACLs(info *api.NetworkACL, referencedACLNames map[string]st
 
 	for _, rule := range info.Egress {
 		addACLNamesFrom(shared.SplitNTrimSpace(rule.Destination, ",", -1, true))
+	}
+}
+
+// ovnAddReferencedEgressDstACLs adds to referencedACLNames any ACLs referenced as destinations of enabled egress rules.
+func ovnAddReferencedEgressDstACLs(info *api.NetworkACL, referencedACLNames map[string]struct{}) {
+	for _, rule := range info.Egress {
+		if rule.State == "disabled" {
+			continue
+		}
+
+		for _, subject := range shared.SplitNTrimSpace(rule.Destination, ",", -1, true) {
+			_, found := referencedACLNames[subject]
+			if found {
+				continue
+			}
+
+			if strings.HasPrefix(subject, "@") || slices.Contains(append(ruleSubjectInternalAliases, ruleSubjectExternalAliases...), subject) {
+				continue
+			}
+
+			if net.ParseIP(subject) != nil || validate.IsNetworkAddressCIDR(subject) == nil || validate.IsNetworkRange(subject) == nil {
+				continue
+			}
+
+			referencedACLNames[subject] = struct{}{}
+		}
 	}
 }
 
@@ -489,11 +558,8 @@ func ovnApplyToPortGroup(l logger.Logger, client *openvswitch.OVN, aclInfo *api.
 		netPortGroupName := OVNACLNetworkPortGroupName(aclNameIDs[aclInfo.Name], aclNet.ID)
 		l.Debug("Applying network specific ACL rules to network OVN port group", logger.Ctx{"networkACL": aclInfo.Name, "network": aclNet.Name, "portGroup": netPortGroupName})
 
-		// Setup per-network dynamic replacements for @internal/@external subject port selectors.
-		matchReplace := map[string]string{
-			"@" + ruleSubjectInternal: fmt.Sprintf("@%s", OVNIntSwitchPortGroupName(aclNet.ID)),
-			"@" + ruleSubjectExternal: fmt.Sprintf(`"%s"`, OVNIntSwitchRouterPortName(aclNet.ID)),
-		}
+		// Setup per-network dynamic replacements for @internal/@external subject selectors.
+		matchReplace := ovnNetworkACLMatchReplace(aclNet.ID)
 
 		err = client.PortGroupSetACLRules(netPortGroupName, matchReplace, networkRules...)
 		if err != nil {
@@ -502,6 +568,32 @@ func ovnApplyToPortGroup(l logger.Logger, client *openvswitch.OVN, aclInfo *api.
 	}
 
 	return nil
+}
+
+const (
+	ovnRuleSubjectInternalDstPlaceholder = "$lxd_internal_dst"
+	ovnRuleSubjectExternalDstPlaceholder = "$lxd_external_dst"
+	ovnRuleSubjectNetSuffixPlaceholder   = "_$lxd_net_suffix"
+	ovnRuleSubjectIntPGIP4Placeholder    = "$lxd_int_pg_ip4"
+	ovnRuleSubjectIntPGIP6Placeholder    = "$lxd_int_pg_ip6"
+)
+
+// ovnNetworkACLMatchReplace returns per-network dynamic match replacements for @internal/@external and ACL selectors.
+func ovnNetworkACLMatchReplace(networkID int64) map[string]string {
+	intPortGroup := OVNIntSwitchPortGroupName(networkID)
+	addrSetPrefix := OVNIntSwitchPortGroupAddressSetPrefix(networkID)
+
+	return map[string]string{
+		"@" + ruleSubjectInternal: fmt.Sprintf("@%s", intPortGroup),
+		"@" + ruleSubjectExternal: fmt.Sprintf(`"%s"`, OVNIntSwitchRouterPortName(networkID)),
+		// Use the internal switch port-group address sets so @internal matches instance NICs without matching the internal router gateway IP.
+		ovnRuleSubjectInternalDstPlaceholder: fmt.Sprintf("(ip4.dst == $%s_ip4 || ip6.dst == $%s_ip6)", intPortGroup, intPortGroup),
+		// Exclude multicast, IPv4 limited broadcast, and IPv6 link-local so @external only matches routable external unicast destinations.
+		ovnRuleSubjectExternalDstPlaceholder: fmt.Sprintf("((ip4 && !ip4.mcast && ip4.dst != 255.255.255.255 && ip4.dst != $%s_ip4) || (ip6 && !ip6.mcast && ip6.dst != fe80::/10 && ip6.dst != $%s_ip6))", addrSetPrefix, addrSetPrefix),
+		ovnRuleSubjectNetSuffixPlaceholder:   fmt.Sprintf("_net%d", networkID),
+		ovnRuleSubjectIntPGIP4Placeholder:    fmt.Sprintf("$%s_ip4", intPortGroup),
+		ovnRuleSubjectIntPGIP6Placeholder:    fmt.Sprintf("$%s_ip6", intPortGroup),
+	}
 }
 
 // ovnRuleCriteriaToOVNACLRule converts a LXD ACL rule into an OVNACLRule for an OVN port group or network.
@@ -545,9 +637,11 @@ func ovnRuleCriteriaToOVNACLRule(direction string, rule *api.NetworkACLRule, por
 		matchParts = []string{fmt.Sprintf("inport == @%s || outport == @%s", portGroupName, portGroupName)}
 	}
 
+	fromLport := portGroupRule.Direction == "from-lport"
+
 	// Add subject filters.
 	if rule.Source != "" {
-		match, netSpecificMatch, networkPeers, err := ovnRuleSubjectToOVNACLMatch("src", aclNameIDs, peerTargetNetIDs, shared.SplitNTrimSpace(rule.Source, ",", -1, false)...)
+		match, netSpecificMatch, networkPeers, err := ovnRuleSubjectToOVNACLMatch("src", fromLport, aclNameIDs, peerTargetNetIDs, shared.SplitNTrimSpace(rule.Source, ",", -1, false)...)
 		if err != nil {
 			return openvswitch.OVNACLRule{}, false, nil, err
 		}
@@ -561,7 +655,7 @@ func ovnRuleCriteriaToOVNACLRule(direction string, rule *api.NetworkACLRule, por
 	}
 
 	if rule.Destination != "" {
-		match, netSpecificMatch, networkPeers, err := ovnRuleSubjectToOVNACLMatch("dst", aclNameIDs, peerTargetNetIDs, shared.SplitNTrimSpace(rule.Destination, ",", -1, false)...)
+		match, netSpecificMatch, networkPeers, err := ovnRuleSubjectToOVNACLMatch("dst", fromLport, aclNameIDs, peerTargetNetIDs, shared.SplitNTrimSpace(rule.Destination, ",", -1, false)...)
 		if err != nil {
 			return openvswitch.OVNACLRule{}, false, nil, err
 		}
@@ -621,8 +715,10 @@ func ovnRulePortToOVNACLMatch(protocol string, direction string, portCriteria ..
 }
 
 // ovnRuleSubjectToOVNACLMatch converts direction (src/dst) and subject criteria list into an OVN match statement.
+// If fromLport is true and direction is "dst", port-based selectors are emitted as address-set matches because
+// outport is not populated during OVN's from-lport ACL stage.
 // Returns a bool indicating if any of the subjects are network specific.
-func ovnRuleSubjectToOVNACLMatch(direction string, aclNameIDs map[string]int64, peerTargetNetIDs map[db.NetworkPeer]int64, subjectCriteria ...string) (string, bool, []db.NetworkPeer, error) {
+func ovnRuleSubjectToOVNACLMatch(direction string, fromLport bool, aclNameIDs map[string]int64, peerTargetNetIDs map[db.NetworkPeer]int64, subjectCriteria ...string) (string, bool, []db.NetworkPeer, error) {
 	fieldParts := make([]string, 0, len(subjectCriteria))
 	networkSpecific := false
 	networkPeersNeeded := make([]db.NetworkPeer, 0)
@@ -673,17 +769,27 @@ func ovnRuleSubjectToOVNACLMatch(direction string, aclNameIDs map[string]int64, 
 				// If not valid IP subnet, check if subject is ACL name or network peer name.
 				var subjectPortSelector openvswitch.OVNPortGroup
 				if slices.Contains(ruleSubjectInternalAliases, subjectCriterion) {
+					networkSpecific = true
+					if fromLport && direction == "dst" {
+						fieldParts = append(fieldParts, ovnRuleSubjectInternalDstPlaceholder)
+						continue
+					}
+
 					// Use pseudo port group name for special reserved port selector types.
 					// These will be expanded later for each network specific rule.
 					// Convert deprecated #internal to non-deprecated @internal if needed.
 					subjectPortSelector = openvswitch.OVNPortGroup(ruleSubjectInternal)
-					networkSpecific = true
 				} else if slices.Contains(ruleSubjectExternalAliases, subjectCriterion) {
+					networkSpecific = true
+					if fromLport && direction == "dst" {
+						fieldParts = append(fieldParts, ovnRuleSubjectExternalDstPlaceholder)
+						continue
+					}
+
 					// Use pseudo port group name for special reserved port selector types.
 					// These will be expanded later for each network specific rule.
 					// Convert deprecated #external to non-deprecated @external if needed.
 					subjectPortSelector = openvswitch.OVNPortGroup(ruleSubjectExternal)
-					networkSpecific = true
 				} else if strings.HasPrefix(subjectCriterion, "@") {
 					// Subject is a network peer name. Convert to address set criteria.
 					peerParts := strings.SplitN(strings.TrimPrefix(subjectCriterion, "@"), "/", 2)
@@ -715,6 +821,14 @@ func ovnRuleSubjectToOVNACLMatch(direction string, aclNameIDs map[string]int64, 
 					}
 
 					subjectPortSelector = OVNACLPortGroupName(aclID)
+					if fromLport && direction == "dst" {
+						// Scope ACL-name egress destinations to the per-network ACL port group and intersect with
+						// the network's internal switch port group to exclude the router gateway IP and isolate
+						// overlapping subnets on other OVN networks.
+						networkSpecific = true
+						fieldParts = append(fieldParts, fmt.Sprintf("((ip4.dst == $%s%s_ip4 && ip4.dst == %s) || (ip6.dst == $%s%s_ip6 && ip6.dst == %s))", subjectPortSelector, ovnRuleSubjectNetSuffixPlaceholder, ovnRuleSubjectIntPGIP4Placeholder, subjectPortSelector, ovnRuleSubjectNetSuffixPlaceholder, ovnRuleSubjectIntPGIP6Placeholder))
+						continue
+					}
 				}
 
 				portType := "inport"
@@ -1015,6 +1129,16 @@ func OVNPortGroupDeleteIfUnused(ctx context.Context, s *state.State, l logger.Lo
 		ovnUsedACLs[keepACLName] = struct{}{}
 	}
 
+	// Track which OVN network IDs each ACL is used on so referenced per-network ACL port groups are retained.
+	ovnUsedACLNets := make(map[string]map[int64]struct{})
+	recordOVNUsedACLNet := func(aclName string, netID int64) {
+		if ovnUsedACLNets[aclName] == nil {
+			ovnUsedACLNets[aclName] = make(map[int64]struct{})
+		}
+
+		ovnUsedACLNets[aclName][netID] = struct{}{}
+	}
+
 	// Map to record ACLs being referenced by other ACLs. Need to check later if they are in use with OVN ACLs.
 	aclUsedACLS := make(map[string][]string, 0)
 
@@ -1045,6 +1169,7 @@ func OVNPortGroupDeleteIfUnused(ctx context.Context, s *state.State, l logger.Lo
 			if network.Type == "ovn" {
 				for _, matchedACLName := range matchedACLNames {
 					ovnUsedACLs[matchedACLName] = struct{}{} // Record as in use by OVN entity.
+					recordOVNUsedACLNet(matchedACLName, netID)
 
 					// Delete entries (if exist) for ACL and per-ACL-per-network port groups.
 					delete(removeACLPortGroups, OVNACLPortGroupName(aclNameIDs[matchedACLName]))
@@ -1073,6 +1198,7 @@ func OVNPortGroupDeleteIfUnused(ctx context.Context, s *state.State, l logger.Lo
 
 				for _, matchedACLName := range matchedACLNames {
 					ovnUsedACLs[matchedACLName] = struct{}{} // Record as in use by OVN entity.
+					recordOVNUsedACLNet(matchedACLName, netID)
 
 					// Delete entries (if exist) for ACL and per-ACL-per-network port groups.
 					delete(removeACLPortGroups, OVNACLPortGroupName(aclNameIDs[matchedACLName]))
@@ -1101,6 +1227,7 @@ func OVNPortGroupDeleteIfUnused(ctx context.Context, s *state.State, l logger.Lo
 			if network.Type == "ovn" {
 				for _, matchedACLName := range matchedACLNames {
 					ovnUsedACLs[matchedACLName] = struct{}{} // Record as in use by OVN entity.
+					recordOVNUsedACLNet(matchedACLName, netID)
 
 					// Delete entries (if exist) for ACL and per-ACL-per-network port groups.
 					delete(removeACLPortGroups, OVNACLPortGroupName(aclNameIDs[matchedACLName]))
@@ -1148,6 +1275,20 @@ func OVNPortGroupDeleteIfUnused(ctx context.Context, s *state.State, l logger.Lo
 		if usedByOvn(refACLs...) {
 			// Delete entry (if exists) for ACL port group.
 			delete(removeACLPortGroups, OVNACLPortGroupName(aclNameIDs[aclName]))
+
+			for _, refACL := range refACLs {
+				for netID := range ovnUsedACLNets[refACL] {
+					delete(removeACLPortGroups, OVNACLNetworkPortGroupName(aclNameIDs[aclName], netID))
+				}
+
+				if slices.Contains(keepACLs, refACL) && len(ovnUsedACLNets[refACL]) == 0 {
+					for portGroup := range removeACLPortGroups {
+						if OVNACLPortGroupMatchesID(portGroup, aclNameIDs[aclName]) {
+							delete(removeACLPortGroups, portGroup)
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -1295,6 +1436,53 @@ func OVNUpgradeInstanceNICDefaultRules(client *openvswitch.OVN, networkID int64)
 	_, err := client.UpdatePortGroupACLRulesFunc(OVNIntSwitchPortGroupName(networkID), ovnUpgradeInstanceNICDefaultRule)
 	if err != nil {
 		return fmt.Errorf("Failed moving the instance NIC default egress ACL rules of network %d: %w", networkID, err)
+	}
+
+	return nil
+}
+
+// OVNSyncNetworkACLPortGroupMembers ensures that any instance NIC ports belonging to both the project-wide
+// ACL port group and the network's internal switch port group are also members of the per-network ACL port group.
+func OVNSyncNetworkACLPortGroupMembers(client *openvswitch.OVN, aclID int64, networkID int64) error {
+	aclPorts, err := client.PortGroupMemberUUIDs(OVNACLPortGroupName(aclID))
+	if err != nil {
+		return fmt.Errorf("Failed getting members of ACL port group %q: %w", OVNACLPortGroupName(aclID), err)
+	}
+
+	if len(aclPorts) == 0 {
+		return nil
+	}
+
+	netPorts, err := client.PortGroupMemberUUIDs(OVNIntSwitchPortGroupName(networkID))
+	if err != nil {
+		return fmt.Errorf("Failed getting members of network port group %q: %w", OVNIntSwitchPortGroupName(networkID), err)
+	}
+
+	if len(netPorts) == 0 {
+		return nil
+	}
+
+	netPortSet := make(map[openvswitch.OVNSwitchPortUUID]struct{}, len(netPorts))
+	for _, portUUID := range netPorts {
+		netPortSet[portUUID] = struct{}{}
+	}
+
+	var matched []openvswitch.OVNSwitchPortUUID
+	for _, portUUID := range aclPorts {
+		_, found := netPortSet[portUUID]
+		if found {
+			matched = append(matched, portUUID)
+		}
+	}
+
+	if len(matched) == 0 {
+		return nil
+	}
+
+	netPortGroupName := OVNACLNetworkPortGroupName(aclID, networkID)
+	err = client.PortGroupMemberChange(map[openvswitch.OVNPortGroup][]openvswitch.OVNSwitchPortUUID{netPortGroupName: matched}, nil)
+	if err != nil {
+		return fmt.Errorf("Failed adding NIC ports to per-network ACL port group %q: %w", netPortGroupName, err)
 	}
 
 	return nil
