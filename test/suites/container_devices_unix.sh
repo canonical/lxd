@@ -87,6 +87,10 @@ test_container_devices_unix() {
   stat -c '%F %a %t %T' "${LXD_DIR}"/devices/"${ctName}"/unix.test--dev4.tmp-testdev4 | grep "${deviceTypeDesc} 777 0 2"
   lxc config device remove "${ctName}" test-dev4
 
+  # A mode with file type bits is refused, as it would change the type of the device.
+  ! lxc config device add "${ctName}" test-dev-invalid "${deviceType}" path=/tmp/testdev-mode major=0 minor=2 mode=60666 || false
+  ! test -e "${LXD_DIR}"/devices/"${ctName}"/unix.test--dev--invalid.tmp-testdev--mode || false
+
   lxc stop -f "${ctName}"
   lxc config device remove "${ctName}" test-dev1
   rm "${testDev}"
