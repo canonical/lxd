@@ -208,11 +208,9 @@ func (d *gpuPhysical) startCDIDevices(configDevices cdi.ConfigDevices, runConf *
 	}
 
 	// Create the devices directory if missing.
-	if !shared.PathExists(d.inst.DevicesPath()) {
-		err := os.Mkdir(d.inst.DevicesPath(), 0711)
-		if err != nil {
-			return err
-		}
+	err = createDevicesDir(d.inst)
+	if err != nil {
+		return err
 	}
 
 	for _, conf := range configDevices.BindMounts {
