@@ -151,7 +151,7 @@ func doProfileUpdate(s *state.State, p api.Project, profileName string, id int64
 			return err
 		}
 
-		return updateProfileDB(ctx, tx, p.Name, profileName, req)
+		return updateProfileDB(ctx, tx, p.Name, profileName, req, true)
 	})
 	if err != nil {
 		return err
@@ -186,7 +186,7 @@ func getProfileTx(ctx context.Context, tx *db.ClusterTx, projectName string, pro
 }
 
 // updateProfileDB replaces the profile in the database with req.
-func updateProfileDB(ctx context.Context, tx *db.ClusterTx, projectName string, profileName string, req api.ProfilePut) error {
+func updateProfileDB(ctx context.Context, tx *db.ClusterTx, projectName string, profileName string, req api.ProfilePut, checkLimits bool) error {
 	devices, err := cluster.APIToDevices(req.Devices)
 	if err != nil {
 		return err
@@ -204,6 +204,13 @@ func updateProfileDB(ctx context.Context, tx *db.ClusterTx, projectName string, 
 	id, err := cluster.GetProfileID(ctx, tx.Tx(), projectName, profileName)
 	if err != nil {
 		return err
+	}
+
+	if checkLimits {
+		err = cluster.CheckLimits(ctx, tx.Tx(), "profiles", "profile", id, req.Config, devices)
+		if err != nil {
+			return err
+		}
 	}
 
 	err = cluster.UpdateProfileConfig(ctx, tx.Tx(), id, req.Config)
@@ -433,7 +440,7 @@ func profileUpdateRestore(ctx context.Context, s *state.State, projectName strin
 			return errors.New("Profile was changed concurrently")
 		}
 
-		return updateProfileDB(ctx, tx, projectName, profileName, restore)
+		return updateProfileDB(ctx, tx, projectName, profileName, restore, false)
 	})
 	if err != nil {
 		return err
