@@ -275,6 +275,26 @@ func (o *oidcClient) refresh(issuer string, clientID string, scopes []string) er
 	return nil
 }
 
+// parseVerificationURI parses a verification URI returned by the identity provider.
+// The URI is passed to the system URL handler, which also opens local files and other registered schemes,
+// so only absolute HTTP and HTTPS URLs are accepted.
+func parseVerificationURI(rawURI string) (*url.URL, error) {
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return nil, err
+	}
+
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return nil, fmt.Errorf("Unsupported scheme %q", u.Scheme)
+	}
+
+	if u.Host == "" {
+		return nil, errors.New("Missing host")
+	}
+
+	return u, nil
+}
+
 // authenticate initiates the OpenID Connect device flow authentication process for the client.
 // It presents a user code for the end user to input in the device that has web access and waits for them to complete the authentication,
 // subsequently updating the client's tokens upon successful authentication.
@@ -299,7 +319,7 @@ func (o *oidcClient) authenticate(issuer string, clientID string, audience strin
 	// Check if `verification_uri_complete` is present (this auto fills the code in the browser but is marked as optional https://www.rfc-editor.org/rfc/rfc8628#section-3.2)
 	var u *url.URL
 	if resp.VerificationURIComplete != "" {
-		u, _ = url.Parse(resp.VerificationURIComplete)
+		u, _ = parseVerificationURI(resp.VerificationURIComplete)
 	}
 
 	// Fall back to `verification_uri` (marked as required in specification).
@@ -308,7 +328,7 @@ func (o *oidcClient) authenticate(issuer string, clientID string, audience strin
 			return errors.New("Identity provider did not return a verification URI")
 		}
 
-		u, err = url.Parse(resp.VerificationURI)
+		u, err = parseVerificationURI(resp.VerificationURI)
 		if err != nil {
 			return fmt.Errorf("Identity provider returned an invalid verification URI %q: %w", resp.VerificationURI, err)
 		}
