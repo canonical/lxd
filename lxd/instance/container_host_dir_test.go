@@ -70,3 +70,41 @@ func TestRestrictContainerHostDir(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateContainerHostDir checks that a missing directory is created restricted and that an existing one is left alone.
+func TestCreateContainerHostDir(t *testing.T) {
+	t.Run("leaves an existing directory alone", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "devices")
+		require.NoError(t, os.Mkdir(dirPath, 0o711))
+		require.NoError(t, os.Chmod(dirPath, 0o711))
+
+		require.NoError(t, CreateContainerHostDir(dirPath, nil))
+
+		fi, err := os.Stat(dirPath)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o711), fi.Mode().Perm())
+	})
+
+	t.Run("creates a missing directory restricted to container root", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("Needs root to change the ownership of the directory")
+		}
+
+		dirPath := filepath.Join(t.TempDir(), "devices")
+		set := &idmap.IdmapSet{Idmap: []idmap.IdmapEntry{
+			{Isuid: true, Hostid: 1000, Nsid: 0, Maprange: 1000},
+			{Isgid: true, Hostid: 2000, Nsid: 0, Maprange: 1000},
+		}}
+
+		require.NoError(t, CreateContainerHostDir(dirPath, set))
+
+		fi, err := os.Stat(dirPath)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o710), fi.Mode().Perm())
+
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		require.True(t, ok)
+		assert.Equal(t, uint32(0), st.Uid)
+		assert.Equal(t, uint32(2000), st.Gid)
+	})
+}
