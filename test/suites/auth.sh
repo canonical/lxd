@@ -1,3 +1,20 @@
+tls_stream_wait_closed() {
+  local pid="${1}"
+  local timeout="${2:-10}"
+
+  for _ in $(seq "$((timeout * 10))"); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      wait "${pid}" || true
+      return 0
+    fi
+
+    sleep 0.1
+  done
+
+  echo "Stream ${pid} still open after ${timeout}s" >&2
+  return 1
+}
+
 test_authorization() {
   ensure_import_testimage
   ensure_has_localhost_remote "${LXD_ADDR}"
@@ -380,10 +397,22 @@ fine_grained: true"
   ! lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim.crt")" || false
   lxc auth group delete identity-managers
 
-  # But the TLS identity can see and delete itself
+  # Send an incomplete request body that the handler waits for after the access check passed.
+  local slow_body_out
+  slow_body_out="$(mktemp -p "${TEST_DIR}" XXX)"
+  printf 'PUT /1.0/auth/identities/tls/test-user HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{' "${LXD_ADDR}" | openssl s_client -quiet -connect "${LXD_ADDR}" -cert "${LXD_CONF2}/client.crt" -key "${LXD_CONF2}/client.key" > "${slow_body_out}" 2>&1 &
+  local slow_body_pid=$!
+  sleep 1
+  kill -0 "${slow_body_pid}"
+
+  # The TLS identity can see and delete itself
   LXD_CONF="${LXD_CONF2}" lxc_remote auth identity list tls: --format csv | grep -wF "${tls_identity_fingerprint}"
   LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete "tls:tls/${tls_identity_fingerprint}"
   ! lxc auth identity list --format csv | grep -F "${tls_identity_fingerprint}" || false
+
+  sub_test "Verify a request of a TLS identity is closed while it sends the body when the identity is deleted"
+  tls_stream_wait_closed "${slow_body_pid}"
+  ! grep -F 'HTTP/1.1' "${slow_body_out}" || false
 
   # The TLS identity is not trusted after deletion.
   LXD_CONF="${LXD_CONF2}" lxc_remote query tls:/1.0 | jq --exit-status '.auth == "untrusted"'
