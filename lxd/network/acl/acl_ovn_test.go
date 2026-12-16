@@ -428,3 +428,15 @@ func Test_ovnAddReferencedACLs(t *testing.T) {
 		"acl-out": {},
 	}, referencedEgress)
 }
+
+func Test_addPortGroupFromLportAllow(t *testing.T) {
+	rules := addPortGroupFromLportAllow("lxd_acl1", nil)
+	require.Len(t, rules, 2)
+	require.Equal(t, "from-lport", rules[0].Direction)
+	require.Equal(t, ovnACLPriorityPortGroupFromLportAllow, rules[0].Priority)
+	require.Equal(t, "inport == @lxd_acl1 && (arp || nd || (nd_rs && ip6.dst == ff02::2))", rules[0].Match)
+	require.Equal(t, "from-lport", rules[1].Direction)
+	require.Equal(t, ovnACLPriorityPortGroupFromLportAllow, rules[1].Priority)
+	require.Contains(t, rules[1].Match, "ip4.dst == 255.255.255.255")
+	require.Contains(t, rules[1].Match, "ip6.dst == ff02::1:2")
+}
