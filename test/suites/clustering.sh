@@ -2981,6 +2981,14 @@ test_clustering_ha() {
   # Add a host entry for the HAproxy frontend address
   echo "127.1.2.3 ${HOSTNAME}" >> /etc/hosts
 
+  # A connection refusal would also pass the PROXY protocol rejection check below.
+  if ! waitTCPPort "${HOSTNAME}" 443 open 50; then
+    echo "Timed out connecting to the HAProxy frontend at ${HOSTNAME}:443" >&2
+    ss -lntp 'sport = :443'
+    journalctl --boot --unit=haproxy.service --lines=30 --no-pager
+    return 1
+  fi
+
   echo "Get a remote add token"
   token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name foo --quiet)"
 
