@@ -304,11 +304,9 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 					IP: ip16,
 				}
 			} else {
-				// MAC only available in IPv4 leases.
-				MAC, err := net.ParseMAC(fields[1])
-				if err != nil {
-					return nil, nil, err
-				}
+				// MAC only available in IPv4 leases. The guest chooses the hardware address it sends, so a value
+				// that is not a MAC leaves it unset rather than failing on every other lease of the network.
+				MAC, _ := net.ParseMAC(fields[1])
 
 				var IPKey [4]byte
 				copy(IPKey[:], ip4)
