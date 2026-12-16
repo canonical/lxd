@@ -1602,3 +1602,14 @@ func TestQemuCPUTopology_EmptyNUMANodeSet(t *testing.T) {
 		t.Fatal("Expected an error for an empty NUMA node set")
 	}
 }
+
+func TestQemuCPUTopology_LimitBounded(t *testing.T) {
+	d := &qemu{}
+	d.expandedConfig = map[string]string{"limits.cpu.nodes": "0"}
+
+	// A huge stored vCPU count must be rejected before building the topology.
+	_, err := d.cpuTopology("99999999")
+	if err == nil {
+		t.Fatal("Expected an error for an oversized CPU limit")
+	}
+}
