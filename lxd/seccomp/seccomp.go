@@ -2662,11 +2662,12 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	} else {
 		args.idmapType = idmap.IdmapStorageNone
 		if args.fstype != "hugetlbfs" {
-			fullSrcPath := filepath.Join(fmt.Sprintf("/proc/%d/root/", args.pid), args.source)
-			if shared.PathExists(fullSrcPath) {
-				args.idmapType = s.MountSyscallShift(c, fullSrcPath)
-			} else {
-				args.idmapType = s.MountSyscallShift(c, args.source)
+			args.idmapType, err = s.resolveMountSyscallShift(c, siov.procFd, siov.notifyValid, args.source, args.fstype)
+			if err != nil {
+				ctx["err"] = fmt.Sprintf("Failed validating mount syscall requestor: %s", err)
+				ctx["syscall_continue"] = "true"
+				C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+				return 0
 			}
 		}
 
@@ -2958,17 +2959,81 @@ func openMountSourceInDir(rootFd int, cwdFd int, source string) (int, error) {
 	return fd, nil
 }
 
-// MountSyscallShift checks whether this mount syscall needs shifting.
-func (s *Server) MountSyscallShift(c Instance, path string) idmap.IdmapStorageType {
+// openMountSourceInProc opens source inside the trapped process's root or
+// working directory via its pinned /proc/<pid> directory fd.
+func openMountSourceInProc(procFd int, source string) (int, error) {
+	if source == "" {
+		return -1, nil
+	}
+
+	dirName := "cwd"
+	if strings.HasPrefix(source, "/") {
+		dirName = "root"
+	}
+
+	dirFd, err := unix.Openat(procFd, dirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+
+	defer func() { _ = unix.Close(dirFd) }()
+
+	return openMountSourceInDir(dirFd, dirFd, source)
+}
+
+func (s *Server) mountSyscallShiftNeeded(c Instance) bool {
 	if shared.IsTrue(c.ExpandedConfig()["security.syscalls.intercept.mount.shift"]) {
 		diskIdmap, err := c.DiskIdmap()
 		if err != nil {
-			return idmap.IdmapStorageNone
+			return false
 		}
 
-		if diskIdmap == nil {
-			return c.IdmappedStorage(path, "none")
+		return diskIdmap == nil
+	}
+
+	return false
+}
+
+// resolveMountSyscallShift resolves source within the trapped process's root
+// or working directory and probes idmapped mount support for fsType.
+func (s *Server) resolveMountSyscallShift(c Instance, procFd int, validate func() error, source string, fsType string) (idmap.IdmapStorageType, error) {
+	if !s.mountSyscallShiftNeeded(c) {
+		return idmap.IdmapStorageNone, nil
+	}
+
+	srcFd, err := openMountSourceInProc(procFd, source)
+	if err == nil && srcFd >= 0 {
+		defer func() { _ = unix.Close(srcFd) }()
+	}
+
+	// Verify the trapped task is still alive so the /proc fd and opened
+	// source belong to it before probing.
+	if validate != nil {
+		validErr := validate()
+		if validErr != nil {
+			return idmap.IdmapStorageNone, validErr
 		}
+	}
+
+	if err == nil && srcFd >= 0 {
+		return s.MountSyscallShift(c, fmt.Sprintf("/proc/self/fd/%d", srcFd), fsType), nil
+	}
+
+	// Never fall back to probing a host path when source does not exist
+	// inside the container. Only allow empty-path probing for non-bind
+	// filesystems when source is a non-path label (e.g. "tmpfs" or "none").
+	bindMount := fsType == "" || fsType == "none"
+	if bindMount || strings.Contains(source, "/") {
+		return idmap.IdmapStorageNone, nil
+	}
+
+	return s.MountSyscallShift(c, "", fsType), nil
+}
+
+// MountSyscallShift checks whether this mount syscall needs shifting.
+func (s *Server) MountSyscallShift(c Instance, path string, fsType string) idmap.IdmapStorageType {
+	if s.mountSyscallShiftNeeded(c) {
+		return c.IdmappedStorage(path, fsType)
 	}
 
 	return idmap.IdmapStorageNone
