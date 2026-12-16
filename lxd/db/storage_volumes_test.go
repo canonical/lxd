@@ -4,12 +4,17 @@ package db_test
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/canonical/lxd/lxd/db"
+	"github.com/canonical/lxd/lxd/db/cluster"
+	"github.com/canonical/lxd/shared/api"
 )
 
 // Addresses of all nodes with matching volume name are returned.
@@ -46,6 +51,51 @@ func TestGetStorageVolumeNodes(t *testing.T) {
 			Address: "1.2.3.4:666",
 		},
 	}, nodes)
+}
+
+// Volume config writes above cluster.MaxConfigKeys are refused, unless the volume already stores as many keys.
+func TestStoragePoolVolumeConfigLimit(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	poolID := addPool(t, tx, "pool1")
+	volType := cluster.StoragePoolVolumeTypeCustom
+
+	config := func(count int) map[string]string {
+		config := make(map[string]string, count)
+		for i := range count {
+			config[fmt.Sprintf("user.%d", i)] = "x"
+		}
+
+		return config
+	}
+
+	_, err := tx.CreateStoragePoolVolume(ctx, "default", "big", "", volType, poolID, config(cluster.MaxConfigKeys+1), cluster.StoragePoolVolumeContentTypeFS, time.Now())
+	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
+
+	volumeID, err := tx.CreateStoragePoolVolume(ctx, "default", "vol1", "", volType, poolID, config(cluster.MaxConfigKeys), cluster.StoragePoolVolumeContentTypeFS, time.Now())
+	require.NoError(t, err)
+
+	err = tx.UpdateStoragePoolVolume(ctx, "default", "vol1", volType, poolID, "", config(cluster.MaxConfigKeys+1))
+	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
+
+	// A volume already storing more keys than the limit can be updated without growing.
+	_, err = tx.Tx().Exec("INSERT INTO storage_volumes_config (storage_volume_id, key, value) VALUES (?, 'user.extra', 'x')", volumeID)
+	require.NoError(t, err)
+
+	err = tx.UpdateStoragePoolVolume(ctx, "default", "vol1", volType, poolID, "", config(cluster.MaxConfigKeys+1))
+	require.NoError(t, err)
+
+	err = tx.UpdateStoragePoolVolume(ctx, "default", "vol1", volType, poolID, "", config(cluster.MaxConfigKeys+2))
+	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
+
+	// Snapshots are checked against what the parent volume stores.
+	_, err = tx.CreateStorageVolumeSnapshot(ctx, "default", "vol1/snap0", "", volType, poolID, config(cluster.MaxConfigKeys+1), time.Now(), time.Time{})
+	require.NoError(t, err)
+
+	_, err = tx.CreateStorageVolumeSnapshot(ctx, "default", "vol1/snap1", "", volType, poolID, config(cluster.MaxConfigKeys+2), time.Now(), time.Time{})
+	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
 }
 
 func addPool(t *testing.T, tx *db.ClusterTx, name string) int64 {

@@ -606,6 +606,18 @@ func (c *ClusterTx) UnsetImageCached(ctx context.Context, projectName string, fi
 
 // UpdateImage updates the image with the given ID.
 func (c *ClusterTx) UpdateImage(ctx context.Context, id int, fname string, sz int64, public bool, autoUpdate bool, architecture string, createdAt time.Time, expiresAt time.Time, properties map[string]string, project string, profileIDs []int64) error {
+	// Only count the stored properties when the limit is exceeded.
+	if len(properties) > cluster.MaxConfigKeys {
+		oldCount, err := query.Count(ctx, c.tx, "images_properties", "image_id=?", id)
+		if err != nil {
+			return err
+		}
+
+		err = cluster.CheckConfigCount(oldCount, properties)
+		if err != nil {
+			return err
+		}
+	}
 	arch, err := osarch.ArchitectureId(architecture)
 	if err != nil {
 		arch = 0
@@ -679,6 +691,11 @@ func (c *ClusterTx) UpdateImage(ctx context.Context, id int, fname string, sz in
 
 // CreateImage creates a new image.
 func (c *ClusterTx) CreateImage(ctx context.Context, project string, fp string, fname string, sz int64, public bool, autoUpdate bool, architecture string, createdAt time.Time, expiresAt time.Time, properties map[string]string, typeName string, profileIDs []int64) error {
+	err := cluster.CheckConfigCount(0, properties)
+	if err != nil {
+		return err
+	}
+
 	arch, err := osarch.ArchitectureId(architecture)
 	if err != nil {
 		arch = 0
