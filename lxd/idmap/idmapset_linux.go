@@ -11,7 +11,6 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -643,7 +642,7 @@ func (set *IdmapSet) doUidshiftIntoContainer(dir string, testmode bool, how stri
 	dir = filepath.Join(tmp, filepath.Base(dir))
 	dir = strings.TrimRight(dir, "/")
 
-	hardLinks := []uint64{}
+	hardLinks := map[uint64]struct{}{}
 	convert := func(path string, fi os.FileInfo, err error) (e error) {
 		if err != nil {
 			return err
@@ -671,11 +670,12 @@ func (set *IdmapSet) doUidshiftIntoContainer(dir string, testmode bool, how stri
 		}
 
 		if stat.Nlink >= 2 {
-			if slices.Contains(hardLinks, stat.Ino) {
+			_, seen := hardLinks[stat.Ino]
+			if seen {
 				return nil
 			}
 
-			hardLinks = append(hardLinks, stat.Ino)
+			hardLinks[stat.Ino] = struct{}{}
 		}
 
 		isSymlink := stat.Mode&unix.S_IFMT == unix.S_IFLNK
