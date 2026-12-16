@@ -1599,6 +1599,7 @@ ovn_peering_tests() {
     ! lxc exec ovn2 -T -n --project=ovn2 -- ping -nc1 -i0.1 -w2 -6 "${ovn1NICIPv6}" || false
 
     lxc network acl rule add ovn1 egress destination=@ovn1/ovn1foo action=allow --project=ovn1
+    ! lxc network peer delete ovn1 ovn1foo --project=ovn1 || false
     lxc exec ovn1 -T -n --project=ovn1 -- ping -nc1 -i0.1 -w2 -4 "${ovn2NICIPv4}"
     lxc exec ovn1 -T -n --project=ovn1 -- ping -nc1 -i0.1 -w2 -6 "${ovn2NICIPv6}"
     ! lxc exec ovn2 -T -n --project=ovn2 -- ping -nc1 -i0.1 -w2 -4 "${ovn1NICIPv4}" || false
@@ -1649,9 +1650,10 @@ ovn_peering_tests() {
       fi
     done
 
-    echo "==> Check cannot add an ACL to a network NIC that references a peer connection from another network"
+    echo "==> Check cannot add an ACL to a network or NIC that references a peer connection from another network"
     lxc network create ovn1b --type=ovn network=lxdbr0 --project=ovn1
     ! lxc network set ovn1b security.acls=ovn1 --project=ovn1 || false
+    ! lxc init "${IMAGE}" ovn1b-test -n ovn1b -d eth0,security.acls=ovn1 --project=ovn1 || false
     lxc network delete ovn1b --project=ovn1
 
     echo "==> Cleanup instances"
@@ -2180,6 +2182,12 @@ ovn_acl_tests() {
     echo "==> Check per-ACL-per-network is removed when unassigning ACL"
     lxc network unset ovn1 security.acls
     [ "$(ovn-nbctl --bare --columns=name --format=csv find port_group | grep -c ^lxd_)" = "4" ]
+
+    echo "==> Check egress ACL rules use from-lport with apply-after-lb=true"
+    [ "$(ovn-nbctl --bare --columns=direction find acl options:apply-after-lb=true | grep -c '^from-lport$')" -gt 0 ]
+
+    echo "==> Check per-NIC security.acls.default.egress.action cannot override network ACL default"
+    ! lxc config device set c1 eth0 security.acls=icmp security.acls.default.egress.action=allow || false
 
     echo "==> Connect c2 to ovn1 with icmp ACL and check its created"
     lxc stop -f c2
