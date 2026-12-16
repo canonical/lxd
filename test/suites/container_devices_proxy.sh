@@ -56,6 +56,8 @@ test_container_devices_proxy() {
   container_devices_proxy_unix_udp
   container_devices_proxy_unix_tcp
   container_devices_proxy_with_overlapping_forward_net
+  container_devices_proxy_stop_during_start
+  container_devices_proxy_listen_error
 
   unset HOST_TCP_PORT HOST_TCP_PORT2 HOST_TCP_PORT3
 }
@@ -822,4 +824,103 @@ container_devices_proxy_with_overlapping_forward_net() {
   # Final cleanup
   lxc delete -f proxyTester
   lxc network delete "${netName}"
+}
+
+# proxy_instance_forkproxy_running succeeds if a forkproxy process logs to the given instance's log directory.
+proxy_instance_forkproxy_running() {
+  local instance="${1}" pid log
+  for pid in $(pgrep -f "forkproxy -- "); do
+    log="$(readlink "/proc/${pid}/fd/1" 2>/dev/null || true)"
+    if [[ "${log}" == *"/logs/${instance}/proxy."* ]]; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+container_devices_proxy_stop_during_start() {
+  echo "====> Testing proxy cleanup when the instance stops during start"
+  local netName="lxdt$$" firewallDriver
+
+  firewallDriver="$(lxc info | awk -F ":" '/firewall:/{gsub(/ /, "", $0); print $2}')"
+
+  lxc network create "${netName}" ipv4.address=192.0.2.1/24 ipv6.address=none
+  lxc init testimage proxyTester -n "${netName}"
+  lxc config device set proxyTester eth0 ipv4.address=192.0.2.10
+  # Let the init exit shortly after the start so the stop hook runs while the device is still being started.
+  lxc config set proxyTester raw.lxc="lxc.init.cmd=/bin/sleep 1"
+
+  # Test both the forkproxy and the NAT mode.
+  for nat in false true; do
+    lxc config device add proxyTester proxyDev proxy "listen=tcp:127.0.0.1:${HOST_TCP_PORT}" connect=tcp:192.0.2.10:4321 bind=host nat="${nat}"
+
+    for _ in $(seq 5); do
+      # Whether the start itself succeeds depends on the timing, the cleanup must happen either way.
+      if lxc start proxyTester; then
+        # Wait for the instance to stop on its own.
+        for _ in $(seq 20); do
+          [ "$(lxc list -f csv -c s proxyTester)" = "STOPPED" ] && break
+          sleep 0.5
+        done
+      fi
+
+      # No forkproxy process may be left behind for the stopped instance.
+      ! proxy_instance_forkproxy_running proxyTester || false
+
+      # No NAT rules may be left behind for the stopped instance.
+      if [ "${firewallDriver}" = "xtables" ]; then
+        if iptables -w -t nat -S | grep -F "generated for LXD container proxyTester (proxyDev)"; then
+          echo "ERROR: NAT rules left behind for stopped instance"
+          exit 1
+        fi
+      else
+        ! nft -nn list chain inet lxd prert.proxyTester.proxyDev || false
+        ! nft -nn list chain inet lxd out.proxyTester.proxyDev || false
+      fi
+    done
+
+    lxc config device remove proxyTester proxyDev
+  done
+
+  lxc delete -f proxyTester
+  lxc network delete "${netName}"
+}
+
+container_devices_proxy_listen_error() {
+  echo "====> Testing proxy listen errors are reported"
+  local port socatPID
+  port="$(local_tcp_port)"
+
+  # Occupy the listen address outside of LXD so that forkproxy fails binding it.
+  socat tcp4-listen:"${port}",bind=127.0.0.1,reuseaddr,fork exec:/bin/cat &
+  socatPID=$!
+  sleep 0.5
+
+  lxc launch testimage proxyTester
+
+  sub_test "Hot-plug with busy listen address"
+  if lxc config device add proxyTester proxyDev proxy "listen=tcp:127.0.0.1:${port}" connect=tcp:127.0.0.1:4321 bind=host 2>"${TEST_DIR}/proxy.err"; then
+    echo "ERROR: Proxy device added with busy listen address"
+    exit 1
+  fi
+
+  grep -F "Failed listening on" "${TEST_DIR}/proxy.err"
+  ! proxy_instance_forkproxy_running proxyTester || false
+
+  sub_test "Start with busy listen address"
+  lxc stop -f proxyTester
+  lxc config device add proxyTester proxyDev proxy "listen=tcp:127.0.0.1:${port}" connect=tcp:127.0.0.1:4321 bind=host
+  if lxc start proxyTester 2>"${TEST_DIR}/proxy.err"; then
+    echo "ERROR: Instance started with busy proxy listen address"
+    exit 1
+  fi
+
+  grep -F "Failed listening on" "${TEST_DIR}/proxy.err"
+  ! proxy_instance_forkproxy_running proxyTester || false
+
+  rm "${TEST_DIR}/proxy.err"
+  kill "${socatPID}"
+  wait "${socatPID}" || true
+  lxc delete -f proxyTester
 }

@@ -147,6 +147,7 @@ readonly test_group_network=(
     "container_devices_infiniband_physical"
     "container_devices_infiniband_sriov"
     "container_devices_nic_bridged"
+    "container_devices_nic_bridged_parent_traversal"
     "container_devices_nic_bridged_acl"
     "container_devices_nic_bridged_filtering"
     "container_devices_nic_bridged_mac_guard"

@@ -814,6 +814,20 @@ test_network_ovn() {
   ! lxc project set testovn limits.networks.uplink_ips.ipv4."${uplink_network}" 1 || false
   ! lxc project set testovn limits.networks.uplink_ips.ipv6."${uplink_network}" 1 || false
   lxc project set testovn restricted.networks.uplinks="${uplink_network}"
+
+  # Networks outside of the default project must not touch the state directory of a same-named default project network.
+  local shadowed="lxdt$$"
+  mkdir -p "${LXD_DIR}/networks/${shadowed}"
+  touch "${LXD_DIR}/networks/${shadowed}/dnsmasq.leases"
+  lxc network create "${shadowed}" network="${uplink_network}" --project testovn
+  lxc network rename "${shadowed}" "${shadowed}-new" --project testovn
+  [ -f "${LXD_DIR}/networks/${shadowed}/dnsmasq.leases" ]
+  lxc network rename "${shadowed}-new" "${shadowed}" --project testovn
+  [ -f "${LXD_DIR}/networks/${shadowed}/dnsmasq.leases" ]
+  lxc network delete "${shadowed}" --project testovn
+  [ -f "${LXD_DIR}/networks/${shadowed}/dnsmasq.leases" ]
+  rm -rf "${LXD_DIR}/networks/${shadowed}"
+
   lxc project set testovn limits.networks.uplink_ips.ipv4."${uplink_network}"=1 limits.networks.uplink_ips.ipv6."${uplink_network}"=1
 
   # Project uplink IP limits have to be non negative numbers.
