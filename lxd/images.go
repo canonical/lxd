@@ -1607,6 +1607,23 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
+	// Publishing reads the source instance from the requested project, while can_create_images was checked on
+	// the image project, which is the default project when the requested project has features.images disabled.
+	if !imageUpload && slices.Contains([]api.SourceType{"container", "instance", "virtual-machine", "snapshot"}, req.Source.Type) && req.Source.Name != "" {
+		var sourceURL *api.URL
+		instanceName, snapshotName, isSnapshot := api.GetParentAndSnapshotName(req.Source.Name)
+		if isSnapshot {
+			sourceURL = entity.InstanceSnapshotURL(dbProject.Name, instanceName, snapshotName)
+		} else {
+			sourceURL = entity.InstanceURL(dbProject.Name, req.Source.Name)
+		}
+
+		err = s.Authorizer.CheckPermission(r.Context(), sourceURL, auth.EntitlementCanView)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// Forward requests for containers on other nodes.
 	if !imageUpload && slices.Contains([]api.SourceType{"container", "instance", "virtual-machine", "snapshot"}, req.Source.Type) {
 		name := req.Source.Name
