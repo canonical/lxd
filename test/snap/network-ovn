@@ -2068,6 +2068,13 @@ ovn_acl_tests() {
     lxc network acl rule add 0ingress-ping ingress action=allow protocol=icmp4
     lxc network acl rule add 0ingress-ping ingress action=allow protocol=icmp6
 
+    echo "==> Allow egress ping within the network and check c1's default ingress rule still blocks it"
+    lxc network acl rule add lxdbr0-ping egress action=allow protocol=icmp4 destination=10.10.11.0/24
+    lxc network acl rule add lxdbr0-ping egress action=allow protocol=icmp6 destination=fd42:4242:4242:1011::/64
+    sleep 2
+    ! lxc exec c2 -- ping -nc1 -i0.1 -w2 -4 10.10.11.2 || false
+    ! lxc exec c2 -- ping -nc1 -i0.1 -w2 -6 fd42:4242:4242:1011::2 || false
+
     echo "==> Expect 3 LXD related port group to exist as new ACL not assigned to anything yet"
     [ "$(ovn-nbctl --bare --columns=name --format=csv find port_group | grep -c ^lxd_)" = "3" ]
 
@@ -2155,21 +2162,22 @@ ovn_acl_tests() {
     lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 10.10.10.1
     ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd || false
 
+    echo "==> Allow egress internal pings and test still blocked by c2's default ingress rule"
+    lxc network acl rule add icmp egress destination='@internal' action=allow protocol=icmp4
+    ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd || false
+
+    echo "==> Allow ingress internal pings too and test works"
+    lxc network acl rule add icmp ingress source='@internal' action=allow protocol=icmp4
+    lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd
+
+    echo "==> Test ingress rule alone is blocked by c1's default egress rule"
+    lxc network acl rule remove icmp egress destination='@internal' action=allow protocol=icmp4
+    ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd || false
+
     echo "==> Allow egress internal pings and test works (using deprecated subject)"
     lxc network acl rule add icmp egress destination='#internal' action=allow protocol=icmp4
     lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd
     lxc network acl rule remove icmp egress destination='#internal' action=allow protocol=icmp4
-
-    echo "==> Allow egress internal pings and test works (using current subject)"
-    lxc network acl rule add icmp egress destination='@internal' action=allow protocol=icmp4
-    lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd
-
-    lxc network acl rule remove icmp egress destination='@internal' action=allow protocol=icmp4
-    ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd || false
-
-    echo "==> Allow ingress internal pings and test works"
-    lxc network acl rule add icmp ingress source='@internal' action=allow protocol=icmp4
-    lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd
 
     echo "==> Create new network with ingress ACL and check network port grpup and per-ACL-per-network are created"
     lxc network create ovn1 --type=ovn \
