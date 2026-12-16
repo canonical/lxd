@@ -118,6 +118,9 @@ type Daemon struct {
 	bgp           *bgp.Server
 	dns           *dns.Server
 
+	// operationAccess cancels the operations whose requestor no longer has access.
+	operationAccess *operationAccessRevoker
+
 	// Event servers
 	devLXDEvents     *events.DevLXDServer
 	events           *events.Server
@@ -237,6 +240,7 @@ func newDaemon(config *DaemonConfig, os *sys.OS) *Daemon {
 	}
 
 	d.serverCert = func() *shared.CertInfo { return d.serverCertInt }
+	d.operationAccess = newOperationAccessRevoker(d)
 
 	return d
 }
@@ -2172,6 +2176,9 @@ func (d *Daemon) init() (err error) {
 
 		// Refresh cluster link volatile addresses (daily).
 		d.tasks.Add(autoRefreshClusterLinkVolatileAddressesTask(d.State))
+
+		// Cancel operations whose requestor no longer has access (minutely).
+		d.tasks.Add(recheckOperationAccessTask(d))
 	}
 
 	// Load Ubuntu Pro configuration before starting any instances.

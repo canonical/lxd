@@ -1155,6 +1155,7 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 	acmeCAURLChanged := false
 	oidcChanged := false
 	syslogSocketChanged := false
+	trustCAChanged := false
 
 	for key := range clusterChanged {
 		switch key {
@@ -1163,6 +1164,7 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		case "core.trust_ca_certificates":
 			// Close any connections of CA-signed clients that are no longer trusted.
 			d.authConns.closeUntrusted()
+			trustCAChanged = true
 		case "core.proxy_http":
 			fallthrough
 		case "core.proxy_https":
@@ -1394,6 +1396,11 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		if err != nil {
 			return err
 		}
+	}
+
+	// Cancel any operations of CA-signed clients that are no longer trusted, once the whole change has applied.
+	if trustCAChanged {
+		go d.operationAccess.sweep(d.shutdownCtx)
 	}
 
 	return nil

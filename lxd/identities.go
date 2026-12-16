@@ -2924,6 +2924,9 @@ func updateIdentityCache(d *Daemon) {
 
 	// Close any active connections whose certificate is no longer trusted.
 	d.authConns.closeUntrusted()
+
+	// Cancel any operations whose requestor no longer has access.
+	go d.operationAccess.sweep(d.shutdownCtx)
 }
 
 // updateIdentityCacheFromLocal loads trusted server certificates from local database into the identity cache.

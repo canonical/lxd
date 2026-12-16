@@ -589,6 +589,9 @@ func updateAuthGroup(d *Daemon, r *http.Request) response.Response {
 	secEvt := security.AuthzAdmin.WithSuffix("group_edit", groupName).UserEvent(r.Context(), security.LevelInfo, "Authorization group updated")
 	s.Events.SendSecurity(secEvt)
 
+	// Cancel any operations whose requestor lost access with this change.
+	go d.operationAccess.sweep(d.shutdownCtx)
+
 	return response.EmptySyncResponse
 }
 
@@ -712,6 +715,9 @@ func patchAuthGroup(d *Daemon, r *http.Request) response.Response {
 	secEvt := security.AuthzAdmin.WithSuffix("group_edit", groupName).UserEvent(r.Context(), security.LevelInfo, "Authorization group updated")
 	s.Events.SendSecurity(secEvt)
 
+	// Cancel any operations whose requestor lost access with this change.
+	go d.operationAccess.sweep(d.shutdownCtx)
+
 	return response.EmptySyncResponse
 }
 
@@ -823,6 +829,9 @@ func deleteAuthGroup(d *Daemon, r *http.Request) response.Response {
 
 	secEvt := security.AuthzAdmin.WithSuffix("group_delete", groupName).UserEvent(r.Context(), security.LevelInfo, "Authorization group deleted")
 	s.Events.SendSecurity(secEvt)
+
+	// Cancel any operations whose requestor lost access with this change.
+	go d.operationAccess.sweep(d.shutdownCtx)
 
 	return response.EmptySyncResponse
 }
