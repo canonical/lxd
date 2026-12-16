@@ -813,10 +813,12 @@ func storagePoolVolumesGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	volumeUsers := storagePools.NewVolumeUsers(s)
+
 	// Pre-fill UsedBy if using filtering.
 	if clauses != nil && len(clauses.Clauses) > 0 {
 		for i, vol := range dbVolumes {
-			volumeUsedBy, err := storagePoolVolumeUsedByGet(s, requestProjectName, vol)
+			volumeUsedBy, err := storagePoolVolumeUsedByGet(r.Context(), requestProjectName, vol, volumeUsers)
 			if err != nil {
 				return response.InternalError(err)
 			}
@@ -876,7 +878,7 @@ func storagePoolVolumesGet(d *Daemon, r *http.Request) response.Response {
 
 			// Fill in UsedBy if we haven't previously done so.
 			if clauses == nil || len(clauses.Clauses) == 0 {
-				volumeUsedBy, err := storagePoolVolumeUsedByGet(s, requestProjectName, dbVol)
+				volumeUsedBy, err := storagePoolVolumeUsedByGet(r.Context(), requestProjectName, dbVol, volumeUsers)
 				if err != nil {
 					return response.InternalError(err)
 				}
@@ -1824,7 +1826,7 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	if effectiveProjectName != targetProjectName {
-		err = storagePoolVolumeCheckNotUsed(s, effectiveProjectName, dbVolume)
+		err = storagePoolVolumeCheckNotUsed(r.Context(), s, effectiveProjectName, dbVolume)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -2143,7 +2145,7 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 		// Check again right before the source volume is deleted, as it may have been attached since the request
 		// was checked.
 		if requestProjectName != projectName {
-			err = storagePoolVolumeCheckNotUsed(s, requestProjectName, &db.StorageVolume{StorageVolume: *vol})
+			err = storagePoolVolumeCheckNotUsed(context.TODO(), s, requestProjectName, &db.StorageVolume{StorageVolume: *vol})
 			if err != nil {
 				_ = newPool.DeleteCustomVolume(projectName, newVol.Name, op)
 
@@ -2262,7 +2264,7 @@ func storagePoolVolumeGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	volumeUsedBy, err := storagePoolVolumeUsedByGet(s, requestProjectName, dbVolume)
+	volumeUsedBy, err := storagePoolVolumeUsedByGet(r.Context(), requestProjectName, dbVolume, storagePools.NewVolumeUsers(s))
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2728,7 +2730,7 @@ func doStoragePoolVolumeDelete(ctx context.Context, s *state.State, name string,
 		return err
 	}
 
-	volumeUsedBy, err := storagePoolVolumeUsedByGet(s, requestProjectName, dbVolume)
+	volumeUsedBy, err := storagePoolVolumeUsedByGet(ctx, requestProjectName, dbVolume, storagePools.NewVolumeUsers(s))
 	if err != nil {
 		return err
 	}
