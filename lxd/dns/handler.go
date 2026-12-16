@@ -21,46 +21,59 @@ type dnsHandler struct {
 	mu     sync.Mutex
 }
 
-// writeRcode sends a DNS response with the given response code.
-func writeRcode(w dns.ResponseWriter, r *dns.Msg, rcode int) {
+// rcodeReply returns a DNS response with the given response code.
+func rcodeReply(r *dns.Msg, rcode int) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetRcode(r, rcode)
-	err := w.WriteMsg(m)
-	if err != nil {
-		logger.Error("Cannot write message", logger.Ctx{"err": err})
-	}
+	return m
 }
 
 // ServeDNS handles each DNS request.
 func (d *dnsHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
+	messages := d.reply(w, r)
+
+	// Written without holding d.mu, as a client that does not read its answer would otherwise block every other query.
+	for _, m := range messages {
+		err := w.WriteMsg(m)
+		if err != nil {
+			logger.Error("Cannot write message", logger.Ctx{"err": err})
+
+			// The connection may be left with a partial message.
+			_ = w.Close()
+			return
+		}
+
+		// Only the first message is signed with the full TSIG variables.
+		w.TsigTimersOnly(true)
+	}
+}
+
+// reply builds the response messages to a DNS request.
+func (d *dnsHandler) reply(w dns.ResponseWriter, r *dns.Msg) []*dns.Msg {
 	// Don't allow concurrent queries.
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	// Check if we're ready to serve queries.
 	if d.server.zoneRetriever == nil {
-		writeRcode(w, r, dns.RcodeServerFailure)
-		return
+		return []*dns.Msg{rcodeReply(r, dns.RcodeServerFailure)}
 	}
 
 	// Only allow a single request.
 	if len(r.Question) != 1 {
-		writeRcode(w, r, dns.RcodeServerFailure)
-		return
+		return []*dns.Msg{rcodeReply(r, dns.RcodeServerFailure)}
 	}
 
 	// Check that it's a supported request type.
 	if r.Question[0].Qtype != dns.TypeAXFR && r.Question[0].Qtype != dns.TypeIXFR && r.Question[0].Qtype != dns.TypeSOA {
-		writeRcode(w, r, dns.RcodeNotImplemented)
-		return
+		return []*dns.Msg{rcodeReply(r, dns.RcodeNotImplemented)}
 	}
 
 	// Extract the request information.
 	name := strings.TrimSuffix(r.Question[0].Name, ".")
 	ip, _, err := net.SplitHostPort(w.RemoteAddr().String())
 	if err != nil {
-		writeRcode(w, r, dns.RcodeServerFailure)
-		return
+		return []*dns.Msg{rcodeReply(r, dns.RcodeServerFailure)}
 	}
 
 	// Prepare the response.
@@ -72,8 +85,7 @@ func (d *dnsHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	zone, err := d.server.zoneRetriever(name, r.Question[0].Qtype != dns.TypeSOA)
 	if err != nil {
 		// On failure, return NXDOMAIN.
-		writeRcode(w, r, dns.RcodeNameError)
-		return
+		return []*dns.Msg{rcodeReply(r, dns.RcodeNameError)}
 	}
 
 	tsig := r.IsTsig()
@@ -82,8 +94,7 @@ func (d *dnsHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	// Check access.
 	if !d.isAllowed(zone.Info, ip, tsig, tsigOK) {
 		// On auth failure, return NXDOMAIN to avoid information leaks.
-		writeRcode(w, r, dns.RcodeNameError)
-		return
+		return []*dns.Msg{rcodeReply(r, dns.RcodeNameError)}
 	}
 
 	// A DNS message cannot exceed 64 KiB, so spread the records over as many messages as needed.
@@ -97,8 +108,7 @@ func (d *dnsHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 			err := zoneRR.Err()
 			if err != nil {
 				logger.Errorf("Bad DNS record in zone %q: %v", name, err)
-				writeRcode(w, r, dns.RcodeFormatError)
-				return
+				return []*dns.Msg{rcodeReply(r, dns.RcodeFormatError)}
 			}
 
 			break
@@ -131,16 +141,7 @@ func (d *dnsHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		}
 	}
 
-	for _, m := range messages {
-		err := w.WriteMsg(m)
-		if err != nil {
-			logger.Error("Cannot write message", logger.Ctx{"err": err})
-			return
-		}
-
-		// Only the first message is signed with the full TSIG variables.
-		w.TsigTimersOnly(true)
-	}
+	return messages
 }
 
 func (d *dnsHandler) isAllowed(zone api.NetworkZone, ip string, tsig *dns.TSIG, tsigStatus bool) bool {
