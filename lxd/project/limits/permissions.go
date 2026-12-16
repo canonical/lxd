@@ -1204,6 +1204,34 @@ func CheckProject(ctx context.Context, globalConfig *clusterConfig.Config, tx *d
 	return checkInstanceRestrictionsAndAggregateLimits(globalConfig, info)
 }
 
+// AllowProfileCreation checks that project limits and restrictions are not
+// violated when creating a profile.
+func AllowProfileCreation(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName string, req api.ProfilesPost) error {
+	info, err := FetchProject(ctx, tx, projectName, true)
+	if err != nil {
+		return err
+	}
+
+	if info == nil {
+		return nil
+	}
+
+	// Add the profile being created.
+	info.Profiles = append(info.Profiles, api.Profile{
+		Name:    req.Name,
+		Project: projectName,
+		Config:  req.Config,
+		Devices: req.Devices,
+	})
+
+	err = checkInstanceRestrictionsAndAggregateLimits(globalConfig, info)
+	if err != nil {
+		return fmt.Errorf("Failed checking if profile creation allowed: %w", err)
+	}
+
+	return nil
+}
+
 // AllowProfileUpdate checks that project limits and restrictions are not
 // violated when changing a profile.
 func AllowProfileUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, profileName string, req api.ProfilePut) error {
