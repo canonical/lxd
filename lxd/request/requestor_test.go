@@ -3,7 +3,10 @@ package request
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -90,4 +93,85 @@ func TestNewRequestorFromAuditor(t *testing.T) {
 			require.Same(t, r, got)
 		})
 	}
+}
+
+func TestForwardedCredentialExpiry(t *testing.T) {
+	restricted, err := identity.New(api.IdentityTypeCertificateClientRestricted)
+	require.NoError(t, err)
+
+	hook := func(ctx context.Context, authenticationMethod string, identifier string) (*RequestorHookResult, error) {
+		return &RequestorHookResult{IdentityType: restricted}, nil
+	}
+
+	memberExpiry := time.Date(2036, 1, 1, 0, 0, 0, 0, time.UTC)
+	callerExpiry := time.Date(2027, 1, 1, 12, 30, 0, 0, time.UTC)
+
+	tests := []struct {
+		name          string
+		protocol      string
+		expiresHeader string
+		wantErr       string
+		wantExpiresAt *time.Time
+	}{
+		{
+			name:          "forwarded caller expiry",
+			protocol:      ProtocolCluster,
+			expiresHeader: callerExpiry.Format(time.RFC3339Nano),
+			wantExpiresAt: &callerExpiry,
+		},
+		{
+			name:     "member without the expiry header",
+			protocol: ProtocolCluster,
+		},
+		{
+			name:          "invalid expiry header",
+			protocol:      ProtocolCluster,
+			expiresHeader: "tomorrow",
+			wantErr:       "Received forwarded request with invalid credential expiry",
+		},
+		{
+			name:          "expiry header from a client",
+			protocol:      api.AuthenticationMethodTLS,
+			expiresHeader: callerExpiry.Format(time.RFC3339Nano),
+			wantErr:       "Received forwarded request information from non-cluster member",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/1.0", nil)
+			if tt.protocol == ProtocolCluster {
+				req.Header.Set(headerForwardedAddress, "10.0.0.1:1234")
+				req.Header.Set(headerForwardedUsername, "client-fingerprint")
+				req.Header.Set(headerForwardedProtocol, api.AuthenticationMethodTLS)
+			}
+
+			if tt.expiresHeader != "" {
+				req.Header.Set(headerForwardedExpiresAt, tt.expiresHeader)
+			}
+
+			err := SetRequestor(req, hook, RequestorArgs{Trusted: true, Protocol: tt.protocol, Username: "fingerprint", ExpiresAt: &memberExpiry})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			r, err := GetRequestor(req.Context())
+			require.NoError(t, err)
+			require.Equal(t, tt.wantExpiresAt, r.ExpiresAt())
+		})
+	}
+
+	t.Run("expiry header from the requestor", func(t *testing.T) {
+		r := &Requestor{expiresAt: &callerExpiry}
+		req := httptest.NewRequest(http.MethodGet, "/1.0", nil)
+
+		SetCredentialExpiryHeader(WithRequestor(context.Background(), r), req)
+		require.Equal(t, callerExpiry.Format(time.RFC3339Nano), req.Header.Get(headerForwardedExpiresAt))
+
+		req = httptest.NewRequest(http.MethodGet, "/1.0", nil)
+		SetCredentialExpiryHeader(WithRequestorAuditor(context.Background(), &RequestorAuditor{}), req)
+		require.Empty(t, req.Header.Get(headerForwardedExpiresAt))
+	})
 }
