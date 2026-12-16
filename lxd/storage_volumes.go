@@ -1812,6 +1812,13 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	if effectiveProjectName != targetProjectName {
+		err = storagePoolVolumeCheckNotUsed(s, effectiveProjectName, dbVolume)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// Check if a running instance is using it.
 	err = storagePools.VolumeUsedByInstanceDevices(s, details.pool.Name(), effectiveProjectName, &dbVolume.StorageVolume, true, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
 		inst, err := instance.Load(s, dbInst, project)
@@ -2184,19 +2191,33 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, details stor
 			return err
 		}
 
-		// Update devices using the volume in instances and profiles.
-		cleanup, err := storagePoolVolumeUpdateUsers(ctx, s, effectiveProjectName, details.pool.Name(), vol, newPool.Name(), &newVol)
-		if err != nil {
-			return err
-		}
+		// Update devices using the volume in instances and profiles. Devices cannot follow the volume to another
+		// project, and storagePoolVolumePost refuses to move a volume in use to another project.
+		if effectiveProjectName == targetProjectName {
+			cleanup, err := storagePoolVolumeUpdateUsers(ctx, s, effectiveProjectName, details.pool.Name(), vol, newPool.Name(), &newVol)
+			if err != nil {
+				return err
+			}
 
-		revert.Add(cleanup)
+			revert.Add(cleanup)
+		}
 
 		// Provide empty description and nil config to instruct CreateCustomVolumeFromCopy to copy it
 		// from source volume.
 		err = newPool.CreateCustomVolumeFromCopy(ctx, targetProjectName, effectiveProjectName, newVol.Name, "", nil, details.pool.Name(), vol.Name, true, op)
 		if err != nil {
 			return err
+		}
+
+		// Check again right before the source volume is deleted, as it may have been attached since the request
+		// was checked.
+		if effectiveProjectName != targetProjectName {
+			err = storagePoolVolumeCheckNotUsed(s, effectiveProjectName, &db.StorageVolume{StorageVolume: *vol})
+			if err != nil {
+				_ = newPool.DeleteCustomVolume(context.Background(), targetProjectName, newVol.Name, op)
+
+				return err
+			}
 		}
 
 		err = details.pool.DeleteCustomVolume(ctx, effectiveProjectName, vol.Name, op)
