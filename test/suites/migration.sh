@@ -49,6 +49,45 @@ test_migration() {
   kill_lxd "$LXD2_DIR"
 }
 
+test_migration_rsync_refresh() {
+  local srcRoot dstRoot out
+  ensure_import_testimage
+  lxc storage create rsync-source dir
+  lxc storage create rsync-target dir
+  lxc init testimage rsync-source -s rsync-source
+  lxc init testimage rsync-target -s rsync-target
+  srcRoot="${LXD_DIR}/storage-pools/rsync-source/containers/rsync-source"
+  dstRoot="${LXD_DIR}/storage-pools/rsync-target/containers/rsync-target"
+
+  echo before > "${dstRoot}/rootfs/marker"
+  echo from-snapshot > "${srcRoot}/rootfs/marker"
+  lxc snapshot rsync-source first
+  echo after > "${srcRoot}/rootfs/marker"
+
+  # The snapshot transfers successfully before the main volume fails validation.
+  mv "${srcRoot}/metadata.yaml" "${TEST_DIR}/rsync-metadata.yaml"
+  mkdir "${srcRoot}/metadata.yaml"
+  if out="$(lxc copy rsync-source rsync-target --refresh -s rsync-target 2>&1)"; then
+    echo "Refresh with invalid image metadata succeeded" >&2
+    return 1
+  fi
+
+  echo "${out}" | grep -F 'Metadata file "metadata.yaml" is not a regular file'
+  [ "$(cat "${dstRoot}/rootfs/marker")" = before ]
+  [ -f "${dstRoot}/metadata.yaml" ]
+  [ ! -e "${LXD_DIR}/storage-pools/rsync-target/containers-snapshots/rsync-target" ]
+
+  rmdir "${srcRoot}/metadata.yaml"
+  mv "${TEST_DIR}/rsync-metadata.yaml" "${srcRoot}/metadata.yaml"
+  lxc copy rsync-source rsync-target --refresh -s rsync-target
+  [ "$(cat "${dstRoot}/rootfs/marker")" = after ]
+  [ "$(cat "${LXD_DIR}/storage-pools/rsync-target/containers-snapshots/rsync-target/first/rootfs/marker")" = from-snapshot ]
+
+  lxc delete rsync-source rsync-target
+  lxc storage delete rsync-source
+  lxc storage delete rsync-target
+}
+
 migration() {
   local lxd2_dir lxd_backend lxd2_backend
   lxd2_dir="$1"
