@@ -71,6 +71,8 @@ func (d *usb) Register() error {
 	// Extract variables needed to run the event hook so that the reference to this device
 	// struct is not needed to be kept in memory.
 	devicesPath := d.inst.DevicesPath()
+	projectName := d.inst.Project().Name
+	instanceName := d.inst.Name()
 	devConfig := d.config
 	deviceName := d.name
 	state := d.state
@@ -84,7 +86,12 @@ func (d *usb) Register() error {
 		runConf := deviceConfig.RunConfig{}
 
 		if e.Action == "add" {
-			err := unixDeviceSetupCharNum(state, devicesPath, "unix", deviceName, devConfig, e.Major, e.Minor, e.Path, false, &runConf)
+			err := instanceCheckDevice(state, projectName, instanceName, deviceName, devConfig)
+			if err != nil {
+				return nil, err
+			}
+
+			err = unixDeviceSetupCharNum(state, devicesPath, "unix", deviceName, devConfig, e.Major, e.Minor, e.Path, false, &runConf)
 			if err != nil {
 				return nil, err
 			}

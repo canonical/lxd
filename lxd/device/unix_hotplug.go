@@ -70,6 +70,8 @@ func (d *unixHotplug) Register() error {
 	// Extract variables needed to run the event hook so that the reference to this device
 	// struct is not needed to be kept in memory.
 	devicesPath := d.inst.DevicesPath()
+	projectName := d.inst.Project().Name
+	instanceName := d.inst.Name()
 	devConfig := d.config
 	deviceName := d.name
 	state := d.state
@@ -81,6 +83,11 @@ func (d *unixHotplug) Register() error {
 		if e.Action == "add" {
 			if !unixHotplugIsOurDevice(devConfig, &e) {
 				return nil, nil
+			}
+
+			err := instanceCheckDevice(state, projectName, instanceName, deviceName, devConfig)
+			if err != nil {
+				return nil, err
 			}
 
 			if e.Subsystem == "block" {
