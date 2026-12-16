@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 )
@@ -37,6 +38,11 @@ func (c *Cluster) CreateNetworkForward(networkID int64, memberSpecific bool, inf
 	}
 
 	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_forwards", "network_forward", -1, info.Config, nil)
+		if err != nil {
+			return err
+		}
+
 		// Insert a new Network forward record.
 		result, err := tx.tx.Exec(`
 		INSERT INTO networks_forwards
@@ -107,6 +113,11 @@ func (c *Cluster) UpdateNetworkForward(networkID int64, forwardID int64, info *a
 	}
 
 	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_forwards", "network_forward", forwardID, info.Config, nil)
+		if err != nil {
+			return err
+		}
+
 		// Update existing Network forward record.
 		res, err := tx.tx.Exec(`
 		UPDATE networks_forwards

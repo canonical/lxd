@@ -840,6 +840,19 @@ func (c *Cluster) UpdateImage(id int, fname string, sz int64, public bool, autoU
 	}
 
 	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		// Only count the stored properties when the limit is exceeded.
+		if len(properties) > cluster.MaxConfigKeys {
+			oldCount, err := query.Count(ctx, tx.tx, "images_properties", "image_id=?", id)
+			if err != nil {
+				return err
+			}
+
+			err = cluster.CheckConfigCount(oldCount, properties)
+			if err != nil {
+				return err
+			}
+		}
+
 		publicInt := 0
 		if public {
 			publicInt = 1
@@ -910,6 +923,11 @@ func (c *Cluster) UpdateImage(id int, fname string, sz int64, public bool, autoU
 
 // CreateImage creates a new image.
 func (c *Cluster) CreateImage(project string, fp string, fname string, sz int64, public bool, autoUpdate bool, architecture string, createdAt time.Time, expiresAt time.Time, properties map[string]string, typeName string) error {
+	err := cluster.CheckConfigCount(0, properties)
+	if err != nil {
+		return err
+	}
+
 	arch, err := osarch.ArchitectureId(architecture)
 	if err != nil {
 		arch = 0

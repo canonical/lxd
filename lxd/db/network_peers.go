@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 )
@@ -23,6 +24,11 @@ func (c *Cluster) CreateNetworkPeer(networkID int64, info *api.NetworkPeersPost)
 	var targetPeerNetworkID int64 = int64(-1) // -1 means no mutual peering exists.
 
 	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_peers", "network_peer", -1, info.Config, nil)
+		if err != nil {
+			return err
+		}
+
 		// Insert a new Network pending peer record.
 		result, err := tx.tx.Exec(`
 		INSERT INTO networks_peers
@@ -399,6 +405,11 @@ func (c *Cluster) GetNetworkPeerNames(networkID int64) (map[int64]string, error)
 // UpdateNetworkPeer updates an existing Network Peer.
 func (c *Cluster) UpdateNetworkPeer(networkID int64, peerID int64, info *api.NetworkPeerPut) error {
 	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_peers", "network_peer", peerID, info.Config, nil)
+		if err != nil {
+			return err
+		}
+
 		// Update existing Network peer record.
 		res, err := tx.tx.Exec(`
 		UPDATE networks_peers

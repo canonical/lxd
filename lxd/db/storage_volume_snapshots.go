@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -43,6 +44,12 @@ func (c *ClusterTx) CreateStorageVolumeSnapshot(ctx context.Context, projectName
 	parentID, err := c.storagePoolVolumeGetTypeID(ctx, projectName, volumeName, volumeType, poolID, c.nodeID)
 	if err != nil {
 		return -1, fmt.Errorf("Failed finding parent volume record for snapshot: %w", err)
+	}
+
+	// Snapshots copy the volume, so they are checked against what the volume stores.
+	err = cluster.CheckLimits(ctx, c.tx, "storage_volumes", "storage_volume", parentID, volumeConfig, nil)
+	if err != nil {
+		return -1, err
 	}
 
 	_, err = c.tx.ExecContext(ctx, "UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'storage_volumes'")
@@ -79,6 +86,11 @@ func (c *Cluster) UpdateStorageVolumeSnapshot(projectName string, volumeName str
 
 	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
 		volume, err := tx.GetStoragePoolVolume(ctx, poolID, projectName, volumeType, volumeName, true)
+		if err != nil {
+			return err
+		}
+
+		err = cluster.CheckLimits(ctx, tx.tx, "storage_volumes_snapshots", "storage_volume_snapshot", int64(volume.ID), volumeConfig, nil)
 		if err != nil {
 			return err
 		}

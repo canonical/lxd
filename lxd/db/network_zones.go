@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 )
@@ -226,6 +227,11 @@ func (c *Cluster) CreateNetworkZone(projectName string, info *api.NetworkZonesPo
 	var id int64
 
 	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_zones", "network_zone", -1, info.Config, nil)
+		if err != nil {
+			return err
+		}
+
 		// Insert a new Network zone record.
 		result, err := tx.tx.Exec(`
 			INSERT INTO networks_zones (project_id, name, description)
@@ -281,7 +287,12 @@ func networkzoneConfigAdd(tx *sql.Tx, id int64, config map[string]string) error 
 // UpdateNetworkZone updates the Network zone with the given ID.
 func (c *Cluster) UpdateNetworkZone(id int64, config *api.NetworkZonePut) error {
 	return c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		_, err := tx.tx.Exec(`
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_zones", "network_zone", id, config.Config, nil)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.tx.Exec(`
 			UPDATE networks_zones
 			SET description=?
 			WHERE id=?
@@ -427,6 +438,11 @@ func (c *Cluster) CreateNetworkZoneRecord(zone int64, info api.NetworkZoneRecord
 	}
 
 	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_zones_records", "network_zone_record", -1, info.Config, nil)
+		if err != nil {
+			return err
+		}
+
 		// Insert a new network zone record.
 		result, err := tx.tx.Exec(`
 			INSERT INTO networks_zones_records (network_zone_id, name, description, entries)
@@ -488,7 +504,12 @@ func (c *Cluster) UpdateNetworkZoneRecord(id int64, config api.NetworkZoneRecord
 	}
 
 	return c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		_, err := tx.tx.Exec(`
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_zones_records", "network_zone_record", id, config.Config, nil)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.tx.Exec(`
 			UPDATE networks_zones_records
 			SET description=?, entries=?
 			WHERE id=?
