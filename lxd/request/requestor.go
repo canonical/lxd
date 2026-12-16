@@ -67,6 +67,7 @@ type Requestor struct {
 	projects                 map[string]map[string]bool
 	identityType             identity.Type
 	expiresAt                *time.Time
+	authenticatedAt          time.Time
 	isForwarded              bool
 	isTrusted                bool
 }
@@ -98,6 +99,11 @@ func (r *Requestor) IsAdmin() bool {
 	}
 
 	return r.identityType.IsAdmin()
+}
+
+// AuthenticatedAt returns when this cluster member authenticated the request.
+func (r *Requestor) AuthenticatedAt() time.Time {
+	return r.authenticatedAt
 }
 
 // ExpiresAt returns the expiration date of the credential used to authenticate the caller.
@@ -338,6 +344,8 @@ func SetRequestor(req *http.Request, hook RequestorHook, args RequestorArgs) err
 		isTrusted:     args.Trusted,
 		clientType:    clientType,
 		expiresAt:     args.ExpiresAt,
+
+		authenticatedAt: time.Now(),
 	}
 
 	err := r.setForwardingDetails(req)

@@ -133,6 +133,12 @@ type Operation struct {
 	location        string
 	stage           uint16
 
+	// credentialExpiresAt is when the credential that authenticated the requestor expires, if it expires.
+	credentialExpiresAt *time.Time
+
+	// requestorAuthenticatedAt is when the request that started the operation was authenticated.
+	requestorAuthenticatedAt time.Time
+
 	// Those functions are called at various points in the Operation lifecycle
 	onRun     RunHook
 	hooksMu   sync.Mutex // Protects onRun and onConnect, which are cleared when the operation finishes.
@@ -193,6 +199,13 @@ func ScheduleUserOperationFromRequest(s *state.State, r *http.Request, args Oper
 	// Keep the access checks of the request.
 	args.accessChecks, _ = request.GetContextValue[[]auth.AccessCheck](r.Context(), request.CtxAccessChecks)
 
+	// Keep the expiry of the credential that authenticated the requestor, and the time of the authentication.
+	requestor, err := request.GetRequestor(r.Context())
+	if err == nil {
+		args.credentialExpiresAt = requestor.ExpiresAt()
+		args.requestorAuthenticatedAt = requestor.AuthenticatedAt()
+	}
+
 	return scheduleOperation(s, args)
 }
 
@@ -206,6 +219,8 @@ func ScheduleUserOperationFromOperation(s *state.State, op *Operation, args Oper
 
 	args.requestor = requestor
 	args.accessChecks = op.accessChecks
+	args.credentialExpiresAt = op.credentialExpiresAt
+	args.requestorAuthenticatedAt = op.requestorAuthenticatedAt
 	return scheduleOperation(s, args)
 }
 
@@ -255,6 +270,8 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 		op.state = s
 		op.requestor = args.requestor
 		op.accessChecks = args.accessChecks
+		op.credentialExpiresAt = args.credentialExpiresAt
+		op.requestorAuthenticatedAt = args.requestorAuthenticatedAt
 		op.metricsCallback = args.metricsCallback
 		op.logger = logger.AddContext(logger.Ctx{"operation": op.id, "project": op.projectName, "class": op.class.String(), "description": op.description})
 		op.conflictReference = args.ConflictReference
@@ -345,6 +362,8 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 			// metricsCallback is set only on the parent operation, so that it's called only once for the whole bulk operation.
 			childArgs.requestor = args.requestor
 			childArgs.accessChecks = args.accessChecks
+			childArgs.credentialExpiresAt = args.credentialExpiresAt
+			childArgs.requestorAuthenticatedAt = args.requestorAuthenticatedAt
 			childOp, err := initOperation(s, *childArgs)
 			if err != nil {
 				return nil, fmt.Errorf("Failed creating child operation: %w", err)
@@ -376,10 +395,15 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 			return nil, fmt.Errorf("Failed reconstructing durable operation: %w", err)
 		}
 
-		// The access checks are not stored in the database, so keep them on the reloaded operation and its children.
+		// The access checks and the credential expiry are not stored in the database, so keep them on the reloaded
+		// operation and its children.
 		reconstructedOp.accessChecks = op.accessChecks
+		reconstructedOp.credentialExpiresAt = op.credentialExpiresAt
+		reconstructedOp.requestorAuthenticatedAt = op.requestorAuthenticatedAt
 		for _, childOp := range reconstructedOp.children {
 			childOp.accessChecks = op.accessChecks
+			childOp.credentialExpiresAt = op.credentialExpiresAt
+			childOp.requestorAuthenticatedAt = op.requestorAuthenticatedAt
 		}
 
 		op = reconstructedOp
@@ -458,6 +482,18 @@ func (op *Operation) Requestor() *request.RequestorAuditor {
 // AccessChecks returns the entitlements on entities that the requestor must keep while the operation runs.
 func (op *Operation) AccessChecks() []auth.AccessCheck {
 	return op.accessChecks
+}
+
+// CredentialExpiresAt returns when the credential that authenticated the requestor expires, or nil if it does not
+// expire or the operation has no requestor.
+func (op *Operation) CredentialExpiresAt() *time.Time {
+	return op.credentialExpiresAt
+}
+
+// RequestorAuthenticatedAt returns when the request that started the operation was authenticated, or the zero time if
+// the operation has no requestor.
+func (op *Operation) RequestorAuthenticatedAt() time.Time {
+	return op.requestorAuthenticatedAt
 }
 
 // EventLifecycleRequestor returns the [api.EventLifecycleRequestor] for the operation.
