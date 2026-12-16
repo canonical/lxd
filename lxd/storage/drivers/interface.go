@@ -31,6 +31,7 @@ type Driver interface {
 	HasVolume(vol Volume) (bool, error)
 	roundVolumeBlockSizeBytes(vol Volume, sizeBytes int64) int64
 	isBlockBacked(vol Volume) bool
+	rsyncRefreshSnapshotName(vol Volume, incomingSnapshots []string, id string) (string, error)
 
 	// Export struct details.
 	Name() string
