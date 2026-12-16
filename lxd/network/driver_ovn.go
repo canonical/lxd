@@ -3776,13 +3776,19 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 					// If there are ACLs being applied, then decide if the default rule config
 					// has changed materially for the NIC and update it if needed.
 					for _, k := range changedDefaultRuleKeys {
+						// The NIC can't override the action of a network with ACLs.
 						_, found := nicConfig[k]
-						if found {
+						if found && (len(newACLs) == 0 || !strings.HasSuffix(k, ".action")) {
 							continue // Skip if changed key is overridden in NIC.
 						}
 
 						defaultRuleChange = true
 						break
+					}
+
+					// The action set on the NIC starts or stops being used as the network gets or loses its ACLs.
+					if (len(oldACLs) == 0) != (len(newACLs) == 0) && (nicConfig["security.acls.default.ingress.action"] != "" || nicConfig["security.acls.default.egress.action"] != "") {
+						defaultRuleChange = true
 					}
 
 					// If the default rule config has changed materially for this NIC or the
@@ -4525,6 +4531,12 @@ func (n *ovn) InstanceDevicePortAdd(opts *OVNInstanceNICSetupOpts, securityACLsR
 		ingressAction, ingressLogged := n.instanceDeviceACLDefaults(opts.DeviceConfig, "ingress")
 		egressAction, egressLogged := n.instanceDeviceACLDefaults(opts.DeviceConfig, "egress")
 
+		for actionKey, action := range map[string]string{"security.acls.default.ingress.action": ingressAction, "security.acls.default.egress.action": egressAction} {
+			if opts.DeviceConfig[actionKey] != "" && opts.DeviceConfig[actionKey] != action {
+				n.logger.Warn("Ignoring NIC default ACL action as the network has ACLs", logger.Ctx{"port": instancePortName, "key": actionKey, "nicAction": opts.DeviceConfig[actionKey], "networkAction": action})
+			}
+		}
+
 		logPrefix := fmt.Sprintf("%s-%s", opts.InstanceUUID, opts.DeviceName)
 		err = acl.OVNApplyInstanceNICDefaultRules(client, acl.OVNIntSwitchPortGroupName(n.ID()), logPrefix, instancePortName, ingressAction, ingressLogged, egressAction, egressLogged)
 		if err != nil {
@@ -4557,25 +4569,108 @@ func (n *ovn) InstanceDevicePortStart(deviceInstance instance.Instance) error {
 	return nil
 }
 
+// hasACLs returns whether the network has ACLs of its own.
+func (n *ovn) hasACLs() bool {
+	return len(shared.SplitNTrimSpace(n.config["security.acls"], ",", -1, true)) > 0
+}
+
 // instanceDeviceACLDefaults returns the action and logging mode to use for the specified direction's default rule.
 // If the security.acls.default.{in,e}gress.action or security.acls.default.{in,e}gress.logged settings are not
 // specified in the NIC device config, then the settings on the network are used, and if not specified there then
 // it returns "reject" and false respectively.
+// The action of a network with ACLs can't be overridden, as it also decides how those ACLs are ordered.
 func (n *ovn) instanceDeviceACLDefaults(deviceConfig deviceConfig.Device, direction string) (string, bool) {
+	actionKey := fmt.Sprintf("security.acls.default.%s.action", direction)
 	defaults := map[string]string{
-		fmt.Sprintf("security.acls.default.%s.action", direction): "reject",
+		actionKey: "reject",
 		fmt.Sprintf("security.acls.default.%s.logged", direction): "false",
 	}
 
 	for k := range defaults {
-		if deviceConfig[k] != "" {
+		if deviceConfig[k] != "" && (k != actionKey || !n.hasACLs()) {
 			defaults[k] = deviceConfig[k]
 		} else if n.config[k] != "" {
 			defaults[k] = n.config[k]
 		}
 	}
 
-	return defaults[fmt.Sprintf("security.acls.default.%s.action", direction)], shared.IsTrue(defaults[fmt.Sprintf("security.acls.default.%s.logged", direction)])
+	return defaults[actionKey], shared.IsTrue(defaults[fmt.Sprintf("security.acls.default.%s.logged", direction)])
+}
+
+// instanceDeviceStoredConfigs returns the stored configs of the device for an existing instance or matching profiles.
+func (n *ovn) instanceDeviceStoredConfigs(projectName string, deviceInstance instance.Instance, deviceName string) ([]map[string]string, error) {
+	var storedConfigs []map[string]string
+
+	if deviceInstance != nil {
+		dev, found := deviceInstance.ExpandedDevices()[deviceName]
+		if found {
+			storedConfigs = append(storedConfigs, dev)
+		}
+
+		dev, found = deviceInstance.LocalDevices()[deviceName]
+		if found {
+			storedConfigs = append(storedConfigs, dev)
+		}
+
+		return storedConfigs, nil
+	}
+
+	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		profiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), dbCluster.ProfileFilter{Project: &projectName})
+		if err != nil {
+			return err
+		}
+
+		profileDevices, err := dbCluster.GetDevices(ctx, tx.Tx(), "profile")
+		if err != nil {
+			return err
+		}
+
+		for _, profile := range profiles {
+			devices := profileDevices[profile.ID]
+			for _, dev := range devices {
+				if dev.Name == deviceName && dev.Type == dbCluster.TypeNIC && dev.Config["network"] == n.name {
+					storedConfigs = append(storedConfigs, dev.Config)
+				}
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return storedConfigs, nil
+}
+
+// InstanceDevicePortValidateACLDefaults checks that the NIC doesn't change the default action of a network with ACLs.
+func (n *ovn) InstanceDevicePortValidateACLDefaults(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, devConfig deviceConfig.Device) error {
+	if !n.hasACLs() {
+		return nil
+	}
+
+	for _, direction := range []string{"ingress", "egress"} {
+		actionKey := fmt.Sprintf("security.acls.default.%s.action", direction)
+		netAction, _ := n.instanceDeviceACLDefaults(nil, direction)
+		if devConfig[actionKey] == "" || devConfig[actionKey] == netAction {
+			continue
+		}
+
+		// Values stored before the network got its ACLs are kept (and ignored) so that existing instances remain valid.
+		storedConfigs, err := n.instanceDeviceStoredConfigs(project.ProfileProjectFromRecord(&instanceProject), deviceInstance, deviceName)
+		if err != nil {
+			return err
+		}
+
+		if slices.ContainsFunc(storedConfigs, func(storedConfig map[string]string) bool { return storedConfig[actionKey] == devConfig[actionKey] }) {
+			continue
+		}
+
+		return fmt.Errorf("NIC %q must be %q or unset as network %q has ACLs", actionKey, netAction, n.name)
+	}
+
+	return nil
 }
 
 // InstanceDevicePortIsUp returns whether the logical switch port is bound to a chassis and up.
