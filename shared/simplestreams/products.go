@@ -15,6 +15,7 @@ import (
 
 var lxdCompatCombinedItems = []string{"lxd_combined.tar.gz"}
 var lxdCompatItems = []string{"lxd.tar.xz"}
+var lxdRootItems = []string{"disk1.img", "disk-kvm.img", "uefi1.img", "root.tar.xz", "squashfs"}
 
 // Products represents the base of download.json.
 type Products struct {
@@ -68,6 +69,25 @@ type ProductVersionItem struct {
 	DeltaBase                string `json:"delta_base,omitempty"`
 }
 
+// hasDuplicateFiles reports whether an image file type is listed more than once in the version.
+func (v *ProductVersion) hasDuplicateFiles() bool {
+	seen := map[string]bool{}
+
+	for _, item := range v.Items {
+		if !slices.Contains(lxdCompatCombinedItems, item.FileType) && !slices.Contains(lxdCompatItems, item.FileType) && !slices.Contains(lxdRootItems, item.FileType) {
+			continue
+		}
+
+		if seen[item.FileType] {
+			return true
+		}
+
+		seen[item.FileType] = true
+	}
+
+	return false
+}
+
 // ToLXD converts the products data into a list of LXD images and associated downloadable files.
 func (s *Products) ToLXD() ([]api.Image, map[string][][]string) {
 	downloads := map[string][][]string{}
@@ -89,6 +109,18 @@ func (s *Products) ToLXD() ([]api.Image, map[string][][]string) {
 			continue
 		}
 
+		// Parse the aliases once, they are shared by all images of the product.
+		var aliases []api.ImageAlias
+		if product.Aliases != "" {
+			aliases = []api.ImageAlias{}
+			for entry := range strings.SplitSeq(product.Aliases, ",") {
+				aliases = append(aliases, api.ImageAlias{Name: entry})
+			}
+
+			// The slice is shared, so clip it to make any append copy it.
+			aliases = slices.Clip(aliases)
+		}
+
 		for name, version := range product.Versions {
 			// Short of anything better, use the name as date (see format above)
 			if len(name) < 8 {
@@ -104,6 +136,11 @@ func (s *Products) ToLXD() ([]api.Image, map[string][][]string) {
 				if err != nil {
 					continue
 				}
+			}
+
+			// Every metadata file pairs with every root file below, so duplicates multiply the images.
+			if version.hasDuplicateFiles() {
+				continue
 			}
 
 			// Image processing function
@@ -230,12 +267,7 @@ func (s *Products) ToLXD() ([]api.Image, map[string][][]string) {
 				}
 
 				// Add the provided aliases
-				if product.Aliases != "" {
-					image.Aliases = []api.ImageAlias{}
-					for entry := range strings.SplitSeq(product.Aliases, ",") {
-						image.Aliases = append(image.Aliases, api.ImageAlias{Name: entry})
-					}
-				}
+				image.Aliases = aliases
 
 				// Attempt to parse the EOL
 				image.ExpiresAt = time.Unix(0, 0).UTC()
@@ -318,7 +350,7 @@ func (s *Products) ToLXD() ([]api.Image, map[string][][]string) {
 				} else if slices.Contains(lxdCompatItems, item.FileType) {
 					// Locate the root files
 					for _, subItem := range version.Items {
-						if slices.Contains([]string{"disk1.img", "disk-kvm.img", "uefi1.img", "root.tar.xz", "squashfs"}, subItem.FileType) {
+						if slices.Contains(lxdRootItems, subItem.FileType) {
 							err := addImage(&item, &subItem)
 							if err != nil {
 								continue
