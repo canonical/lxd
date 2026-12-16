@@ -350,6 +350,12 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 			return fmt.Errorf("Error copying from migration connection to %q: %w", path, err)
 		}
 
+		// Flush buffered writes before the volume is snapshotted or its device is deactivated.
+		err = to.Sync()
+		if err != nil {
+			return fmt.Errorf("Failed syncing block volume %q: %w", path, err)
+		}
+
 		return to.Close()
 	}
 
