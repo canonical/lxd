@@ -3,10 +3,13 @@ package cluster
 import (
 	"context"
 	"database/sql"
+	"net/http"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/canonical/lxd/shared/api"
 )
 
 func TestAuthSecrets(t *testing.T) {
@@ -76,4 +79,33 @@ func TestAuthSecrets(t *testing.T) {
 		require.Equal(t, rotatedSecrets[i].Value.String(), dbSecrets[i].Value.String())
 		require.Equal(t, rotatedSecrets[i].CreationDate.String(), dbSecrets[i].CreationDate.String())
 	}
+}
+
+func TestGetBearerIdentitySigningKeyCreationDate(t *testing.T) {
+	db := newDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	// No signing key.
+	_, err = GetBearerIdentitySigningKeyCreationDate(ctx, tx, 1)
+	require.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
+
+	// A rotation replaces the key with a newer one.
+	before := time.Now().UTC().Add(-time.Second)
+	_, err = RotateBearerIdentitySigningKey(ctx, tx, 1)
+	require.NoError(t, err)
+	first, err := GetBearerIdentitySigningKeyCreationDate(ctx, tx, 1)
+	require.NoError(t, err)
+	require.True(t, first.After(before))
+
+	time.Sleep(10 * time.Millisecond)
+	_, err = RotateBearerIdentitySigningKey(ctx, tx, 1)
+	require.NoError(t, err)
+	second, err := GetBearerIdentitySigningKeyCreationDate(ctx, tx, 1)
+	require.NoError(t, err)
+	require.True(t, second.After(first))
 }
