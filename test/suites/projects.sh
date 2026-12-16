@@ -1491,6 +1491,7 @@ run_projects_restrictions() {
 
   # It's not possible to create nested containers.
   ! lxc profile set default security.nesting=true || false
+  ! lxc profile create nested <<< 'config: {security.nesting: "true"}' || false
   ! lxc init --empty c1 -c security.nesting=true || false
 
   # It's not possible to use forbidden low-level options
