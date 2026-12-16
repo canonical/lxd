@@ -439,7 +439,7 @@ func storagePoolVolumeTypeCustomBackupsPost(d *Daemon, r *http.Request) response
 			return err
 		}
 
-		err = volumeBackupCreate(s, args, effectiveProjectName, details.pool.Name(), details.volumeName, req.Version)
+		err = volumeBackupCreate(ctx, s, args, effectiveProjectName, details.pool.Name(), details.volumeName, req.Version)
 		if err != nil {
 			return fmt.Errorf("Create volume backup: %w", err)
 		}

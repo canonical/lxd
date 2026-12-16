@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"go.yaml.in/yaml/v2"
@@ -161,41 +162,56 @@ func backupCreate(ctx context.Context, s *state.State, args db.InstanceBackup, s
 	// Create the tarball.
 	tarPipeReader, tarPipeWriter := io.Pipe()
 	defer func() { _ = tarPipeWriter.Close() }() // Ensure that go routine below always ends.
+
+	// Fail the remaining tarball writes when the backup is cancelled.
+	stopOnCancel := context.AfterFunc(ctx, func() { _ = tarPipeReader.CloseWithError(ctx.Err()) })
+	defer stopOnCancel()
+
 	tarWriter := instancewriter.NewInstanceTarWriter(tarPipeWriter, idmap)
 
 	// Setup tar writer go routine, with optional compression.
-	tarWriterRes := make(chan error)
-	var compressErr error
+	// The channel is buffered so that the writer can always end, also when the backup fails before it reads the result.
+	tarWriterRes := make(chan error, 1)
 
 	writerWrapper := ioprogress.NewProgressWriterWrapper(ioprogress.WithProgressReporter("create_backup", op))
 	go func(resCh chan<- error) {
 		l.Debug("Started backup tarball writer")
 		defer l.Debug("Finished backup tarball writer")
+
+		var writeErr error
 		if compress != "none" {
-			compressErr = compressFile(s.OS, compress, tarPipeReader, writerWrapper(tarFileWriter))
+			writeErr = compressFile(s.OS, compress, tarPipeReader, writerWrapper(tarFileWriter))
 
 			// If a compression error occurred, close the tarPipeWriter to end the export.
-			if compressErr != nil {
+			if writeErr != nil {
 				_ = tarPipeWriter.Close()
 			}
 		} else {
-			_, err = io.Copy(writerWrapper(tarFileWriter), tarPipeReader)
+			_, writeErr = io.Copy(writerWrapper(tarFileWriter), tarPipeReader)
 		}
 
-		resCh <- err
+		resCh <- writeErr
 	}(tarWriterRes)
+
+	// waitTarballWriter ends the tarball writer and returns its error. It runs once, so that each return path waits
+	// for the writer before the deferred calls close and remove the tarball file.
+	waitTarballWriter := sync.OnceValue(func() error {
+		_ = tarPipeWriter.Close()
+		return <-tarWriterRes
+	})
+	defer func() { _ = waitTarballWriter() }()
 
 	// Write index file.
 	l.Debug("Adding backup index file")
 	err = backupWriteIndex(sourceInst, pool, b.OptimizedStorage(), !b.InstanceOnly(), version, tarWriter)
 
-	// Check compression errors.
-	if compressErr != nil {
-		return compressErr
-	}
-
-	// Check backupWriteIndex for errors.
+	// Check backupWriteIndex for errors, and report a tarball writer error that caused them first.
 	if err != nil {
+		writeErr := waitTarballWriter()
+		if writeErr != nil {
+			return writeErr
+		}
+
 		return fmt.Errorf("Error writing backup index file: %w", err)
 	}
 
@@ -215,13 +231,8 @@ func backupCreate(ctx context.Context, s *state.State, args db.InstanceBackup, s
 		return fmt.Errorf("Error closing tarball writer: %w", err)
 	}
 
-	// Close off the tarball pipe writer (this will end the go routine above).
-	err = tarPipeWriter.Close()
-	if err != nil {
-		return fmt.Errorf("Error closing tarball pipe writer: %w", err)
-	}
-
-	err = <-tarWriterRes
+	// Close off the tarball pipe writer and wait for the go routine above to end.
+	err = waitTarballWriter()
 	if err != nil {
 		return fmt.Errorf("Error writing tarball: %w", err)
 	}
@@ -229,6 +240,11 @@ func backupCreate(ctx context.Context, s *state.State, args db.InstanceBackup, s
 	err = tarFileWriter.Close()
 	if err != nil {
 		return fmt.Errorf("Error closing tar file: %w", err)
+	}
+
+	// A cancel can arrive after the last tarball write, so do not keep a backup that was cancelled.
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	revert.Success()
@@ -411,7 +427,7 @@ func pruneExpiredInstanceBackups(ctx context.Context, s *state.State) error {
 	return nil
 }
 
-func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, projectName string, poolName string, volumeName string, version uint32) error {
+func volumeBackupCreate(ctx context.Context, s *state.State, args db.StoragePoolVolumeBackup, projectName string, poolName string, volumeName string, version uint32) error {
 	l := logger.AddContext(logger.Ctx{"project": projectName, "storage_volume": volumeName, "name": args.Name})
 	l.Debug("Volume backup started")
 	defer l.Debug("Volume backup finished")
@@ -498,40 +514,55 @@ func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, project
 	// Create the tarball.
 	tarPipeReader, tarPipeWriter := io.Pipe()
 	defer func() { _ = tarPipeWriter.Close() }() // Ensure that go routine below always ends.
+
+	// Fail the remaining tarball writes when the backup is cancelled.
+	stopOnCancel := context.AfterFunc(ctx, func() { _ = tarPipeReader.CloseWithError(ctx.Err()) })
+	defer stopOnCancel()
+
 	tarWriter := instancewriter.NewInstanceTarWriter(tarPipeWriter, nil)
 
 	// Setup tar writer go routine, with optional compression.
-	tarWriterRes := make(chan error)
-	var compressErr error
+	// The channel is buffered so that the writer can always end, also when the backup fails before it reads the result.
+	tarWriterRes := make(chan error, 1)
 
 	go func(resCh chan<- error) {
 		l.Debug("Started backup tarball writer")
 		defer l.Debug("Finished backup tarball writer")
+
+		var writeErr error
 		if compress != "none" {
-			compressErr = compressFile(s.OS, compress, tarPipeReader, tarFileWriter)
+			writeErr = compressFile(s.OS, compress, tarPipeReader, tarFileWriter)
 
 			// If a compression error occurred, close the tarPipeWriter to end the export.
-			if compressErr != nil {
+			if writeErr != nil {
 				_ = tarPipeWriter.Close()
 			}
 		} else {
-			_, err = io.Copy(tarFileWriter, tarPipeReader)
+			_, writeErr = io.Copy(tarFileWriter, tarPipeReader)
 		}
 
-		resCh <- err
+		resCh <- writeErr
 	}(tarWriterRes)
+
+	// waitTarballWriter ends the tarball writer and returns its error. It runs once, so that each return path waits
+	// for the writer before the deferred calls close and remove the tarball file.
+	waitTarballWriter := sync.OnceValue(func() error {
+		_ = tarPipeWriter.Close()
+		return <-tarWriterRes
+	})
+	defer func() { _ = waitTarballWriter() }()
 
 	// Write index file.
 	l.Debug("Adding backup index file")
 	err = volumeBackupWriteIndex(projectName, volumeName, pool, backupRow.OptimizedStorage, !backupRow.VolumeOnly, version, tarWriter)
 
-	// Check compression errors.
-	if compressErr != nil {
-		return compressErr
-	}
-
-	// Check backupWriteIndex for errors.
+	// Check backupWriteIndex for errors, and report a tarball writer error that caused them first.
 	if err != nil {
+		writeErr := waitTarballWriter()
+		if writeErr != nil {
+			return writeErr
+		}
+
 		return fmt.Errorf("Error writing backup index file: %w", err)
 	}
 
@@ -546,13 +577,8 @@ func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, project
 		return fmt.Errorf("Error closing tarball writer: %w", err)
 	}
 
-	// Close off the tarball pipe writer (this will end the go routine above).
-	err = tarPipeWriter.Close()
-	if err != nil {
-		return fmt.Errorf("Error closing tarball pipe writer: %w", err)
-	}
-
-	err = <-tarWriterRes
+	// Close off the tarball pipe writer and wait for the go routine above to end.
+	err = waitTarballWriter()
 	if err != nil {
 		return fmt.Errorf("Error writing tarball: %w", err)
 	}
@@ -560,6 +586,11 @@ func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, project
 	err = tarFileWriter.Close()
 	if err != nil {
 		return fmt.Errorf("Error closing tar file: %w", err)
+	}
+
+	// A cancel can arrive after the last tarball write, so do not keep a backup that was cancelled.
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	revert.Success()
