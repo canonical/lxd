@@ -3262,11 +3262,7 @@ func (d *qemu) addNetDevConfig(cpuCount int, busName string, qemuDev map[string]
 			"ifname":     nicName,
 		}
 
-		// Number of queues is the same as number of vCPUs. Run with a minimum of two queues.
-		queueCount := cpuCount
-		if queueCount < 2 {
-			queueCount = 2
-		}
+		queueCount := nicQueueCount(cpuCount)
 
 		if queueCount > 0 {
 			qemuNetDev["queues"] = queueCount
@@ -5723,6 +5719,24 @@ func (d *qemu) UpdateBackupFile() error {
 	}
 
 	return pool.UpdateInstanceBackupFile(d, nil)
+}
+
+// nicQueueMax is the maximum number of queues the kernel allows on a TAP device.
+const nicQueueMax = 256
+
+// nicQueueCount returns the number of NIC queues to use for the given number of vCPUs.
+// The number of queues is the same as the number of vCPUs, with a minimum of two queues
+// and capped at the maximum number of queues supported by the kernel.
+func nicQueueCount(cpuCount int) int {
+	if cpuCount < 2 {
+		return 2
+	}
+
+	if cpuCount > nicQueueMax {
+		return nicQueueMax
+	}
+
+	return cpuCount
 }
 
 // cpuTopology takes a user cpu range and returns the number of sockets, cores and threads to configure
