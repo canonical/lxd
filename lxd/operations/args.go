@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/metrics"
 	"github.com/canonical/lxd/lxd/request"
@@ -76,6 +77,11 @@ type OperationArgs struct {
 	// requestor represents the "owner" of the operation and is set on calls to ScheduleUserOperationFromRequest or
 	// ScheduleUserOperationFromOperation. It is not set on calls to ScheduleServerOperation.
 	requestor *request.RequestorAuditor
+
+	// accessChecks are the entitlements on entities that the requestor must keep while the operation runs. They are set
+	// on calls to ScheduleUserOperationFromRequest from the access checks of the request, and inherited on calls to
+	// ScheduleUserOperationFromOperation and by child operations.
+	accessChecks []auth.AccessCheck
 
 	// metricsCallback is a function that is called when an operation completes. This is only set on calls to
 	// ScheduleUserOperationFromRequest and is used to update ongoing request metrics.

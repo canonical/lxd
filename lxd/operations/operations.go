@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/events"
 	"github.com/canonical/lxd/lxd/metrics"
@@ -126,6 +127,7 @@ type Operation struct {
 	description     string
 	dbOpType        operationtype.Type
 	requestor       *request.RequestorAuditor
+	accessChecks    []auth.AccessCheck
 	metricsCallback func(metrics.RequestResult)
 	logger          logger.Logger
 	location        string
@@ -188,6 +190,9 @@ func ScheduleUserOperationFromRequest(s *state.State, r *http.Request, args Oper
 		return nil, fmt.Errorf("Cannot create user operation: %w", err)
 	}
 
+	// Keep the access checks of the request.
+	args.accessChecks, _ = request.GetContextValue[[]auth.AccessCheck](r.Context(), request.CtxAccessChecks)
+
 	return scheduleOperation(s, args)
 }
 
@@ -200,6 +205,7 @@ func ScheduleUserOperationFromOperation(s *state.State, op *Operation, args Oper
 	}
 
 	args.requestor = requestor
+	args.accessChecks = op.accessChecks
 	return scheduleOperation(s, args)
 }
 
@@ -248,6 +254,7 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 		op.running = cancel.New()
 		op.state = s
 		op.requestor = args.requestor
+		op.accessChecks = args.accessChecks
 		op.metricsCallback = args.metricsCallback
 		op.logger = logger.AddContext(logger.Ctx{"operation": op.id, "project": op.projectName, "class": op.class.String(), "description": op.description})
 		op.conflictReference = args.ConflictReference
@@ -337,6 +344,7 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 			// Child operations inherit the requestor from the parent operation.
 			// metricsCallback is set only on the parent operation, so that it's called only once for the whole bulk operation.
 			childArgs.requestor = args.requestor
+			childArgs.accessChecks = args.accessChecks
 			childOp, err := initOperation(s, *childArgs)
 			if err != nil {
 				return nil, fmt.Errorf("Failed creating child operation: %w", err)
@@ -366,6 +374,12 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 		reconstructedOp, err := loadAndConstructOperationFromDB(shutdownCtx, s, op.id)
 		if err != nil {
 			return nil, fmt.Errorf("Failed reconstructing durable operation: %w", err)
+		}
+
+		// The access checks are not stored in the database, so keep them on the reloaded operation and its children.
+		reconstructedOp.accessChecks = op.accessChecks
+		for _, childOp := range reconstructedOp.children {
+			childOp.accessChecks = op.accessChecks
 		}
 
 		op = reconstructedOp
@@ -439,6 +453,11 @@ func (op *Operation) CheckRequestor(r *http.Request) error {
 // Requestor returns the initial requestor for this operation.
 func (op *Operation) Requestor() *request.RequestorAuditor {
 	return op.requestor
+}
+
+// AccessChecks returns the entitlements on entities that the requestor must keep while the operation runs.
+func (op *Operation) AccessChecks() []auth.AccessCheck {
+	return op.accessChecks
 }
 
 // EventLifecycleRequestor returns the [api.EventLifecycleRequestor] for the operation.
