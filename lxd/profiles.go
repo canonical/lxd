@@ -295,6 +295,22 @@ func profilesPost(d *Daemon, r *http.Request) response.Response {
 			return fmt.Errorf("The profile already exists")
 		}
 
+		// Check the project restrictions in the transaction that records the profile, so that a concurrent
+		// change cannot record a profile the project does not allow. A project that inherits the profiles
+		// of the profile project is checked as well.
+		checkProjects := []string{p.Name}
+		requestProjectName := request.ProjectParam(r)
+		if requestProjectName != p.Name {
+			checkProjects = append(checkProjects, requestProjectName)
+		}
+
+		for _, checkProject := range checkProjects {
+			err = project.AllowProfileCreation(tx, checkProject, req)
+			if err != nil {
+				return err
+			}
+		}
+
 		profile := dbCluster.Profile{
 			Project:     p.Name,
 			Name:        req.Name,

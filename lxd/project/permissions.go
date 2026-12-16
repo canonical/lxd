@@ -1039,6 +1039,35 @@ func CheckProject(tx *db.ClusterTx, projectName string) error {
 	return checkRestrictionsAndAggregateLimits(info)
 }
 
+// AllowProfileCreation checks that project limits and restrictions are not
+// violated when creating a profile.
+func AllowProfileCreation(tx *db.ClusterTx, projectName string, req api.ProfilesPost) error {
+	info, err := FetchProject(tx, projectName, true)
+	if err != nil {
+		return err
+	}
+
+	if info == nil {
+		return nil
+	}
+
+	// Add the profile being created.
+	info.Profiles = append(info.Profiles, api.Profile{
+		Name: req.Name,
+		ProfilePut: api.ProfilePut{
+			Config:  req.Config,
+			Devices: req.Devices,
+		},
+	})
+
+	err = checkRestrictionsAndAggregateLimits(info)
+	if err != nil {
+		return fmt.Errorf("Failed checking if profile creation allowed: %w", err)
+	}
+
+	return nil
+}
+
 // AllowProfileUpdate checks that project limits and restrictions are not
 // violated when changing a profile.
 func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req api.ProfilePut) error {
