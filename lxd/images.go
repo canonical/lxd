@@ -1100,6 +1100,11 @@ func getImageMetadata(ctx context.Context, sysOS *sys.OS, fname string) (*api.Im
 				return nil, "unknown", fmt.Errorf("Cannot read non-regular file %q", hdr.Name)
 			}
 
+			// The size limit is per file and decoding another metadata.yaml into result merges with the first one.
+			if hasMeta {
+				return nil, "unknown", errors.New("Metadata tarball has more than one metadata.yaml")
+			}
+
 			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&result)
 			if err != nil {
 				return nil, "unknown", err
