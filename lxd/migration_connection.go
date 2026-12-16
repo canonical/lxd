@@ -135,9 +135,11 @@ func (c *migrationConn) WebSocket(ctx context.Context) (*websocket.Conn, error) 
 		return nil, errors.New("Connection already disconnected")
 	}
 
+	// Return the connection read under the lock, because a concurrent Close clears it.
 	if c.conn != nil {
+		conn := c.conn
 		c.mu.Unlock()
-		return c.conn, nil
+		return conn, nil
 	}
 
 	if c.outgoingURL != nil && c.outgoingDialer != nil {
@@ -160,8 +162,9 @@ func (c *migrationConn) WebSocket(ctx context.Context) (*websocket.Conn, error) 
 		// so the dialing side could block indefinitely on a network partition.
 		ws.StartKeepAlive(c.conn)
 
+		conn := c.conn
 		c.mu.Unlock()
-		return c.conn, nil
+		return conn, nil
 	}
 
 	c.mu.Unlock()

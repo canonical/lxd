@@ -122,6 +122,14 @@ func (c *migrationFields) disconnect() {
 	}
 }
 
+// abort closes the migration connections without a control message, so that a cancelled migration stops without
+// first connecting to its peer.
+func (c *migrationFields) abort() {
+	for _, conn := range c.conns {
+		conn.Close()
+	}
+}
+
 func (c *migrationFields) sendControl(err error) {
 	c.controlLock.Lock()
 	conn, _ := c.conns[api.SecretNameControl].WebSocket(context.TODO())
