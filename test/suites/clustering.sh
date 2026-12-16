@@ -4455,6 +4455,93 @@ test_clustering_evacuation_restore_operations() {
   kill_lxd "${LXD_TWO_DIR}"
 }
 
+test_clustering_evacuation_restore_retry() {
+  echo "Create cluster with 2 nodes"
+
+  # The dir driver stores the instance volumes under a path the test can block.
+  spawn_lxd_and_bootstrap_cluster dir
+
+  local cert
+  cert="$(cert_to_yaml "${LXD_ONE_DIR}/cluster.crt")"
+
+  spawn_lxd_and_join_cluster "${cert}" 2 1 "${LXD_ONE_DIR}" dir
+
+  LXD_DIR="${LXD_ONE_DIR}" ensure_import_testimage
+
+  echo "Create 2 containers on node1, a running container that stays on node1 and evacuate it"
+  for c in c1 c2; do LXD_DIR="${LXD_ONE_DIR}" lxc init testimage "${c}" --target node1; done
+
+  # Removing the disk source makes c3 fail to start on restore.
+  local source="${TEST_DIR}/c3-source"
+  mkdir "${source}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc init testimage c3 --target node1 -c cluster.evacuate=stop
+  LXD_DIR="${LXD_ONE_DIR}" lxc config device add c3 data disk source="${source}" path=/mnt
+  LXD_DIR="${LXD_ONE_DIR}" lxc start c3
+
+  # In a 2-node cluster node1 is the only raft voter, so bypass the pre-evacuation quorum guard.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster evacuate node1 --yes --force
+  for c in c1 c2; do
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L "${c}")" = "node2" ]
+  done
+
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "STOPPED" ]
+
+  sub_test "Restore brings the member back when an instance cannot be restored"
+  local blocker="${LXD_ONE_DIR}/storage-pools/data/containers/c1"
+  [ ! -e "${blocker}" ]
+  touch "${blocker}"
+  rmdir "${source}"
+
+  if LXD_DIR="${LXD_ONE_DIR}" lxc cluster restore node1 --force; then
+    echo "ERROR: Restore succeeded although c1 cannot be moved back" >&2
+    exit 1
+  fi
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster show node1 | grep -xF "status: Online"
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L c1)" = "node2" ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L c2)" = "node1" ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "STOPPED" ]
+
+  sub_test "Restoring again moves back the remaining instances"
+  rm "${blocker}"
+  if LXD_DIR="${LXD_ONE_DIR}" lxc cluster restore node1 --force; then
+    echo "ERROR: Restore succeeded although c3 cannot be started" >&2
+    exit 1
+  fi
+
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L c1)" = "node1" ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc config get c1 volatile.evacuate.origin || echo fail)" = "" ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "STOPPED" ]
+
+  sub_test "Restoring again starts the remaining local instances"
+  mkdir "${source}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster restore node1 --force
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "RUNNING" ]
+
+  sub_test "Restoring a member with no instances left to restore fails"
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_DIR="${LXD_ONE_DIR}" lxc cluster restore node1 --force 2>&1)" = 'Error: Cluster member is already restored' ]
+
+  echo "Clean up"
+  LXD_DIR="${LXD_ONE_DIR}" lxc delete c1 c2 c3 --force
+  rmdir "${source}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc network delete "${bridge}"
+
+  printf 'config: {}\ndevices: {}' | LXD_DIR="${LXD_ONE_DIR}" lxc profile edit default
+  LXD_DIR="${LXD_ONE_DIR}" lxc storage delete data
+
+  shutdown_lxd "${LXD_ONE_DIR}"
+  shutdown_lxd "${LXD_TWO_DIR}"
+
+  rm -f "${LXD_ONE_DIR}/unix.socket"
+  rm -f "${LXD_TWO_DIR}/unix.socket"
+
+  teardown_clustering_netns
+  teardown_clustering_bridge
+
+  kill_lxd "${LXD_ONE_DIR}"
+  kill_lxd "${LXD_TWO_DIR}"
+}
+
 test_clustering_edit_configuration() {
   local LXD_DIR
 
