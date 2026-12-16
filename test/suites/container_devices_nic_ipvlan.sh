@@ -69,6 +69,10 @@ test_container_devices_nic_ipvlan() {
   # Check IPVLAN ontop of VLAN parent with custom routing tables.
   lxc stop -f "${ctName}"
   lxc config device set "${ctName}" eth0 vlan 1234
+  # The local routing table can't be used.
+  ! lxc config device set "${ctName}" eth0 ipv4.host_table=255 || false
+  ! lxc config device set "${ctName}" eth0 ipv4.host_table=0 || false
+  ! lxc config device set "${ctName}" eth0 ipv6.host_table=255 || false
   lxc config device set "${ctName}" eth0 ipv4.host_table=100
   lxc config device set "${ctName}" eth0 ipv6.host_table=101
 

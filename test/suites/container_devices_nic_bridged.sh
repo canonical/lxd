@@ -706,3 +706,30 @@ test_container_devices_nic_bridged() {
   lxc profile delete "${ctName}"
   lxc network delete "${brName}"
 }
+
+test_container_devices_nic_bridged_parent_traversal() {
+  ensure_import_testimage
+
+  # Plant a dnsmasq static allocation outside of the networks directory.
+  local outside="${LXD_DIR}/nic-parent-traversal"
+  mkdir -p "${outside}/dnsmasq.hosts"
+  touch "${outside}/dnsmasq.hosts/c1.eth0"
+
+  # A path-like parent must not be used to build dnsmasq paths on removal.
+  lxc init testimage c1
+  lxc config device add c1 eth0 nic nictype=bridged parent=../nic-parent-traversal
+  lxc config device remove c1 eth0
+  [ -f "${outside}/dnsmasq.hosts/c1.eth0" ]
+
+  lxc config device add c1 eth0 nic nictype=bridged parent=../nic-parent-traversal
+
+  # A path-like parent must not be used to open the dnsmasq leases file on update.
+  mkfifo "${outside}/dnsmasq.leases"
+  lxc config device set c1 eth0 hwaddr=00:16:3e:00:00:01
+  timeout 30 lxc config device set c1 eth0 security.ipv6_filtering=true ipv6.address=fd42::10
+
+  lxc delete c1
+  [ -f "${outside}/dnsmasq.hosts/c1.eth0" ]
+
+  rm -rf "${outside}"
+}
