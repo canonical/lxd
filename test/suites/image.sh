@@ -149,6 +149,12 @@ test_image_import_dir() {
 test_image_import_existing_alias() {
     ensure_import_testimage
     lxc init testimage c
+
+    sub_test "Verify a request with more aliases than the limit is rejected"
+    curl --silent --unix-socket "${LXD_DIR}/unix.socket" -X POST "lxd/1.0/images" \
+        -H "Content-Type: application/json" \
+        --data "$(jq --null-input --compact-output --exit-status '{source: {type: "instance", name: "c"}, aliases: [range(101) | {name: "alias-limit-\(.)"}]}')" \
+        | jq --exit-status '.error_code == 400 and .error == "Too many aliases (101), the limit is 100"'
     lxc publish c --alias newimage --alias image2
     lxc delete c
     lxc image export testimage testimage.file
