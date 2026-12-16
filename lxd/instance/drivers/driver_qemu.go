@@ -61,6 +61,7 @@ import (
 	"github.com/canonical/lxd/shared/osroot"
 	"github.com/canonical/lxd/shared/subprocess"
 	"github.com/canonical/lxd/shared/units"
+	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
 )
 
@@ -2876,6 +2877,11 @@ func (d *qemu) addCPUMemoryConfig(sb *strings.Builder) (int, error) {
 	cpuCount, err := strconv.Atoi(cpus)
 	hostNodes := []uint64{}
 	if err == nil {
+		// Bound the vCPU count to avoid unbounded loops and allocations for stored configurations.
+		if cpuCount < 1 || cpuCount >= validate.MaxCPUSetValue {
+			return -1, fmt.Errorf("Invalid CPU limit %q (must be between 1 and %d)", cpus, validate.MaxCPUSetValue-1)
+		}
+
 		// If not pinning, default to exposing cores.
 		ctx["cpuCount"] = cpuCount
 		ctx["cpuSockets"] = 1
