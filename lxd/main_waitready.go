@@ -47,12 +47,14 @@ func (c *cmdWaitready) Command() *cobra.Command {
 // Run executes the "waitready" command.
 func (c *cmdWaitready) Run(cmd *cobra.Command, args []string) error {
 	ctx := context.Background() // Default to no timeout.
+	var deadline time.Time
 	if c.flagTimeout > 0 {
 		var cancel context.CancelFunc
 
 		// Add 100ms longer than timeout to allow receipt of response message from server so we can
 		// differentiate between the server being unreachable or just not ready yet.
-		ctx, cancel = context.WithTimeout(ctx, (time.Duration(c.flagTimeout)*time.Second)+(time.Millisecond*100))
+		deadline = time.Now().Add(time.Duration(c.flagTimeout) * time.Second)
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(100*time.Millisecond))
 		defer cancel()
 	}
 
@@ -70,13 +72,22 @@ func (c *cmdWaitready) Run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	for i := 0; ; i++ {
-		if ctx.Err() != nil {
-			return fmt.Errorf("LXD daemon not reachable after %ds timeout", c.flagTimeout)
-		}
-
+	finalCheck := false
+	for i := 0; !finalCheck && ctx.Err() == nil; i++ {
+		timeout := c.flagTimeout
 		if i > 0 {
-			time.Sleep(time.Second)
+			delay := time.Second
+			if !deadline.IsZero() {
+				delay = min(delay, time.Until(deadline))
+			}
+
+			time.Sleep(delay)
+
+			if !deadline.IsZero() {
+				remaining := time.Until(deadline)
+				finalCheck = remaining <= 0
+				timeout = uint64(max(remaining, 0) / time.Second)
+			}
 		}
 
 		log(i, "Connecting to LXD daemon (attempt %d)", i)
@@ -92,7 +103,12 @@ func (c *cmdWaitready) Run(cmd *cobra.Command, args []string) error {
 
 		log(i, "Checking if LXD daemon is ready (attempt %d)", i)
 
-		u := api.NewURL().Path("internal", "ready").WithQuery("timeout", strconv.FormatUint(c.flagTimeout, 10))
+		u := api.NewURL().Path("internal", "ready")
+		// Omit the timeout to check immediately when less than a second remains.
+		// An explicit zero tells the daemon to wait indefinitely.
+		if timeout > 0 || c.flagTimeout == 0 {
+			u.WithQuery("timeout", strconv.FormatUint(timeout, 10))
+		}
 
 		// Add the network query parameter to the URL to wait for all networks to be ready.
 		if c.flagNetwork {
@@ -106,9 +122,12 @@ func (c *cmdWaitready) Run(cmd *cobra.Command, args []string) error {
 
 		_, _, err = d.RawQuery(http.MethodGet, u.String(), nil, "")
 		if err != nil {
-			// LXD is reachable but is internally reporting as not ready after the specified timeout.
-			if api.StatusErrorCheck(err, http.StatusServiceUnavailable) {
-				return fmt.Errorf("%s after %ds timeout", err.Error(), c.flagTimeout)
+			// A bounded retry may exhaust its whole seconds before the deadline.
+			// Recheck at the deadline before reporting which resource timed out.
+			if api.StatusErrorCheck(err, http.StatusServiceUnavailable) && err.Error() != errDaemonShuttingDown.Error() {
+				if i == 0 || !time.Now().Before(deadline) {
+					return fmt.Errorf("%s after %ds timeout", err.Error(), c.flagTimeout)
+				}
 			}
 
 			log(i, "Failed checking if LXD daemon is ready (attempt %d): %v", i, err)
@@ -117,4 +136,6 @@ func (c *cmdWaitready) Run(cmd *cobra.Command, args []string) error {
 
 		return nil // LXD is ready.
 	}
+
+	return fmt.Errorf("LXD daemon not reachable after %ds timeout", c.flagTimeout)
 }
