@@ -752,11 +752,11 @@ func TestAllowInstanceUpdate_NameReused(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", int(containerID), api.InstancePut{}, false)
+	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", int(containerID), api.InstancePut{})
 	require.NoError(t, err)
 
 	// The VM is being updated, but the name it was loaded with now belongs to the container.
-	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", int(vmID), api.InstancePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd=/bin/sh"}}, false)
+	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", int(vmID), api.InstancePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd=/bin/sh"}})
 	require.Error(t, err)
 	require.True(t, api.StatusErrorCheck(err, http.StatusConflict))
 }
@@ -800,6 +800,31 @@ func TestAllowProfileUpdate_MissingProfileFails(t *testing.T) {
 	err := limits.AllowProfileUpdate(context.Background(), nil, tx, "p1", "p", req)
 	assert.Error(t, err)
 	assert.True(t, api.StatusErrorCheck(err, 404))
+}
+
+// A restricted key recorded since the request was checked, here on an instance, must fail the project check.
+func TestCheckProject_Restricted(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = limits.CheckProject(ctx, nil, tx, "p1")
+	assert.NoError(t, err)
+
+	err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instanceID, map[string]string{"security.privileged": "true"})
+	require.NoError(t, err)
+
+	err = limits.CheckProject(ctx, nil, tx, "p1")
+	assert.Error(t, err)
 }
 
 // A restricted project cannot use push mode migration, which would make the server connect out.
