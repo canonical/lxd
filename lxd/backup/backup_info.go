@@ -67,6 +67,11 @@ func GetInfo(s *state.State, r io.ReadSeeker) (*Info, error) {
 		}
 
 		if hdr.Name == backupIndexPath {
+			// The size limit is per file and decoding another index into result merges with the first one.
+			if hasIndexFile {
+				return nil, fmt.Errorf("Backup has more than one %q", backupIndexPath)
+			}
+
 			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&result)
 			if err != nil {
 				return nil, err
