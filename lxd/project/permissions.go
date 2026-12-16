@@ -1023,6 +1023,22 @@ func AllowVolumeUpdate(tx *db.ClusterTx, projectName, volumeName string, req api
 	return nil
 }
 
+// CheckProject returns an error if the project's current instances, profiles and volumes violate its restrictions
+// or aggregate limits. It is meant to run in the transaction that records a new or changed instance or volume, as
+// the project or its profiles may have changed since the request was checked.
+func CheckProject(tx *db.ClusterTx, projectName string) error {
+	info, err := FetchProject(tx, projectName, true)
+	if err != nil {
+		return err
+	}
+
+	if info == nil {
+		return nil
+	}
+
+	return checkRestrictionsAndAggregateLimits(info)
+}
+
 // AllowProfileUpdate checks that project limits and restrictions are not
 // violated when changing a profile.
 func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req api.ProfilePut) error {

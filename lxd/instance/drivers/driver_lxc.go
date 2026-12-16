@@ -4816,6 +4816,11 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	}
 
 	// Finally, apply the changes to the database
+	// A user change of the instance itself was checked against the project restrictions and limits before it
+	// was applied, but the project or its profiles may have changed since. An update that only applies changed
+	// profiles was checked by the profile update.
+	checkProject := userRequested && instanceOwnConfigChanged(oldLocalConfig, d.localConfig, oldLocalDevices, d.localDevices, oldProfiles, d.profiles)
+
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Snapshots should update only their descriptions and expiry date.
 		if d.IsSnapshot() {
@@ -4862,7 +4867,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 			profileNames = append(profileNames, profile.Name)
 		}
 
-		return cluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		err = cluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		if err != nil {
+			return err
+		}
+
+		if checkProject {
+			return project.CheckProject(tx, d.project.Name)
+		}
+
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("Failed to update database: %w", err)

@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1623,4 +1625,38 @@ func (c *snapshotImportChecker) check(snapArgs db.InstanceArgs) error {
 	}
 
 	return nil
+}
+
+// instanceOwnConfigChanged returns whether an update changes the config, devices or profile list of the instance
+// itself. The volatile keys LXD sets while applying an update are ignored, so an update that only applies changed
+// profiles does not count.
+func instanceOwnConfigChanged(oldConfig map[string]string, newConfig map[string]string, oldDevices deviceConfig.Devices, newDevices deviceConfig.Devices, oldProfiles []api.Profile, newProfiles []api.Profile) bool {
+	nonVolatile := func(config map[string]string) map[string]string {
+		filtered := make(map[string]string, len(config))
+		for key, value := range config {
+			if !strings.HasPrefix(key, instancetype.ConfigVolatilePrefix) {
+				filtered[key] = value
+			}
+		}
+
+		return filtered
+	}
+
+	if !maps.Equal(nonVolatile(oldConfig), nonVolatile(newConfig)) {
+		return true
+	}
+
+	deviceEqual := func(oldDevice deviceConfig.Device, newDevice deviceConfig.Device) bool {
+		return maps.Equal(oldDevice, newDevice)
+	}
+
+	if !maps.EqualFunc(oldDevices, newDevices, deviceEqual) {
+		return true
+	}
+
+	profileEqual := func(oldProfile api.Profile, newProfile api.Profile) bool {
+		return oldProfile.Name == newProfile.Name
+	}
+
+	return !slices.EqualFunc(oldProfiles, newProfiles, profileEqual)
 }
