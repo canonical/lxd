@@ -2,6 +2,7 @@ package device
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -201,6 +202,18 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 				return nil // Don't proceed with forkproxy setup.
 			}
 
+			// Don't spawn forkproxy for an instance that already stopped.
+			// Its device stop may have run already, so clean up anything left behind.
+			if d.inst.InitPID() <= 0 {
+				d.logger.Debug("Instance stopped before proxy device start, stopping device")
+				_, err = d.Stop()
+				if err != nil {
+					d.logger.Warn("Failed stopping proxy device after the instance stopped", log.Ctx{"err": err})
+				}
+
+				return nil
+			}
+
 			proxyValues, err := d.setupProxyProcInfo()
 			if err != nil {
 				return err
@@ -253,6 +266,8 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 
 			// Check whether the instance is still running using its pidfd (if available).
 			// If it stopped in the meantime, the device stop may already have run.
+			// This is best-effort: the pidfd is only available when pidfds are supported, and a just
+			// exited but unreaped init still passes. The post-start hook below is the backstop.
 			var initErr error
 			if len(proxyValues.inheritFds) > 0 {
 				initErr = shared.PidfdSendSignal(int(proxyValues.inheritFds[0].Fd()), 0, 0)
@@ -269,12 +284,20 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 					return fmt.Errorf("Could not kill subprocess while handling saving error: %s: %s", saveErr, err)
 				}
 
+				_ = apparmor.ForkproxyUnload(d.state.OS, d.inst, d)
+
 				return fmt.Errorf("Failed to start device %q: Failed saving subprocess details: %w", d.name, saveErr)
 			}
 
 			if initErr != nil {
-				// The instance is gone, don't leave the process behind.
+				// The instance stopped during setup, don't leave the process behind.
+				// This is not an error as there is nothing left to start the device for.
+				d.logger.Debug("Instance stopped during proxy device start, stopping device", log.Ctx{"err": initErr})
 				_ = p.Stop()
+				_, err = d.Stop()
+				if err != nil {
+					d.logger.Warn("Failed stopping proxy device after the instance stopped", log.Ctx{"err": err})
+				}
 
 				return nil
 			}
@@ -283,7 +306,15 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 			for i := 0; i < 10; i++ {
 				started, err := d.checkProcStarted(logPath)
 				if err != nil {
-					p.Stop()
+					// Stop the process we spawned even if the device state file was replaced.
+					_ = p.Stop()
+					_, _ = d.Stop()
+
+					// Errors are expected if the instance is gone, e.g. its namespaces cannot be opened.
+					if d.inst.InitPID() <= 0 {
+						return nil
+					}
+
 					return fmt.Errorf("Error occurred when starting proxy device: %s", err)
 				}
 
@@ -291,10 +322,30 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 					return nil
 				}
 
-				time.Sleep(time.Second)
+				// Wait for a second, but stop waiting early if forkproxy exited.
+				waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+				_, waitErr := p.Wait(waitCtx)
+				waitCancel()
+				if !errors.Is(waitErr, context.DeadlineExceeded) {
+					break
+				}
 			}
 
-			p.Stop()
+			// Stop the process we spawned even if the device state file was replaced.
+			_ = p.Stop()
+			_, _ = d.Stop()
+
+			// There is nothing left to start the device for if the instance is gone.
+			if d.inst.InitPID() <= 0 {
+				return nil
+			}
+
+			// forkproxy may have exited before its error was logged on the last check, so check the log once more.
+			_, err = d.checkProcStarted(logPath)
+			if err != nil {
+				return fmt.Errorf("Error occurred when starting proxy device: %s", err)
+			}
+
 			return fmt.Errorf("Failed to start device %q: Please look in %s", d.name, logPath)
 		},
 		func() error {
