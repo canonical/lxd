@@ -1315,6 +1315,13 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	if projectName != targetProjectName {
+		err = storagePoolVolumeCheckNotUsed(s, projectName, srcPoolName, dbVolume)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// Check if a running instance is using it.
 	err = storagePools.VolumeUsedByInstanceDevices(s, srcPoolName, projectName, &dbVolume.StorageVolume, true, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
 		inst, err := instance.Load(s, dbInst, project)
@@ -1604,10 +1611,13 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 			return err
 		}
 
-		// Update devices using the volume in instances and profiles.
-		err = storagePoolVolumeUpdateUsers(s, requestProjectName, pool.Name(), vol, newPool.Name(), &newVol, revert)
-		if err != nil {
-			return err
+		// Update devices using the volume in instances and profiles. Devices cannot follow the volume to another
+		// project, and storagePoolVolumePost refuses to move a volume in use to another project.
+		if requestProjectName == projectName {
+			err = storagePoolVolumeUpdateUsers(s, requestProjectName, pool.Name(), vol, newPool.Name(), &newVol, revert)
+			if err != nil {
+				return err
+			}
 		}
 
 		// Provide empty description and nil config to instruct CreateCustomVolumeFromCopy to copy it
@@ -1615,6 +1625,17 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 		err = newPool.CreateCustomVolumeFromCopy(projectName, requestProjectName, newVol.Name, "", nil, pool.Name(), vol.Name, true, op)
 		if err != nil {
 			return err
+		}
+
+		// Check again right before the source volume is deleted, as it may have been attached since the request
+		// was checked.
+		if requestProjectName != projectName {
+			err = storagePoolVolumeCheckNotUsed(s, requestProjectName, pool.Name(), &db.StorageVolume{StorageVolume: *vol})
+			if err != nil {
+				_ = newPool.DeleteCustomVolume(projectName, newVol.Name, op)
+
+				return err
+			}
 		}
 
 		err = pool.DeleteCustomVolume(requestProjectName, vol.Name, op)
@@ -1626,7 +1647,9 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 		return nil
 	}
 
-	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.VolumeMove, nil, nil, run, nil, nil, r)
+	// Use the request project, so that clients watching events of a project without its own storage volumes see the
+	// operation.
+	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.VolumeMove, nil, nil, run, nil, nil, r)
 	if err != nil {
 		return response.InternalError(err)
 	}

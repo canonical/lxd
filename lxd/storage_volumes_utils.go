@@ -211,6 +211,21 @@ func storagePoolVolumeUsedByGet(s *state.State, requestProjectName string, poolN
 	return volumeUsedBy, nil
 }
 
+// storagePoolVolumeCheckNotUsed returns an error if instances or profiles use the custom volume. Devices only refer
+// to volumes of their own storage project, so a volume in use cannot move to another project.
+func storagePoolVolumeCheckNotUsed(s *state.State, projectName string, poolName string, vol *db.StorageVolume) error {
+	volumeUsedBy, err := storagePoolVolumeUsedByGet(s, projectName, poolName, vol)
+	if err != nil {
+		return err
+	}
+
+	if len(volumeUsedBy) > 0 {
+		return api.StatusErrorf(http.StatusBadRequest, "The storage volume is still in use")
+	}
+
+	return nil
+}
+
 func storagePoolVolumeBackupLoadByName(s *state.State, projectName, poolName, backupName string) (*backup.VolumeBackup, error) {
 	b, err := s.DB.Cluster.GetStoragePoolVolumeBackup(projectName, poolName, backupName)
 	if err != nil {
