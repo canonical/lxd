@@ -216,9 +216,32 @@ test_projects_copy() {
   lxc project unset bar limits.disk
   lxc --project foo --target-project bar storage volume move "${pool}"/vol2 "${pool}"/vol2
 
+  # A volume in use cannot move to another project, as devices only refer to volumes of their own project.
+  lxc --project foo storage volume create "${pool}" vol3 size=1MiB
+  lxc --project foo init testimage c2 -d "${SMALL_ROOT_DISK}"
+  lxc --project foo storage volume attach "${pool}" vol3 c2 /mnt
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" lxc --project foo --target-project bar storage volume move "${pool}"/vol3 "${pool}"/vol3 2>&1)" = "Error: The storage volume is still in use" ]
+  lxc --project foo storage volume show "${pool}" vol3 > /dev/null
+  lxc --project foo storage volume detach "${pool}" vol3 c2
+  lxc --project foo --target-project bar storage volume move "${pool}"/vol3 "${pool}"/vol3
+  lxc --project foo delete c2
+
+  # A volume used by a profile is in use too, also when the move goes through a project without its own volumes.
+  lxc project create baz -c features.storage.volumes=false -c features.profiles=false -c features.images=false
+  lxc storage volume create "${pool}" vol4 size=1MiB
+  lxc profile create vol4-user
+  lxc profile device add vol4-user vol4 disk pool="${pool}" source=vol4 path=/mnt
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" lxc --project baz --target-project bar storage volume move "${pool}"/vol4 "${pool}"/vol4 2>&1)" = "Error: The storage volume is still in use" ]
+  lxc storage volume show "${pool}" vol4 > /dev/null
+  lxc profile delete vol4-user
+  lxc --project baz --target-project bar storage volume move "${pool}"/vol4 "${pool}"/vol4
+  lxc project delete baz
+
   # Clean things up
   lxc --project bar storage volume delete "${pool}" vol1
   lxc --project bar storage volume delete "${pool}" vol2
+  lxc --project bar storage volume delete "${pool}" vol3
+  lxc --project bar storage volume delete "${pool}" vol4
   lxc project delete foo
   lxc project delete bar
 }
