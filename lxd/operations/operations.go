@@ -133,6 +133,7 @@ type Operation struct {
 
 	// Those functions are called at various points in the Operation lifecycle
 	onRun     RunHook
+	hooksMu   sync.Mutex // Protects onRun and onConnect, which are cleared when the operation finishes.
 	onConnect func(*Operation, *http.Request, http.ResponseWriter) error
 
 	// Operations which conflict with each other share the same conflict reference.
@@ -384,14 +385,24 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 	return op, nil
 }
 
+// hooks returns the run and connect hooks of the operation. They are nil after the operation finishes.
+func (op *Operation) hooks() (RunHook, func(*Operation, *http.Request, http.ResponseWriter) error) {
+	op.hooksMu.Lock()
+	defer op.hooksMu.Unlock()
+
+	return op.onRun, op.onConnect
+}
+
 // setDoneFunc is used to set a [sync.OnceFunc] finalizer on the operation. This is used both when the operation is
 // initially scheduled and when an operation is reconstructed from the database.
 func setDoneFunc(op *Operation) {
 	op.done = sync.OnceFunc(func() {
 		finalStatus := op.Status()
 		op.readonly.Store(true)
+		op.hooksMu.Lock()
 		op.onRun = nil
 		op.onConnect = nil
+		op.hooksMu.Unlock()
 		op.finished.Cancel()
 
 		if op.metricsCallback != nil {
@@ -470,7 +481,8 @@ func (op *Operation) start() {
 
 	// If there's a run hook, we need to run it and get the final status from it.
 	// If there are child operations, we need to start and wait for them to finish before we can get the final status of the parent operation.
-	if op.onRun != nil || op.children != nil {
+	onRun, _ := op.hooks()
+	if onRun != nil || op.children != nil {
 		// The operation context is the "running" context plus the requestor.
 		// The requestor is available directly on the operation, but we should still put it in the context.
 		// This is so that, if an operation queries another cluster member, the requestor information will be set
@@ -484,9 +496,9 @@ func (op *Operation) start() {
 			var err error
 			if op.parent == nil && op.children != nil {
 				err = runBulkOperation(op)
-			} else if op.onRun != nil {
+			} else if onRun != nil {
 				// Single-task operation: just run the hook.
-				err = op.onRun(ctx, op)
+				err = onRun(ctx, op)
 			}
 
 			if err != nil {
@@ -664,7 +676,8 @@ func (op *Operation) Cancel() error {
 	// If an operation is not in stage zero, it's initial status is pending (which is then updated to running when it is
 	// started). While it is pending, the run hook has not yet been executed, and will never be executed because we have
 	// just cancelled the running context, so we need to cancel immediately.
-	isInProgress := (op.onRun != nil || len(op.children) > 0) && op.Status() != api.Pending
+	onRun, _ := op.hooks()
+	isInProgress := (onRun != nil || len(op.children) > 0) && op.Status() != api.Pending
 
 	if isInProgress {
 		// If the operation has a run hook, or this is a parent operation waiting for children, set the status to cancelling.
@@ -672,7 +685,8 @@ func (op *Operation) Cancel() error {
 		// The allows an operation to emit a cancelling status if it is in the middle of something that could take a while to clean up.
 		// If we're a parent operation with children, the start routine is waiting for the children to finish,
 		// and will set the final status, error and error code to cancelled.
-		op.persistWithNewStatus(api.Cancelling)
+		// The run hook can end and store the final status at the same time, so only replace a running status.
+		op.persistWithStatusTransition(api.Running, api.Cancelling, nil)
 
 		// Signal the child operations to stop as well.
 		for _, childOp := range op.children {
@@ -701,9 +715,18 @@ func (op *Operation) Cancel() error {
 // cancelImmediate sets the operation statuses to cancelled and persists the cancellation to the database.
 // This function should only be called under lock when the running context is cancelled and the run hook is not executing.
 func (op *Operation) cancelImmediate() {
-	op.err.Store(context.Canceled.Error())
-	op.errCode.Store(int64(http.StatusInternalServerError))
-	op.persistWithNewStatus(api.Cancelled)
+	setCancelError := func() {
+		op.err.Store(context.Canceled.Error())
+		op.errCode.Store(int64(http.StatusInternalServerError))
+	}
+
+	// The operation can finish at the same time, so never replace a final status.
+	for {
+		status := api.StatusCode(op.status.Load())
+		if status.IsFinal() || op.persistWithStatusTransition(status, api.Cancelled, setCancelError) {
+			return
+		}
+	}
 }
 
 // cancelInternal sets the Operation.internallyCancelled flag to true and cancels the run context for the operation and
@@ -757,7 +780,10 @@ func (op *Operation) Connect(r *http.Request, w http.ResponseWriter) (chan error
 		return nil, errors.New("Only websocket operations can be connected")
 	}
 
-	if op.running.Err() != nil {
+	// Take the hook first, because it is cleared when the operation finishes.
+	_, onConnect := op.hooks()
+
+	if op.running.Err() != nil || onConnect == nil {
 		opErr := op.Err()
 		if opErr != "" {
 			return nil, api.NewStatusError(int(op.errCode.Load()), "Failed connecting to operation: "+opErr)
@@ -769,7 +795,7 @@ func (op *Operation) Connect(r *http.Request, w http.ResponseWriter) (chan error
 	chanConnect := make(chan error, 1)
 
 	go func(op *Operation, chanConnect chan error) {
-		err := op.onConnect(op, r, w)
+		err := onConnect(op, r, w)
 		if err != nil {
 			chanConnect <- err
 
@@ -976,6 +1002,33 @@ func (op *Operation) persistWithNewStatus(newStatus api.StatusCode) {
 			"newStatus": newStatus,
 		})
 	}
+}
+
+// persistWithStatusTransition sets and persists newStatus if the status is still oldStatus, calling onTransition (if
+// set) before it persists. It reports whether it did, so that a status that another goroutine changed in the meantime is
+// never replaced.
+func (op *Operation) persistWithStatusTransition(oldStatus api.StatusCode, newStatus api.StatusCode, onTransition func()) bool {
+	if !op.status.CompareAndSwap(int64(oldStatus), int64(newStatus)) {
+		return false
+	}
+
+	if onTransition != nil {
+		onTransition()
+	}
+
+	now := time.Now()
+	op.updatedAt.Store(&now)
+	err := persistOperation(op.finished, op)
+	if err != nil {
+		op.logger.Warn("Failed updating operation status", logger.Ctx{
+			"operation": op.id,
+			"err":       err,
+			"oldStatus": oldStatus,
+			"newStatus": newStatus,
+		})
+	}
+
+	return true
 }
 
 // UpdateMetadata updates the metadata of the operation. It returns an error if the operation has completed.
