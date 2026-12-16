@@ -1158,6 +1158,7 @@ func clusterMemberDelete(d *Daemon, r *http.Request) response.Response {
 				return response.SmartError(err)
 			}
 
+			authConnRelease(r.Context())
 			s.UpdateIdentityCache()
 		}
 
@@ -1325,6 +1326,7 @@ func clusterMemberDelete(d *Daemon, r *http.Request) response.Response {
 	// Refresh the trusted certificate cache now that the member certificate has been removed.
 	// We do not need to notify the other members here because the next heartbeat will trigger member change
 	// detection and updateIdentityCache is called as part of that.
+	authConnRelease(r.Context())
 	s.UpdateIdentityCache()
 
 	// Ensure all images are available after this node has been deleted.

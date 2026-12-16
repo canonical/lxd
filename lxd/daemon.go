@@ -999,6 +999,20 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, version string, c APIEndpoint
 		// Set OpenFGA cache in request context.
 		request.SetContextValue(r, request.CtxOpenFGARequestCache, &openfga.RequestCache{})
 
+		// The access check only runs before the handler reads the request body and writes the response. If the caller
+		// authenticated with a TLS certificate, close the connection when that certificate no longer authenticates the
+		// caller, so that a removed or revoked client cannot keep sending a body or receiving a response.
+		authConnTrusted := d.authConnCheck(r)
+		if authConnTrusted != nil {
+			conn, ok := r.Context().Value(request.CtxConn).(net.Conn)
+			if ok {
+				unregister := d.authConns.add(func() { _ = conn.Close() }, authConnTrusted)
+				defer unregister()
+
+				request.SetContextValue(r, request.CtxAuthConnUnregister, unregister)
+			}
+		}
+
 		// Dump full request JSON when in debug mode
 		if daemon.Debug && r.Method != "GET" && util.IsJSONRequest(r) {
 			newBody := &bytes.Buffer{}

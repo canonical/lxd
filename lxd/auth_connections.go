@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/x509"
 	"maps"
 	"net/http"
@@ -13,10 +14,11 @@ import (
 	"github.com/canonical/lxd/shared/api"
 )
 
-// authConnTracker tracks active streaming connections (event streams and SFTP sessions) that were authenticated with a
-// TLS certificate. It lets the daemon close a connection when its certificate no longer authenticates the caller, so a
-// removed or revoked certificate cannot keep an already established stream alive. Connections that were not
-// authenticated with a TLS certificate (for example Unix socket, OIDC or bearer token connections) are not tracked.
+// authConnTracker tracks active connections that were authenticated with a TLS certificate: API requests while they
+// are handled, including event streams and SFTP sessions. It lets the daemon close a connection when its certificate no
+// longer authenticates the caller, so a removed or revoked certificate cannot keep sending a request body, receiving a
+// response, or keep an already established stream alive. Connections that were not authenticated with a TLS
+// certificate (for example Unix socket, OIDC or bearer token connections) are not tracked.
 type authConnTracker struct {
 	mu    sync.Mutex
 	conns map[uint64]authConn
@@ -88,11 +90,29 @@ func (t *authConnTracker) closeUntrusted() {
 			continue
 		}
 
+		// Skip a connection that was unregistered after the copy was made, for example by authConnRelease before the
+		// handler removed its own certificate.
 		t.mu.Lock()
+		_, registered := t.conns[id]
 		delete(t.conns, id)
 		t.mu.Unlock()
 
+		if !registered {
+			continue
+		}
+
 		conn.close()
+	}
+}
+
+// authConnRelease stops closing the connection of the request with context ctx when its certificate no longer
+// authenticates the caller. A handler calls it after reading the request body and before it changes what
+// authenticateTLS accepts, so that a client removing or replacing its own certificate, or a cluster member removing
+// itself, still receives the response.
+func authConnRelease(ctx context.Context) {
+	unregister, ok := ctx.Value(request.CtxAuthConnUnregister).(func())
+	if ok {
+		unregister()
 	}
 }
 
