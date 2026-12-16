@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
@@ -44,7 +45,7 @@ func newMockWriter(addr string, tsigStatus error) *mockResponseWriter {
 	}
 }
 
-func TestWriteRcode(t *testing.T) {
+func TestRcodeReply(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -61,14 +62,13 @@ func TestWriteRcode(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			w := newMockWriter("127.0.0.1:12345", nil)
 			r := new(dns.Msg)
 			r.SetQuestion("example.net.", dns.TypeAXFR)
 
-			writeRcode(w, r, tt.rcode)
+			m := rcodeReply(r, tt.rcode)
 
-			require.NotNil(t, w.written, "Expected a response message to be written.")
-			assert.Equal(t, tt.rcode, w.written.Rcode)
+			require.NotNil(t, m, "Expected a response message.")
+			assert.Equal(t, tt.rcode, m.Rcode)
 		})
 	}
 }
@@ -113,6 +113,55 @@ func TestServeDNS_NoZoneRetriever(t *testing.T) {
 
 	require.NotNil(t, w.written)
 	assert.Equal(t, dns.RcodeServerFailure, w.written.Rcode)
+}
+
+// blockingResponseWriter is a mockResponseWriter whose WriteMsg waits until unblock is closed.
+type blockingResponseWriter struct {
+	mockResponseWriter
+	writing chan struct{}
+	unblock chan struct{}
+}
+
+func (m *blockingResponseWriter) WriteMsg(msg *dns.Msg) error {
+	close(m.writing)
+	<-m.unblock
+	return m.mockResponseWriter.WriteMsg(msg)
+}
+
+func TestServeDNS_BlockedWriteDoesNotBlockOtherQueries(t *testing.T) {
+	t.Parallel()
+
+	h := &dnsHandler{server: &Server{}}
+
+	r := new(dns.Msg)
+	r.SetQuestion("example.net.", dns.TypeSOA)
+
+	blocked := &blockingResponseWriter{
+		mockResponseWriter: *newMockWriter("127.0.0.1:12345", nil),
+		writing:            make(chan struct{}),
+		unblock:            make(chan struct{}),
+	}
+
+	defer close(blocked.unblock)
+
+	go h.ServeDNS(blocked, r)
+	<-blocked.writing
+
+	done := make(chan struct{})
+	w := newMockWriter("127.0.0.2:12345", nil)
+
+	go func() {
+		h.ServeDNS(w, r)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Query blocked by a client that does not read its answer")
+	}
+
+	require.NotNil(t, w.written)
 }
 
 func TestServeDNS_MultipleQuestions(t *testing.T) {
