@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/canonical/lxd/lxd/device/cdi"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/idmap"
 	"github.com/canonical/lxd/lxd/instance"
@@ -329,27 +330,18 @@ func unixDeviceSetup(s *state.State, devicesPath string, typePrefix string, devi
 
 	dupe := false
 	for _, ent := range dents {
-		devName := ent.Name()
-
-		// Remove the LXD device type and name prefix, leaving just the encoded dest path.
-		_, after, ok := strings.CutLast(devName, ".")
-		if !ok {
-			return fmt.Errorf("Invalid device name %q", devName)
-		}
-
-		encRelDestFile := after
-
 		// If the encoded relative path of the device file matches the encoded relative dest
 		// path of our new device then return as we do not want to instruct LXD to mount
 		// the device and create cgroup rules.
-		if encRelDestFile == ourEncRelDestFile {
+		encRelDestFile, ok := unixDeviceFileDestPath(ent.Name())
+		if ok && encRelDestFile == ourEncRelDestFile {
 			dupe = true // There is an existing device using the same mount path.
 			break
 		}
 	}
 
 	// Create the device on the host.
-	ourPrefix := deviceJoinPath(typePrefix, deviceName)
+	ourPrefix := unixDeviceFilePrefix(typePrefix, deviceName)
 	d, err := UnixDeviceCreate(s, nil, devicesPath, ourPrefix, m, defaultMode)
 	if err != nil {
 		return err
@@ -423,16 +415,61 @@ func UnixDeviceExists(devicesPath string, prefix string, path string) bool {
 	return shared.PathExists(devPath)
 }
 
+// unixDeviceFilePrefix returns the prefix of the host side device file names of a device, which UnixDeviceCreate
+// follows with a dot and the encoded relative path inside the instance. Device names cannot contain "+", so
+// writing their dots as "+" makes the dot that follows the prefix the start of the path.
+func unixDeviceFilePrefix(typePrefix string, deviceName string) string {
+	return deviceJoinPath(typePrefix, strings.ReplaceAll(deviceName, ".", "+"))
+}
+
+// unixDeviceFileDestPath returns the encoded relative path inside the instance from the name of a host side
+// device file of any device, or false if the file is not a host side device file.
+func unixDeviceFileDestPath(devName string) (string, bool) {
+	for _, typePrefix := range []string{"unix", IBDevPrefix, cdi.CDIUnixPrefix} {
+		rest, ok := strings.CutPrefix(devName, filesystem.PathNameEncode(typePrefix)+".")
+		if !ok {
+			continue
+		}
+
+		_, encRelDestFile, ok := strings.Cut(rest, ".")
+
+		return encRelDestFile, ok
+	}
+
+	return "", false
+}
+
+// unixDeviceOwnFileDestPath returns the encoded relative path inside the instance from the name of a host side
+// device file of the supplied typePrefix and deviceName, or false if the file belongs to another device.
+func unixDeviceOwnFileDestPath(devName string, typePrefix string, deviceName string) (string, bool) {
+	prefixes := []string{unixDeviceFilePrefix(typePrefix, deviceName)}
+
+	// Instances started before device names had their dots written as "+" keep files named after the device
+	// name itself. Such a name can also match a file of a device whose name is a prefix of this one.
+	legacyPrefix := deviceJoinPath(typePrefix, deviceName)
+	if legacyPrefix != prefixes[0] {
+		prefixes = append(prefixes, legacyPrefix)
+	}
+
+	for _, prefix := range prefixes {
+		encRelDestFile, ok := strings.CutPrefix(devName, filesystem.PathNameEncode(prefix)+".")
+		if ok {
+			return encRelDestFile, true
+		}
+	}
+
+	return "", false
+}
+
 // unixDeviceIsOurFile returns whether the host side device file name belongs to the supplied typePrefix
 // and deviceName. If optPrefix is supplied, only the device file for that relative path matches.
 func unixDeviceIsOurFile(devName string, typePrefix string, deviceName string, optPrefix string) bool {
-	if optPrefix != "" {
-		return devName == filesystem.PathNameEncode(deviceJoinPath(typePrefix, deviceName, optPrefix))
+	encRelDestFile, ok := unixDeviceOwnFileDestPath(devName, typePrefix, deviceName)
+	if !ok {
+		return false
 	}
 
-	prefix := deviceJoinPath(typePrefix, deviceName) + "."
-
-	return strings.HasPrefix(devName, filesystem.PathNameEncode(prefix))
+	return optPrefix == "" || encRelDestFile == filesystem.PathNameEncode(optPrefix)
 }
 
 // unixRemoveDevice identifies all files related to the supplied typePrefix and deviceName and then
@@ -468,33 +505,14 @@ func unixDeviceRemove(devicesPath string, typePrefix string, deviceName string, 
 	}
 
 	// It is possible for some LXD devices to share the same device on the same mount point
-	// inside the instance. We extract the relative path of the device that is encoded into its
-	// name on the host so that we can compare the device files for our own device and check
-	// none of them use the same mount point.
-	encRelDevFiles := []string{}
-	for _, otherDev := range otherDevs {
-		// Remove the LXD device type and name prefix, leaving just the encoded dest path.
-		_, after, ok := strings.CutLast(otherDev, ".")
-		if !ok {
-			return fmt.Errorf("Invalid device name %q", otherDev)
-		}
-
-		encRelDestFile := after
-		encRelDevFiles = append(encRelDevFiles, encRelDestFile)
-	}
-
-	// Check that none of our devices are in use by another LXD device.
+	// inside the instance, so check that none of our devices are in use by another LXD device.
 	for _, ourDev := range ourDevs {
-		// Remove the LXD device type and name prefix, leaving just the encoded dest path.
-		_, after, ok := strings.CutLast(ourDev, ".")
-		if !ok {
-			return fmt.Errorf("Invalid device name %q", ourDev)
-		}
+		ourEncRelDestFile, _ := unixDeviceOwnFileDestPath(ourDev, typePrefix, deviceName)
 
-		ourEncRelDestFile := after
-
-		// Look for devices for other LXD devices that match the same path.
-		dupe := slices.Contains(encRelDevFiles, ourEncRelDestFile)
+		dupe := slices.ContainsFunc(otherDevs, func(otherDev string) bool {
+			encRelDestFile, ok := unixDeviceFileDestPath(otherDev)
+			return ok && encRelDestFile == ourEncRelDestFile
+		})
 
 		// If a device has been found that points to the same device inside the instance
 		// then we cannot request it be umounted inside the instance as it's still in use.
@@ -554,6 +572,16 @@ func unixDeviceDeleteFiles(s *state.State, devicesPath string, typePrefix string
 				return err
 			}
 		}
+	}
+
+	return nil
+}
+
+// unixValidDestPath validates that a device path inside the instance can be decoded back from the name of
+// its host side device file.
+func unixValidDestPath(value string) error {
+	if filesystem.PathNameDecode(filesystem.PathNameEncode(value)) != value {
+		return errors.New("Path elements cannot be empty or start with a hyphen")
 	}
 
 	return nil
