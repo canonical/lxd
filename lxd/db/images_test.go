@@ -4,10 +4,13 @@
 package db_test
 
 import (
+	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
 	"github.com/canonical/lxd/lxd/db"
+	"github.com/canonical/lxd/shared/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -92,4 +95,49 @@ func TestGetImage(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, img.Public, true)
 	assert.NotEqual(t, id, -1)
+}
+
+// Image property writes above the limit are refused, unless the image already stores as many properties.
+func TestImagePropertiesLimit(t *testing.T) {
+	cluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	properties := func(count int, value string) map[string]string {
+		properties := make(map[string]string, count)
+		for i := 0; i < count; i++ {
+			properties[fmt.Sprintf("user.%d", i)] = value
+		}
+
+		return properties
+	}
+
+	err := cluster.CreateImage("default", "big", "x.gz", 16, false, false, "amd64", time.Now(), time.Now(), properties(1001, "x"), "container")
+	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
+
+	// Properties with an empty value are stored too, so they count toward the limit.
+	err = cluster.CreateImage("default", "empty", "x.gz", 16, false, false, "amd64", time.Now(), time.Now(), properties(1001, ""), "container")
+	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
+
+	err = cluster.CreateImage("default", "abc", "x.gz", 16, false, false, "amd64", time.Now(), time.Now(), properties(1000, "x"), "container")
+	require.NoError(t, err)
+
+	project := "default"
+	id, _, err := cluster.GetImage("abc", db.ImageFilter{Project: &project})
+	require.NoError(t, err)
+
+	err = cluster.UpdateImage(id, "x.gz", 16, false, false, "amd64", time.Now(), time.Now(), properties(1001, "x"), "", nil)
+	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
+
+	// An image already storing more properties than the limit can be updated without growing.
+	err = cluster.Transaction(func(tx *db.ClusterTx) error {
+		_, err := tx.Tx().Exec("INSERT INTO images_properties (image_id, type, key, value) VALUES (?, 0, 'user.extra', 'x')", id)
+		return err
+	})
+	require.NoError(t, err)
+
+	err = cluster.UpdateImage(id, "x.gz", 16, false, false, "amd64", time.Now(), time.Now(), properties(1001, "x"), "", nil)
+	require.NoError(t, err)
+
+	err = cluster.UpdateImage(id, "x.gz", 16, false, false, "amd64", time.Now(), time.Now(), properties(1002, "x"), "", nil)
+	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
 }

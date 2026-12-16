@@ -6,6 +6,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -921,6 +922,18 @@ func (c *Cluster) InitImageLastUseDate(fingerprint string) error {
 	return err
 }
 
+// imagePropertiesMax is the maximum number of properties stored for an image.
+const imagePropertiesMax = 1000
+
+// checkImagePropertiesCount refuses to store more than imagePropertiesMax properties, unless the image already stores as many.
+func checkImagePropertiesCount(count int, oldCount int) error {
+	if count <= imagePropertiesMax || count <= oldCount {
+		return nil
+	}
+
+	return api.StatusErrorf(http.StatusBadRequest, "Too many image properties (%d), the limit is %d", count, imagePropertiesMax)
+}
+
 // UpdateImage updates the image with the given ID.
 func (c *Cluster) UpdateImage(id int, fname string, sz int64, public bool, autoUpdate bool, architecture string, createdAt time.Time, expiresAt time.Time, properties map[string]string, project string, profileIds []int64) error {
 	arch, err := osarch.ArchitectureId(architecture)
@@ -929,6 +942,26 @@ func (c *Cluster) UpdateImage(id int, fname string, sz int64, public bool, autoU
 	}
 
 	err = c.Transaction(func(tx *ClusterTx) error {
+		count := 0
+		for _, value := range properties {
+			if value != "" {
+				count++
+			}
+		}
+
+		// Only count the stored properties when the limit is exceeded.
+		if count > imagePropertiesMax {
+			oldCount, err := query.Count(tx.tx, "images_properties", "image_id=?", id)
+			if err != nil {
+				return err
+			}
+
+			err = checkImagePropertiesCount(count, oldCount)
+			if err != nil {
+				return err
+			}
+		}
+
 		publicInt := 0
 		if public {
 			publicInt = 1
@@ -1012,6 +1045,12 @@ func (c *Cluster) UpdateImage(id int, fname string, sz int64, public bool, autoU
 
 // CreateImage creates a new image.
 func (c *Cluster) CreateImage(project, fp string, fname string, sz int64, public bool, autoUpdate bool, architecture string, createdAt time.Time, expiresAt time.Time, properties map[string]string, typeName string) error {
+	// Every property is stored, including the ones with an empty value.
+	err := checkImagePropertiesCount(len(properties), 0)
+	if err != nil {
+		return err
+	}
+
 	arch, err := osarch.ArchitectureId(architecture)
 	if err != nil {
 		arch = 0
