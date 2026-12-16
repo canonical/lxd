@@ -209,7 +209,7 @@ func (d *cephfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteClos
 				return err
 			}
 
-			return filesystem.SanitizeReceivedVolume(mountPath, vol.Type() != VolumeTypeCustom)
+			return filesystem.SanitizeReceivedVolume(mountPath, vol.Type().IsInstance(), vol.Type() == VolumeTypeVM)
 		}
 
 		// Snapshots are sent first by the sender, so create these first.
