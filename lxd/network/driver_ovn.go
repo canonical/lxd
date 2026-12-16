@@ -2803,6 +2803,17 @@ func (n *ovn) setup(update bool) error {
 			}
 		}
 
+		// Don't replace the routes of running NICs for the same prefixes, such as a NIC routing the default
+		// route through an instance. They are restored when the NIC's routes are removed.
+		if update && len(defaultRoutes) > 0 {
+			existingRoutes, err := client.LogicalRouterRoutes(n.getRouterName())
+			if err != nil {
+				return fmt.Errorf("Failed getting static routes: %w", err)
+			}
+
+			defaultRoutes = ovnRoutesNotRouted(defaultRoutes, existingRoutes)
+		}
+
 		if len(defaultRoutes) > 0 {
 			err = client.LogicalRouterRouteAdd(n.getRouterName(), update, defaultRoutes...)
 			if err != nil {
@@ -3895,7 +3906,7 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 			}
 
 			err = n.forPeers(func(targetOVNNet *ovn) error {
-				err = n.peerSetup(client, targetOVNNet, *opts)
+				err = n.peerSetup(client, targetOVNNet, *opts, false)
 				if err != nil {
 					return err
 				}
@@ -3956,95 +3967,6 @@ func (n *ovn) instanceDevicePortRoutesParse(deviceConfig map[string]string) (int
 	}
 
 	return internalRoutes, externalRoutes, nil
-}
-
-// routerBaseRoutes returns the routes the network's setup adds to its router: the default routes towards the
-// uplink gateways and, in l3only mode, the discard routes for the internal subnets.
-func (n *ovn) routerBaseRoutes(intIPv4Net *net.IPNet, intIPv6Net *net.IPNet, gwIPv4 net.IP, gwIPv6 net.IP) []openvswitch.OVNRouterRoute {
-	routes := make([]openvswitch.OVNRouterRoute, 0, 4)
-
-	// If l3only mode is enabled then each instance IP will get its own /32 or /128 route added when the
-	// instance NIC starts. However to stop packets toward unknown IPs within the internal subnet escaping
-	// onto the uplink network we add a less specific discard route for the whole internal subnet.
-	if intIPv4Net != nil && shared.IsTrue(n.config["ipv4.l3only"]) {
-		routes = append(routes, openvswitch.OVNRouterRoute{Prefix: *intIPv4Net, Discard: true})
-	}
-
-	if intIPv6Net != nil && shared.IsTrue(n.config["ipv6.l3only"]) {
-		routes = append(routes, openvswitch.OVNRouterRoute{Prefix: *intIPv6Net, Discard: true})
-	}
-
-	if gwIPv4 != nil {
-		routes = append(routes, openvswitch.OVNRouterRoute{
-			Prefix:  net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
-			NextHop: gwIPv4,
-			Port:    n.getRouterExtPortName(),
-		})
-	}
-
-	if gwIPv6 != nil {
-		routes = append(routes, openvswitch.OVNRouterRoute{
-			Prefix:  net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)},
-			NextHop: gwIPv6,
-			Port:    n.getRouterExtPortName(),
-		})
-	}
-
-	return routes
-}
-
-// restoreRouterBaseRoutes re-adds the router's default and discard routes for the given prefixes, which a
-// NIC's routes may have replaced.
-func (n *ovn) restoreRouterBaseRoutes(client *openvswitch.OVN, uplinkConfig map[string]string, prefixes []net.IPNet) error {
-	_, intIPv4Net, _ := n.parseRouterIntPortIPv4Net()
-	_, intIPv6Net, _ := n.parseRouterIntPortIPv6Net()
-
-	gwIPv4 := ovnUplinkGateway(uplinkConfig, "ipv4")
-	gwIPv6 := ovnUplinkGateway(uplinkConfig, "ipv6")
-
-	restoreRoutes := []openvswitch.OVNRouterRoute{}
-	for _, route := range n.routerBaseRoutes(intIPv4Net, intIPv6Net, gwIPv4, gwIPv6) {
-		if slices.ContainsFunc(prefixes, func(prefix net.IPNet) bool { return prefix.String() == route.Prefix.String() }) {
-			restoreRoutes = append(restoreRoutes, route)
-		}
-	}
-
-	if len(restoreRoutes) == 0 {
-		return nil
-	}
-
-	return client.LogicalRouterRouteAdd(n.getRouterName(), true, restoreRoutes...)
-}
-
-// ovnUplinkGateway returns the uplink's gateway IP for the given IP family ("ipv4" or "ipv6"), if any.
-func ovnUplinkGateway(uplinkConfig map[string]string, family string) net.IP {
-	gatewayCIDR := uplinkConfig[family+".address"]
-	if gatewayCIDR == "" {
-		gatewayCIDR = uplinkConfig[family+".gateway"]
-	}
-
-	gatewayIP, _, err := net.ParseCIDR(gatewayCIDR)
-	if err != nil {
-		return nil
-	}
-
-	return gatewayIP
-}
-
-// ovnNICRouteConflict returns an error if any of a NIC's routes would replace an existing route on the NIC
-// network's own router that goes to another NIC or a peered network. The router's default routes towards
-// the uplink and its discard routes may be replaced, they are restored when the NIC's routes are removed.
-func ovnNICRouteConflict(existingRoutes []openvswitch.OVNRouterRoute, routes []openvswitch.OVNRouterRoute, extPort openvswitch.OVNRouterPort) error {
-	protected := make([]openvswitch.OVNRouterRoute, 0, len(existingRoutes))
-	for _, existing := range existingRoutes {
-		if existing.Discard || existing.Port == extPort {
-			continue
-		}
-
-		protected = append(protected, existing)
-	}
-
-	return ovnRouteConflict(protected, routes)
 }
 
 // InstanceDevicePortValidateAddresses checks that no other port on the internal switch holds the NIC's addresses.
@@ -4228,6 +4150,193 @@ func (n *ovn) validateRouterForUplink(config map[string]string, uplink *api.Netw
 	}
 
 	return nil
+}
+
+// ovnPrefixesNotRoutedElsewhere returns the prefixes for which no route other than the NIC's own routes goes
+// through the internal router port, leaving out the network's own subnets. The entries for these prefixes in the
+// network's address set and on peer routers are shared by all NICs of the network and only belong to the NIC
+// when no other NIC routes them.
+func ovnPrefixesNotRoutedElsewhere(prefixes []net.IPNet, existingRoutes []openvswitch.OVNRouterRoute, nicRoutes []openvswitch.OVNRouterRoute, intPort openvswitch.OVNRouterPort, ownSubnets []string) []net.IPNet {
+	unrouted := make([]net.IPNet, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		if slices.Contains(ownSubnets, prefix.String()) {
+			continue
+		}
+
+		routedElsewhere := slices.ContainsFunc(existingRoutes, func(existing openvswitch.OVNRouterRoute) bool {
+			if existing.Port != intPort || existing.Prefix.String() != prefix.String() {
+				return false
+			}
+
+			// Ignore the NIC's own routes.
+			return !slices.ContainsFunc(nicRoutes, func(nicRoute openvswitch.OVNRouterRoute) bool {
+				return nicRoute.Prefix.String() == existing.Prefix.String() && nicRoute.NextHop.Equal(existing.NextHop)
+			})
+		})
+
+		if !routedElsewhere {
+			unrouted = append(unrouted, prefix)
+		}
+	}
+
+	return unrouted
+}
+
+// ownSubnets returns the network's own internal subnets.
+func (n *ovn) ownSubnets() []string {
+	ownSubnets := []string{}
+	for _, key := range []string{"ipv4.address", "ipv6.address"} {
+		_, ownSubnet, err := net.ParseCIDR(n.config[key])
+		if err == nil {
+			ownSubnets = append(ownSubnets, ownSubnet.String())
+		}
+	}
+
+	return ownSubnets
+}
+
+// nicPrefixesNotRoutedElsewhere returns the prefixes of a NIC that no other NIC of the network routes, see
+// ovnPrefixesNotRoutedElsewhere.
+func (n *ovn) nicPrefixesNotRoutedElsewhere(client *openvswitch.OVN, prefixes []net.IPNet, nicRoutes []openvswitch.OVNRouterRoute) ([]net.IPNet, error) {
+	existingRoutes, err := client.LogicalRouterRoutes(n.getRouterName())
+	if err != nil {
+		return nil, fmt.Errorf("Failed getting static routes: %w", err)
+	}
+
+	return ovnPrefixesNotRoutedElsewhere(prefixes, existingRoutes, nicRoutes, n.getRouterIntPortName(), n.ownSubnets()), nil
+}
+
+// ovnPeerRouteConflict returns an error if any of the peering's routes would replace an existing route for the
+// same prefix that doesn't go through the peering port.
+func ovnPeerRouteConflict(existingRoutes []openvswitch.OVNRouterRoute, routes []net.IPNet, peerPort openvswitch.OVNRouterPort) error {
+	for _, route := range routes {
+		for _, existing := range existingRoutes {
+			if existing.Port != peerPort && existing.Prefix.String() == route.String() {
+				return api.StatusErrorf(http.StatusConflict, "Route %q conflicts with an existing route", route.String())
+			}
+		}
+	}
+
+	return nil
+}
+
+// routerBaseRoutes returns the routes the network's setup adds to its router: the default routes towards the
+// uplink gateways and, in l3only mode, the discard routes for the internal subnets.
+func (n *ovn) routerBaseRoutes(intIPv4Net *net.IPNet, intIPv6Net *net.IPNet, gwIPv4 net.IP, gwIPv6 net.IP) []openvswitch.OVNRouterRoute {
+	routes := make([]openvswitch.OVNRouterRoute, 0, 4)
+
+	// If l3only mode is enabled then each instance IP will get its own /32 or /128 route added when the
+	// instance NIC starts. However to stop packets toward unknown IPs within the internal subnet escaping
+	// onto the uplink network we add a less specific discard route for the whole internal subnet.
+	if intIPv4Net != nil && shared.IsTrue(n.config["ipv4.l3only"]) {
+		routes = append(routes, openvswitch.OVNRouterRoute{Prefix: *intIPv4Net, Discard: true})
+	}
+
+	if intIPv6Net != nil && shared.IsTrue(n.config["ipv6.l3only"]) {
+		routes = append(routes, openvswitch.OVNRouterRoute{Prefix: *intIPv6Net, Discard: true})
+	}
+
+	if gwIPv4 != nil {
+		routes = append(routes, openvswitch.OVNRouterRoute{
+			Prefix:  net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			NextHop: gwIPv4,
+			Port:    n.getRouterExtPortName(),
+		})
+	}
+
+	if gwIPv6 != nil {
+		routes = append(routes, openvswitch.OVNRouterRoute{
+			Prefix:  net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)},
+			NextHop: gwIPv6,
+			Port:    n.getRouterExtPortName(),
+		})
+	}
+
+	return routes
+}
+
+// restoreRouterBaseRoutes re-adds the router's default and discard routes for the given prefixes, which a
+// NIC's routes may have replaced. Routes are only restored for prefixes the router has no route for anymore,
+// so another NIC's or a peered network's route for the same prefix isn't replaced.
+// Returns the router's routes before restoring.
+func (n *ovn) restoreRouterBaseRoutes(client *openvswitch.OVN, uplinkConfig map[string]string, prefixes []net.IPNet) ([]openvswitch.OVNRouterRoute, error) {
+	existingRoutes, err := client.LogicalRouterRoutes(n.getRouterName())
+	if err != nil {
+		return nil, fmt.Errorf("Failed getting static routes: %w", err)
+	}
+
+	_, intIPv4Net, _ := n.parseRouterIntPortIPv4Net()
+	_, intIPv6Net, _ := n.parseRouterIntPortIPv6Net()
+
+	gwIPv4 := ovnUplinkGateway(uplinkConfig, "ipv4")
+	gwIPv6 := ovnUplinkGateway(uplinkConfig, "ipv6")
+
+	restoreRoutes := []openvswitch.OVNRouterRoute{}
+	for _, route := range n.routerBaseRoutes(intIPv4Net, intIPv6Net, gwIPv4, gwIPv6) {
+		if !slices.ContainsFunc(prefixes, func(prefix net.IPNet) bool { return prefix.String() == route.Prefix.String() }) {
+			continue
+		}
+
+		restoreRoutes = append(restoreRoutes, route)
+	}
+
+	// Skip the prefixes that are still routed, e.g. by the NIC that owns the route.
+	restoreRoutes = ovnRoutesNotRouted(restoreRoutes, existingRoutes)
+
+	if len(restoreRoutes) > 0 {
+		err = client.LogicalRouterRouteAdd(n.getRouterName(), true, restoreRoutes...)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return existingRoutes, nil
+}
+
+// ovnRoutesNotRouted returns the routes whose prefix has no route in existingRoutes.
+func ovnRoutesNotRouted(routes []openvswitch.OVNRouterRoute, existingRoutes []openvswitch.OVNRouterRoute) []openvswitch.OVNRouterRoute {
+	notRouted := make([]openvswitch.OVNRouterRoute, 0, len(routes))
+	for _, route := range routes {
+		routed := slices.ContainsFunc(existingRoutes, func(existing openvswitch.OVNRouterRoute) bool {
+			return existing.Prefix.String() == route.Prefix.String()
+		})
+		if !routed {
+			notRouted = append(notRouted, route)
+		}
+	}
+
+	return notRouted
+}
+
+// ovnUplinkGateway returns the uplink's gateway IP for the given IP family ("ipv4" or "ipv6"), if any.
+func ovnUplinkGateway(uplinkConfig map[string]string, family string) net.IP {
+	gatewayCIDR := uplinkConfig[family+".address"]
+	if gatewayCIDR == "" {
+		gatewayCIDR = uplinkConfig[family+".gateway"]
+	}
+
+	gatewayIP, _, err := net.ParseCIDR(gatewayCIDR)
+	if err != nil {
+		return nil
+	}
+
+	return gatewayIP
+}
+
+// ovnNICRouteConflict returns an error if any of a NIC's routes would replace an existing route on the NIC
+// network's own router that goes to another NIC or a peered network. The router's default routes towards
+// the uplink and its discard routes may be replaced, they are restored when the NIC's routes are removed.
+func ovnNICRouteConflict(existingRoutes []openvswitch.OVNRouterRoute, routes []openvswitch.OVNRouterRoute, extPort openvswitch.OVNRouterPort) error {
+	protected := make([]openvswitch.OVNRouterRoute, 0, len(existingRoutes))
+	for _, existing := range existingRoutes {
+		if existing.Discard || existing.Port == extPort {
+			continue
+		}
+
+		protected = append(protected, existing)
+	}
+
+	return ovnRouteConflict(protected, routes)
 }
 
 // ovnRouteConflict returns an error if any of the routes would replace an existing route for the same
@@ -4749,7 +4858,7 @@ func (n *ovn) InstanceDevicePortStart(opts *OVNInstanceNICSetupOpts, securityACL
 		revert.Add(func() {
 			err := client.LogicalRouterRouteDelete(n.getRouterName(), routes...)
 			if err == nil {
-				_ = n.restoreRouterBaseRoutes(client, opts.UplinkConfig, routePrefixes)
+				_, _ = n.restoreRouterBaseRoutes(client, opts.UplinkConfig, routePrefixes)
 			}
 		})
 
@@ -4760,7 +4869,11 @@ func (n *ovn) InstanceDevicePortStart(opts *OVNInstanceNICSetupOpts, securityACL
 		}
 
 		revert.Add(func() {
-			_ = client.AddressSetRemove(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), routePrefixes...)
+			// Keep the entries other NICs of the network still need.
+			removePrefixes, err := n.nicPrefixesNotRoutedElsewhere(client, routePrefixes, routes)
+			if err == nil {
+				_ = client.AddressSetRemove(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), removePrefixes...)
+			}
 		})
 
 		routerIntPortIPv4, _, err := n.parseRouterIntPortIPv4Net()
@@ -4811,7 +4924,22 @@ func (n *ovn) InstanceDevicePortStart(opts *OVNInstanceNICSetupOpts, securityACL
 				return fmt.Errorf("Failed adding static routes to peer network %q in project %q: %w", targetOVNNet.Name(), targetOVNNet.Project(), err)
 			}
 
-			revert.Add(func() { _ = client.LogicalRouterRouteDelete(targetRouterName, targetRouterRoutes...) })
+			revert.Add(func() {
+				// Keep the routes other NICs of the network still need.
+				removePrefixes, err := n.nicPrefixesNotRoutedElsewhere(client, routePrefixes, routes)
+				if err != nil {
+					return
+				}
+
+				removeRoutes := make([]openvswitch.OVNRouterRoute, 0, len(removePrefixes))
+				for _, targetRouterRoute := range targetRouterRoutes {
+					if slices.ContainsFunc(removePrefixes, func(prefix net.IPNet) bool { return prefix.String() == targetRouterRoute.Prefix.String() }) {
+						removeRoutes = append(removeRoutes, targetRouterRoute)
+					}
+				}
+
+				_ = client.LogicalRouterRouteDelete(targetRouterName, removeRoutes...)
+			})
 
 			return nil
 		})
@@ -5093,28 +5221,16 @@ func (n *ovn) InstanceDevicePortRemove(instanceUUID string, deviceName string, d
 		}
 
 		// Restore the router's default and discard routes the NIC's routes replaced.
-		err = n.restoreRouterBaseRoutes(client, uplink.Config, removeRoutes)
+		existingRoutes, err := n.restoreRouterBaseRoutes(client, uplink.Config, removeRoutes)
 		if err != nil {
 			return fmt.Errorf("Failed restoring router routes: %w", err)
 		}
 
-		// Delete routes from switch address set, keeping the network's own subnets in it.
-		ownSubnets := []string{}
-		for _, key := range []string{"ipv4.address", "ipv6.address"} {
-			_, ownSubnet, err := net.ParseCIDR(n.config[key])
-			if err == nil {
-				ownSubnets = append(ownSubnets, ownSubnet.String())
-			}
-		}
+		// The switch address set entries and the routes on peer routers are shared by all NICs of the
+		// network, so only delete those no other NIC still routes, and keep the network's own subnets.
+		sharedRoutes := ovnPrefixesNotRoutedElsewhere(removeRoutes, existingRoutes, routes, n.getRouterIntPortName(), n.ownSubnets())
 
-		addressSetRoutes := make([]net.IPNet, 0, len(removeRoutes))
-		for _, removeRoute := range removeRoutes {
-			if !slices.Contains(ownSubnets, removeRoute.String()) {
-				addressSetRoutes = append(addressSetRoutes, removeRoute)
-			}
-		}
-
-		err = client.AddressSetRemove(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), addressSetRoutes...)
+		err = client.AddressSetRemove(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), sharedRoutes...)
 		if err != nil {
 			return fmt.Errorf("Failed deleting switch address set entries: %w", err)
 		}
@@ -5124,8 +5240,8 @@ func (n *ovn) InstanceDevicePortRemove(instanceUUID string, deviceName string, d
 			// Only delete the routes going through the peer port to our router.
 			targetRouterName := targetOVNNet.getRouterName()
 			targetRouterPort := targetOVNNet.getLogicalRouterPeerPortName(n.ID())
-			targetRouterRoutes := make([]openvswitch.OVNRouterRoute, 0, len(removeRoutes))
-			for _, removeRoute := range removeRoutes {
+			targetRouterRoutes := make([]openvswitch.OVNRouterRoute, 0, len(sharedRoutes))
+			for _, removeRoute := range sharedRoutes {
 				targetRouterRoutes = append(targetRouterRoutes, openvswitch.OVNRouterRoute{
 					Prefix: removeRoute,
 					Port:   targetRouterPort,
@@ -6359,13 +6475,6 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 			return fmt.Errorf("Failed to get OVN client: %w", err)
 		}
 
-		// Apply router security policies.
-		// Should have been done during network setup, but ensure its done here anyway.
-		err = n.logicalRouterPolicySetup(client)
-		if err != nil {
-			return fmt.Errorf("Failed applying local router security policy: %w", err)
-		}
-
 		activeLocalNICPorts, err := client.LogicalSwitchPorts(n.getIntSwitchName())
 		if err != nil {
 			return fmt.Errorf("Failed getting active NIC ports: %w", err)
@@ -6410,9 +6519,22 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 			return fmt.Errorf("Failed adding active NIC routes to switch address set: %w", err)
 		}
 
-		err = n.peerSetup(client, targetOVNNet, *opts)
+		// Remove the peering's router security policies if setting it up fails. These run before the peering
+		// is restored to pending in the database, so exclude it explicitly.
+		revert.Add(func() {
+			_ = targetOVNNet.logicalRouterPolicySetup(client, n.ID())
+			_ = n.logicalRouterPolicySetup(client, targetOVNNet.ID())
+		})
+
+		err = n.peerSetup(client, targetOVNNet, *opts, true)
 		if err != nil {
 			return err
+		}
+
+		// Apply router security policies, now including the peering.
+		err = n.logicalRouterPolicySetup(client)
+		if err != nil {
+			return fmt.Errorf("Failed applying local router security policy: %w", err)
 		}
 	}
 
@@ -6469,7 +6591,9 @@ func (n *ovn) peerGetLocalOpts(localNICRoutes []net.IPNet) (*openvswitch.OVNRout
 
 // peerSetup applies the network peering configuration to both networks.
 // Accepts an OVN client, a target OVN network, and a set of OVNRouterPeering options pre-filled with local config.
-func (n *ovn) peerSetup(client *openvswitch.OVN, targetOVNNet *ovn, opts openvswitch.OVNRouterPeering) error {
+// If checkRouteConflicts is true, the peering is refused if one of its routes would replace an existing route
+// on either router.
+func (n *ovn) peerSetup(client *openvswitch.OVN, targetOVNNet *ovn, opts openvswitch.OVNRouterPeering, checkRouteConflicts bool) error {
 	targetRouterMAC, err := targetOVNNet.getRouterMAC()
 	if err != nil {
 		return fmt.Errorf("Failed getting target router MAC address: %w", err)
@@ -6531,6 +6655,29 @@ func (n *ovn) peerSetup(client *openvswitch.OVN, targetOVNNet *ovn, opts openvsw
 	})
 	if err != nil {
 		return fmt.Errorf("Failed getting instance NIC routes on target network: %w", err)
+	}
+
+	// Don't let the routes of the NICs that are already running replace the other network's own routes,
+	// such as its default route. The peering's own routes are replaced when applying it.
+	if checkRouteConflicts {
+		for _, router := range []struct {
+			name   openvswitch.OVNRouter
+			port   openvswitch.OVNRouterPort
+			routes []net.IPNet
+		}{
+			{name: opts.LocalRouter, port: opts.LocalRouterPort, routes: opts.LocalRouterRoutes},
+			{name: opts.TargetRouter, port: opts.TargetRouterPort, routes: opts.TargetRouterRoutes},
+		} {
+			existingRoutes, err := client.LogicalRouterRoutes(router.name)
+			if err != nil {
+				return fmt.Errorf("Failed getting static routes: %w", err)
+			}
+
+			err = ovnPeerRouteConflict(existingRoutes, router.routes, router.port)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	// Ensure routes are added to target switch address sets.
