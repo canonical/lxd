@@ -554,6 +554,7 @@ if [ "${1:-"all"}" != "snap" ] && [ "${1:-"all"}" != "cluster" ]; then
     run_test test_container_devices_disk_restricted "container devices - disk - restricted"
     run_test test_container_devices_nic_p2p "container devices - nic - p2p"
     run_test test_container_devices_nic_bridged "container devices - nic - bridged"
+    run_test test_container_devices_nic_bridged_parent_traversal "container devices - nic - bridged - parent traversal"
     run_test test_container_devices_nic_bridged_acl "container devices - nic - bridged - acl"
     run_test test_container_devices_nic_bridged_filtering "container devices - nic - bridged - filtering"
     run_test test_container_devices_nic_bridged_mac_guard "container devices - nic - bridged - mac guard"
