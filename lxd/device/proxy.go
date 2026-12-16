@@ -362,8 +362,36 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 				return fmt.Errorf("Failed starting device %q: Failed running: %s %s: %w", d.name, command, strings.Join(forkproxyargs, " "), err)
 			}
 
+			// Save the process details straight away so that a concurrent device stop can find and
+			// kill the process, even if it happens before forkproxy reports that it started.
+			saveErr := p.SaveInRoot(devices, devFileName)
+
+			// Check whether the instance is still running using its pidfd (if available).
+			// If it stopped in the meantime, the device stop may already have run.
+			var initErr error
+			if len(proxyValues.inheritFds) > 0 {
+				initErr = linux.PidfdSendSignal(int(proxyValues.inheritFds[0].Fd()), 0, 0)
+			}
+
 			for _, file := range proxyValues.inheritFds {
 				_ = file.Close()
+			}
+
+			if saveErr != nil {
+				// Kill process if started, but could not save the file.
+				err = p.Stop()
+				if err != nil {
+					return fmt.Errorf("Could not kill subprocess while handling saving error: %s: %s", saveErr, err)
+				}
+
+				return fmt.Errorf("Failed starting device %q: Failed saving subprocess details: %w", d.name, saveErr)
+			}
+
+			if initErr != nil {
+				// The instance is gone, don't leave the process behind.
+				_ = p.Stop()
+
+				return nil
 			}
 
 			// Poll log file a few times until we see "Started" to indicate successful start.
@@ -375,17 +403,6 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 				}
 
 				if started {
-					err = p.SaveInRoot(devices, devFileName)
-					if err != nil {
-						// Kill Process if started, but could not save the file
-						err2 := p.Stop()
-						if err2 != nil {
-							return fmt.Errorf("Could not kill subprocess while handling saving error: %s: %s", err, err2)
-						}
-
-						return fmt.Errorf("Failed starting device %q: Failed saving subprocess details: %w", d.name, err)
-					}
-
 					return nil
 				}
 
@@ -394,6 +411,18 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 
 			_ = p.Stop()
 			return fmt.Errorf("Failed starting device %q: Please look in %s", d.name, logPath)
+		},
+		func() error {
+			// If the instance stopped while the device was being set up, the device stop may have run
+			// before the NAT rules or the proxy process were set up. Clean them up now.
+			if d.inst.InitPID() <= 0 {
+				_, err := d.Stop()
+				if err != nil {
+					d.logger.Warn("Failed stopping proxy device after the instance stopped", logger.Ctx{"err": err})
+				}
+			}
+
+			return nil
 		},
 	}
 
