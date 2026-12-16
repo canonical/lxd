@@ -1882,6 +1882,12 @@ func (d *common) getStartupSnapNameAndExpiry(inst instance.Instance) (string, *t
 		return "", nil, nil
 	}
 
+	// Skip the startup snapshot when the project blocks snapshots, as the scheduled snapshot task does.
+	err := limits.AllowSnapshotCreation(&d.project)
+	if err != nil {
+		return "", nil, nil
+	}
+
 	expiry, err := shared.GetExpiry(time.Now(), d.expandedConfig["snapshots.expiry"])
 	if err != nil {
 		return "", nil, err
