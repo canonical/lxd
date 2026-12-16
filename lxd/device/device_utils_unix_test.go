@@ -38,6 +38,17 @@ var unixDeviceFileTests = []struct {
 	},
 }
 
+func TestUnixValidOctalFileMode(t *testing.T) {
+	for _, value := range []string{"", "0660", "660", "7777"} {
+		assert.NoError(t, unixValidOctalFileMode(value), "Mode %q", value)
+	}
+
+	// File type bits, such as those of a block device, cannot be set through the mode.
+	for _, value := range []string{"060660", "020660", "10000", "abc"} {
+		assert.Error(t, unixValidOctalFileMode(value), "Mode %q", value)
+	}
+}
+
 func TestUnixDeviceRemove(t *testing.T) {
 	for _, tt := range unixDeviceFileTests {
 		t.Run(tt.name, func(t *testing.T) {
