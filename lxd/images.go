@@ -580,7 +580,7 @@ func compressFile(sysOS *sys.OS, compress string, infile io.Reader, outfile io.W
  * This function takes a container or snapshot from the local image server and
  * exports it as an image.
  */
-func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Operation, instanceProject string, imageProject string, builddir string, budget int64) (*api.Image, error) {
+func imgPostInstanceInfo(ctx context.Context, s *state.State, req api.ImagesPost, op *operations.Operation, instanceProject string, imageProject string, builddir string, budget int64) (*api.Image, error) {
 	info := api.Image{}
 	info.Properties = map[string]string{}
 
@@ -688,9 +688,15 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	// Setup tar, optional compress and sha256 to happen in one pass.
 	wg := sync.WaitGroup{}
 	var compressErr error
+
+	// stopExport fails the remaining export writes.
+	var stopExport func()
 	if compress != "none" {
 		wg.Add(1)
 		tarReader, tarWriter := io.Pipe()
+
+		// Close the read end with the cancel error, so that the compressor fails instead of reading a clean end.
+		stopExport = func() { _ = tarReader.CloseWithError(ctx.Err()) }
 		imageProgressWriter = imageProgressWriterWrapper(tarWriter)
 		writer = imageProgressWriter
 		compressWriter := io.MultiWriter(imageFile, sha256)
@@ -706,9 +712,14 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	} else {
 		imageProgressWriter = imageProgressWriterWrapper(imageFile)
 		writer = io.MultiWriter(imageProgressWriter, sha256)
+		stopExport = func() { _ = imageProgressWriter.Close() }
 	}
 
 	tracker := ioprogress.NewProgressTracker(ioprogress.WithDescriptiveProgressReporter("create_image_from_instance_pack", "Exporting", op))
+
+	// Fail the remaining export writes when the operation is cancelled.
+	stopOnCancel := context.AfterFunc(ctx, stopExport)
+	defer stopOnCancel()
 
 	// Export instance to writer.
 	var meta api.ImageMetadata
@@ -727,6 +738,11 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	_ = imageProgressWriter.Close()
 	wg.Wait() // Wait until compression helper has finished if used.
 	_ = imageFile.Close()
+
+	// Never create the image after a cancel, also when the export finished just before it.
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 
 	// Check compression errors.
 	if compressErr != nil {
@@ -747,7 +763,7 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	info.Fingerprint = hex.EncodeToString(sha256.Sum(nil))
 	info.CreatedAt = time.Now().UTC()
 
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		_, _, err = tx.GetImage(ctx, info.Fingerprint, dbCluster.ImageFilter{Project: &imageProject})
 
 		return err
@@ -760,6 +776,11 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 		return &info, fmt.Errorf("The image already exists: %s", info.Fingerprint)
 	}
 
+	// Check for a cancel again, because the lookup above can take time.
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
 	/* rename the file to the expected name so our caller can use it */
 	finalName := filepath.Join(s.ImagesStoragePath(imageProject), info.Fingerprint)
 	err = shared.FileMove(imageFile.Name(), finalName)
@@ -770,11 +791,13 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	info.Architecture, _ = osarch.ArchitectureName(c.Architecture())
 	info.Properties = meta.Properties
 
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		// Create the database entry
 		return tx.CreateImage(ctx, imageProject, info.Fingerprint, info.Filename, info.Size, info.Public, info.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, info.Type, nil)
 	})
 	if err != nil {
+		// Remove the file of this publish, which no image record refers to.
+		_ = os.Remove(finalName)
 		return nil, err
 	}
 
@@ -1674,7 +1697,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			default:
 				/* Processing image creation from container */
 				imagePublishLock.Lock()
-				info, err = imgPostInstanceInfo(s, req, op, dbProject.Name, imageProject, builddir, budget)
+				info, err = imgPostInstanceInfo(ctx, s, req, op, dbProject.Name, imageProject, builddir, budget)
 				imagePublishLock.Unlock()
 			}
 		}
