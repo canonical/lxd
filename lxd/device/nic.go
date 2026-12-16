@@ -1,8 +1,12 @@
 package device
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/network/acl"
@@ -42,8 +46,8 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		"ipv6.gateway":                         networkValidGateway,
 		"ipv4.host_address":                    validate.Optional(validate.IsNetworkAddressV4),
 		"ipv6.host_address":                    validate.Optional(validate.IsNetworkAddressV6),
-		"ipv4.host_table":                      validate.Optional(validate.IsUint32),
-		"ipv6.host_table":                      validate.Optional(validate.IsUint32),
+		"ipv4.host_table":                      validate.Optional(validate.IsUint32, nicValidHostTable),
+		"ipv6.host_table":                      validate.Optional(validate.IsUint32, nicValidHostTable),
 		"ipv4.routes.external":                 validate.Optional(validate.IsListOf(validate.IsNetworkV4)),
 		"ipv6.routes.external":                 validate.Optional(validate.IsListOf(validate.IsNetworkV6)),
 		"security.acls":                        validate.IsAny,
@@ -129,4 +133,25 @@ func nicCheckNamesUnique(instConf instance.ConfigReader) error {
 // nicCheckDNSNameConflict returns if instNameA matches instNameB (case insensitive).
 func nicCheckDNSNameConflict(instNameA string, instNameB string) bool {
 	return strings.EqualFold(instNameA, instNameB)
+}
+
+// nicValidHostTable validates a host routing table ID.
+// The kernel's unspecified table (0) is rejected as it maps to the main table.
+// The kernel's local table is rejected as routes in it take precedence over all other tables
+// and would allow taking over addresses of the host or other instances.
+func nicValidHostTable(value string) error {
+	table, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return fmt.Errorf("Invalid routing table ID %q: %w", value, err)
+	}
+
+	if table == unix.RT_TABLE_UNSPEC {
+		return errors.New("The unspecified routing table cannot be used")
+	}
+
+	if table == unix.RT_TABLE_LOCAL {
+		return errors.New("The local routing table cannot be used")
+	}
+
+	return nil
 }

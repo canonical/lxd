@@ -310,10 +310,10 @@ Key                     | Type    | Default            | Description
 `hwaddr`                | string  | randomly assigned  | The MAC address of the new interface
 `ipv4.address`          | string  | -                  | Comma-delimited list of IPv4 static addresses to add to the instance (in `l2` mode, these can be specified as CIDR values or singular addresses using a subnet of `/24`)
 `ipv4.gateway`          | string  | `auto` (`l3s`), - (`l2`) | In `l3s` mode, whether to add an automatic default IPv4 gateway (can be `auto` or `none`); in `l2` mode, the IPv4 address of the gateway
-`ipv4.host_table`       | integer | -                  | The custom policy routing table ID to add IPv4 static routes to (in addition to the main routing table)
+`ipv4.host_table`       | integer | -                  | The custom policy routing table ID to add IPv4 static routes to (in addition to the main routing table, cannot be `0` or `255`)
 `ipv6.address`          | string  | -                  | Comma-delimited list of IPv6 static addresses to add to the instance (in `l2` mode, these can be specified as CIDR values or singular addresses using a subnet of `/64`)
 `ipv6.gateway`          | string  | `auto` (`l3s`), - (`l2`) | In `l3s` mode, whether to add an automatic default IPv6 gateway (can be `auto` or `none`); in `l2` mode, the IPv6 address of the gateway
-`ipv6.host_table`       | integer | -                  | The custom policy routing table ID to add IPv6 static routes to (in addition to the main routing table)
+`ipv6.host_table`       | integer | -                  | The custom policy routing table ID to add IPv6 static routes to (in addition to the main routing table, cannot be `0` or `255`)
 `mode`                  | string  | `l3s`              | The IPVLAN mode (either `l2` or `l3s`)
 `mtu`                   | integer | parent MTU         | The MTU of the new interface
 `name`                  | string  | kernel assigned    | The name of the interface inside the instance
@@ -419,13 +419,13 @@ Key                     | Type    | Default           | Description
 `ipv4.address`          | string  | -                 | Comma-delimited list of IPv4 static addresses to add to the instance
 `ipv4.gateway`          | string  | `auto`            | Whether to add an automatic default IPv4 gateway (can be `auto` or `none`)
 `ipv4.host_address`     | string  | `169.254.0.1`     | The IPv4 address to add to the host-side `veth` interface
-`ipv4.host_table`       | integer | -                 | The custom policy routing table ID to add IPv4 static routes to (in addition to the main routing table)
+`ipv4.host_table`       | integer | -                 | The custom policy routing table ID to add IPv4 static routes to (in addition to the main routing table, cannot be `0` or `255`)
 `ipv4.neighbor_probe`   | bool    | `true`            | Whether to probe the parent network for IP address availability
 `ipv4.routes`           | string  | -                 | Comma-delimited list of IPv4 static routes to add on host to NIC (without L2 ARP/NDP proxy)
 `ipv6.address`          | string  | -                 | Comma-delimited list of IPv6 static addresses to add to the instance
 `ipv6.gateway`          | string  | `auto`            | Whether to add an automatic default IPv6 gateway (can be `auto` or `none`)
 `ipv6.host_address`     | string  | `fe80::1`         | The IPv6 address to add to the host-side `veth` interface
-`ipv6.host_table`       | integer | -                 | The custom policy routing table ID to add IPv6 static routes to (in addition to the main routing table)
+`ipv6.host_table`       | integer | -                 | The custom policy routing table ID to add IPv6 static routes to (in addition to the main routing table, cannot be `0` or `255`)
 `ipv6.neighbor_probe`   | bool    | `true`            | Whether to probe the parent network for IP address availability
 `ipv6.routes`           | string  | -                 | Comma-delimited list of IPv6 static routes to add on host to NIC (without L2 ARP/NDP proxy)
 `limits.egress`         | string  | -                 | I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)
