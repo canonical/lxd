@@ -670,7 +670,7 @@ func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
 	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
 	require.NoError(t, err)
 
-	_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+	renamedID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
 		Project:      "p1",
 		Name:         "c1-renamed",
 		Type:         instancetype.Container,
@@ -680,7 +680,7 @@ func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotPanics(t, func() {
-		err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", api.InstancePut{})
+		err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", int(renamedID), api.InstancePut{})
 	})
 
 	require.Error(t, err)
@@ -712,13 +712,53 @@ func TestAllowInstanceUpdate_RestrictedVolatileUsesRecordedConfig(t *testing.T) 
 	require.NoError(t, err)
 
 	req := api.InstancePut{Config: map[string]string{"volatile.idmap.base": "1131072"}}
-	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", req)
+	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", int(id), req)
 	require.NoError(t, err)
 
 	// A value the instance had before, such as one in a copy loaded before the request was read.
 	req.Config["volatile.idmap.base"] = "1065536"
-	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", req)
+	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", int(id), req)
 	require.EqualError(t, err, `Changing "volatile.idmap.base" on container "c1" in project "p1" is forbidden`)
+}
+
+// If another instance took over the name of the instance being updated (for example through concurrent
+// renames), AllowInstanceUpdate must refuse the update instead of checking it against the other instance.
+func TestAllowInstanceUpdate_NameReused(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
+	require.NoError(t, err)
+
+	containerID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	vmID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "v1",
+		Type:         instancetype.VM,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", int(containerID), api.InstancePut{}, false)
+	require.NoError(t, err)
+
+	// The VM is being updated, but the name it was loaded with now belongs to the container.
+	err = limits.AllowInstanceUpdate(ctx, nil, tx, "p1", "c1", int(vmID), api.InstancePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd=/bin/sh"}}, false)
+	require.Error(t, err)
+	require.True(t, api.StatusErrorCheck(err, http.StatusConflict))
 }
 
 func setupRestrictedProfileProject(t *testing.T) (*db.ClusterTx, func()) {

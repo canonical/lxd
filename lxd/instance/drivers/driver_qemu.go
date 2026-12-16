@@ -6971,6 +6971,11 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 			return err
 		}
 
+		// Do not write to another instance that took over the name.
+		if object.ID != d.id {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q in project %q was replaced by another instance", d.name, d.project.Name)
+		}
+
 		object.Description = d.description
 		object.Architecture = d.architecture
 		object.Ephemeral = d.ephemeral
