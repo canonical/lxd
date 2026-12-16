@@ -1318,6 +1318,14 @@ run_projects_restrictions() {
   ensure_import_testimage
   fingerprint="$(lxc image list -f csv -c F testimage)"
 
+  # An empty restriction value is the same as an unset key, so enabling restrictions must still refuse the
+  # host path disk of an existing instance.
+  lxc init --empty local:c-disk --project p1
+  lxc config device add local:c-disk host-path disk source="${TEST_DIR}" path=/mnt --project p1
+  ! lxc query --request PATCH local:/1.0/projects/p1 --data '{"config": {"restricted": "true", "restricted.devices.disk": ""}}' || false
+  [ "$(lxc project get local:p1 restricted)" = "false" ]
+  lxc delete local:c-disk --project p1
+
   # Add a volume.
   lxc storage volume create "local:${pool}" "v-proj$$"
 
