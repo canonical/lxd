@@ -19,6 +19,7 @@ import (
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/request"
@@ -782,6 +783,22 @@ func instancePostClusteringMigrate(s *state.State, r *http.Request, srcPool stor
 			}
 
 			srcInstName = srcInst.Name()
+		}
+
+		// Keep the instance stopped until its record and storage are gone from this member, otherwise a start
+		// request can run it here after its record moved. Stop and Rename take their own instance operations,
+		// so the lock is taken after them and the instance is then checked to still be stopped.
+		if !live {
+			moveOp, err := operationlock.Create(srcInst.Project().Name, srcInst.Name(), operationlock.ActionCreate, false, false)
+			if err != nil {
+				return fmt.Errorf("Failed getting exclusive access to instance %q: %w", srcInst.Name(), err)
+			}
+
+			defer moveOp.Done(nil)
+
+			if srcInst.IsRunning() {
+				return fmt.Errorf("Instance %q must be stopped for a stateless move to another cluster member", srcInst.Name())
+			}
 		}
 
 		snapshots, err := srcInst.Snapshots()
