@@ -759,7 +759,7 @@
 					{
 						"security.ipv4_filtering": {
 							"defaultdesc": "`false`",
-							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s IPv4 address.\nThis option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.",
+							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s IPv4 address.\nThis option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.\nThe parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.",
 							"managed": "no",
 							"shortdesc": "Whether to prevent the instance from spoofing an IPv4 address",
 							"type": "bool"
@@ -768,7 +768,7 @@
 					{
 						"security.ipv6_filtering": {
 							"defaultdesc": "`false`",
-							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s IPv6 address.\nThis option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.",
+							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s IPv6 address.\nThis option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.\nThe parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.",
 							"managed": "no",
 							"shortdesc": "Whether to prevent the instance from spoofing an IPv6 address",
 							"type": "bool"
@@ -777,7 +777,7 @@
 					{
 						"security.mac_filtering": {
 							"defaultdesc": "`false`",
-							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s MAC address.",
+							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s MAC address.\nOn an Open vSwitch bridge, only the source MAC address is enforced and the `nftables` firewall driver is required.",
 							"managed": "no",
 							"shortdesc": "Whether to prevent the instance from spoofing a MAC address",
 							"type": "bool"
@@ -855,7 +855,7 @@
 					},
 					{
 						"ipv4.host_table": {
-							"longdesc": "The custom policy routing table is in addition to the main routing table.",
+							"longdesc": "The custom policy routing table is in addition to the main routing table.\nThe `unspec` (0) and `local` (255) routing tables cannot be used.",
 							"shortdesc": "Custom policy routing table ID to add IPv4 static routes to",
 							"type": "integer"
 						}
@@ -877,7 +877,7 @@
 					},
 					{
 						"ipv6.host_table": {
-							"longdesc": "The custom policy routing table is in addition to the main routing table.",
+							"longdesc": "The custom policy routing table is in addition to the main routing table.\nThe `unspec` (0) and `local` (255) routing tables cannot be used.",
 							"shortdesc": "Custom policy routing table ID to add IPv6 static routes to",
 							"type": "integer"
 						}
@@ -1454,7 +1454,7 @@
 					},
 					{
 						"ipv4.host_table": {
-							"longdesc": "The custom policy routing table is in addition to the main routing table.",
+							"longdesc": "The custom policy routing table is in addition to the main routing table.\nThe `unspec` (0) and `local` (255) routing tables cannot be used.",
 							"shortdesc": "Custom policy routing table ID to add IPv4 static routes to",
 							"type": "integer"
 						}
@@ -1499,7 +1499,7 @@
 					},
 					{
 						"ipv6.host_table": {
-							"longdesc": "The custom policy routing table is in addition to the main routing table.",
+							"longdesc": "The custom policy routing table is in addition to the main routing table.\nThe `unspec` (0) and `local` (255) routing tables cannot be used.",
 							"shortdesc": "Custom policy routing table ID to add IPv6 static routes to",
 							"type": "integer"
 						}
