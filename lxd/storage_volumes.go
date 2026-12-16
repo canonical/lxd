@@ -1498,6 +1498,10 @@ func doVolumeMigration(s *state.State, r *http.Request, requestProjectName strin
 	}
 
 	run := func(ctx context.Context, op *operations.Operation) error {
+		// Migrations only stop when their websockets close, so close them when the operation is cancelled.
+		stopOnCancel := context.AfterFunc(ctx, sink.abort)
+		defer stopOnCancel()
+
 		// And finally run the migration.
 		err = sink.DoStorage(ctx, s, projectName, poolName, req, op)
 		if err != nil {
@@ -1935,11 +1939,11 @@ func storageVolumePostClusteringMigrate(s *state.State, srcPool storagePools.Poo
 				case <-done:
 					return
 				case <-ctx.Done():
-					srcMigration.disconnect()
+					srcMigration.abort()
 				}
 			}()
 
-			err = srcMigration.DoStorage(s, srcProjectName, srcPool.Name(), srcVolumeName, op)
+			err = srcMigration.DoStorage(ctx, s, srcProjectName, srcPool.Name(), srcVolumeName, op)
 			if err != nil {
 				return err
 			}
@@ -2063,6 +2067,10 @@ func storagePoolVolumeTypePostMigration(state *state.State, r *http.Request, req
 	}
 
 	run := func(ctx context.Context, op *operations.Operation) error {
+		// Migrations only stop when their websockets close, so close them when the operation is cancelled.
+		stopOnCancel := context.AfterFunc(ctx, ws.abort)
+		defer stopOnCancel()
+
 		// The migration reads the volume, which lacks the guest's writes while an overlay is left uncommitted.
 		if !srcIsSnapshot {
 			err := storagePools.CommitCustomVolumeDiskOverlay(state, details.pool.Name(), effectiveProjectName, details.volumeName)
@@ -2071,7 +2079,7 @@ func storagePoolVolumeTypePostMigration(state *state.State, r *http.Request, req
 			}
 		}
 
-		return ws.DoStorage(state, effectiveProjectName, details.pool.Name(), details.fullName, op)
+		return ws.DoStorage(ctx, state, effectiveProjectName, details.pool.Name(), details.fullName, op)
 	}
 
 	if req.Target != nil {

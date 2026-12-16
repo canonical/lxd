@@ -723,6 +723,10 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 		}
 
 		run := func(ctx context.Context, op *operations.Operation) error {
+			// Migrations only stop when their websockets close, so close them when the operation is cancelled.
+			stopOnCancel := context.AfterFunc(ctx, ws.abort)
+			defer stopOnCancel()
+
 			return ws.Do(ctx, s, op)
 		}
 

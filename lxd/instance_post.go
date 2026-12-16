@@ -497,7 +497,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 				case <-done:
 					return
 				case <-ctx.Done():
-					ws.disconnect()
+					ws.abort()
 				}
 			}()
 
@@ -927,7 +927,7 @@ func instancePostClusteringMigrate(s *state.State, srcPool storagePools.Pool, sr
 				case <-done:
 					return
 				case <-ctx.Done():
-					srcMigration.disconnect()
+					srcMigration.abort()
 				}
 			}()
 
