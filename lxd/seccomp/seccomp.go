@@ -1571,7 +1571,6 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	}
 	args.source = C.GoString(&mntSource[0])
 	ctx["source"] = args.source
-	args.idmapType = s.MountSyscallShift(c, args.source)
 
 	// const char *target
 	if siov.req.data.args[1] != 0 {
@@ -1700,6 +1699,11 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 			fmt.Sprintf("%s", args.target),
 			fmt.Sprintf("%s", fuseOpts))
 	} else {
+		args.idmapType = idmap.IdmapStorageNone
+		if args.fstype != "hugetlbfs" {
+			args.idmapType = s.MountSyscallShift(c, args.source)
+		}
+
 		_, _, err = shared.RunCommandSplit(
 			nil,
 			[]*os.File{pidFd},
