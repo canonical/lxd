@@ -1216,9 +1216,11 @@ func (d *btrfs) checkReceivedSubvolume(path string) error {
 }
 
 // prepareReceivedSubvolume opens the received subvolume at path and makes it writable before it is moved to
-// its final location. Later streams may have replaced path or a directory leading to it, so it is checked
-// again, and the returned file must be used rather than resolving path again.
-func (d *btrfs) prepareReceivedSubvolume(path string) (*os.File, error) {
+// its final location. If resetRoot is true, it also resets its owner and mode to those of a newly created
+// instance volume, so that the stream cannot expose the instance's content to host users. Later streams may
+// have replaced path or a directory leading to it, so it is checked again, and the returned file must be used
+// rather than resolving path again.
+func (d *btrfs) prepareReceivedSubvolume(path string, resetRoot bool) (*os.File, error) {
 	f, err := d.openReceivedSubvolume(path)
 	if err != nil {
 		return nil, err
@@ -1234,6 +1236,18 @@ func (d *btrfs) prepareReceivedSubvolume(path string) (*os.File, error) {
 		err = setSubvolumeFileReadonly(f, false)
 		if err != nil {
 			return nil, err
+		}
+	}
+
+	if resetRoot {
+		err = f.Chown(0, 0)
+		if err != nil {
+			return nil, fmt.Errorf("Failed chowning received subvolume %q: %w", path, err)
+		}
+
+		err = f.Chmod(0100)
+		if err != nil {
+			return nil, fmt.Errorf("Failed chmoding received subvolume %q: %w", path, err)
 		}
 	}
 
