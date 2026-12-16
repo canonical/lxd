@@ -1659,6 +1659,19 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 
 	// Check if clustered.
 	if s.ServerClustered && target != "" && req.Source.Location != "" && req.Migration {
+		// The target query parameter is the destination member, so the volume is located on the source member.
+		// The location is only set for local pools.
+		sourceLocation := ""
+		if details.location != "" {
+			sourceLocation = req.Source.Location
+		}
+
+		// The access handler checked the volume at the target location, so check the volume being moved.
+		err = s.Authorizer.CheckPermission(r.Context(), entity.StorageVolumeURL(effectiveProjectName, sourceLocation, details.pool.Name(), details.volumeTypeName, details.volumeName), auth.EntitlementCanEdit)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		resp := forwardedResponseToNode(r.Context(), s, req.Source.Location)
 		if resp != nil {
 			return resp
@@ -1709,13 +1722,6 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 
 		run := func(ctx context.Context, op *operations.Operation) error {
 			return migrateStorageVolume(ctx, s, details.volumeName, details.pool.Name(), targetMemberInfo.Name, effectiveProjectName, req, op)
-		}
-
-		// The target query parameter is the destination member, so the volume is located on the source member.
-		// The location is only set for local pools.
-		sourceLocation := ""
-		if details.location != "" {
-			sourceLocation = req.Source.Location
 		}
 
 		args := operations.OperationArgs{
