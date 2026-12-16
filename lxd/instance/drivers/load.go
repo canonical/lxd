@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 
 	"github.com/canonical/lxd/lxd/db"
@@ -86,12 +85,13 @@ func validDevices(state *state.State, p api.Project, instanceType instancetype.T
 		project:         p,
 	}
 
-	var checkedDevices []string
+	checkedDevices := map[string]struct{}{}
 
 	checkDevices := func(devices deviceConfig.Devices, expanded bool) error {
 		// Check each device individually using the device package.
 		for deviceName, deviceConfig := range devices {
-			if expanded && slices.Contains(checkedDevices, deviceName) {
+			_, checked := checkedDevices[deviceName]
+			if expanded && checked {
 				continue // Don't check the device twice if present in both local and expanded.
 			}
 
@@ -107,7 +107,7 @@ func validDevices(state *state.State, p api.Project, instanceType instancetype.T
 				return fmt.Errorf("Device validation failed for %q: %w", deviceName, err)
 			}
 
-			checkedDevices = append(checkedDevices, deviceName)
+			checkedDevices[deviceName] = struct{}{}
 		}
 
 		return nil
