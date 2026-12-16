@@ -17,6 +17,7 @@ import (
 	"github.com/canonical/lxd/lxd/network/acl"
 	"github.com/canonical/lxd/lxd/resources"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
@@ -402,25 +403,12 @@ func (n *common) configChanged(newNetwork api.NetworkPut) (bool, []string, api.N
 		dbUpdateNeeded = true
 	}
 
-	for k, v := range oldNetwork.Config {
-		if v != newNetwork.Config[k] {
-			dbUpdateNeeded = true
+	for _, k := range util.ChangedConfigKeys(oldNetwork.Config, newNetwork.Config) {
+		dbUpdateNeeded = true
 
-			// Add non-user changed key to list of changed keys.
-			if !strings.HasPrefix(k, "user.") && !shared.StringInSlice(k, changedKeys) {
-				changedKeys = append(changedKeys, k)
-			}
-		}
-	}
-
-	for k, v := range newNetwork.Config {
-		if v != oldNetwork.Config[k] {
-			dbUpdateNeeded = true
-
-			// Add non-user changed key to list of changed keys.
-			if !strings.HasPrefix(k, "user.") && !shared.StringInSlice(k, changedKeys) {
-				changedKeys = append(changedKeys, k)
-			}
+		// Add non-user changed key to list of changed keys.
+		if !strings.HasPrefix(k, "user.") {
+			changedKeys = append(changedKeys, k)
 		}
 	}
 
