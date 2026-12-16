@@ -1866,8 +1866,8 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 	}
 
 	// Create the devices directory if missing.
-	err := os.Mkdir(d.inst.DevicesPath(), 0711)
-	if err != nil && !errors.Is(err, os.ErrExist) {
+	err := createDevicesDir(d.inst)
+	if err != nil {
 		return nil, "", false, err
 	}
 

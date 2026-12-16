@@ -13,6 +13,7 @@ import (
 
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/idmap"
+	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
@@ -223,10 +224,10 @@ func UnixDeviceCreate(s *state.State, idmapSet *idmap.IdmapSet, devicesPath stri
 		}
 	}
 
-	// Create the devices directory if missing.
-	err = os.Mkdir(devicesPath, 0711)
-	if err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, fmt.Errorf("Failed creating devices path: %s", err)
+	// Create the devices directory if missing, restricted to container root as unix devices are for containers.
+	err = instance.CreateContainerHostDir(devicesPath, idmapSet)
+	if err != nil {
+		return nil, fmt.Errorf("Failed creating devices path: %w", err)
 	}
 
 	destPath := unixDeviceDestPath(m)

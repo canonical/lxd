@@ -2,12 +2,15 @@ package device
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/shared"
 )
 
@@ -65,4 +68,30 @@ func checkAttachedRunningProcesses(devicePath string) ([]string, error) {
 	}
 
 	return processes, nil
+}
+
+// createDevicesDir creates the devices directory of inst if it is missing, with the access that its start gives.
+// A container's directory is restricted to container root, and a VM's directory keeps mode 0711.
+func createDevicesDir(inst instance.Instance) error {
+	devicesPath := inst.DevicesPath()
+	if shared.PathExists(devicesPath) {
+		return nil
+	}
+
+	c, isContainer := inst.(instance.Container)
+	if !isContainer {
+		err := os.Mkdir(devicesPath, 0o711)
+		if err != nil && !errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("Failed creating devices path %q: %w", devicesPath, err)
+		}
+
+		return nil
+	}
+
+	idmapSet, err := c.CurrentIdmap()
+	if err != nil {
+		return fmt.Errorf("Failed getting container ID map: %w", err)
+	}
+
+	return instance.CreateContainerHostDir(devicesPath, idmapSet)
 }

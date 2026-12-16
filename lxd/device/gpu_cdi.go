@@ -112,8 +112,8 @@ func startCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *
 	}
 
 	// Create the devices directory if missing.
-	err = os.Mkdir(devicesPath, 0711)
-	if err != nil && !errors.Is(err, fs.ErrExist) {
+	err = createDevicesDir(d.inst)
+	if err != nil {
 		return err
 	}
 
