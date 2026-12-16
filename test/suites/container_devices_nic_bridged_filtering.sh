@@ -748,6 +748,34 @@ test_container_devices_nic_bridged_filtering() {
     done
   fi
 
+  # IP filtering relies on bridge netfilter hooks, so it must be refused on Open vSwitch bridges.
+  # MAC filtering only enforces the source MAC there, which requires nftables.
+  if command -v ovs-vsctl >/dev/null && ovs-vsctl show >/dev/null 2>&1; then
+    echo "==> Filtering on Open vSwitch bridges"
+    ovs-vsctl add-br ovs-filt0
+    lxc init testimage "${ctPrefix}-ovs" --no-profiles -s "$(lxc profile device get default root pool)"
+    lxc config device add "${ctPrefix}-ovs" eth0 nic nictype=bridged parent=ovs-filt0 security.ipv4_filtering=true ipv4.address=192.0.2.10
+    ! lxc start "${ctPrefix}-ovs" || false
+    lxc config device set "${ctPrefix}-ovs" eth0 security.ipv4_filtering= ipv4.address=
+    lxc config device set "${ctPrefix}-ovs" eth0 security.ipv6_filtering=true ipv6.address=2001:db8::10
+    ! lxc start "${ctPrefix}-ovs" || false
+    lxc config device set "${ctPrefix}-ovs" eth0 security.ipv6_filtering= ipv6.address=
+    lxc config device set "${ctPrefix}-ovs" eth0 security.mac_filtering=true
+    if [ "$firewallDriver" = "nftables" ]; then
+      lxc start "${ctPrefix}-ovs"
+      nft list chain netdev lxd "ingress.${ctPrefix}-ovs.eth0"
+      # A refused update must not remove the MAC filter already in place.
+      ! lxc config device set "${ctPrefix}-ovs" eth0 security.ipv4_filtering=true ipv4.address=192.0.2.10 || false
+      nft list chain netdev lxd "ingress.${ctPrefix}-ovs.eth0"
+    else
+      ! lxc start "${ctPrefix}-ovs" || false
+    fi
+    lxc delete -f "${ctPrefix}-ovs"
+    ovs-vsctl del-br ovs-filt0
+  else
+    echo "==> SKIP: Open vSwitch not available, skipping OVS bridge filtering check"
+  fi
+
   # Cleanup.
   lxc profile delete "${ctPrefix}"
   lxc network delete "${brName}"
