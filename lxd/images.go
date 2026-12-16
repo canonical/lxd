@@ -59,6 +59,10 @@ import (
 	"github.com/canonical/lxd/shared/version"
 )
 
+// imageMaxAliases is the maximum number of aliases a request can apply to an image, as they are created in a
+// single transaction.
+const imageMaxAliases = 100
+
 var imagesCmd = APIEndpoint{
 	Path: "images",
 
@@ -1120,6 +1124,12 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		imageUpload = true
+	}
+
+	// The upload token metadata holds the aliases of the request that created it, so this also limits them.
+	if len(req.Aliases) > imageMaxAliases {
+		cleanup(builddir, post)
+		return response.BadRequest(fmt.Errorf("Too many aliases (%d), the limit is %d", len(req.Aliases), imageMaxAliases))
 	}
 
 	if !imageUpload && req.Source == nil {
