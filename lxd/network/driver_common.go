@@ -1700,38 +1700,39 @@ func (n *common) peerIsUsed(peerName string) (bool, error) {
 	return len(usedBy) > 0, nil
 }
 
+// aclRulesUsePeer returns whether any of the provided ACL rules reference the given network peer.
+func aclRulesUsePeer(networkName string, peerName string, rules []api.NetworkACLRule) bool {
+	for _, rule := range rules {
+		// Peers are named in the source of ingress rules and the destination of egress rules.
+		subjects := append(shared.SplitNTrimSpace(rule.Source, ",", -1, true), shared.SplitNTrimSpace(rule.Destination, ",", -1, true)...)
+		for _, subject := range subjects {
+			subject, found := strings.CutPrefix(subject, "@")
+			if !found {
+				continue
+			}
+
+			ruleNetworkName, peerSubjectName, found := strings.Cut(subject, "/")
+			if !found {
+				continue // Not a valid network/peer name combination.
+			}
+
+			peer := db.NetworkPeer{
+				NetworkName: ruleNetworkName,
+				PeerName:    peerSubjectName,
+			}
+
+			if peer.NetworkName == networkName && peer.PeerName == peerName {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // peerUsedBy returns a list of API endpoints referencing this peer.
 func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
 	usedBy := []string{}
-
-	rulesUsePeer := func(rules []api.NetworkACLRule) bool {
-		for _, rule := range rules {
-			// Peers are named in the source of ingress rules and the destination of egress rules.
-			subjects := append(shared.SplitNTrimSpace(rule.Source, ",", -1, true), shared.SplitNTrimSpace(rule.Destination, ",", -1, true)...)
-			for _, subject := range subjects {
-				subject, found := strings.CutPrefix(subject, "@")
-				if !found {
-					continue
-				}
-
-				networkName, peerSubjectName, found := strings.Cut(subject, "/")
-				if !found {
-					continue // Not a valid network/peer name combination.
-				}
-
-				peer := db.NetworkPeer{
-					NetworkName: networkName,
-					PeerName:    peerSubjectName,
-				}
-
-				if peer.NetworkName == n.Name() && peer.PeerName == peerName {
-					return true
-				}
-			}
-		}
-
-		return false
-	}
 
 	var aclNames []string
 
@@ -1759,9 +1760,8 @@ func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
 			return nil, err
 		}
 
-		// Ingress rules can specify peer names in their Source subjects.
 		for _, rules := range [][]api.NetworkACLRule{aclInfo.Ingress, aclInfo.Egress} {
-			if rulesUsePeer(rules) {
+			if aclRulesUsePeer(n.Name(), peerName, rules) {
 				usedBy = append(usedBy, api.NewURL().Project(n.Project()).Path(version.APIVersion, "network-acls", aclName).String())
 
 				if firstOnly {
