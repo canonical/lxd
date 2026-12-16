@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/shared/api"
 )
@@ -158,23 +159,180 @@ func Test_ovnRulesNeedOtherNetworkPeer(t *testing.T) {
 
 func Test_ovnRuleSubjectToOVNACLMatch(t *testing.T) {
 	// CIDR with host bits set must be masked to its canonical network address.
-	match, _, _, err := ovnRuleSubjectToOVNACLMatch("src", nil, nil, "192.0.2.5/24")
+	match, _, _, err := ovnRuleSubjectToOVNACLMatch("src", false, nil, nil, "192.0.2.5/24")
 	require.NoError(t, err)
 	require.Equal(t, "ip4.src == 192.0.2.0/24", match)
 
-	match, _, _, err = ovnRuleSubjectToOVNACLMatch("dst", nil, nil, "2001:db8::5/64")
+	match, _, _, err = ovnRuleSubjectToOVNACLMatch("dst", true, nil, nil, "2001:db8::5/64")
 	require.NoError(t, err)
 	require.Equal(t, "ip6.dst == 2001:db8::/64", match)
 
 	// IPv4-mapped IPv6 must be canonicalized as IPv4.
-	match, _, _, err = ovnRuleSubjectToOVNACLMatch("src", nil, nil, "::ffff:192.0.2.1")
+	match, _, _, err = ovnRuleSubjectToOVNACLMatch("src", false, nil, nil, "::ffff:192.0.2.1")
 	require.NoError(t, err)
 	require.Equal(t, "ip4.src == 192.0.2.1", match)
 
 	// IP ranges must emit canonical parsed addresses.
-	match, _, _, err = ovnRuleSubjectToOVNACLMatch("dst", nil, nil, "192.0.2.1-192.0.2.10")
+	match, _, _, err = ovnRuleSubjectToOVNACLMatch("dst", true, nil, nil, "192.0.2.1-192.0.2.10")
 	require.NoError(t, err)
 	require.Equal(t, "(ip4.dst >= 192.0.2.1 && ip4.dst <= 192.0.2.10)", match)
+}
+
+func Test_ovnRuleCriteriaToOVNACLRule_FromLportSubjects(t *testing.T) {
+	aclNameIDs := map[string]int64{
+		"acl-src": 1,
+		"acl-dst": 2,
+	}
+
+	peerTargetNetIDs := map[db.NetworkPeer]int64{
+		{NetworkName: "ovnA", PeerName: "peera"}: 9,
+	}
+
+	matchReplace := ovnNetworkACLMatchReplace(3)
+
+	applyReplace := func(m string) string {
+		for find, repl := range matchReplace {
+			m = strings.ReplaceAll(m, find, repl)
+		}
+
+		return m
+	}
+
+	// Non-legacy egress (from-lport) rules must never emit outport == for any subject.
+	egressCases := []struct {
+		name            string
+		action          string
+		wantAction      string
+		source          string
+		destination     string
+		wantNetSpecific bool
+		wantExpanded    string
+	}{
+		{
+			name:            "@external",
+			action:          "allow",
+			wantAction:      "allow-related",
+			destination:     "@external",
+			wantNetSpecific: true,
+			wantExpanded:    "(inport == @lxd_acl1) && (((ip4 && !ip4.mcast && ip4.dst != 255.255.255.255 && ip4.dst != $lxd_net3_routes_ip4) || (ip6 && !ip6.mcast && ip6.dst != fe80::/10 && ip6.dst != $lxd_net3_routes_ip6)))",
+		},
+		{
+			name:            "#external",
+			action:          "allow",
+			wantAction:      "allow-related",
+			destination:     "#external",
+			wantNetSpecific: true,
+			wantExpanded:    "(inport == @lxd_acl1) && (((ip4 && !ip4.mcast && ip4.dst != 255.255.255.255 && ip4.dst != $lxd_net3_routes_ip4) || (ip6 && !ip6.mcast && ip6.dst != fe80::/10 && ip6.dst != $lxd_net3_routes_ip6)))",
+		},
+		{
+			name:            "@internal",
+			action:          "allow",
+			wantAction:      "allow-related",
+			destination:     "@internal",
+			wantNetSpecific: true,
+			wantExpanded:    "(inport == @lxd_acl1) && ((ip4.dst == $lxd_net3_ip4 || ip6.dst == $lxd_net3_ip6))",
+		},
+		{
+			name:            "#internal",
+			action:          "allow",
+			wantAction:      "allow-related",
+			destination:     "#internal",
+			wantNetSpecific: true,
+			wantExpanded:    "(inport == @lxd_acl1) && ((ip4.dst == $lxd_net3_ip4 || ip6.dst == $lxd_net3_ip6))",
+		},
+		{
+			name:            "drop @internal excludes router routes",
+			action:          "drop",
+			wantAction:      "drop",
+			destination:     "@internal",
+			wantNetSpecific: true,
+			wantExpanded:    "(inport == @lxd_acl1) && ((ip4.dst == $lxd_net3_ip4 || ip6.dst == $lxd_net3_ip6))",
+		},
+		{
+			name:            "ACL name",
+			action:          "allow",
+			wantAction:      "allow-related",
+			destination:     "acl-dst",
+			wantNetSpecific: true,
+			wantExpanded:    "(inport == @lxd_acl1) && (((ip4.dst == $lxd_acl2_net3_ip4 && ip4.dst == $lxd_net3_ip4) || (ip6.dst == $lxd_acl2_net3_ip6 && ip6.dst == $lxd_net3_ip6)))",
+		},
+		{
+			name:            "peer",
+			action:          "allow",
+			wantAction:      "allow-related",
+			destination:     "@ovnA/peera",
+			wantNetSpecific: false,
+			wantExpanded:    "(inport == @lxd_acl1) && (ip6.dst == $lxd_net9_routes_ip6 || ip4.dst == $lxd_net9_routes_ip4)",
+		},
+		{
+			name:            "CIDR",
+			action:          "allow",
+			wantAction:      "allow-related",
+			destination:     "192.0.2.5/24",
+			wantNetSpecific: false,
+			wantExpanded:    "(inport == @lxd_acl1) && (ip4.dst == 192.0.2.0/24)",
+		},
+		{
+			name:            "multi-subject destination",
+			action:          "allow",
+			wantAction:      "allow-related",
+			destination:     "@internal, @external, acl-dst, @ovnA/peera, 192.0.2.5/24",
+			wantNetSpecific: true,
+			wantExpanded:    "(inport == @lxd_acl1) && ((ip4.dst == $lxd_net3_ip4 || ip6.dst == $lxd_net3_ip6) || ((ip4 && !ip4.mcast && ip4.dst != 255.255.255.255 && ip4.dst != $lxd_net3_routes_ip4) || (ip6 && !ip6.mcast && ip6.dst != fe80::/10 && ip6.dst != $lxd_net3_routes_ip6)) || ((ip4.dst == $lxd_acl2_net3_ip4 && ip4.dst == $lxd_net3_ip4) || (ip6.dst == $lxd_acl2_net3_ip6 && ip6.dst == $lxd_net3_ip6)) || ip6.dst == $lxd_net9_routes_ip6 || ip4.dst == $lxd_net9_routes_ip4 || ip4.dst == 192.0.2.0/24)",
+		},
+		{
+			name:            "egress with source keeps inport",
+			action:          "allow",
+			wantAction:      "allow-related",
+			source:          "@internal, @external, acl-dst",
+			destination:     "@internal",
+			wantNetSpecific: true,
+			wantExpanded:    `(inport == @lxd_acl1) && (inport == @lxd_net3 || inport == "lxd-net3-ls-int-lsp-router" || inport == @lxd_acl2) && ((ip4.dst == $lxd_net3_ip4 || ip6.dst == $lxd_net3_ip6))`,
+		},
+	}
+
+	for _, tc := range egressCases {
+		t.Run("egress/"+tc.name, func(t *testing.T) {
+			rule, netSpecific, _, err := ovnRuleCriteriaToOVNACLRule("egress", &api.NetworkACLRule{
+				Action:      tc.action,
+				Source:      tc.source,
+				Destination: tc.destination,
+			}, "lxd_acl1", aclNameIDs, peerTargetNetIDs, false)
+			require.NoError(t, err)
+			require.Equal(t, "from-lport", rule.Direction)
+			require.Equal(t, tc.wantAction, rule.Action)
+			require.Equal(t, tc.wantNetSpecific, netSpecific)
+			require.NotContains(t, rule.Match, "outport ==")
+
+			expanded := applyReplace(rule.Match)
+			require.NotContains(t, expanded, "outport ==")
+			require.NotContains(t, expanded, "$lxd_internal_dst")
+			require.NotContains(t, expanded, "$lxd_external_dst")
+			require.NotContains(t, expanded, "$lxd_net_suffix")
+			require.NotContains(t, expanded, "$lxd_int_pg_ip")
+			require.Equal(t, tc.wantExpanded, expanded)
+		})
+	}
+
+	// Legacy egress (to-lport) rules keep outport selectors for transitional upgrades.
+	legacyRule, netSpecific, _, err := ovnRuleCriteriaToOVNACLRule("egress", &api.NetworkACLRule{
+		Action:      "allow",
+		Destination: "@external",
+	}, "lxd_acl1", aclNameIDs, peerTargetNetIDs, true)
+	require.NoError(t, err)
+	require.Equal(t, "to-lport", legacyRule.Direction)
+	require.True(t, netSpecific)
+	require.Equal(t, `(inport == @lxd_acl1) && (outport == "lxd-net3-ls-int-lsp-router")`, applyReplace(legacyRule.Match))
+
+	// Ingress (to-lport) rules keep port-based inport selectors for @internal, @external, and ACL names.
+	ingressRule, netSpecific, _, err := ovnRuleCriteriaToOVNACLRule("ingress", &api.NetworkACLRule{
+		Action: "allow",
+		Source: "@internal, @external, acl-dst",
+	}, "lxd_acl1", aclNameIDs, peerTargetNetIDs, false)
+	require.NoError(t, err)
+	require.Equal(t, "to-lport", ingressRule.Direction)
+	require.True(t, netSpecific)
+	require.Equal(t, `(outport == @lxd_acl1) && (inport == @lxd_net3 || inport == "lxd-net3-ls-int-lsp-router" || inport == @lxd_acl2)`, applyReplace(ingressRule.Match))
 }
 
 func Test_OVNACLPortGroupMatchesID(t *testing.T) {
@@ -205,4 +363,68 @@ func Test_ovnInstanceNICLogPrefix(t *testing.T) {
 	require.LessOrEqual(t, len(prefA+"-egress"), ovnACLNameMaxLength)
 	require.LessOrEqual(t, len(prefB+"-ingress"), ovnACLNameMaxLength)
 	require.NotEqual(t, prefA, prefB)
+}
+
+func Test_ovnRemovePendingACLNet(t *testing.T) {
+	statuses := []ovnACLStatus{
+		{
+			name:    "acl-a",
+			aclInfo: &api.NetworkACL{},
+			addACLNets: map[string]NetworkACLUsage{
+				"ovn1": {ID: 1, Name: "ovn1", Type: "ovn"},
+				"ovn2": {ID: 2, Name: "ovn2", Type: "ovn"},
+			},
+		},
+		{
+			name:    "acl-b",
+			aclInfo: &api.NetworkACL{},
+			addACLNets: map[string]NetworkACLUsage{
+				"ovn2": {ID: 2, Name: "ovn2", Type: "ovn"},
+			},
+		},
+	}
+
+	ovnRemovePendingACLNet(statuses, "acl-a", "ovn2")
+
+	// Removing an already-created per-network port group must prevent duplicate creation for acl-a
+	// without affecting acl-a's other pending networks, acl-a's rule application, or acl-b.
+	require.NotContains(t, statuses[0].addACLNets, "ovn2")
+	require.Contains(t, statuses[0].addACLNets, "ovn1")
+	require.NotNil(t, statuses[0].aclInfo)
+	require.Contains(t, statuses[1].addACLNets, "ovn2")
+}
+
+func Test_ovnAddReferencedACLs(t *testing.T) {
+	info := &api.NetworkACL{}
+	info.Ingress = []api.NetworkACLRule{
+		{
+			State:  "enabled",
+			Source: "10.0.0.5, fd42::5, 10.0.0.0/24, 10.0.0.1-10.0.0.10, @internal, #external, @ovnA/peer1, acl-in",
+		},
+	}
+
+	info.Egress = []api.NetworkACLRule{
+		{
+			State:       "enabled",
+			Destination: "10.0.0.5, fd42::5, 192.0.2.0/24, 192.0.2.1-192.0.2.10, @internal, #external, @ovnA/peer1, acl-out",
+		},
+		{
+			State:       "disabled",
+			Destination: "acl-disabled",
+		},
+	}
+
+	referenced := map[string]struct{}{}
+	ovnAddReferencedACLs(info, referenced)
+	require.Equal(t, map[string]struct{}{
+		"acl-in":       {},
+		"acl-out":      {},
+		"acl-disabled": {},
+	}, referenced)
+
+	referencedEgress := map[string]struct{}{}
+	ovnAddReferencedEgressDstACLs(info, referencedEgress)
+	require.Equal(t, map[string]struct{}{
+		"acl-out": {},
+	}, referencedEgress)
 }

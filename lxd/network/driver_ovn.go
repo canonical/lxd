@@ -3738,10 +3738,11 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 						return fmt.Errorf("Cannot find security ACL ID for %q", addedACL)
 					}
 
-					// Add NIC port to ACL port group.
+					// Add NIC port to ACL port group and per-network ACL port group.
 					portGroupName := acl.OVNACLPortGroupName(aclID)
-					acl.OVNPortGroupInstanceNICSchedule(portUUID, addChangeSet, portGroupName)
-					n.logger.Debug("Scheduled logical port for ACL port group addition", logger.Ctx{"networkACL": addedACL, "portGroup": portGroupName, "port": instancePortName})
+					netPortGroupName := acl.OVNACLNetworkPortGroupName(aclID, n.ID())
+					acl.OVNPortGroupInstanceNICSchedule(portUUID, addChangeSet, portGroupName, netPortGroupName)
+					n.logger.Debug("Scheduled logical port for ACL port group addition", logger.Ctx{"networkACL": addedACL, "portGroup": portGroupName, "netPortGroup": netPortGroupName, "port": instancePortName})
 				}
 
 				// Check whether we need to remove any of the removed ACLs from the NIC.
@@ -3755,10 +3756,11 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 						return fmt.Errorf("Cannot find security ACL ID for %q", removedACL)
 					}
 
-					// Remove NIC port from ACL port group.
+					// Remove NIC port from ACL port group and per-network ACL port group.
 					portGroupName := acl.OVNACLPortGroupName(aclID)
-					acl.OVNPortGroupInstanceNICSchedule(portUUID, removeChangeSet, portGroupName)
-					n.logger.Debug("Scheduled logical port for ACL port group removal", logger.Ctx{"networkACL": removedACL, "portGroup": portGroupName, "port": instancePortName})
+					netPortGroupName := acl.OVNACLNetworkPortGroupName(aclID, n.ID())
+					acl.OVNPortGroupInstanceNICSchedule(portUUID, removeChangeSet, portGroupName, netPortGroupName)
+					n.logger.Debug("Scheduled logical port for ACL port group removal", logger.Ctx{"networkACL": removedACL, "portGroup": portGroupName, "netPortGroup": netPortGroupName, "port": instancePortName})
 				}
 
 				// If there are no ACLs being applied to the NIC (either from network or NIC) then
@@ -4490,10 +4492,11 @@ func (n *ovn) InstanceDevicePortAdd(opts *OVNInstanceNICSetupOpts, securityACLsR
 					return "", fmt.Errorf("Cannot find security ACL ID for %q", aclName)
 				}
 
-				// Add NIC port to ACL port group.
+				// Add NIC port to ACL port group and per-network ACL port group.
 				portGroupName := acl.OVNACLPortGroupName(aclID)
-				acl.OVNPortGroupInstanceNICSchedule(portUUID, addChangeSet, portGroupName)
-				n.logger.Debug("Scheduled logical port for ACL port group addition", logger.Ctx{"networkACL": aclName, "portGroup": portGroupName, "port": instancePortName})
+				netPortGroupName := acl.OVNACLNetworkPortGroupName(aclID, n.ID())
+				acl.OVNPortGroupInstanceNICSchedule(portUUID, addChangeSet, portGroupName, netPortGroupName)
+				n.logger.Debug("Scheduled logical port for ACL port group addition", logger.Ctx{"networkACL": aclName, "portGroup": portGroupName, "netPortGroup": netPortGroupName, "port": instancePortName})
 			}
 		}
 
@@ -4510,10 +4513,11 @@ func (n *ovn) InstanceDevicePortAdd(opts *OVNInstanceNICSetupOpts, securityACLsR
 				return "", fmt.Errorf("Cannot find security ACL ID for %q", aclName)
 			}
 
-			// Remove NIC port from ACL port group.
+			// Remove NIC port from ACL port group and per-network ACL port group.
 			portGroupName := acl.OVNACLPortGroupName(aclID)
-			acl.OVNPortGroupInstanceNICSchedule(portUUID, removeChangeSet, portGroupName)
-			n.logger.Debug("Scheduled logical port for ACL port group removal", logger.Ctx{"networkACL": aclName, "portGroup": portGroupName, "port": instancePortName})
+			netPortGroupName := acl.OVNACLNetworkPortGroupName(aclID, n.ID())
+			acl.OVNPortGroupInstanceNICSchedule(portUUID, removeChangeSet, portGroupName, netPortGroupName)
+			n.logger.Debug("Scheduled logical port for ACL port group removal", logger.Ctx{"networkACL": aclName, "portGroup": portGroupName, "netPortGroup": netPortGroupName, "port": instancePortName})
 		}
 	}
 

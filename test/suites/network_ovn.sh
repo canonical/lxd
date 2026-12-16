@@ -1781,6 +1781,63 @@ network_ovn_acl_security() {
   lxc network acl rule remove "${acl_deny}" egress action=allow protocol=icmp4 destination="${c2_ip4}/32"
   lxc network acl rule remove "${acl_deny}" ingress action=allow protocol=icmp4 source="${c1_ip4}/32"
 
+  # 2b. Egress rules targeting @external, @internal, and another ACL name must work in from-lport
+  #     for both explicit allow (under default reject) and explicit drop (under default allow).
+  local acl_target="acl-target-$$"
+  lxc network acl create "${acl_target}"
+  lxc config device set acl-c2 eth0 security.acls="${acl_target}"
+
+  # Default reject + explicit allow for @external, @internal, and ACL name.
+  ! lxc exec acl-c1 -- ping -c1 -W2 10.10.20.1 || false
+  ! lxc exec acl-c1 -- ping -c1 -W2 "${c2_ip4}" || false
+
+  lxc network acl rule add "${acl_deny}" egress action=allow protocol=icmp4 destination="@external"
+  lxc exec acl-c1 -- ping -c1 -W2 10.10.20.1
+  ! lxc exec acl-c1 -- ping -c1 -W2 "${c2_ip4}" || false
+  lxc network acl rule remove "${acl_deny}" egress action=allow protocol=icmp4 destination="@external"
+
+  lxc network acl rule add "${acl_deny}" egress action=allow protocol=icmp4 destination="@internal"
+  lxc network acl rule add "${acl_target}" ingress action=allow protocol=icmp4 source="@internal"
+  lxc exec acl-c1 -- ping -c1 -W2 "${c2_ip4}"
+  ! lxc exec acl-c1 -- ping -c1 -W2 10.10.20.1 || false
+  lxc network acl rule remove "${acl_deny}" egress action=allow protocol=icmp4 destination="@internal"
+  lxc network acl rule remove "${acl_target}" ingress action=allow protocol=icmp4 source="@internal"
+
+  lxc network acl rule add "${acl_deny}" egress action=allow protocol=icmp4 destination="${acl_target}"
+  lxc network acl rule add "${acl_target}" ingress action=allow protocol=icmp4 source="${acl_deny}"
+  lxc exec acl-c1 -- ping -c1 -W2 "${c2_ip4}"
+  ! lxc exec acl-c1 -- ping -c1 -W2 10.10.20.1 || false
+  lxc network acl rule remove "${acl_deny}" egress action=allow protocol=icmp4 destination="${acl_target}"
+  lxc network acl rule remove "${acl_target}" ingress action=allow protocol=icmp4 source="${acl_deny}"
+
+  # Default allow + explicit drop for @external, @internal, and ACL name.
+  lxc network set "${ovn_a}" security.acls.default.egress.action=allow security.acls.default.ingress.action=allow
+  lxc exec acl-c1 -- ping -c1 -W2 10.10.20.1
+  lxc exec acl-c1 -- ping -c1 -W2 "${c2_ip4}"
+
+  lxc network acl rule add "${acl_deny}" egress action=drop protocol=icmp4 destination="@external"
+  ! lxc exec acl-c1 -- ping -c1 -W2 10.10.20.1 || false
+  lxc exec acl-c1 -- ping -c1 -W2 "${c2_ip4}"
+  lxc network acl rule remove "${acl_deny}" egress action=drop protocol=icmp4 destination="@external"
+
+  # Dropping @internal without a protocol filter must block other instances while still
+  # allowing traffic to the internal network gateway (e.g. gateway ping, DNS, unicast DHCP).
+  lxc network acl rule add "${acl_deny}" egress action=drop destination="@internal"
+  ! lxc exec acl-c1 -- ping -c1 -W2 "${c2_ip4}" || false
+  lxc exec acl-c1 -- ping -c1 -W2 10.10.21.1
+  lxc exec acl-c1 -- ping -c1 -W2 10.10.20.1
+  lxc network acl rule remove "${acl_deny}" egress action=drop destination="@internal"
+
+  lxc network acl rule add "${acl_deny}" egress action=drop protocol=icmp4 destination="${acl_target}"
+  ! lxc exec acl-c1 -- ping -c1 -W2 "${c2_ip4}" || false
+  lxc exec acl-c1 -- ping -c1 -W2 10.10.20.1
+  lxc network acl rule remove "${acl_deny}" egress action=drop protocol=icmp4 destination="${acl_target}"
+
+  lxc network unset "${ovn_a}" security.acls.default.egress.action
+  lxc network unset "${ovn_a}" security.acls.default.ingress.action
+  lxc config device unset acl-c2 eth0 security.acls
+  lxc network acl delete "${acl_target}"
+
   # 3. Referenced ACL port group is created when updating an already-attached ACL (0004),
   #    and security.acls.default.egress.logged=true is honored on from-lport default rule.
   lxc network acl create "${acl_log}"
