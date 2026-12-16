@@ -668,6 +668,20 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 			}
 
 			r = r.WithContext(ctx)
+
+			// The access check only runs before the handler reads the request body and writes the response. If the caller
+			// authenticated with a TLS certificate, close the connection when that certificate no longer authenticates the
+			// caller, so that a removed or revoked client cannot keep sending a body or receiving a response.
+			authConnTrusted := d.authConnCheck(r)
+			if authConnTrusted != nil {
+				conn, ok := ctx.Value(request.CtxConn).(net.Conn)
+				if ok {
+					unregister := d.authConns.add(func() { _ = conn.Close() }, authConnTrusted)
+					defer unregister()
+
+					r = r.WithContext(context.WithValue(ctx, request.CtxAuthConnUnregister, unregister))
+				}
+			}
 		} else if untrustedOk && r.Header.Get("X-LXD-authenticated") == "" {
 			logger.Debug(fmt.Sprintf("Allowing untrusted %s", r.Method), logger.Ctx{"url": r.URL.RequestURI(), "ip": r.RemoteAddr})
 		} else if derr, ok := err.(*bakery.DischargeRequiredError); ok {

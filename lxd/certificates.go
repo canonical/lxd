@@ -256,7 +256,7 @@ func updateCertificateCache(d *Daemon) {
 
 	d.clientCerts.SetCertificatesAndProjects(newCerts, newProjects)
 
-	// Close any active event or SFTP streams whose certificate is no longer trusted.
+	// Close any active connections whose certificate is no longer trusted.
 	d.authConns.closeUntrusted()
 }
 
@@ -1150,6 +1150,7 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 
 		// Reload the cache before notifying other cluster members, so that a failed notification cannot leave a
 		// replaced certificate trusted on this member.
+		authConnRelease(r.Context())
 		s.UpdateCertificateCache()
 
 		// Notify other nodes about the new certificate.
@@ -1166,6 +1167,7 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 		}
 	} else {
 		// Reload the cache.
+		authConnRelease(r.Context())
 		s.UpdateCertificateCache()
 	}
 
@@ -1259,7 +1261,9 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 		}
 
 		// Reload the cache before notifying other cluster members, so that a failed notification cannot leave a
-		// removed certificate trusted on this member.
+		// removed certificate trusted on this member. This also closes any connections authenticated with the
+		// removed certificate.
+		authConnRelease(r.Context())
 		s.UpdateCertificateCache()
 
 		// Notify other nodes about the new certificate.
@@ -1276,6 +1280,7 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 		}
 	} else {
 		// Reload the cache.
+		authConnRelease(r.Context())
 		s.UpdateCertificateCache()
 	}
 

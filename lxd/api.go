@@ -173,6 +173,7 @@ func metricsServer(d *Daemon) *http.Server {
 
 	return &http.Server{
 		Handler:        &lxdHTTPServer{r: mux, d: d},
+		ConnContext:    lxdRequest.SaveConnectionInContext,
 		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
 	}
 }

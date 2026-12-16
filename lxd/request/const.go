@@ -33,6 +33,10 @@ const (
 	// CtxForwardedProtocol is the forwarded protocol field in request context.
 	CtxForwardedProtocol CtxKey = "forwarded_protocol"
 
+	// CtxAuthConnUnregister is the function that stops closing the connection of the request when its certificate no
+	// longer authenticates the caller.
+	CtxAuthConnUnregister CtxKey = "auth_conn_unregister"
+
 	// CtxEffectiveProjectName is used to indicate that the effective project of a resource is different from the project
 	// specified in the URL. (For example, if a project has `features.networks=false`, any networks in this project actually
 	// belong to the default project).
