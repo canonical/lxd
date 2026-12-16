@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"text/template"
-	"unicode"
 
 	"github.com/google/uuid"
 
@@ -107,15 +106,6 @@ func ArchiveLoad(sysOS *sys.OS, inputPath string, outputPath string, allowedComm
 
 	revert.Success()
 	return name, cleanup, nil
-}
-
-// validateRulePath rejects control characters in quoted AppArmor rules.
-func validateRulePath(path string) error {
-	if strings.IndexFunc(path, unicode.IsControl) >= 0 {
-		return fmt.Errorf("Path %q contains control characters", path)
-	}
-
-	return nil
 }
 
 // archiveProfile generates the AppArmor profile template from the given input, output, and command paths.
