@@ -3427,6 +3427,10 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 		}
 	}
 
+	// A restored member can be restored again to restore the instances that failed to restore.
+	memberRestored := false
+	restoreAgain := false
+
 	if !skipInstances {
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 			err = tx.InstanceList(ctx, func(dbInst db.InstanceArgs, p api.Project) error {
@@ -3455,11 +3459,25 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 				return fmt.Errorf("Failed getting instances: %w", err)
 			}
 
+			member, err := tx.GetNodeByName(ctx, originName)
+			if err != nil {
+				return fmt.Errorf("Failed getting cluster member by name: %w", err)
+			}
+
+			memberRestored = member.State == db.ClusterMemberStateCreated
+
 			return nil
 		})
 		if err != nil {
 			return response.SmartError(err)
 		}
+
+		// Only start the local instances that were running before the evacuation and are not running now.
+		localInstances = slices.DeleteFunc(localInstances, func(inst instance.Instance) bool {
+			return inst.LocalConfig()["volatile.last_state.power"] != instance.PowerStateRunning || inst.IsRunning()
+		})
+
+		restoreAgain = memberRestored && (len(instances) > 0 || len(localInstances) > 0)
 	}
 
 	run := func(op *operations.Operation) error {
@@ -3467,50 +3485,42 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 		revert := revert.New()
 		defer revert.Fail()
 
-		// Set node status to CREATED.
-		err := evacuateClusterSetState(s, originName, db.ClusterMemberStateCreated)
-		if err != nil {
-			return err
+		// A member restored before already has its networks started.
+		if !restoreAgain {
+			// Set node status to CREATED.
+			err := evacuateClusterSetState(s, originName, db.ClusterMemberStateCreated)
+			if err != nil {
+				return err
+			}
+
+			// Ensure node is put into its previous state if anything fails.
+			revert.Add(func() {
+				_ = evacuateClusterSetState(s, originName, db.ClusterMemberStateEvacuated)
+			})
+
+			// Restore the networks.
+			err = networkStartup(d.State, true)
+			if err != nil {
+				return err
+			}
 		}
 
-		// Ensure node is put into its previous state if anything fails.
-		revert.Add(func() {
-			_ = evacuateClusterSetState(s, originName, db.ClusterMemberStateEvacuated)
-		})
-
-		var source lxd.InstanceServer
-		var sourceNode db.NodeInfo
-
-		// Restore the networks.
-		err = networkStartup(d.State, true)
-		if err != nil {
-			return err
-		}
+		// Instances failing to restore are reported at the end. They do not keep the member evacuated.
+		var restoreErrs []error
 
 		if !skipInstances {
 			// Restart the local instances.
 			for _, inst := range localInstances {
-				// Don't start instances which were stopped by the user.
-				if inst.LocalConfig()["volatile.last_state.power"] != instance.PowerStateRunning {
-					continue
-				}
-
-				// Don't attempt to start instances which are already running.
-				if inst.IsRunning() {
-					continue
-				}
-
 				// Start the instance.
 				_ = op.ExtendMetadata(map[string]any{"evacuation_progress": fmt.Sprintf("Starting %q in project %q", inst.Name(), inst.Project().Name)})
 
-				err = inst.Start(false)
+				err := inst.Start(false)
 				if err != nil {
-					return fmt.Errorf("Failed starting instance %q: %w", inst.Name(), err)
+					restoreErrs = append(restoreErrs, fmt.Errorf("Failed starting instance %q: %w", inst.Name(), err))
 				}
 			}
 
-			// Migrate back the remote instances.
-			for _, inst := range instances {
+			restoreRemoteInstance := func(inst instance.Instance) error {
 				l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
 
 				// Check if live-migratable.
@@ -3518,7 +3528,10 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 
 				_ = op.ExtendMetadata(map[string]any{"evacuation_progress": fmt.Sprintf("Migrating %q in project %q from %q", inst.Name(), inst.Project().Name, inst.Location())})
 
-				err = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+				var sourceNode db.NodeInfo
+				err := s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+					var err error
+
 					sourceNode, err = tx.GetNodeByName(ctx, inst.Location())
 					if err != nil {
 						return fmt.Errorf("Failed getting node %q: %w", inst.Location(), err)
@@ -3530,7 +3543,7 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 					return fmt.Errorf("Failed getting node: %w", err)
 				}
 
-				source, err = cluster.Connect(s.ShutdownCtx, sourceNode.Address, s.Endpoints.NetworkCert(), s.ServerCert(), true)
+				source, err := cluster.Connect(s.ShutdownCtx, sourceNode.Address, s.Endpoints.NetworkCert(), s.ServerCert(), true)
 				if err != nil {
 					return fmt.Errorf("Failed connecting to source: %w", err)
 				}
@@ -3566,7 +3579,7 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 						// On failure, attempt a forceful stop.
 						stopOp, err = source.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "stop", Force: true}, "")
 						if err != nil {
-							// If this fails too, fail the whole operation.
+							// If this fails too, fail restoring this instance.
 							return fmt.Errorf("Failed stopping instance %q: %w", inst.Name(), err)
 						}
 
@@ -3597,7 +3610,7 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 				}
 
 				// Reload the instance after migration.
-				inst, err := instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
+				inst, err = instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
 				if err != nil {
 					return fmt.Errorf("Failed loading instance: %w", err)
 				}
@@ -3622,7 +3635,7 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 				}
 
 				if !isRunning || live {
-					continue
+					return nil
 				}
 
 				_ = op.ExtendMetadata(map[string]any{"evacuation_progress": fmt.Sprintf("Starting %q in project %q", inst.Name(), inst.Project().Name)})
@@ -3630,6 +3643,16 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 				err = inst.Start(false)
 				if err != nil {
 					return fmt.Errorf("Failed starting instance %q: %w", inst.Name(), err)
+				}
+
+				return nil
+			}
+
+			// Migrate back the remote instances.
+			for _, inst := range instances {
+				err := restoreRemoteInstance(inst)
+				if err != nil {
+					restoreErrs = append(restoreErrs, err)
 				}
 			}
 
@@ -3640,7 +3663,8 @@ func restoreClusterMember(d *Daemon, r *http.Request, mode string) response.Resp
 
 		revert.Success()
 		s.Events.SendLifecycle(api.ProjectDefaultName, lifecycle.ClusterMemberRestored.Event(originName, op.EventLifecycleRequestor(), nil))
-		return nil
+
+		return errors.Join(restoreErrs...)
 	}
 
 	op, err := operations.OperationCreate(r.Context(), s, "", operations.OperationClassTask, operationtype.ClusterMemberRestore, nil, nil, run, nil, nil)
