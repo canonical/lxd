@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 )
@@ -284,6 +285,11 @@ func (c *ClusterTx) CreateStoragePoolBucket(ctx context.Context, poolID int64, p
 	var err error
 	var bucketID int64
 
+	err = cluster.CheckLimits(ctx, c.tx, "storage_buckets", "storage_bucket", -1, info.Config, nil)
+	if err != nil {
+		return -1, err
+	}
+
 	// Insert a new Storage Bucket record.
 	result, err := c.tx.ExecContext(ctx, `
 		INSERT INTO storage_buckets
@@ -341,6 +347,11 @@ func storageBucketPoolConfigAdd(tx *sql.Tx, bucketID int64, config map[string]st
 
 // UpdateStoragePoolBucket updates an existing Storage Bucket.
 func (c *ClusterTx) UpdateStoragePoolBucket(ctx context.Context, poolID int64, bucketID int64, info api.StorageBucketPut) error {
+	err := cluster.CheckLimits(ctx, c.tx, "storage_buckets", "storage_bucket", bucketID, info.Config, nil)
+	if err != nil {
+		return err
+	}
+
 	// Update existing Storage Bucket record.
 	res, err := c.tx.ExecContext(ctx, `
 		UPDATE storage_buckets

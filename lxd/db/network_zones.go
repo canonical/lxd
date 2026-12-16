@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 )
@@ -215,6 +216,11 @@ func networkZoneConfig(ctx context.Context, tx *ClusterTx, id int64, zone *api.N
 
 // CreateNetworkZone creates a new Network zone.
 func (c *ClusterTx) CreateNetworkZone(ctx context.Context, projectName string, info *api.NetworkZonesPost) (int64, error) {
+	err := cluster.CheckLimits(ctx, c.tx, "networks_zones", "network_zone", -1, info.Config, nil)
+	if err != nil {
+		return -1, err
+	}
+
 	// Insert a new Network zone record.
 	result, err := c.tx.ExecContext(ctx, `
 			INSERT INTO networks_zones (project_id, name, description)
@@ -264,7 +270,12 @@ func networkzoneConfigAdd(tx *sql.Tx, id int64, config map[string]string) error 
 // UpdateNetworkZone updates the Network zone with the given ID.
 func (c *Cluster) UpdateNetworkZone(id int64, config *api.NetworkZonePut) error {
 	return c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		_, err := tx.tx.Exec(`
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_zones", "network_zone", id, config.Config, nil)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.tx.Exec(`
 			UPDATE networks_zones
 			SET description=?
 			WHERE id=?
@@ -396,6 +407,11 @@ func networkZoneRecordConfig(ctx context.Context, tx *ClusterTx, id int64, recor
 
 // CreateNetworkZoneRecord creates a new network zone record.
 func (c *ClusterTx) CreateNetworkZoneRecord(ctx context.Context, zone int64, info api.NetworkZoneRecordsPost) (int64, error) {
+	err := cluster.CheckLimits(ctx, c.tx, "networks_zones_records", "network_zone_record", -1, info.Config, nil)
+	if err != nil {
+		return -1, err
+	}
+
 	// Turn the entries into JSON.
 	entries, err := json.Marshal(info.Entries)
 	if err != nil {
@@ -450,6 +466,11 @@ func networkZoneRecordConfigAdd(tx *sql.Tx, id int64, config map[string]string) 
 
 // UpdateNetworkZoneRecord updates the network zone record with the given ID.
 func (c *ClusterTx) UpdateNetworkZoneRecord(ctx context.Context, id int64, config api.NetworkZoneRecordPut) error {
+	err := cluster.CheckLimits(ctx, c.tx, "networks_zones_records", "network_zone_record", id, config.Config, nil)
+	if err != nil {
+		return err
+	}
+
 	// Turn the entries into JSON.
 	entries, err := json.Marshal(config.Entries)
 	if err != nil {

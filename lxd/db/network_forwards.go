@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 )
@@ -23,6 +24,11 @@ func (c *ClusterTx) CreateNetworkForward(ctx context.Context, networkID int64, m
 	var err error
 	var forwardID int64
 	var nodeID any
+
+	err = cluster.CheckLimits(ctx, c.tx, "networks_forwards", "network_forward", -1, info.Config, nil)
+	if err != nil {
+		return -1, err
+	}
 
 	if memberSpecific {
 		nodeID = c.nodeID
@@ -92,6 +98,11 @@ func networkForwardConfigAdd(tx *sql.Tx, forwardID int64, config map[string]stri
 func (c *ClusterTx) UpdateNetworkForward(ctx context.Context, networkID int64, forwardID int64, info api.NetworkForwardPut) error {
 	var err error
 	var portsJSON []byte
+
+	err = cluster.CheckLimits(ctx, c.tx, "networks_forwards", "network_forward", forwardID, info.Config, nil)
+	if err != nil {
+		return err
+	}
 
 	if info.Ports != nil {
 		portsJSON, err = json.Marshal(info.Ports)
