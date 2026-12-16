@@ -4,18 +4,28 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/osarch"
 )
+
+// cacheMaxSize is the disk space that the on-disk caches of all remotes may use together.
+var cacheMaxSize int64 = 128 * 1024 * 1024
+
+// cacheLock coordinates reads and writes to the on-disk cache.
+var cacheLock sync.RWMutex
 
 var urlDefaultOS = map[string]string{
 	"https://cloud-images.ubuntu.com": "ubuntu",
@@ -53,38 +63,170 @@ type SimpleStreams struct {
 	cacheExpiry time.Duration
 }
 
-// SetCache configures the on-disk cache.
+// SetCache configures the on-disk cache (path is the remote's own directory within the shared cache directory).
 func (s *SimpleStreams) SetCache(path string, expiry time.Duration) {
+	if path != "" {
+		path = filepath.Clean(path)
+	}
+
 	s.cachePath = path
 	s.cacheExpiry = expiry
 }
 
-func (s *SimpleStreams) readCache(path string) ([]byte, bool) {
-	cacheName := filepath.Join(s.cachePath, path)
+func validCacheFileName(fileName string) bool {
+	return filepath.IsLocal(fileName) && !strings.ContainsAny(fileName, "/\\")
+}
 
-	if s.cachePath == "" {
+func (s *SimpleStreams) readCache(path string) ([]byte, bool) {
+	if s.cachePath == "" || !validCacheFileName(path) {
 		return nil, false
 	}
 
+	cacheLock.RLock()
+	defer cacheLock.RUnlock()
+
+	cacheName := filepath.Join(s.cachePath, path)
 	if !shared.PathExists(cacheName) {
 		return nil, false
 	}
 
 	fi, err := os.Stat(cacheName)
 	if err != nil {
-		_ = os.Remove(cacheName)
 		return nil, false
 	}
 
 	body, err := os.ReadFile(cacheName)
 	if err != nil {
-		_ = os.Remove(cacheName)
 		return nil, false
 	}
 
 	expired := time.Since(fi.ModTime()) > s.cacheExpiry
 
 	return body, expired
+}
+
+// writeCache stores a file in the on-disk cache, evicting the oldest files of all remotes to make room.
+func (s *SimpleStreams) writeCache(fileName string, body []byte) {
+	if s.cachePath == "" || !validCacheFileName(fileName) {
+		return
+	}
+
+	cacheLock.Lock()
+	defer cacheLock.Unlock()
+
+	cacheName := filepath.Join(s.cachePath, fileName)
+	_ = os.Remove(cacheName)
+
+	// Don't cache what can never fit.
+	size := cacheFileSize(int64(len(body)))
+	if size > cacheMaxSize {
+		_ = os.Remove(s.cachePath)
+		return
+	}
+
+	pruneCache(filepath.Dir(s.cachePath), cacheMaxSize-size)
+
+	err := os.Mkdir(s.cachePath, 0o755)
+	if err != nil && !os.IsExist(err) {
+		return
+	}
+
+	tmpFile, err := os.CreateTemp(s.cachePath, ".tmp-*")
+	if err != nil {
+		_ = os.Remove(s.cachePath)
+		return
+	}
+
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		_ = os.Remove(s.cachePath)
+	}
+
+	_, err = tmpFile.Write(body)
+	if err != nil {
+		cleanupTmp()
+		return
+	}
+
+	err = tmpFile.Chmod(0o644)
+	if err != nil {
+		cleanupTmp()
+		return
+	}
+
+	err = tmpFile.Close()
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		_ = os.Remove(s.cachePath)
+		return
+	}
+
+	err = os.Rename(tmpPath, cacheName)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		_ = os.Remove(s.cachePath)
+		return
+	}
+}
+
+// cacheFileSize returns the disk space accounted to a cached file (whole blocks so that small files are bounded too).
+func cacheFileSize(size int64) int64 {
+	return (size/4096 + 1) * 4096
+}
+
+// pruneCache removes empty per-remote directories and evicts the oldest cached files of all remotes until those left use at most maxSize.
+func pruneCache(path string, maxSize int64) {
+	hexDirPattern := strings.Repeat("[0-9a-f]", 64)
+
+	// Remove any empty per-remote directories left behind.
+	dirs, err := fs.Glob(os.DirFS(path), hexDirPattern)
+	if err == nil {
+		for _, dir := range dirs {
+			_ = os.Remove(filepath.Join(path, dir))
+		}
+	}
+
+	// Only consider the per-remote directories (SHA-256 of the URL).
+	names, err := fs.Glob(os.DirFS(path), hexDirPattern+"/*")
+	if err != nil {
+		return
+	}
+
+	var total int64
+
+	files := make(map[string]fs.FileInfo, len(names))
+	for _, name := range names {
+		fi, err := os.Lstat(filepath.Join(path, name))
+		if err != nil {
+			continue
+		}
+
+		files[name] = fi
+		total += cacheFileSize(fi.Size())
+	}
+
+	// Oldest first.
+	oldest := slices.SortedFunc(maps.Keys(files), func(a string, b string) int {
+		return files[a].ModTime().Compare(files[b].ModTime())
+	})
+
+	for _, name := range oldest {
+		if total <= maxSize {
+			return
+		}
+
+		err := os.Remove(filepath.Join(path, name))
+		if err != nil {
+			continue
+		}
+
+		total -= cacheFileSize(files[name].Size())
+
+		// Drop the remote's directory with its last file.
+		_ = os.Remove(filepath.Join(path, filepath.Dir(name)))
+	}
 }
 
 func (s *SimpleStreams) cachedDownload(path string) ([]byte, error) {
@@ -133,7 +275,7 @@ func (s *SimpleStreams) cachedDownload(path string) ([]byte, error) {
 		return nil, fmt.Errorf("Unable to fetch %s: %s", uri, r.Status)
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(shared.MaxBytesReader(r.Body, cacheMaxSize))
 	if err != nil {
 		return nil, err
 	}
@@ -144,9 +286,7 @@ func (s *SimpleStreams) cachedDownload(path string) ([]byte, error) {
 
 	// Attempt to store in cache
 	if s.cachePath != "" {
-		cacheName := filepath.Join(s.cachePath, fileName)
-		_ = os.Remove(cacheName)
-		_ = os.WriteFile(cacheName, body, 0644)
+		s.writeCache(fileName, body)
 	}
 
 	return body, nil
@@ -169,7 +309,7 @@ func (s *SimpleStreams) parseStream() (*Stream, error) {
 	stream := Stream{}
 	err = json.Unmarshal(body, &stream)
 	if err != nil {
-		return nil, fmt.Errorf("Failed decoding stream JSON from %q: %w (%q)", pathURL, err, string(body))
+		return nil, fmt.Errorf("Failed decoding stream JSON from %q: %w", pathURL, err)
 	}
 
 	s.cachedStream = &stream

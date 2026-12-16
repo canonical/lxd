@@ -3,7 +3,6 @@ package lxd
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -292,11 +291,6 @@ func ConnectSimpleStreams(url string, args *ConnectionArgs) (ImageServer, error)
 		cacheExpiry := args.CacheExpiry
 		if cacheExpiry == 0 {
 			cacheExpiry = time.Hour
-		}
-
-		err := os.Mkdir(cachePath, 0755)
-		if err != nil && !errors.Is(err, os.ErrExist) {
-			return nil, err
 		}
 
 		ssClient.SetCache(cachePath, cacheExpiry)
