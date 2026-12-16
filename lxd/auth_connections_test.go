@@ -67,6 +67,26 @@ func TestAuthConnTracker_unregisterPreventsClose(t *testing.T) {
 	assert.False(t, closed, "an unregistered connection must not be closed")
 }
 
+func TestAuthConnTracker_unregisterDuringCloseUntrustedPreventsClose(t *testing.T) {
+	tracker := newAuthConnTracker()
+
+	closed := false
+	var unregister func()
+	unregister = tracker.add(func() { closed = true }, func() bool {
+		if unregister == nil {
+			return true
+		}
+
+		// The handler releases the connection and then removes its own certificate while closeUntrusted is checking it.
+		unregister()
+		return false
+	})
+
+	tracker.closeUntrusted()
+
+	assert.False(t, closed, "a connection unregistered while closeUntrusted is checking it must not be closed")
+}
+
 func TestAuthConnTracker_unregisterIsIdempotent(t *testing.T) {
 	tracker := newAuthConnTracker()
 
@@ -99,6 +119,22 @@ func TestAuthConnTracker_addKeepsTrustedConn(t *testing.T) {
 	tracker.add(func() { closed = true }, func() bool { return true })
 
 	assert.False(t, closed, "a connection whose certificate is still trusted must stay open after registration")
+}
+
+func TestAuthConnRelease(t *testing.T) {
+	tracker := newAuthConnTracker()
+
+	trusted := true
+	closed := false
+	unregister := tracker.add(func() { closed = true }, func() bool { return trusted })
+	ctx := context.WithValue(context.Background(), request.CtxAuthConnUnregister, unregister)
+
+	authConnRelease(ctx)
+	trusted = false
+	tracker.closeUntrusted()
+
+	assert.False(t, closed, "a released request connection must not be closed when its certificate stops being trusted")
+	assert.NotPanics(t, func() { authConnRelease(context.Background()) }, "releasing an untracked request must be safe")
 }
 
 // newTestCertificate returns a certificate valid for an hour either side of now. It is self-signed if issuer is nil.
