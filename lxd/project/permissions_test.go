@@ -569,7 +569,7 @@ func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
 	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
 	require.NoError(t, err)
 
-	_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+	renamedID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
 		Project:      "p1",
 		Name:         "c1-renamed",
 		Type:         instancetype.Container,
@@ -579,11 +579,51 @@ func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotPanics(t, func() {
-		err = project.AllowInstanceUpdate(tx, "p1", "c1", api.InstancePut{}, map[string]string{})
+		err = project.AllowInstanceUpdate(tx, "p1", "c1", int(renamedID), api.InstancePut{}, map[string]string{})
 	})
 
 	require.Error(t, err)
 	require.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
+}
+
+// If another instance took over the name of the instance being updated (for example through concurrent
+// renames), AllowInstanceUpdate must refuse the update instead of checking it against the other instance.
+func TestAllowInstanceUpdate_NameReused(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
+	require.NoError(t, err)
+
+	containerID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	vmID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "v1",
+		Type:         instancetype.VM,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(containerID), api.InstancePut{}, map[string]string{})
+	require.NoError(t, err)
+
+	// The VM is being updated, but the name it was loaded with now belongs to the container.
+	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(vmID), api.InstancePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd=/bin/sh"}}, map[string]string{})
+	require.Error(t, err)
+	require.True(t, api.StatusErrorCheck(err, http.StatusConflict))
 }
 
 func setupRestrictedProfileProject(t *testing.T) (*db.ClusterTx, func()) {
