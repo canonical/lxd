@@ -353,7 +353,10 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 
 	// Move the unpacked subvolumes into their final location.
 	for _, copyOp := range copyOps {
-		src, err := d.prepareReceivedSubvolume(copyOp.src)
+		// Do not let the stream expose the instance through the owner and mode of its root.
+		resetRoot := vol.volType.IsInstance() && filepath.Join(string(filepath.Separator), copyOp.subVolPath) == string(filepath.Separator)
+
+		src, err := d.prepareReceivedSubvolume(copyOp.src, resetRoot)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -705,7 +708,10 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 			destPath, _ = instanceRootfsSubvolumePath(copyOp.subVolPath)
 		}
 
-		src, err := d.prepareReceivedSubvolume(copyOp.src)
+		// Do not let the stream expose the instance through the owner and mode of its root.
+		resetRoot := copyOp.vol.volType.IsInstance() && filepath.Join(string(filepath.Separator), copyOp.subVolPath) == string(filepath.Separator)
+
+		src, err := d.prepareReceivedSubvolume(copyOp.src, resetRoot)
 		if err != nil {
 			return err
 		}
