@@ -316,6 +316,9 @@ type MigrateSendArgs struct {
 	// DiskVolumesMode selects which disk volumes travel with the instance. Only all-exclusive sends the
 	// custom volumes attached to the instance alone; any other value sends the root disk only.
 	DiskVolumesMode string
+
+	// InstanceOperation is the instance operation already held by the caller, which also releases it.
+	InstanceOperation *operationlock.InstanceOperation
 }
 
 // MigrateReceiveArgs represent arguments for instance migration receive.
