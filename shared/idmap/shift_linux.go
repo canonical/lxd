@@ -461,12 +461,16 @@ func shiftAclType(path string, aclType int, shiftIds func(uid int64, gid int64) 
 			return fmt.Errorf("Failed to get current ACL value for %s", path)
 		}
 
+		// The qualifier is a copy allocated by libacl.
+		id := int64(*idp)
+		C.acl_free(unsafe.Pointer(idp))
+
 		// Shift the value
 		newId := int64(-1)
 		if tag == C.ACL_USER {
-			newId, _ = shiftIds((int64)(*idp), -1)
+			newId, _ = shiftIds(id, -1)
 		} else {
-			_, newId = shiftIds(-1, (int64)(*idp))
+			_, newId = shiftIds(-1, id)
 		}
 
 		// Update the new entry with the shifted value
