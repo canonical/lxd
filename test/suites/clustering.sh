@@ -6945,11 +6945,22 @@ test_clustering_replicator_cancel() {
 
   sub_test "Verify a run after a cancelled one completes"
 
-  # A sink whose create request was cancelled in flight waits for its source until it times out.
-  for _ in $(seq 60); do
-    [ "$(replicator_running_ops "${LXD_THREE_DIR}" "Creating instance")" = "0" ] && break
+  # A sink whose create request was cancelled in flight waits for its source until it times out, and requests sent
+  # while the target was frozen can still arrive after it resumes. Wait until the target has had no create running
+  # for 2 seconds in a row.
+  local idle=0
+  for _ in $(seq 120); do
+    if [ "$(replicator_running_ops "${LXD_THREE_DIR}" "Creating instance")" = "0" ]; then
+      idle=$((idle + 1))
+      [ "${idle}" -ge 4 ] && break
+    else
+      idle=0
+    fi
+
     sleep 0.5
   done
+
+  [ "${idle}" -ge 4 ]
 
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --project replicator-project
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc query '/1.0/replicators/my-replicator/state?project=replicator-project' | jq --exit-status --raw-output .status)" = "Completed" ]
