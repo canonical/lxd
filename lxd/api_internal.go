@@ -292,11 +292,12 @@ func internalTestingRunReplicatorScheduler(d *Daemon, r *http.Request) response.
 	return response.EmptySyncResponse
 }
 
+var errDaemonShuttingDown = errors.New("LXD daemon is shutting down")
+
 func internalWaitReady(d *Daemon, r *http.Request) response.Response {
 	// Check that we're not shutting down.
-	isClosing := d.State().ShutdownCtx.Err() != nil
-	if isClosing {
-		return response.Unavailable(errors.New("LXD daemon is shutting down"))
+	if d.shutdownCtx.Err() != nil {
+		return response.Unavailable(errDaemonShuttingDown)
 	}
 
 	timeoutSeconds := request.QueryParam(r, "timeout")
@@ -325,6 +326,8 @@ func internalWaitReady(d *Daemon, r *http.Request) response.Response {
 		if waitNetwork {
 			select {
 			case <-d.waitNetworkReady.Done(): // Block until all networks are ready.
+			case <-d.shutdownCtx.Done():
+				return response.Unavailable(errDaemonShuttingDown)
 			case <-ctx.Done(): // Don't leave this go routine around if client disconnects or timeout reached.
 				return response.Unavailable(networkNotReadyErr)
 			}
@@ -334,6 +337,8 @@ func internalWaitReady(d *Daemon, r *http.Request) response.Response {
 		if waitStorage {
 			select {
 			case <-d.waitStorageReady.Done(): // Block until all storage pools are ready.
+			case <-d.shutdownCtx.Done():
+				return response.Unavailable(errDaemonShuttingDown)
 			case <-ctx.Done(): // Don't leave this go routine around if client disconnects or timeout reached.
 				return response.Unavailable(storageNotReadyErr)
 			}
@@ -341,6 +346,8 @@ func internalWaitReady(d *Daemon, r *http.Request) response.Response {
 
 		select {
 		case <-d.waitReady.Done(): // Block until LXD is ready and then return EmptySyncResponse.
+		case <-d.shutdownCtx.Done():
+			return response.Unavailable(errDaemonShuttingDown)
 		case <-ctx.Done(): // Don't leave this go routine around if client disconnects or timeout reached.
 			return response.Unavailable(notReadyErr)
 		}
@@ -350,6 +357,11 @@ func internalWaitReady(d *Daemon, r *http.Request) response.Response {
 		return response.Unavailable(networkNotReadyErr)
 	} else if waitStorage && d.waitStorageReady.Err() == nil {
 		return response.Unavailable(storageNotReadyErr)
+	}
+
+	// Readiness and shutdown may have been signaled together.
+	if d.shutdownCtx.Err() != nil {
+		return response.Unavailable(errDaemonShuttingDown)
 	}
 
 	return response.EmptySyncResponse // LXD is ready.
