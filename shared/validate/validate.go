@@ -900,6 +900,10 @@ func IsYAML(value string) error {
 	return nil
 }
 
+// MaxCPUSetValue is the upper bound (exclusive) for CPU IDs and CPU counts in a CPU set.
+// It matches the largest NR_CPUS supported by the Linux kernel.
+const MaxCPUSetValue = 8192
+
 // IsValidCPUSet checks value is a valid CPU set.
 func IsValidCPUSet(value string) error {
 	// Validate the CPU set syntax.
@@ -934,6 +938,11 @@ func IsValidCPUSet(value string) error {
 				return fmt.Errorf("Invalid cpuset range: %s", chunk)
 			}
 
+			// Bound the range to avoid unbounded loops and allocations.
+			if high >= MaxCPUSetValue {
+				return fmt.Errorf("CPU value too large in %q (must be lower than %d)", chunk, MaxCPUSetValue)
+			}
+
 			for i := low; i <= high; i++ {
 				cpus[i]++
 			}
@@ -942,6 +951,10 @@ func IsValidCPUSet(value string) error {
 			nr, err := strconv.ParseInt(chunk, 10, 64)
 			if err != nil {
 				return fmt.Errorf("Invalid cpuset value: %s", value)
+			}
+
+			if nr >= MaxCPUSetValue {
+				return fmt.Errorf("CPU value too large in %q (must be lower than %d)", chunk, MaxCPUSetValue)
 			}
 
 			cpus[nr]++
