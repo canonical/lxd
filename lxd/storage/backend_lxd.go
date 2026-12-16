@@ -4,11 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/pkg/errors"
@@ -392,69 +390,9 @@ func (b *lxdBackend) ApplyPatch(name string) error {
 	return nil
 }
 
-// checkMetadata inspects the instance's metadata area (everything outside the guest rootfs) for
-// entries other than directories or single-link regular files. When remove is true, disallowed
-// entries are unlinked so they are neutralized even if the caller cannot cleanly revert. Relative
-// paths of disallowed entries are returned.
-func checkMetadata(instPath string, remove bool) ([]string, error) {
-	rootfsPath := filepath.Join(instPath, "rootfs")
-
-	var disallowed []string
-
-	err := filepath.WalkDir(instPath, func(path string, _ fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-
-		// Do not descend into the guest's own root filesystem.
-		if path == rootfsPath && info.IsDir() {
-			return filepath.SkipDir
-		}
-
-		// Keep directories.
-		if info.IsDir() {
-			return nil
-		}
-
-		// Keep regular files only if they have no extra hard links (fail closed if Stat_t is unavailable).
-		if info.Mode().IsRegular() {
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if ok && stat.Nlink <= 1 {
-				return nil
-			}
-		}
-
-		relPath, err := filepath.Rel(instPath, path)
-		if err != nil {
-			return err
-		}
-
-		if remove {
-			err = os.Remove(path)
-			if err != nil {
-				return err
-			}
-		}
-
-		disallowed = append(disallowed, relPath)
-
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return disallowed, nil
-}
-
 // stripImageMetadata strips disallowed entries from an unpacked image directory and errors if any were found.
 func stripImageMetadata(path string) error {
-	disallowed, err := checkMetadata(path, true)
+	disallowed, err := filesystem.CheckInstanceMetadata(path, true)
 	if err != nil {
 		return err
 	}
@@ -479,7 +417,7 @@ func (b *lxdBackend) stripVolumeMetadata(vol drivers.Volume, op *operations.Oper
 	remove := !vol.IsSnapshot()
 
 	return vol.MountTask(func(mountPath string, _ *operations.Operation) error {
-		disallowed, err := checkMetadata(mountPath, remove)
+		disallowed, err := filesystem.CheckInstanceMetadata(mountPath, remove)
 		if err != nil {
 			return err
 		}

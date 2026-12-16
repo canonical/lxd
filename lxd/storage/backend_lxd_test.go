@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared/logger"
 )
 
@@ -62,7 +63,7 @@ func TestCheckMetadata(t *testing.T) {
 		require.NoError(t, os.Link(filepath.Join(dir, "rootfs", "guestfile"), filepath.Join(dir, "templates", "linked.tpl")))
 		require.NoError(t, os.Symlink("../metadata.yaml", filepath.Join(dir, "config", "metadata.yaml")))
 
-		disallowed, err := checkMetadata(dir, true)
+		disallowed, err := filesystem.CheckInstanceMetadata(dir, true)
 		require.NoError(t, err)
 		require.ElementsMatch(t, []string{
 			"backup.yaml",
@@ -89,7 +90,7 @@ func TestCheckMetadata(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "OVMF_VARS.ms.fd"), []byte("vars"), 0o644))
 			require.NoError(t, os.Symlink(target, filepath.Join(dir, "qemu.nvram")))
 
-			disallowed, err := checkMetadata(dir, true)
+			disallowed, err := filesystem.CheckInstanceMetadata(dir, true)
 			require.NoError(t, err, target)
 			require.Equal(t, []string{"qemu.nvram"}, disallowed, target)
 		}
@@ -101,7 +102,7 @@ func TestCheckMetadata(t *testing.T) {
 		require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o644))
 
 		// Read-only mode reports entries without removing them.
-		disallowed, err := checkMetadata(dir, false)
+		disallowed, err := filesystem.CheckInstanceMetadata(dir, false)
 		require.NoError(t, err)
 		require.ElementsMatch(t, []string{"rootfs", "pipe"}, disallowed)
 

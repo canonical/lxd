@@ -343,6 +343,7 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 	t.Run("custom volume preserves mount path permissions", func(t *testing.T) {
 		dir := t.TempDir()
 		scanTestWriteFile(t, filepath.Join(dir, "config"))
+		scanTestSymlink(t, "/etc/shadow", filepath.Join(dir, "templates", "shadow.tpl"))
 		require.NoError(t, os.Chmod(dir, 0o750))
 
 		require.NoError(t, sanitizeReceivedVolume(dir, false, uid, gid, 0o700, isMockDeviceNode))
@@ -380,5 +381,24 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 		err := sanitizeReceivedVolume(dir, true, uid, gid, 0o700, isMockDeviceNode)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), `Metadata file "root.img" is not a regular file`)
+	})
+
+	t.Run("rejects disallowed instance metadata", func(t *testing.T) {
+		tplDir := t.TempDir()
+		scanTestSymlink(t, "/etc/shadow", filepath.Join(tplDir, "templates", "shadow.tpl"))
+		err := sanitizeReceivedVolume(tplDir, true, uid, gid, 0o700, isMockDeviceNode)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "Instance metadata contained disallowed entries")
+		_, statErr := os.Lstat(filepath.Join(tplDir, "templates", "shadow.tpl"))
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+
+		hardlinkDir := t.TempDir()
+		scanTestWriteFile(t, filepath.Join(hardlinkDir, "rootfs", "guestfile"))
+		require.NoError(t, os.Link(filepath.Join(hardlinkDir, "rootfs", "guestfile"), filepath.Join(hardlinkDir, "metadata.yaml")))
+		err = sanitizeReceivedVolume(hardlinkDir, true, uid, gid, 0o700, isMockDeviceNode)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "Instance metadata contained disallowed entries")
+		_, statErr = os.Lstat(filepath.Join(hardlinkDir, "metadata.yaml"))
+		require.ErrorIs(t, statErr, os.ErrNotExist)
 	})
 }

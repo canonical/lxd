@@ -154,9 +154,70 @@ func CheckMetadataFilesAreRegular(root string) error {
 	return checkMetadataFilesAreRegular(rt)
 }
 
+// CheckInstanceMetadata inspects the instance's metadata area (everything outside the guest rootfs) for
+// entries other than directories or single-link regular files. When remove is true, disallowed
+// entries are unlinked so they are neutralized even if the caller cannot cleanly revert. Relative
+// paths of disallowed entries are returned.
+func CheckInstanceMetadata(instPath string, remove bool) ([]string, error) {
+	rootfsPath := filepath.Join(instPath, "rootfs")
+
+	var disallowed []string
+
+	err := filepath.WalkDir(instPath, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+
+		// Do not descend into the guest's own root filesystem.
+		if path == rootfsPath && info.IsDir() {
+			return filepath.SkipDir
+		}
+
+		// Keep directories.
+		if info.IsDir() {
+			return nil
+		}
+
+		// Keep regular files only if they have no extra hard links (fail closed if Stat_t is unavailable).
+		if info.Mode().IsRegular() {
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if ok && stat.Nlink <= 1 {
+				return nil
+			}
+		}
+
+		relPath, err := filepath.Rel(instPath, path)
+		if err != nil {
+			return err
+		}
+
+		if remove {
+			err = os.Remove(path)
+			if err != nil {
+				return err
+			}
+		}
+
+		disallowed = append(disallowed, relPath)
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return disallowed, nil
+}
+
 // SanitizeReceivedVolume restores root ownership and 0100 permissions on instance volume
-// mount paths, removes any volume-root LXC config file, and scans the received tree for
-// device nodes and irregular metadata files after an rsync receive.
+// mount paths, removes any volume-root LXC config file, scans the received tree for
+// device nodes and irregular metadata files, and strips disallowed instance metadata entries
+// after an rsync receive.
 func SanitizeReceivedVolume(volMountPath string, isInstance bool) error {
 	return sanitizeReceivedVolume(volMountPath, isInstance, 0, 0, 0o100, isDeviceNode)
 }
@@ -181,5 +242,21 @@ func sanitizeReceivedVolume(volMountPath string, isInstance bool, uid int, gid i
 		}
 	}
 
-	return securityScan(volMountPath, isInstance, isDeviceNode)
+	err := securityScan(volMountPath, isInstance, isDeviceNode)
+	if err != nil {
+		return err
+	}
+
+	if isInstance {
+		disallowed, err := CheckInstanceMetadata(volMountPath, true)
+		if err != nil {
+			return err
+		}
+
+		if len(disallowed) > 0 {
+			return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
+		}
+	}
+
+	return nil
 }
