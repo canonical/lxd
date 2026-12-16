@@ -698,3 +698,16 @@ func TestGetImageFile_DeltaCombinedFingerprintMismatch(t *testing.T) {
 	expectedMsg := fmt.Sprintf("Image fingerprint mismatch. Got %s expected %s", realCombinedFP, bogusCombinedFP)
 	assert.EqualError(t, err, expectedMsg)
 }
+
+func TestConnectSimpleStreamsDoesNotCreateCacheDirEagerly(t *testing.T) {
+	cacheDir := t.TempDir()
+
+	_, err := ConnectSimpleStreams("https://example.invalid/remote", &ConnectionArgs{
+		CachePath: cacheDir,
+	})
+	require.NoError(t, err)
+
+	entries, err := os.ReadDir(cacheDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
