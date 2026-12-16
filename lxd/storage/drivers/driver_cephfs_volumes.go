@@ -1,6 +1,7 @@
 package drivers
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -161,6 +162,11 @@ func (d *cephfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteClos
 	}
 
 	if volTargetArgs.Refresh {
+		err := checkCephFSRestoreRsyncVersion()
+		if err != nil {
+			return err
+		}
+
 		finish, err := protectRsyncRefresh(d, vol.Volume, volTargetArgs.Snapshots, op)
 		if err != nil {
 			return err
@@ -583,15 +589,29 @@ func (d *cephfs) VolumeSnapshots(vol Volume, op *operations.Operation) ([]string
 	return genericVFSVolumeSnapshots(d, vol, op)
 }
 
+func checkCephFSRestoreRsyncVersion() error {
+	if !rsync.AtLeast("3.1.3") {
+		return errors.New("CephFS snapshot restore requires rsync 3.1.3 or newer for xattr filters")
+	}
+
+	return nil
+}
+
 // RestoreVolume resets a volume to its snapshotted state.
 func (d *cephfs) RestoreVolume(vol Volume, snapVol Volume, op *operations.Operation) error {
+	err := checkCephFSRestoreRsyncVersion()
+	if err != nil {
+		return err
+	}
+
 	sourcePath := GetVolumeMountPath(d.name, vol.volType, vol.name)
 	_, snapshotName, _ := api.GetParentAndSnapshotName(snapVol.name)
 	cephSnapPath := filepath.Join(sourcePath, ".snap", snapshotName)
 
-	// Restore using rsync.
+	// Restore file xattrs, leaving CephFS layout and quota attributes alone.
+	// Rsync handles POSIX ACLs separately with -A and SELinux labels stay filtered as for any rsync copy.
 	bwlimit := d.config["rsync.bwlimit"]
-	output, err := rsync.LocalCopy(cephSnapPath, vol.MountPath(), bwlimit, false, "--checksum")
+	output, err := rsync.LocalCopy(cephSnapPath, vol.MountPath(), bwlimit, true, "--checksum", "--filter=-x ceph.*", "--filter=-x system.*")
 	if err != nil {
 		return fmt.Errorf("Failed to rsync volume: %s: %w", string(output), err)
 	}
