@@ -1890,6 +1890,33 @@ func (s *Server) MountSyscallValid(c Instance, args *MountArgs) (bool, string) {
 	return false, ""
 }
 
+// openMountSourceInDir opens source relative to rootFd (when absolute) or cwdFd
+// (when relative), strictly confined so neither ".." nor symlinks nor /proc
+// magic links can escape the directory. It returns an O_PATH fd that the caller
+// must close, or (-1, nil) when source is empty.
+func openMountSourceInDir(rootFd int, cwdFd int, source string) (int, error) {
+	if source == "" {
+		return -1, nil
+	}
+
+	dirFd := cwdFd
+	resolveFlags := uint64(unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS)
+	if strings.HasPrefix(source, "/") {
+		dirFd = rootFd
+		resolveFlags = unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS
+	}
+
+	fd, err := unix.Openat2(dirFd, source, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: resolveFlags,
+	})
+	if err != nil {
+		return -1, err
+	}
+
+	return fd, nil
+}
+
 // MountSyscallShift checks whether this mount syscall needs shiftfs.
 func (s *Server) MountSyscallShift(c Instance, path string) idmap.IdmapStorageType {
 	if shared.IsTrue(c.ExpandedConfig()["security.syscalls.intercept.mount.shift"]) {
