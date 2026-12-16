@@ -942,6 +942,7 @@ test_projects_restrictions() {
 
   # It's not possible to create nested containers.
   ! lxc profile set default security.nesting=true || false
+  ! lxc query -X POST -d '{\"name\": \"nested\", \"config\": {\"security.nesting\": \"true\"}}' "/1.0/profiles?project=p1" || false
   ! lxc init testimage c1 -c security.nesting=true || false
 
   # It's not possible to use forbidden low-level options
