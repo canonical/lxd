@@ -1467,8 +1467,22 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 		}
 
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			// Check again, as entities may have been created since the project was last checked or emptied.
+			remainingEntities, err := projectUsedByMap(ctx, tx.Tx(), name)
+			if err != nil {
+				return fmt.Errorf("Failed determining project usage: %w", err)
+			}
+
+			if isProjectInUse(projectUsedByListFromMap(remainingEntities)) {
+				if force {
+					return api.StatusErrorf(http.StatusBadRequest, "Project %q could not be emptied as entities were added during the deletion", name)
+				}
+
+				return api.StatusErrorf(http.StatusBadRequest, "Only empty projects can be removed")
+			}
+
 			// A key left behind would be inherited by a project later created under this name.
-			err := storagePools.RemoveCephReplicatorPoolKey(ctx, tx, name)
+			err = storagePools.RemoveCephReplicatorPoolKey(ctx, tx, name)
 			if err != nil {
 				return err
 			}
