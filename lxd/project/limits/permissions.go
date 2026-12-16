@@ -1089,7 +1089,8 @@ func isVMLowLevelOptionForbidden(key string) bool {
 
 // AllowInstanceUpdate returns an error if any project-specific limit or
 // restriction is violated when updating an existing instance.
-func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut) error {
+// The check fails if instanceName no longer belongs to the instance with the given instanceID.
+func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, instanceName string, instanceID int, req api.InstancePut) error {
 	var updatedInstance *api.Instance
 	var currentConfig map[string]string
 
@@ -1100,6 +1101,16 @@ func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config
 
 	if info == nil {
 		return nil
+	}
+
+	// The checks below use the type of the named instance, so it must be the instance being updated.
+	currentID, err := tx.GetInstanceID(ctx, projectName, instanceName)
+	if err != nil {
+		return err
+	}
+
+	if currentID != instanceID {
+		return api.StatusErrorf(http.StatusConflict, "Instance %q in project %q was replaced by another instance", instanceName, projectName)
 	}
 
 	// Change the instance being updated.

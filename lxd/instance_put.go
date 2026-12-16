@@ -165,7 +165,7 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 				apiProfiles = append(apiProfiles, *apiProfile)
 			}
 
-			return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, projectName, name, configRaw)
+			return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, projectName, name, inst.ID(), configRaw)
 		})
 		if err != nil {
 			return response.SmartError(err)
@@ -262,7 +262,7 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 		// as raw.lxc or raw.qemu after the instance was moved into a restricted project).
 		// Restoring re-applies the snapshot's config to the instance, so it must be
 		// validated the same way a direct instance update is.
-		return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, projectName, name, snapConfig)
+		return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, projectName, name, inst.ID(), snapConfig)
 	})
 	if err != nil {
 		return err
