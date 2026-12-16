@@ -34,6 +34,7 @@ readonly test_group_cluster=(
     "clustering_evacuation"
     "clustering_evacuation_quorum_force"
     "clustering_evacuation_restore_operations"
+    "clustering_evacuation_restore_retry"
     "clustering_move"
     "clustering_remove_members"
     "clustering_autotarget"
