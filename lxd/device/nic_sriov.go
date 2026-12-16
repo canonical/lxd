@@ -45,6 +45,13 @@ func (d *nicSRIOV) validateConfig(instConf instance.ConfigReader) error {
 		"parent",
 		"hwaddr",
 		"vlan",
+		// lxdmeta:generate(entities=device-nic-sriov; group=device-conf; key=security.mac_filtering)
+		// Set this option to `true` to prevent the instance from spoofing another instance’s MAC address.
+		// ---
+		//  type: bool
+		//  defaultdesc: `false`
+		//  managed: no
+		//  shortdesc: Whether to prevent the instance from spoofing a MAC address
 		"security.mac_filtering",
 		"boot.priority",
 	}
