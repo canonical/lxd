@@ -95,11 +95,21 @@ func lxdInitialConfiguration(client lxd.InstanceServer) error {
 			return fmt.Errorf("Failed creating storage pool: %w", err)
 		}
 
-		// Add to default profile in default project.
-		profile.Devices["root"] = map[string]string{
-			"type": "disk",
-			"pool": "default",
-			"path": "/",
+		// Add to default profile in default project, unless it already has a root disk.
+		_, hasRoot := profile.Devices["root"]
+		for _, device := range profile.Devices {
+			if device["type"] == "disk" && device["path"] == "/" {
+				hasRoot = true
+				break
+			}
+		}
+
+		if !hasRoot {
+			profile.Devices["root"] = map[string]string{
+				"type": "disk",
+				"pool": "default",
+				"path": "/",
+			}
 		}
 	}
 
@@ -134,11 +144,21 @@ func lxdInitialConfiguration(client lxd.InstanceServer) error {
 			return fmt.Errorf("Failed creating network: %w", err)
 		}
 
-		// Add to default profile in default project.
-		profile.Devices["eth0"] = map[string]string{
-			"type":    "nic",
-			"network": "lxdbr0",
-			"name":    "eth0",
+		// Add to default profile in default project, unless it already has a NIC.
+		_, hasNIC := profile.Devices["eth0"]
+		for _, device := range profile.Devices {
+			if device["type"] == "nic" {
+				hasNIC = true
+				break
+			}
+		}
+
+		if !hasNIC {
+			profile.Devices["eth0"] = map[string]string{
+				"type":    "nic",
+				"network": "lxdbr0",
+				"name":    "eth0",
+			}
 		}
 	}
 
