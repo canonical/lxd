@@ -15,7 +15,6 @@ import (
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/operations"
-	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
@@ -422,13 +421,6 @@ func storagePoolVolumeSnapshotsTypeGet(d *Daemon, r *http.Request) response.Resp
 			if err != nil {
 				return response.SmartError(err)
 			}
-
-			volumeUsedBy, err := storagePoolVolumeUsedByGet(s, effectiveProjectName, vol)
-			if err != nil {
-				return response.SmartError(err)
-			}
-
-			vol.UsedBy = project.FilterUsedBy(r.Context(), s.Authorizer, volumeUsedBy)
 
 			snap := &api.StorageVolumeSnapshot{}
 			snap.Config = vol.Config
