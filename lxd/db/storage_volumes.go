@@ -460,55 +460,64 @@ func (c *Cluster) RenameStoragePoolVolume(projectName string, oldVolumeName stri
 func (c *Cluster) CreateStoragePoolVolume(projectName string, volumeName string, volumeDescription string, volumeType int, poolID int64, volumeConfig map[string]string, contentType int) (int64, error) {
 	var volumeID int64
 
+	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		var err error
+		volumeID, err = tx.CreateStoragePoolVolume(ctx, projectName, volumeName, volumeDescription, volumeType, poolID, volumeConfig, contentType)
+		return err
+	})
+	if err != nil {
+		return -1, err
+	}
+
+	return volumeID, nil
+}
+
+// CreateStoragePoolVolume creates a new storage volume attached to a given storage pool.
+func (c *ClusterTx) CreateStoragePoolVolume(ctx context.Context, projectName string, volumeName string, volumeDescription string, volumeType int, poolID int64, volumeConfig map[string]string, contentType int) (int64, error) {
+	var volumeID int64
+
 	if shared.IsSnapshot(volumeName) {
 		return -1, fmt.Errorf("Volume name may not be a snapshot")
 	}
 
 	remoteDrivers := StorageRemoteDriverNames()
 
-	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		driver, err := tx.GetStoragePoolDriver(ctx, poolID)
-		if err != nil {
-			return err
-		}
+	driver, err := c.GetStoragePoolDriver(ctx, poolID)
+	if err != nil {
+		return -1, err
+	}
 
-		var result sql.Result
+	var result sql.Result
 
-		if shared.StringInSlice(driver, remoteDrivers) {
-			result, err = tx.tx.Exec(`
+	if shared.StringInSlice(driver, remoteDrivers) {
+		result, err = c.tx.ExecContext(ctx, `
 INSERT INTO storage_volumes (storage_pool_id, type, name, description, project_id, content_type)
  VALUES (?, ?, ?, ?, (SELECT id FROM projects WHERE name = ?), ?)
 `,
-				poolID, volumeType, volumeName, volumeDescription, projectName, contentType)
-		} else {
-			result, err = tx.tx.Exec(`
+			poolID, volumeType, volumeName, volumeDescription, projectName, contentType)
+	} else {
+		result, err = c.tx.ExecContext(ctx, `
 INSERT INTO storage_volumes (storage_pool_id, node_id, type, name, description, project_id, content_type)
  VALUES (?, ?, ?, ?, ?, (SELECT id FROM projects WHERE name = ?), ?)
 `,
-				poolID, c.nodeID, volumeType, volumeName, volumeDescription, projectName, contentType)
-		}
-
-		if err != nil {
-			return err
-		}
-
-		volumeID, err = result.LastInsertId()
-		if err != nil {
-			return err
-		}
-
-		err = storageVolumeConfigAdd(tx.tx, volumeID, volumeConfig, false)
-		if err != nil {
-			return fmt.Errorf("Failed inserting storage volume record configuration: %w", err)
-		}
-
-		return nil
-	})
-	if err != nil {
-		volumeID = -1
+			poolID, c.nodeID, volumeType, volumeName, volumeDescription, projectName, contentType)
 	}
 
-	return volumeID, err
+	if err != nil {
+		return -1, err
+	}
+
+	volumeID, err = result.LastInsertId()
+	if err != nil {
+		return -1, err
+	}
+
+	err = storageVolumeConfigAdd(c.tx, volumeID, volumeConfig, false)
+	if err != nil {
+		return -1, fmt.Errorf("Failed inserting storage volume record configuration: %w", err)
+	}
+
+	return volumeID, nil
 }
 
 // Return the ID of a storage volume on a given storage pool of a given storage
