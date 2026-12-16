@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/version"
@@ -207,6 +208,11 @@ func (c *ClusterTx) CreateNetworkACL(ctx context.Context, projectName string, in
 	var err error
 	var ingressJSON, egressJSON []byte
 
+	err = cluster.CheckLimits(ctx, c.tx, "networks_acls", "network_acl", -1, info.Config, nil)
+	if err != nil {
+		return -1, err
+	}
+
 	if info.Ingress != nil {
 		ingressJSON, err = json.Marshal(info.Ingress)
 		if err != nil {
@@ -271,6 +277,11 @@ func networkACLConfigAdd(tx *sql.Tx, id int64, config map[string]string) error {
 func (c *ClusterTx) UpdateNetworkACL(ctx context.Context, id int64, config api.NetworkACLPut) error {
 	var err error
 	var ingressJSON, egressJSON []byte
+
+	err = cluster.CheckLimits(ctx, c.tx, "networks_acls", "network_acl", id, config.Config, nil)
+	if err != nil {
+		return err
+	}
 
 	if config.Ingress != nil {
 		ingressJSON, err = json.Marshal(config.Ingress)

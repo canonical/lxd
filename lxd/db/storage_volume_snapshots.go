@@ -30,6 +30,12 @@ func (c *ClusterTx) CreateStorageVolumeSnapshot(ctx context.Context, projectName
 		return -1, fmt.Errorf("Failed finding parent volume record for snapshot: %w", err)
 	}
 
+	// Snapshots copy the volume, so they are checked against what the volume stores.
+	err = cluster.CheckLimits(ctx, c.tx, "storage_volumes", "storage_volume", parentID, volumeConfig, nil)
+	if err != nil {
+		return -1, err
+	}
+
 	_, err = c.tx.ExecContext(ctx, "UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'storage_volumes'")
 	if err != nil {
 		return -1, fmt.Errorf("Failed incrementing storage volumes sequence: %w", err)
@@ -63,6 +69,11 @@ func (c *ClusterTx) UpdateStorageVolumeSnapshot(ctx context.Context, projectName
 	}
 
 	volume, err := c.GetStoragePoolVolume(ctx, poolID, projectName, volumeType, volumeName, true)
+	if err != nil {
+		return err
+	}
+
+	err = cluster.CheckLimits(ctx, c.tx, "storage_volumes_snapshots", "storage_volume_snapshot", volume.ID, volumeConfig, nil)
 	if err != nil {
 		return err
 	}
