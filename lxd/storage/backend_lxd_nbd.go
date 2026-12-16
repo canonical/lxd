@@ -75,6 +75,10 @@ func nbdExportRefName(poolName string, volType drivers.VolumeType, projectName s
 	return drivers.OperationLockName("NBDExport", poolName, volType, drivers.ContentTypeBlock, project.StorageVolume(projectName, volName))
 }
 
+// nbdInstanceMaxExports bounds the snapshot exports of an instance served at once, as each export runs its own
+// qemu-nbd process.
+const nbdInstanceMaxExports = 16
+
 // nbdExportCount counts an NBD export of the given volume snapshot, and of its volume, until the
 // returned function runs. Every client opens its own export of a snapshot.
 // Therefore, the exports are counted where an import session takes a lock.
@@ -671,6 +675,11 @@ func (b *lxdBackend) GetInstanceSnapshotNBD(snapInst instance.Instance, deviceNa
 	uncount := nbdExportCount(b.name, drivers.VolumeTypeVM, snapInst.Project().Name, snapInst.Name())
 	revert.Add(uncount)
 	cleanups = append(cleanups, uncount)
+
+	instName, _, _ := api.GetParentAndSnapshotName(snapInst.Name())
+	if refcount.Get(nbdExportRefName(b.name, drivers.VolumeTypeVM, snapInst.Project().Name, instName)) > nbdInstanceMaxExports {
+		return nil, nil, "", api.StatusErrorf(http.StatusConflict, "Too many NBD exports of instance %q, the limit is %d", instName, nbdInstanceMaxExports)
+	}
 
 	// The snapshot metadata images are on the config volume snapshot, which is mounted with the root volume snapshot.
 	mountInfo, err := b.MountInstanceSnapshot(snapInst, nil)
