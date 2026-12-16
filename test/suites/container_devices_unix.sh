@@ -108,6 +108,35 @@ _container_devices_unix() {
   [ "$(stat -c '%F %t %T' "${LXD_DIR}"/devices/"${ctName}"/unix.test--dev55.tmp-testdev55)" = "${deviceTypeDesc} 0 2" ]
   lxc config device remove "${ctName}" test-dev55
 
+  # Paths with a dot that end the same way are different mount points, and the same path with a dot is a duplicate.
+  lxc config device add "${ctName}" test-dev6 "${deviceType}" path=/tmp/a.dev major=0 minor=2
+  lxc config device add "${ctName}" test-dev7 "${deviceType}" path=/tmp/b.dev major=0 minor=2
+  lxc config device add "${ctName}" test-dev8 "${deviceType}" path=/tmp/b.dev major=1 minor=1 mode=600
+  [ "$(lxc exec "${ctName}" -- stat -c '%F %a %t %T' /tmp/b.dev)" = "${deviceTypeDesc} 660 0 2" ]
+  lxc config device remove "${ctName}" test-dev8
+  lxc config device remove "${ctName}" test-dev6
+  ! lxc exec "${ctName}" -- mount | grep -F "/tmp/a.dev" || false
+  lxc exec "${ctName}" -- mount | grep -F "/tmp/b.dev"
+  lxc config device remove "${ctName}" test-dev7
+
+  # A path that ends with a dot followed by the path of another device is a different mount point.
+  lxc config device add "${ctName}" test-dev9 "${deviceType}" path=/c major=0 minor=2
+  lxc config device add "${ctName}" test-dev10 "${deviceType}" path=/tmp/x.c major=0 minor=2
+  lxc config device remove "${ctName}" test-dev9
+  ! lxc exec "${ctName}" -- mount | grep -F " /c " || false
+  lxc exec "${ctName}" -- mount | grep -F " /tmp/x.c "
+  lxc config device remove "${ctName}" test-dev10
+
+  # The dots of a device name are written as "+" in the name of its host side file.
+  lxc config device add "${ctName}" test.dev "${deviceType}" path=/tmp/dotted major=0 minor=2
+  [ "$(stat -c '%F %t %T' "${LXD_DIR}"/devices/"${ctName}"/unix.test+dev.tmp-dotted)" = "${deviceTypeDesc} 0 2" ]
+  lxc config device remove "${ctName}" test.dev
+  ! lxc exec "${ctName}" -- mount | grep -F " /tmp/dotted " || false
+  ! test -e "${LXD_DIR}"/devices/"${ctName}"/unix.test+dev.tmp-dotted || false
+
+  # A path that cannot be decoded back from the name of its host side file is refused.
+  ! lxc config device add "${ctName}" test-dev-invalid "${deviceType}" path=/tmp/-testdev major=0 minor=2 || false
+
   # A mode with file type bits is refused, as it would change the type of the device.
   ! lxc config device add "${ctName}" test-dev-invalid "${deviceType}" path=/tmp/testdev-mode major=0 minor=2 mode=60666 || false
   ! test -e "${LXD_DIR}"/devices/"${ctName}"/unix.test--dev--invalid.tmp-testdev--mode || false
