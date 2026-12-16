@@ -111,3 +111,50 @@ func Test_ovnNICRouteConflict(t *testing.T) {
 	require.Error(t, ovnNICRouteConflict(existing, nicRoute(subnet), "lrp-ext"))
 	require.Error(t, ovnNICRouteConflict(existing, nicRoute(peerSubnet), "lrp-ext"))
 }
+
+func Test_ovnPrefixesNotRoutedElsewhere(t *testing.T) {
+	_, defaultRoute, _ := net.ParseCIDR("0.0.0.0/0")
+	_, ownSubnet, _ := net.ParseCIDR("10.0.0.0/24")
+	_, shared, _ := net.ParseCIDR("10.1.0.0/24")
+	_, single, _ := net.ParseCIDR("10.2.0.0/24")
+
+	nicRoutes := []openvswitch.OVNRouterRoute{
+		{Prefix: *shared, NextHop: net.ParseIP("10.0.0.5"), Port: "lrp-int"},
+		{Prefix: *single, NextHop: net.ParseIP("10.0.0.5"), Port: "lrp-int"},
+		{Prefix: *ownSubnet, NextHop: net.ParseIP("10.0.0.5"), Port: "lrp-int"},
+		{Prefix: *defaultRoute, NextHop: net.ParseIP("10.0.0.5"), Port: "lrp-int"},
+	}
+
+	existingRoutes := []openvswitch.OVNRouterRoute{
+		// The router's own default route goes through the uplink port.
+		{Prefix: *defaultRoute, NextHop: net.ParseIP("192.0.2.1"), Port: "lrp-ext"},
+		// Another NIC also routes the shared prefix.
+		{Prefix: *shared, NextHop: net.ParseIP("10.0.0.6"), Port: "lrp-int"},
+		// Our own routes are ignored (as when reverting before they are deleted).
+		{Prefix: *single, NextHop: net.ParseIP("10.0.0.5"), Port: "lrp-int"},
+	}
+
+	prefixes := []net.IPNet{*shared, *single, *ownSubnet, *defaultRoute}
+	got := ovnPrefixesNotRoutedElsewhere(prefixes, existingRoutes, nicRoutes, "lrp-int", []string{ownSubnet.String()})
+	require.Equal(t, []net.IPNet{*single, *defaultRoute}, got)
+}
+
+func Test_ovnPeerRouteConflict(t *testing.T) {
+	_, defaultRoute, _ := net.ParseCIDR("0.0.0.0/0")
+	_, subnet, _ := net.ParseCIDR("10.0.0.0/24")
+
+	existing := []openvswitch.OVNRouterRoute{
+		{Prefix: *defaultRoute, NextHop: net.ParseIP("192.0.2.1"), Port: "lrp-ext"},
+		{Prefix: *subnet, NextHop: net.ParseIP("10.1.0.1"), Port: "lrp-peer"},
+	}
+
+	// Replacing the router's default route is refused.
+	require.Error(t, ovnPeerRouteConflict(existing, []net.IPNet{*defaultRoute}, "lrp-peer"))
+
+	// Routes already going through the peering port are replaced when applying the peering.
+	require.NoError(t, ovnPeerRouteConflict(existing, []net.IPNet{*subnet}, "lrp-peer"))
+
+	// A new prefix is fine.
+	_, other, _ := net.ParseCIDR("10.2.0.0/24")
+	require.NoError(t, ovnPeerRouteConflict(existing, []net.IPNet{*other}, "lrp-peer"))
+}
