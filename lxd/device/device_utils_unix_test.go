@@ -36,6 +36,41 @@ var unixDeviceFileTests = []struct {
 		ourFile:    "unix.hp.dev-ttyACM2",
 		ourTarget:  "dev/ttyACM2",
 	},
+	{
+		name:       "Path with a dot",
+		files:      []string{"unix.foo.dev-foo.bar", "unix.other.dev-baz"},
+		deviceName: "foo",
+		ourFile:    "unix.foo.dev-foo.bar",
+		ourTarget:  "dev/foo.bar",
+	},
+	{
+		name:       "Path with a dot and another path with the same extension",
+		files:      []string{"unix.foo.dev-a.x", "unix.other.dev-b.x"},
+		deviceName: "foo",
+		ourFile:    "unix.foo.dev-a.x",
+		ourTarget:  "dev/a.x",
+	},
+	{
+		name:       "Another path ending with a dot and our path",
+		files:      []string{"unix.foo.dev-ttyS0", "unix.bar.tmp-x.dev-ttyS0"},
+		deviceName: "foo",
+		ourFile:    "unix.foo.dev-ttyS0",
+		ourTarget:  "dev/ttyS0",
+	},
+	{
+		name:       "Device name with a dot",
+		files:      []string{"unix.foo+bar.dev-baz", "unix.foo.dev-qux"},
+		deviceName: "foo.bar",
+		ourFile:    "unix.foo+bar.dev-baz",
+		ourTarget:  "dev/baz",
+	},
+	{
+		name:       "Device name with a dot in a file named before dots were written as plus",
+		files:      []string{"unix.foo.bar.dev-baz", "unix.other.dev-qux"},
+		deviceName: "foo.bar",
+		ourFile:    "unix.foo.bar.dev-baz",
+		ourTarget:  "dev/baz",
+	},
 }
 
 func TestUnixValidOctalFileMode(t *testing.T) {
