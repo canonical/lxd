@@ -13,6 +13,9 @@ import (
 	"github.com/canonical/lxd/shared/logger"
 )
 
+// transferMessageSize leaves room below dns.MaxMsgSize for the header, question and TSIG.
+const transferMessageSize = 32 * 1024
+
 type dnsHandler struct {
 	server *Server
 	mu     sync.Mutex
@@ -106,6 +109,10 @@ func (d *dnsHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
+	// A DNS message cannot exceed 64 KiB, so spread the records over as many messages as needed.
+	messages := []*dns.Msg{m}
+	size := 0
+
 	zoneRR := dns.NewZoneParser(strings.NewReader(zone.Content), "", "")
 	for {
 		rr, ok := zoneRR.Next()
@@ -127,17 +134,43 @@ func (d *dnsHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 			break
 		}
 
+		rrSize := dns.Len(rr)
+		if len(m.Answer) > 0 && size+rrSize > transferMessageSize {
+			m = new(dns.Msg)
+			m.SetReply(r)
+			m.Authoritative = true
+			messages = append(messages, m)
+			size = 0
+		}
+
 		m.Answer = append(m.Answer, rr)
+		size += rrSize
+	}
+
+	// Only TCP can carry several messages, have UDP clients retry over it.
+	_, isUDP := w.RemoteAddr().(*net.UDPAddr)
+	if isUDP && len(messages) > 1 {
+		messages = messages[:1]
+		messages[0].Answer = nil
+		messages[0].Truncated = true
 	}
 
 	tsig := r.IsTsig()
 	if tsig != nil && w.TsigStatus() == nil {
-		m.SetTsig(tsig.Hdr.Name, tsig.Algorithm, 300, time.Now().Unix())
+		for _, m := range messages {
+			m.SetTsig(tsig.Hdr.Name, tsig.Algorithm, 300, time.Now().Unix())
+		}
 	}
 
-	err = w.WriteMsg(m)
-	if err != nil {
-		logger.Error("Unable to write message", logger.Ctx{"err": err})
+	for _, m := range messages {
+		err := w.WriteMsg(m)
+		if err != nil {
+			logger.Error("Cannot write message", logger.Ctx{"err": err})
+			return
+		}
+
+		// Only the first message is signed with the full TSIG variables.
+		w.TsigTimersOnly(true)
 	}
 }
 
