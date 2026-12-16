@@ -1586,3 +1586,13 @@ func TestQemuCPUTopology_EmptyPinSet(t *testing.T) {
 		t.Fatal("Expected an error for an empty CPU pin set")
 	}
 }
+
+func TestQemuCPUTopology_LimitBounded(t *testing.T) {
+	d := &qemu{}
+
+	// A huge stored vCPU count must be rejected before building the topology.
+	_, err := d.cpuTopology("99999999")
+	if err == nil {
+		t.Fatal("Expected an error for an oversized CPU limit")
+	}
+}
