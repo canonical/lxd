@@ -792,17 +792,12 @@ func (d *lvm) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) err
 	parentVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, parentName, snapVol.config, snapVol.poolConfig)
 	snapPath := snapVol.MountPath()
 
-	// Create the parent directory.
-	err := createParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
-	if err != nil {
-		return err
-	}
-
 	revert := revert.New()
 	defer revert.Fail()
 
-	// Create snapshot directory.
-	err = snapVol.EnsureMountPath()
+	// Reserve the name before creating the LV, so a concurrent snapshot
+	// cannot clean up another snapshot's mount path on failure.
+	err := snapVol.ensureMountPath(true)
 	if err != nil {
 		return err
 	}

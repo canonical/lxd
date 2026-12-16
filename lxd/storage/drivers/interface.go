@@ -27,6 +27,7 @@ type Driver interface {
 	// Internal.
 	Info() Info
 	HasVolume(vol Volume) bool
+	rsyncRefreshSnapshotName(vol Volume, incomingSnapshots []string, id string) (string, error)
 
 	// Export struct details.
 	Name() string

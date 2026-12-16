@@ -156,16 +156,24 @@ func (d *cephfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots b
 }
 
 // CreateVolumeFromMigration creates a new volume (with or without snapshots) from a migration data stream.
-func (d *cephfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) error {
+func (d *cephfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) (retErr error) {
 	if volTargetArgs.MigrationType.FSType != migration.MigrationFSType_RSYNC {
 		return ErrNotSupported
 	}
 
-	// Create the main volume path.
-	volPath := vol.MountPath()
-	err := vol.EnsureMountPath()
-	if err != nil {
-		return err
+	if volTargetArgs.Refresh {
+		finish, err := protectRsyncRefresh(d, vol, volTargetArgs.Snapshots, op)
+		if err != nil {
+			return err
+		}
+
+		defer func() { retErr = finish(retErr) }()
+	} else {
+		// Create the main volume path.
+		err := vol.EnsureMountPath()
+		if err != nil {
+			return err
+		}
 	}
 
 	// Create slice of snapshots created if revert needed later.
@@ -183,11 +191,14 @@ func (d *cephfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, 
 			d.DeleteVolumeSnapshot(snapVol, op)
 		}
 
-		os.RemoveAll(volPath)
+		// A refresh receives into an existing volume, which is restored rather than removed.
+		if !volTargetArgs.Refresh {
+			os.RemoveAll(vol.MountPath())
+		}
 	}()
 
 	// Ensure the volume is mounted.
-	err = vol.MountTask(func(mountPath string, op *operations.Operation) error {
+	err := vol.MountTask(func(mountPath string, op *operations.Operation) error {
 		path := shared.AddSlash(mountPath)
 
 		recvFSVol := func(volName string) error {
@@ -207,7 +218,7 @@ func (d *cephfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, 
 		// Snapshots are sent first by the sender, so create these first.
 		for _, snapName := range volTargetArgs.Snapshots {
 			// Receive the snapshot.
-			err = recvFSVol(snapName)
+			err := recvFSVol(snapName)
 			if err != nil {
 				return err
 			}
@@ -227,7 +238,7 @@ func (d *cephfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, 
 
 		if vol.contentType == ContentTypeFS {
 			// Apply the size limit.
-			err = d.SetVolumeQuota(vol, vol.ConfigSize(), false, op)
+			err := d.SetVolumeQuota(vol, vol.ConfigSize(), false, op)
 			if err != nil {
 				return err
 			}

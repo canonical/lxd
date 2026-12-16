@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/pkg/errors"
+	"golang.org/x/sys/unix"
 	log "gopkg.in/inconshreveable/log15.v2"
 
 	"github.com/canonical/lxd/lxd/locking"
@@ -472,6 +473,65 @@ func (d *lvm) lvmFullVolumeName(volType VolumeType, contentType ContentType, vol
 	lvName := strings.Replace(strings.Replace(volName, "-", lvmEscapedHyphen, -1), shared.SnapshotDelimiter, lvmSnapshotSeparator, -1)
 
 	return fmt.Sprintf("%s_%s%s", volType, lvName, contentTypeSuffix)
+}
+
+// rsyncRefreshSnapshotName fits the recovery snapshot in the device-mapper name limit.
+func (d *lvm) rsyncRefreshSnapshotName(vol Volume, incomingSnapshots []string, id string) (string, error) {
+	// lvmFullVolumeName includes the snapshot separator and the VM block suffix.
+	// Device-mapper doubles hyphens in both the VG and LV and joins them with one hyphen.
+	lv := d.lvmFullVolumeName(vol.volType, vol.contentType, GetSnapshotVolumeName(vol.name, ""))
+	vg := d.config["lvm.vg_name"]
+	dmName := strings.ReplaceAll(vg, "-", "--") + "-" + strings.ReplaceAll(lv, "-", "--")
+	available := unix.DM_NAME_LEN - 1 - len(dmName)
+	if !d.usesThinpool() {
+		available -= len("-cow")
+
+		// Restoring a classic snapshot of XFS or Btrfs mounts a temporary writable snapshot.
+		if renegerateFilesystemUUIDNeeded(vol.ConfigBlockFilesystem()) {
+			available -= len(tmpVolSuffix)
+		}
+	}
+
+	// Thin restore renames the original LV with tmpVolSuffix. Its name has
+	// no snapshot separator (two bytes in the device-mapper name).
+	if available < 1 || (d.usesThinpool() && available+len("--") < len(tmpVolSuffix)) {
+		return "", fmt.Errorf("No room for a recovery snapshot name for LVM volume %q in volume group %q", vol.name, vg)
+	}
+
+	// Keep the UUID intact whenever possible, without the hyphens LVM would escape.
+	name := strings.ReplaceAll(id, "-", "")
+	if len(name) <= available && !shared.StringInSlice(name, incomingSnapshots) {
+		return name, nil
+	}
+
+	// A shortened name can collide with an existing snapshot, including one
+	// retained for recovery, or with a snapshot we are about to receive.
+	existing, err := d.VolumeSnapshots(vol, nil)
+	if err != nil {
+		return "", err
+	}
+
+	used := make(map[string]bool, len(existing)+len(incomingSnapshots))
+	for _, snap := range existing {
+		used[snap] = true
+	}
+
+	for _, snap := range incomingSnapshots {
+		used[snap] = true
+	}
+
+	if len(name) > available {
+		name = name[:available]
+	}
+
+	for i := 0; used[name]; i++ {
+		name = strconv.FormatInt(int64(i), 36)
+		if len(name) > available {
+			return "", fmt.Errorf("No free recovery snapshot name for LVM volume %q in volume group %q", vol.name, vg)
+		}
+	}
+
+	return name, nil
 }
 
 // lvmDevPath returns the path to the LVM volume device. Empty string is returned if invalid volType supplied.

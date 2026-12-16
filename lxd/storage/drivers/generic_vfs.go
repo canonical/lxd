@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	"golang.org/x/sys/unix"
 	log "gopkg.in/inconshreveable/log15.v2"
@@ -274,9 +275,46 @@ func genericVFSMigrateVolume(d Driver, s *state.State, vol Volume, conn io.ReadW
 	}, op)
 }
 
+// protectRsyncRefresh saves the destination before an in-place receive. Call finish after
+// unmounting the volume and reverting any snapshots created from the incoming stream.
+func protectRsyncRefresh(d Driver, vol Volume, incomingSnapshots []string, op *operations.Operation) (func(error) error, error) {
+	id := uuid.NewString()
+	name, err := d.rsyncRefreshSnapshotName(vol, incomingSnapshots, id)
+	if err != nil {
+		return nil, err
+	}
+
+	snapshot, err := vol.NewSnapshot(name)
+	if err != nil {
+		return nil, err
+	}
+
+	err = d.CreateVolumeSnapshot(snapshot, op)
+	if err != nil {
+		return nil, fmt.Errorf("Failed saving volume before refresh: %w", err)
+	}
+
+	return func(receiveErr error) error {
+		if receiveErr != nil {
+			err := d.RestoreVolume(vol, name, op)
+			if err != nil {
+				// Keep the snapshot for recovery if the driver could not restore it.
+				return fmt.Errorf("%w (failed restoring pre-refresh snapshot %q: %v)", receiveErr, snapshot.name, err)
+			}
+		}
+
+		err := d.DeleteVolumeSnapshot(snapshot, op)
+		if err != nil {
+			d.Logger().Warn("Failed deleting pre-refresh snapshot", log.Ctx{"snapshot": snapshot.name, "err": err})
+		}
+
+		return receiveErr
+	}, nil
+}
+
 // genericVFSCreateVolumeFromMigration receives a volume and its snapshots over a non-optimized method.
 // initVolume is run against the main volume (not the snapshots) and is often used for quota initialization.
-func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (func(), error), vol Volume, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) error {
+func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (func(), error), vol Volume, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) (retErr error) {
 	// Check migration transport type matches volume type.
 	if vol.contentType == ContentTypeBlock {
 		if volTargetArgs.MigrationType.FSType != migration.MigrationFSType_BLOCK_AND_RSYNC {
@@ -284,6 +322,15 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		}
 	} else if volTargetArgs.MigrationType.FSType != migration.MigrationFSType_RSYNC {
 		return ErrNotSupported
+	}
+
+	if volTargetArgs.Refresh && (vol.contentType == ContentTypeFS || vol.IsVMBlock()) {
+		finish, err := protectRsyncRefresh(d, vol, volTargetArgs.Snapshots, op)
+		if err != nil {
+			return err
+		}
+
+		defer func() { retErr = finish(retErr) }()
 	}
 
 	revert := revert.New()
