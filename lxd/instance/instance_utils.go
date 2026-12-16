@@ -845,6 +845,12 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 				return fmt.Errorf("Get instance %q in project %q", instanceName, args.Project)
 			}
 
+			// Snapshots copy the instance, so they are checked against what the instance stores.
+			err = cluster.CheckLimits(ctx, tx.Tx(), "instances", "instance", int64(instance.ID), args.Config, devices)
+			if err != nil {
+				return err
+			}
+
 			snapshot := cluster.InstanceSnapshot{
 				Project:      args.Project,
 				Instance:     instanceName,
@@ -889,6 +895,11 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 			args = newInstArgs
 
 			return nil
+		}
+
+		err = cluster.CheckLimits(ctx, tx.Tx(), "instances", "instance", -1, args.Config, devices)
+		if err != nil {
+			return err
 		}
 
 		// Create the instance entry.
