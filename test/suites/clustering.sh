@@ -905,6 +905,33 @@ movevol,node2" ]
     [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 movevol user.owner --target=node1 --project proj-b)" = "proj-b" ]
     [ "$(< "${LXD_ONE_SOURCE}/custom/proj-b_movevol/owner")" = "proj-b" ]
 
+    sub_test "Verify cross-member volume move requires can_edit on the volume being moved"
+    local mv_conf mv_token mv_req
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 authvol --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 authvol --target=node2
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group create volume-movers
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add volume-movers project default can_view
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add volume-movers storage_volume authvol can_view project=default pool=pool1 type=custom location=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add volume-movers storage_volume authvol can_edit project=default pool=pool1 type=custom location=node2
+    mv_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc auth identity create tls/volume-mover --quiet --group volume-movers)"
+    mv_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+    LXD_CONF="${mv_conf}" gen_cert_and_key "client"
+    LXD_CONF="${mv_conf}" lxc remote add mv "https://$(LXD_DIR="${LXD_ONE_DIR}" lxc config get core.https_address)" --token "${mv_token}"
+
+    # The target query parameter is the destination member, so the request names the volume of the same name on
+    # node2, which the identity can edit, while it moves the volume on node1.
+    mv_req='{"name": "authvol-moved", "migration": true, "source": {"location": "node1"}}'
+    ! output="$(LXD_CONF="${mv_conf}" lxc_remote query --wait --request POST "mv:/1.0/storage-pools/pool1/volumes/custom/authvol?target=node2" --data "${mv_req}" 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --format csv --columns nL | grep -F authvol | sort)" = "authvol,node1
+authvol,node2" ]
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth identity delete tls/volume-mover
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group delete volume-movers
+    rm -rf "${mv_conf}"
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 authvol --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 authvol --target=node2
+
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 movevol --target=node1 --project proj-b
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 movevol --target=node2 --project proj-b
     LXD_DIR="${LXD_ONE_DIR}" lxc project delete proj-a
