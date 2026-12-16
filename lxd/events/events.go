@@ -214,11 +214,21 @@ func (s *Server) broadcast(event api.Event, eventSource EventSource) error {
 			continue
 		}
 
+		err := listener.enqueue(event)
+		if err != nil {
+			// Drop a listener that does not read its events fast enough.
+			delete(s.listeners, listener.id)
+			listener.Close()
+			continue
+		}
+
 		go func(listener *Listener, event api.Event) {
 			// Check that the listener still exists
 			if listener == nil {
 				return
 			}
+
+			defer listener.dequeue(event)
 
 			// Make sure we're not done already
 			if listener.IsClosed() {
