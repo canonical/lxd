@@ -1389,6 +1389,13 @@ test_network_ovn() {
   echo "==> Check that we cannot setup another port referencing an already used instance target port (with an already existing health check from pool http)"
   [ "$(CLIENT_DEBUG="" SHELL_TRACING="" lxc network load-balancer port add "${ovn_network}" 192.0.2.100 tcp 8080 target_pool=http2 2>&1)" = 'Error: Failed updating load balancer: Instance "c1" with port "80" and protocol "tcp" is already in use by load balancer "192.0.2.100:80" and pool "http"' ]
 
+  echo "==> Check that a pool update failing on its parent load balancer leaves the pool instances unchanged."
+  lxc network load-balancer pool instance remove "${ovn_network}" http2 c1
+  lxc network load-balancer port add "${ovn_network}" 192.0.2.100 tcp 8080 target_pool=http2
+  ! lxc network load-balancer pool instance add "${ovn_network}" http2 c1 || false
+  lxc network load-balancer pool show "${ovn_network}" http2 | yq --exit-status '.instances | length == 0'
+  lxc network load-balancer port remove "${ovn_network}" 192.0.2.100 tcp 8080
+
   echo "==> Cleanup."
   for ip in "${load_balancer_ips[@]}"; do
     lxc network load-balancer delete "${ovn_network}" "${ip}"
