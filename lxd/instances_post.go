@@ -561,6 +561,27 @@ func prepareInstanceMigrationSink(ctx context.Context, s *state.State, projectNa
 		// now. A volume that is still missing was not exclusive on the source and has to exist on the target
 		// beforehand.
 		if len(deferredDevices) > 0 {
+			// Reload the instance, as its devices may have changed while the lock was released. The reloaded
+			// instance also carries the volatile keys the transfer set, such as volatile.last_state.idmap.
+			var reloadedInst instance.Instance
+			reloadedInst, err = instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
+			if err != nil {
+				discardReceived()
+
+				return fmt.Errorf("Failed loading instance: %w", err)
+			}
+
+			// Another instance created under the same name while the lock was released must not get the devices.
+			// The instance this migration created is gone then, so only the received volumes are discarded.
+			if reloadedInst.ID() != inst.ID() {
+				created = false
+				discardReceived()
+
+				return api.StatusErrorf(http.StatusConflict, "Instance %q in project %q was replaced during the migration", inst.Name(), inst.Project().Name)
+			}
+
+			inst = reloadedInst
+
 			devices := inst.LocalDevices().Clone()
 
 			for _, devName := range deferredDevices {
@@ -573,8 +594,6 @@ func prepareInstanceMigrationSink(ctx context.Context, s *state.State, projectNa
 				}
 			}
 
-			// Use the live instance values because the transfer sets volatile keys such as
-			// volatile.last_state.idmap.
 			updateArgs := db.InstanceArgs{
 				Architecture: inst.Architecture(),
 				Config:       inst.LocalConfig(),
