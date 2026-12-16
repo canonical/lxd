@@ -3,12 +3,15 @@ package query_test
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/canonical/lxd/lxd/db/query"
+	"github.com/canonical/lxd/shared/api"
 )
 
 func TestSelectConfig(t *testing.T) {
