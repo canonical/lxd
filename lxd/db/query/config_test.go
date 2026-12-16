@@ -3,6 +3,8 @@ package query_test
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,6 +12,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/canonical/lxd/lxd/db/query"
+	"github.com/canonical/lxd/shared/api"
 )
 
 func TestSelectConfig(t *testing.T) {
@@ -266,6 +269,45 @@ func (s *entityConfigStoreSuite) TestSet() {
 
 	s.runTx(func(ctx context.Context, tx *sql.Tx) error {
 		err := projectConfig.Set(ctx, tx, 4, newConfig)
+		s.Require().Error(err)
+		return nil
+	})
+}
+
+// Set refuses more than query.MaxConfigKeys keys, unless the entity already stores as many.
+func (s *entityConfigStoreSuite) TestSetLimit() {
+	config := func(n int) map[string]string {
+		config := make(map[string]string, n)
+		for i := range n {
+			config["user.key"+strconv.Itoa(i)] = "value"
+		}
+
+		return config
+	}
+
+	projectConfig := s.projectConfig()
+
+	s.runTx(func(ctx context.Context, tx *sql.Tx) error {
+		err := projectConfig.Set(ctx, tx, 3, config(query.MaxConfigKeys+1))
+		s.Require().Error(err)
+		s.Require().True(api.StatusErrorCheck(err, http.StatusBadRequest))
+
+		err = projectConfig.Set(ctx, tx, 3, config(query.MaxConfigKeys))
+		s.Require().NoError(err)
+		return nil
+	})
+
+	// Store a config over the limit, as written before the limit existed.
+	s.runTx(func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "INSERT INTO projects_config (project_id, key, value) VALUES (3, 'user.extra', 'value')")
+		return err
+	})
+
+	s.runTx(func(ctx context.Context, tx *sql.Tx) error {
+		err := projectConfig.Set(ctx, tx, 3, config(query.MaxConfigKeys+1))
+		s.Require().NoError(err)
+
+		err = projectConfig.Set(ctx, tx, 3, config(query.MaxConfigKeys+2))
 		s.Require().Error(err)
 		return nil
 	})
