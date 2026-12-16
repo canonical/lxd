@@ -344,6 +344,11 @@ func projectsPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	err = dbCluster.CheckConfigCount(0, project.Config)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Extend the node config schema with the project-specific config keys.
 	// Otherwise the node config schema validation will not allow setting of these keys.
 	node.ConfigSchema.Lock()
