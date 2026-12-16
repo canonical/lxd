@@ -87,6 +87,27 @@ func proxyConnection(conn *net.UnixConn) {
 	logger.Debug("Connected")
 	defer logger.Debug("Disconnected")
 
+	// Each proxied connection holds a connection to LXD, so one user cannot be allowed to open them without bound.
+	mu.Lock()
+	if connectionsPerUID[creds.Uid] >= maxConnectionsPerUID {
+		mu.Unlock()
+		logger.Warn("Rejecting connection, too many concurrent connections for user")
+		return
+	}
+
+	connectionsPerUID[creds.Uid]++
+	mu.Unlock()
+
+	defer func() {
+		mu.Lock()
+		connectionsPerUID[creds.Uid]--
+		if connectionsPerUID[creds.Uid] == 0 {
+			delete(connectionsPerUID, creds.Uid)
+		}
+
+		mu.Unlock()
+	}()
+
 	// Check if the user was setup.
 	userDir := filepath.Join("users", strconv.FormatUint(uint64(creds.Uid), 10))
 	if !shared.PathExists(userDir) {
