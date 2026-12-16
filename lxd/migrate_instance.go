@@ -144,6 +144,7 @@ func (s *migrationSourceWs) Do(ctx context.Context, state *state.State, migrateO
 		ClusterMoveSourceName: s.clusterMoveSourceName,
 		AllowInconsistent:     s.allowInconsistent,
 		DiskVolumesMode:       s.diskVolumesMode,
+		InstanceOperation:     s.instOp,
 	}, migrateOp)
 	if err != nil {
 		l.Error("Failed migration on source", logger.Ctx{"err": err})

@@ -18,6 +18,7 @@ import (
 
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/instance"
+	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project/limits"
@@ -167,6 +168,9 @@ type migrationSourceWs struct {
 
 	clusterMoveSourceName string
 	diskVolumesMode       string
+
+	// instOp is the instance operation already held by the caller, if any. The caller releases it.
+	instOp *operationlock.InstanceOperation
 
 	pushCertificate  string
 	pushOperationURL string
