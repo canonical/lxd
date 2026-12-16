@@ -1,7 +1,9 @@
 package instance
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 
 	"github.com/canonical/lxd/shared/idmap"
@@ -30,4 +32,19 @@ func RestrictContainerHostDir(dirPath string, idmapSet *idmap.IdmapSet) error {
 	}
 
 	return nil
+}
+
+// CreateContainerHostDir creates dirPath, if it is missing, with the access that RestrictContainerHostDir gives.
+// An existing dirPath is left as it is, as container start and the upgrade patch already restrict it.
+func CreateContainerHostDir(dirPath string, idmapSet *idmap.IdmapSet) error {
+	err := os.Mkdir(dirPath, 0o710)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
+
+		return fmt.Errorf("Failed creating %q: %w", dirPath, err)
+	}
+
+	return RestrictContainerHostDir(dirPath, idmapSet)
 }
