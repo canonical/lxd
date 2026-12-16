@@ -301,8 +301,9 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		//  type: integer
 		//  shortdesc: `skb->priority` value for outgoing traffic
 		"limits.priority": validate.Optional(validate.IsUint32),
-		// lxdmeta:generate(entities=device-nic-{bridged+sriov}; group=device-conf; key=security.mac_filtering)
+		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=security.mac_filtering)
 		// Set this option to `true` to prevent the instance from spoofing another instance’s MAC address.
+		// On an Open vSwitch bridge, only the source MAC address is enforced and the `nftables` firewall driver is required.
 		// ---
 		//  type: bool
 		//  defaultdesc: `false`
@@ -312,6 +313,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=security.ipv4_filtering)
 		// Set this option to `true` to prevent the instance from spoofing another instance’s IPv4 address.
 		// This option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.
+		// The parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.
 		// ---
 		//  type: bool
 		//  defaultdesc: `false`
@@ -321,6 +323,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=security.ipv6_filtering)
 		// Set this option to `true` to prevent the instance from spoofing another instance’s IPv6 address.
 		// This option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.
+		// The parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.
 		// ---
 		//  type: bool
 		//  defaultdesc: `false`
