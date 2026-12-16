@@ -113,13 +113,22 @@ var devlxdEventsGet = devLxdHandler{"/1.0/events", func(d *Daemon, c instance.In
 		typeStr = "config,device"
 	}
 
+	// Keep each known event type once, as every event is matched against the whole list.
+	requestedTypes := strings.Split(typeStr, ",")
+	types := []string{}
+	for _, entry := range []string{"config", "device"} {
+		if shared.StringInSlice(entry, requestedTypes) {
+			types = append(types, entry)
+		}
+	}
+
 	conn, err := shared.WebsocketUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return &devLxdResponse{"internal server error", http.StatusInternalServerError, "raw"}
 	}
 	defer conn.Close() // This ensures the go routine below is ended when this function ends.
 
-	listener, err := d.devlxdEvents.AddListener(c.ID(), conn, strings.Split(typeStr, ","))
+	listener, err := d.devlxdEvents.AddListener(c.ID(), conn, types)
 	if err != nil {
 		return &devLxdResponse{"internal server error", http.StatusInternalServerError, "raw"}
 	}
