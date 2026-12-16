@@ -505,6 +505,14 @@ test_snapshot_schedule() {
   [ "$(lxc list --columns S --format csv)" -ge "3" ]
 
   lxc delete -f c1
+
+  # A project that blocks snapshots gets no snapshot on startup either.
+  lxc project create snap-block -c features.images=false -c restricted=true -c restricted.devices.nic=allow -c restricted.snapshots=block
+  lxc profile show default | lxc profile edit default --project snap-block
+  lxc launch testimage c1 --project snap-block -d "${SMALL_ROOT_DISK}" -c snapshots.schedule='@startup'
+  [ "$(lxc list --project snap-block --columns sS --format csv)" = "RUNNING,0" ]
+  lxc delete -f c1 --project snap-block
+  lxc project delete snap-block
 }
 
 test_snapshot_volume_db_recovery() {
