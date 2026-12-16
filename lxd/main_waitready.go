@@ -32,7 +32,7 @@ func (c *cmdWaitready) Command() *cobra.Command {
 
   This command will block until LXD is reachable over its REST API and
   is done with early start tasks like re-starting previously started
-  containers.
+  instances. If the daemon is shutting down, wait for the next daemon.
 
   Optional flags can be set to wait for additional resources to be ready.
 `
