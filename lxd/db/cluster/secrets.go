@@ -330,6 +330,38 @@ func GetAllBearerIdentitySigningKeys(ctx context.Context, tx *sql.Tx) (map[int64
 	return identityIDToSigningKey, nil
 }
 
+// GetBearerIdentitySigningKeyCreationDate returns the creation date of the token signing key of the identity. It returns
+// an [api.StatusError] with [http.StatusNotFound] if the identity has no signing key.
+func GetBearerIdentitySigningKeyCreationDate(ctx context.Context, tx *sql.Tx, identityID int64) (time.Time, error) {
+	q := `SELECT creation_date FROM secrets WHERE entity_type = ? AND entity_id = ? AND type = ?`
+
+	var creationDates []time.Time
+	scanFunc := func(scan func(dest ...any) error) error {
+		var creationDate time.Time
+		err := scan(&creationDate)
+		if err != nil {
+			return err
+		}
+
+		creationDates = append(creationDates, creationDate)
+		return nil
+	}
+
+	err := query.Scan(ctx, tx, q, scanFunc, EntityType(entity.TypeIdentity), identityID, SecretTypeBearerSigningKey)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("Failed getting bearer identity signing key: %w", err)
+	}
+
+	switch len(creationDates) {
+	case 0:
+		return time.Time{}, api.NewStatusError(http.StatusNotFound, "No token exists for the identity")
+	case 1:
+		return creationDates[0], nil
+	}
+
+	return time.Time{}, errors.New("Encountered more than one signing key for an identity")
+}
+
 // DeleteBearerIdentitySigningKey deletes any signing keys for the identity. It returns an [api.StatusError] with
 // [http.StatusNotFound] if no key exists.
 func DeleteBearerIdentitySigningKey(ctx context.Context, tx *sql.Tx, identityID int64) error {
