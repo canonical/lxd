@@ -183,6 +183,7 @@ readonly test_group_standalone=(
     "apparmor"
     "authn_events"
     "authorization"
+    "operation_access_revocation"
     "ui_initial_access_link"
     "backup_nullable_fields"
     "backup_metadata_pool_config"
