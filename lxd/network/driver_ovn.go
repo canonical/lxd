@@ -8047,6 +8047,7 @@ func (n *ovn) LoadBalancerPoolUpdate(poolName string, loadBalancerPoolPut api.Ne
 
 	var loadBalancerPoolDB *dbCluster.NetworksLoadBalancerPool
 	var loadBalancerPool *api.NetworkLoadBalancerPool
+	var loadBalancerPoolInstanceRows []dbCluster.NetworksLoadBalancerPoolInstanceRow
 
 	// Populated if pool requires an update of the parent load balancer(s).
 	var loadBalancers map[int64]*api.NetworkLoadBalancer
@@ -8076,6 +8077,10 @@ func (n *ovn) LoadBalancerPoolUpdate(poolName string, loadBalancerPoolPut api.Ne
 		loadBalancerPool, err = loadBalancerPoolDB.ToAPI(allConfigs, allInstances)
 		if err != nil {
 			return err
+		}
+
+		for _, instance := range allInstances[loadBalancerPoolDB.Row.ID] {
+			loadBalancerPoolInstanceRows = append(loadBalancerPoolInstanceRows, instance.Row)
 		}
 
 		// Create simple list of instances currently set on the pool.
@@ -8183,7 +8188,12 @@ func (n *ovn) LoadBalancerPoolUpdate(poolName string, loadBalancerPoolPut api.Ne
 
 	dbRevert.Add(func() {
 		_ = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return dbCluster.UpdateNetworksLoadBalancerPool(ctx, tx.Tx(), &loadBalancerPoolDB.Row, loadBalancerPool.Config)
+			err := dbCluster.UpdateNetworksLoadBalancerPool(ctx, tx.Tx(), &loadBalancerPoolDB.Row, loadBalancerPool.Config)
+			if err != nil {
+				return err
+			}
+
+			return dbCluster.SetNetworksLoadBalancerPoolInstanceRows(ctx, tx.Tx(), loadBalancerPoolDB.Row.ID, loadBalancerPoolInstanceRows)
 		})
 	})
 
