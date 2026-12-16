@@ -257,6 +257,23 @@ func VolumeDBCreate(pool Pool, projectName string, volumeName string, volumeDesc
 	}
 
 	err = p.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// Check the project's features again, as they may have changed since the request was checked.
+		if volType == drivers.VolumeTypeCustom {
+			dbProject, err := cluster.GetProject(ctx, tx.Tx(), projectName)
+			if err != nil {
+				return err
+			}
+
+			apiProject, err := dbProject.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			if project.StorageVolumeProjectFromRecord(apiProject, cluster.StoragePoolVolumeTypeCustom) != projectName {
+				return api.StatusErrorf(http.StatusBadRequest, "Project %q does not have features.storage.volumes enabled", projectName)
+			}
+		}
+
 		// Create the database entry for the storage volume.
 		if snapshot {
 			_, err = tx.CreateStorageVolumeSnapshot(ctx, projectName, volumeName, volumeDescription, volDBType, pool.ID(), vol.Config(), creationDate, expiryDate)
@@ -390,6 +407,21 @@ func BucketDBCreate(ctx context.Context, pool Pool, projectName string, memberSp
 	var bucketID int64
 
 	err = p.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		// Check the project's features again, as they may have changed since the request was checked.
+		dbProject, err := cluster.GetProject(ctx, tx.Tx(), projectName)
+		if err != nil {
+			return err
+		}
+
+		apiProject, err := dbProject.ToAPI(ctx, tx.Tx())
+		if err != nil {
+			return err
+		}
+
+		if project.StorageBucketProjectFromRecord(apiProject) != projectName {
+			return api.StatusErrorf(http.StatusBadRequest, "Project %q does not have features.storage.buckets enabled", projectName)
+		}
+
 		// Create the database entry for the storage bucket.
 		bucketID, err = tx.CreateStoragePoolBucket(ctx, p.ID(), projectName, memberSpecific, *bucket)
 
