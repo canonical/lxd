@@ -751,7 +751,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		defer func() { _ = os.Remove(tarFile.Name()) }()
 
 		// Decompress to tarFile temporary file.
-		err = archive.ExtractWithFds(s, decomArgs[0], decomArgs[1:], nil, nil, tarFile)
+		err = archive.ExtractWithFds(s, decomArgs[0], decomArgs[1:], nil, backupFile.Name(), nil, tarFile)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -771,7 +771,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	logger.Debug("Reading backup file info")
-	bInfo, err := backup.GetInfo(s, backupFile, backupFile.Name())
+	bInfo, err := backup.GetInfo(s, backupFile)
 	if err != nil {
 		return response.BadRequest(err)
 	}

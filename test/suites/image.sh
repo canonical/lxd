@@ -199,7 +199,11 @@ test_image_import_dir() {
     tar -C unpacked -xf "$image"
     local fingerprint
     fingerprint="$(lxc image import unpacked | awk '{print $NF;}')"
-    rm -rf "$image" unpacked
+    # sqfs2tar needs a named input for unified image metadata.
+    mksquashfs unpacked image-import-dir.squashfs -noappend -quiet
+    lxc image import image-import-dir.squashfs --alias image-import-dir-squashfs
+    lxc image delete image-import-dir-squashfs
+    rm -rf "$image" unpacked image-import-dir.squashfs
 
     lxc image export "$fingerprint"
     lxc image delete "${fingerprint}"
@@ -1127,7 +1131,7 @@ test_image_import_device_node() {
       exit 1
     fi
 
-    if [ "${format}" == "tar" ]; then
+    if [ "${format}" == "tar" ] || ! { unsquashfs -version 2>&1 || true; } | awk '/^unsquashfs version / { split($3, v, "."); if (v[1] > 4 || (v[1] == 4 && v[2] >= 6)) ok=1 } END { exit !ok }'; then
       echo "${out}" | grep -E 'Cannot mknod: Operation not permitted'
     else
       echo "${out}" | grep 'create_inode: failed to create character device .* because Operation not permitted'
@@ -1149,6 +1153,147 @@ test_image_import_device_node() {
 
     lxc delete c2
     lxc image delete image-mknod
+  done
+
+  sub_test "Non-canonical /dev entries, root dir perms, and SELinux xattrs on tar image unpack"
+  python3 - "${tmpDir}/src-devonly/metadata.yaml" "${tmpDir}/hardened-image.tar" << 'EOF'
+import io
+import sys
+import tarfile
+
+meta_path, out_tar = sys.argv[1], sys.argv[2]
+with open(meta_path, "rb") as mf:
+    meta_bytes = mf.read()
+
+with tarfile.open(out_tar, "w", format=tarfile.PAX_FORMAT) as tf:
+    dot = tarfile.TarInfo("./")
+    dot.type = tarfile.DIRTYPE
+    dot.mode = 0o777
+    dot.uid = 1000
+    dot.gid = 1000
+    tf.addfile(dot)
+
+    meta = tarfile.TarInfo("metadata.yaml")
+    meta.size = len(meta_bytes)
+    meta.mode = 0o644
+    tf.addfile(meta, io.BytesIO(meta_bytes))
+
+    for d in ("rootfs/", "rootfs/dev/", "rootfs/etc/"):
+        di = tarfile.TarInfo(d)
+        di.type = tarfile.DIRTYPE
+        di.mode = 0o755
+        tf.addfile(di)
+
+    sneaky = tarfile.TarInfo("./rootfs/./dev/sneaky")
+    sneaky.size = 6
+    sneaky.mode = 0o644
+    tf.addfile(sneaky, io.BytesIO(b"bypass"))
+
+    sel = tarfile.TarInfo("rootfs/etc/selinux-check")
+    sel.size = 4
+    sel.mode = 0o644
+    sel.pax_headers = {
+        "SCHILY.xattr.user.keep": "kept",
+        "SCHILY.xattr.security.capability": "\x01\x00\x00\x02\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        "SCHILY.xattr.security.selinux": "unconfined_u:object_r:etc_t:s0\x00",
+        "RHT.security.selinux": "unconfined_u:object_r:etc_t:s0",
+    }
+    tf.addfile(sel, io.BytesIO(b"data"))
+    tf.addfile(tarfile.TarInfo("rootfs/etc/selinux-control"))
+EOF
+
+  lxc image import "${tmpDir}/hardened-image.tar" --alias image-tar-hardening
+  lxc init image-tar-hardening c-tar-hardening
+  if lxc file pull c-tar-hardening/dev/sneaky "${tmpDir}/sneaky" 2> /dev/null; then
+    echo "ERROR: Non-canonical /dev entry unexpectedly survived tar image unpack" >&2
+    exit 1
+  fi
+
+  lxc file pull c-tar-hardening/etc/selinux-check "${tmpDir}/selinux-check"
+  if [ "$(storage_backend "${LXD_DIR}")" = "dir" ]; then
+    local ctDir
+    ctDir="${LXD_DIR}/storage-pools/lxdtest-$(basename "${LXD_DIR}")/containers/c-tar-hardening"
+    [ "$(stat -c '%u:%g %a' "${ctDir}")" = "0:0 100" ]
+    check_image_labels "${ctDir}/rootfs"
+  fi
+
+  lxc delete c-tar-hardening
+  lxc image delete image-tar-hardening
+
+  rm -rf "${tmpDir}"
+}
+
+check_image_labels() {
+  python3 - "$1/etc/selinux-check" << 'EOF'
+import errno
+import os
+import sys
+
+p = sys.argv[1]
+assert os.getxattr(p, "user.keep") == b"kept"
+assert "security.capability" in os.listxattr(p)
+
+def label(path):
+    try:
+        return os.getxattr(path, "security.selinux")
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, errno.ENOTSUP):
+            return None
+        raise
+
+assert label(p) == label(os.path.join(os.path.dirname(p), "selinux-control"))
+EOF
+}
+
+test_image_split_root_metadata() {
+  local tmpDir ctDir format
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+  sub_test "Split rootfs images preserve guest metadata and use host SELinux labels"
+  cat > "${tmpDir}/metadata.yaml" << EOF
+architecture: $(uname -m)
+creation_date: 1
+EOF
+  tar -C "${tmpDir}" -cf "${tmpDir}/split-meta.tar" metadata.yaml
+  python3 - "${tmpDir}/split-root.tar" << 'EOF'
+import io
+import sys
+import tarfile
+
+with tarfile.open(sys.argv[1], "w", format=tarfile.PAX_FORMAT) as tf:
+    for name in (".", "etc", "dev", "rootfs", "rootfs/dev"):
+        entry = tarfile.TarInfo(name)
+        entry.type = tarfile.DIRTYPE
+        entry.mode = 0o750 if name == "." else 0o755
+        tf.addfile(entry)
+
+    # Include file data so older unsquashfs can read the fragment table.
+    keep = tarfile.TarInfo("rootfs/dev/keep")
+    data = b"keep\n"
+    keep.size = len(data)
+    tf.addfile(keep, io.BytesIO(data))
+    tf.addfile(tarfile.TarInfo("etc/selinux-control"))
+    entry = tarfile.TarInfo("etc/selinux-check")
+    entry.size = 4
+    entry.mode = 0o644
+    entry.pax_headers = {
+        "SCHILY.xattr.user.keep": "kept",
+        "SCHILY.xattr.security.capability": "\x01\x00\x00\x02\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        "SCHILY.xattr.security.selinux": "unconfined_u:object_r:etc_t:s0\x00",
+    }
+    tf.addfile(entry, io.BytesIO(b"data"))
+EOF
+  tar2sqfs --quiet --no-skip --force "${tmpDir}/split-root.squashfs" < "${tmpDir}/split-root.tar"
+  for format in tar squashfs; do
+    lxc image import "${tmpDir}/split-meta.tar" "${tmpDir}/split-root.${format}" --alias image-split-root
+    lxc init image-split-root c-split-root
+    lxc file pull c-split-root/rootfs/dev/keep "${tmpDir}/nested-dev-keep"
+    if [ "$(storage_backend "${LXD_DIR}")" = "dir" ]; then
+      ctDir="${LXD_DIR}/storage-pools/lxdtest-$(basename "${LXD_DIR}")/containers/c-split-root"
+      [ "$(stat -c %a "${ctDir}/rootfs")" = 750 ]
+      check_image_labels "${ctDir}/rootfs"
+    fi
+    lxc delete c-split-root
+    lxc image delete image-split-root
   done
 
   rm -rf "${tmpDir}"

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -761,6 +762,13 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 	return nil
 }
 
+// customVolumeTarTransformArg builds a GNU tar --transform option that rewrites srcPrefix to "."
+// for archive member names and hardlink targets without altering symlink targets.
+func customVolumeTarTransformArg(srcPrefix string) string {
+	escapedPrefix := strings.ReplaceAll(regexp.QuoteMeta(srcPrefix), "/", `\/`)
+	return "--transform=s/^" + escapedPrefix + `($|\/)/.\1/xS`
+}
+
 // genericVFSBackupUnpack unpacks a non-optimized backup tarball through a storage driver.
 // Returns a post hook function that should be called once the database entries for the restored backup have been
 // created and a revert function that can be used to undo the actions this function performs should something
@@ -788,29 +796,24 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 		if !vol.IsCustomBlock() {
 			// Prepare tar arguments.
 			srcParts := strings.Split(srcPrefix, string(os.PathSeparator))
-			args := append(tarArgs, []string{
-				"-",
-				"--xattrs-include=*",
-				"--restrict",
-				"--force-local",
-				"--numeric-owner",
-				"-C", mountPath,
-			}...)
+			args := append(slices.Clone(tarArgs), "-")
+			args = append(args, archive.CommonTarExtractArgs(mountPath)...)
+			args = append(args, "--no-unquote")
 
 			if vol.Type() == VolumeTypeCustom {
 				// If the volume type is custom, then we need to ensure that we restore the top level
 				// directory's ownership from the backup. We cannot use --strip-components flag because it
 				// removes the top level directory from the unpack list. Instead we use the --transform
 				// flag to remove the prefix path and transform it into the "." current unpack directory.
-				args = append(args, "--transform=s/^"+strings.ReplaceAll(srcPrefix, "/", `\/`)+"/./")
+				args = append(args, customVolumeTarTransformArg(srcPrefix))
 			} else {
 				// For instance volumes, the user created files are stored in the rootfs sub-directory
 				// and so strip-components flag works fine.
-				args = append(args, "--strip-components="+strconv.Itoa(len(srcParts)))
+				args = append(args, "--no-overwrite-dir", "--strip-components="+strconv.Itoa(len(srcParts)))
 			}
 
-			// Directory to unpack comes after other options.
-			args = append(args, srcPrefix)
+			// Pass the directory to unpack after the end-of-options marker.
+			args = append(args, "--", srcPrefix)
 
 			// Extract filesystem volume.
 			d.Logger().Debug("Unpacking "+volTypeName+" filesystem volume", logger.Ctx{"source": srcPrefix, "target": mountPath, "args": fmt.Sprintf("%+v", args)})
@@ -831,7 +834,7 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 				allowedCmds = append(allowedCmds, unpacker[0])
 			}
 
-			err = archive.ExtractWithFds(s, "tar", args, allowedCmds, io.NopCloser(r), f)
+			err = archive.ExtractWithFds(s, "tar", args, allowedCmds, "", io.NopCloser(r), f)
 			if err != nil {
 				return fmt.Errorf("Error starting unpack: %w", err)
 			}
@@ -855,7 +858,7 @@ func genericVFSBackupUnpack(d Driver, s *state.State, vol VolumeCopy, snapshots 
 
 			srcFile := srcPrefix + "." + genericVolumeBlockExtension
 
-			tr, cancelFunc, err := archive.CompressedTarReader(s, context.Background(), r, unpacker, mountPath)
+			tr, cancelFunc, err := archive.CompressedTarReader(s, context.Background(), r, unpacker, "")
 			if err != nil {
 				return err
 			}
