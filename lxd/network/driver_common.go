@@ -591,22 +591,21 @@ func (n *common) configChanged(newNetwork api.NetworkPut) (bool, []string, api.N
 
 // rename the network directory, update database record and update internal variables.
 func (n *common) rename(newName string) error {
-	oldNamePath := shared.VarPath("networks", n.name)
-	newNamePath := shared.VarPath("networks", newName)
+	// The networks directory isn't project aware and is only used by networks in the default project.
+	// Don't touch it for other projects, as it may belong to a same-named network in the default project.
+	if n.project == api.ProjectDefaultName {
+		oldNamePath := shared.VarPath("networks", n.name)
+		newNamePath := shared.VarPath("networks", newName)
 
-	// Clear new directory if exists.
-	if shared.PathExists(newNamePath) {
+		// Clear new directory if exists.
 		_ = os.RemoveAll(newNamePath)
-	}
 
-	// Rename directory to new name.
-	if shared.PathExists(oldNamePath) {
+		// Rename directory to new name.
 		err := os.Rename(oldNamePath, newNamePath)
-		if err != nil {
+		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
-
 	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Rename the database entry.
 		return tx.RenameNetwork(ctx, n.project, n.name, newName)
@@ -641,8 +640,8 @@ func (n *common) delete() error {
 		return err
 	}
 
-	// Cleanup storage.
-	if shared.PathExists(shared.VarPath("networks", n.name)) {
+	// Cleanup storage. The networks directory is only used by networks in the default project.
+	if n.project == api.ProjectDefaultName {
 		_ = os.RemoveAll(shared.VarPath("networks", n.name))
 	}
 
