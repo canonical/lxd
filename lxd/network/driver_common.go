@@ -429,16 +429,20 @@ func (n *common) configChanged(newNetwork api.NetworkPut) (bool, []string, api.N
 
 // rename the network directory, update database record and update internal variables.
 func (n *common) rename(newName string) error {
-	// Clear new directory if exists.
-	if shared.PathExists(shared.VarPath("networks", newName)) {
-		_ = os.RemoveAll(shared.VarPath("networks", newName))
-	}
+	// The networks directory isn't project aware and is only used by networks in the default project.
+	// Don't touch it for other projects, as it may belong to a same-named network in the default project.
+	if n.project == api.ProjectDefaultName {
+		// Clear new directory if exists.
+		if shared.PathExists(shared.VarPath("networks", newName)) {
+			_ = os.RemoveAll(shared.VarPath("networks", newName))
+		}
 
-	// Rename directory to new name.
-	if shared.PathExists(shared.VarPath("networks", n.name)) {
-		err := os.Rename(shared.VarPath("networks", n.name), shared.VarPath("networks", newName))
-		if err != nil {
-			return err
+		// Rename directory to new name.
+		if shared.PathExists(shared.VarPath("networks", n.name)) {
+			err := os.Rename(shared.VarPath("networks", n.name), shared.VarPath("networks", newName))
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -474,8 +478,8 @@ func (n *common) delete() error {
 		return err
 	}
 
-	// Cleanup storage.
-	if shared.PathExists(shared.VarPath("networks", n.name)) {
+	// Cleanup storage. The networks directory is only used by networks in the default project.
+	if n.project == api.ProjectDefaultName {
 		_ = os.RemoveAll(shared.VarPath("networks", n.name))
 	}
 
