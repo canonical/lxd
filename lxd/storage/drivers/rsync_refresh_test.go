@@ -48,3 +48,22 @@ func TestInterruptedRsyncRefresh(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(vol.MountPath(), "partial"))
 	require.NoDirExists(t, snapDir)
 }
+
+func TestCephFSRequiresRsyncXattrFilters(t *testing.T) {
+	binDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "rsync"), []byte("#!/bin/sh\necho 'rsync  version 3.1.2  protocol version 31'\n"), 0o755))
+	t.Setenv("PATH", binDir)
+	t.Setenv("LXD_DIR", t.TempDir())
+
+	d := &cephfs{common: common{name: "pool", logger: logger.Log}}
+	vol := NewVolume(d, d.name, VolumeTypeCustom, ContentTypeFS, "target", nil, nil)
+	args := migration.VolumeTargetArgs{Refresh: true, MigrationType: migration.Type{FSType: migration.MigrationFSType_RSYNC}}
+	err := d.CreateVolumeFromMigration(NewVolumeCopy(vol), nil, args, nil, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "requires rsync 3.1.3")
+	require.NoDirExists(t, vol.MountPath())
+
+	err = d.RestoreVolume(vol, Volume{}, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "requires rsync 3.1.3")
+}
