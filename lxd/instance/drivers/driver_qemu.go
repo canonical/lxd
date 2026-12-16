@@ -84,6 +84,7 @@ import (
 	"github.com/canonical/lxd/shared/osarch"
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/units"
+	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
 )
 
@@ -9954,6 +9955,11 @@ func (d *qemu) cpuTopology(limit string) (*cpuTopology, error) {
 	// Check if pinned or floating.
 	nrLimit, err := strconv.Atoi(limit)
 	if err == nil {
+		// Bound the vCPU count to avoid unbounded loops and allocations for stored configurations.
+		if nrLimit < 1 || nrLimit >= validate.MaxCPUSetValue {
+			return nil, fmt.Errorf("Invalid CPU limit %q (must be between 1 and %d)", limit, validate.MaxCPUSetValue-1)
+		}
+
 		// We're not dealing with a pinned setup.
 		topology.sockets = 1
 		topology.cores = nrLimit
