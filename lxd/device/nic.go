@@ -10,7 +10,6 @@ import (
 
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/network/acl"
-	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/validate"
 )
 
@@ -19,7 +18,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 	// Define a set of default validators for each field name.
 	defaultValidators := map[string]func(value string) error{
 		"acceleration":                         validate.Optional(validate.IsOneOf("none", "sriov")),
-		"name":                                 validate.Optional(validate.IsInterfaceName, func(_ string) error { return nicCheckNamesUnique(instConf) }),
+		"name":                                 validate.Optional(validate.IsInterfaceName, func(value string) error { return nicCheckNameUnique(instConf, value) }),
 		"parent":                               validate.IsAny,
 		"network":                              validate.IsAny,
 		"mtu":                                  validate.Optional(validate.IsNetworkMTU),
@@ -111,20 +110,21 @@ func nicHasAutoGateway(value string) bool {
 	return false
 }
 
-// nicCheckNamesUnique checks that all the NICs in the instConf's expanded devices have a unique (or unset) name.
-func nicCheckNamesUnique(instConf instance.ConfigReader) error {
-	seenNICNames := []string{}
+// nicCheckNameUnique checks that no other NIC in the instConf's expanded devices uses the name.
+// Each NIC validates its own name, so checking only that name keeps validating all NICs linear per NIC.
+func nicCheckNameUnique(instConf instance.ConfigReader, name string) error {
+	found := false
 
 	for _, devConfig := range instConf.ExpandedDevices() {
-		if devConfig["type"] != "nic" || devConfig["name"] == "" {
+		if devConfig["type"] != "nic" || devConfig["name"] != name {
 			continue
 		}
 
-		if shared.StringInSlice(devConfig["name"], seenNICNames) {
-			return fmt.Errorf("Duplicate NIC name detected %q", devConfig["name"])
+		if found {
+			return fmt.Errorf("Duplicate NIC name detected %q", name)
 		}
 
-		seenNICNames = append(seenNICNames, devConfig["name"])
+		found = true
 	}
 
 	return nil
