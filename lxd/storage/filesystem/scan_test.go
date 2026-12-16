@@ -402,3 +402,120 @@ func TestSanitizeReceivedVolume(t *testing.T) {
 		require.ErrorIs(t, statErr, os.ErrNotExist)
 	})
 }
+
+func TestSanitizeReceivedCRIUDir(t *testing.T) {
+	uid := os.Getuid()
+	gid := os.Getgid()
+
+	t.Run("restores permissions and allows regular files and sibling parent symlinks", func(t *testing.T) {
+		dir := t.TempDir()
+		scanTestWriteFile(t, filepath.Join(dir, "action.sh"))
+		scanTestWriteFile(t, filepath.Join(dir, "001", "pages-1.img"))
+		scanTestWriteFile(t, filepath.Join(dir, "final", "core-1.img"))
+		scanTestSymlink(t, "../001", filepath.Join(dir, "final", "parent"))
+		require.NoError(t, os.Chmod(dir, 0o777))
+
+		require.NoError(t, sanitizeReceivedCRIUDir(dir, uid, gid, 0o700))
+
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+		_, err = os.Lstat(filepath.Join(dir, "final", "parent"))
+		require.NoError(t, err)
+	})
+
+	t.Run("rejects disallowed symlinks, hard links, and special files while locking directory", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			setup func(t *testing.T, dir string) string
+		}{
+			{
+				name: "external symlink",
+				setup: func(t *testing.T, dir string) string {
+					p := filepath.Join(dir, "final", "restore.log")
+					scanTestSymlink(t, "/etc/shadow", p)
+					return p
+				},
+			},
+			{
+				name: "escaping parent symlink",
+				setup: func(t *testing.T, dir string) string {
+					p := filepath.Join(dir, "final", "parent")
+					scanTestSymlink(t, "../../outside", p)
+					return p
+				},
+			},
+			{
+				name: "self-referential parent symlink",
+				setup: func(t *testing.T, dir string) string {
+					p := filepath.Join(dir, "final", "parent")
+					scanTestSymlink(t, "../final", p)
+					return p
+				},
+			},
+			{
+				name: "dangling parent symlink",
+				setup: func(t *testing.T, dir string) string {
+					p := filepath.Join(dir, "final", "parent")
+					scanTestSymlink(t, "../001", p)
+					return p
+				},
+			},
+			{
+				name: "parent symlink targeting symlink",
+				setup: func(t *testing.T, dir string) string {
+					scanTestSymlink(t, "/etc", filepath.Join(dir, "001"))
+					p := filepath.Join(dir, "final", "parent")
+					scanTestSymlink(t, "../001", p)
+					return p
+				},
+			},
+			{
+				name: "root-level parent symlink",
+				setup: func(t *testing.T, dir string) string {
+					scanTestMkdir(t, filepath.Join(dir, "001"))
+					p := filepath.Join(dir, "parent")
+					scanTestSymlink(t, "../001", p)
+					return p
+				},
+			},
+			{
+				name: "hard-linked file",
+				setup: func(t *testing.T, dir string) string {
+					outside := filepath.Join(t.TempDir(), "outside")
+					scanTestWriteFile(t, outside)
+					dst := filepath.Join(dir, "final", "pages-1.img")
+					scanTestMkdir(t, filepath.Dir(dst))
+					require.NoError(t, os.Link(outside, dst))
+					return dst
+				},
+			},
+			{
+				name: "fifo",
+				setup: func(t *testing.T, dir string) string {
+					scanTestMkdir(t, filepath.Join(dir, "final"))
+					p := filepath.Join(dir, "final", "pipe")
+					scanTestMkfifo(t, p)
+					return p
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				badPath := tc.setup(t, dir)
+				require.NoError(t, os.Chmod(dir, 0o777))
+
+				err := sanitizeReceivedCRIUDir(dir, uid, gid, 0o700)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "CRIU state directory contained disallowed entries")
+
+				info, statErr := os.Stat(dir)
+				require.NoError(t, statErr)
+				assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+
+				_, statErr = os.Lstat(badPath)
+				require.ErrorIs(t, statErr, os.ErrNotExist)
+			})
+		}
+	})
+}
