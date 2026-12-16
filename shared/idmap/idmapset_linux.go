@@ -577,7 +577,7 @@ func (set *IdmapSet) doUidshiftIntoContainer(dir string, testmode bool, how stri
 	dir = filepath.Join(tmp, filepath.Base(absDir))
 	dir = strings.TrimRight(dir, "/")
 
-	hardLinks := []uint64{}
+	hardLinks := map[uint64]struct{}{}
 	convert := func(path string, fi os.FileInfo, err error) (e error) {
 		if err != nil {
 			return err
@@ -605,14 +605,13 @@ func (set *IdmapSet) doUidshiftIntoContainer(dir string, testmode bool, how stri
 		}
 
 		if stat.Nlink >= 2 {
-			for _, linkInode := range hardLinks {
-				// File was already shifted through hardlink
-				if linkInode == stat.Ino {
-					return nil
-				}
+			// File was already shifted through hardlink
+			_, seen := hardLinks[stat.Ino]
+			if seen {
+				return nil
 			}
 
-			hardLinks = append(hardLinks, stat.Ino)
+			hardLinks[stat.Ino] = struct{}{}
 		}
 
 		isSymlink := stat.Mode&unix.S_IFMT == unix.S_IFLNK
