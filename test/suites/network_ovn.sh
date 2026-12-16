@@ -239,7 +239,7 @@ test_network_ovn() {
   lxc network set "${ovn_network}" ipv4.address=10.24.140.1/24
 
   # Check this created the correct number of entries.
-  tables["ACL"]=15
+  tables["ACL"]=31
   tables["Address_Set"]=2
   tables["DHCP_Options"]=2
   tables["HA_Chassis"]=1
@@ -1692,11 +1692,273 @@ test_network_ovn() {
   test_network_ovn_cleanup_bgp
   unset -f test_network_ovn_cleanup_bgp
 
+  network_ovn_acl_security
+
   # Validate northbound database is now empty.
   reset_row_count
   assert_row_count
 
   unset_ovn_configuration
+}
+
+network_ovn_acl_security() {
+  sub_test "OVN ACL security enforcement and edge cases"
+
+  local uplink="upacl$$"
+  local ovn_a="ovna$$"
+  local ovn_b="ovnb$$"
+  local acl_deny="acl-deny-$$"
+  local acl_peer="acl-peer-$$"
+  local acl_rev="acl-rev-$$"
+  local acl_log="acl-log-$$"
+  local acl_cidr="acl-cidr-$$"
+
+  lxc network create "${uplink}" \
+    ipv4.address=10.10.20.1/24 ipv4.nat=true \
+    ipv4.dhcp.ranges=10.10.20.2-10.10.20.199 \
+    ipv4.ovn.ranges=10.10.20.200-10.10.20.254 \
+    ipv6.address=fd42:4242:4242:1020::1/64 ipv6.nat=true \
+    ipv6.ovn.ranges=fd42:4242:4242:1020::200-fd42:4242:4242:1020::254 \
+    ipv4.routes=192.0.2.0/24 ipv6.routes=2001:db8:1:2::/64
+
+  lxc network create "${ovn_a}" --type=ovn network="${uplink}" \
+    ipv4.address=10.10.21.1/24 ipv4.nat=true \
+    ipv6.address=fd42:4242:4242:1021::1/64 ipv6.nat=true
+
+  lxc network create "${ovn_b}" --type=ovn network="${uplink}" \
+    ipv4.address=10.10.22.1/24 ipv4.nat=true \
+    ipv6.address=fd42:4242:4242:1022::1/64 ipv6.nat=true
+
+  lxc network peer create "${ovn_a}" peera "${ovn_b}"
+  lxc network peer create "${ovn_b}" peerb "${ovn_a}"
+
+  # 1. Baseline DHCP and Router Solicitation rules are scoped to router / standard destinations (0002).
+  ovn-nbctl --bare --columns=match find acl | grep -F 'ip4.dst == 10.10.21.1 && udp.dst == 67'
+  ovn-nbctl --bare --columns=match find acl | grep -F 'ip6.dst == fd42:4242:4242:1021::1 && udp.dst == 547'
+  ovn-nbctl --bare --columns=match find acl | grep -F 'ip6.dst == ff02::2 && nd_rs'
+  ! ovn-nbctl --bare --columns=match find acl | grep -F 'udp.dst == 67' | grep -vF 'ip4.dst ==' || false
+
+  # Launch two instances on ovn_a and configure their IPv4 addresses.
+  lxc network acl create "${acl_deny}"
+  lxc network set "${ovn_a}" security.acls="${acl_deny}"
+
+  lxc launch testimage acl-c1 --network "${ovn_a}"
+  lxc launch testimage acl-c2 --network "${ovn_a}"
+
+  local ovn_a_id c1_uuid c2_uuid c1_lsp c2_lsp c1_ip4 c2_ip4
+  ovn_a_id="$(lxd sql global --format csv "SELECT id FROM networks WHERE name = '${ovn_a}'")"
+  c1_uuid="$(lxc query /1.0/instances/acl-c1 | jq --raw-output --exit-status '.config."volatile.uuid"')"
+  c2_uuid="$(lxc query /1.0/instances/acl-c2 | jq --raw-output --exit-status '.config."volatile.uuid"')"
+  c1_lsp="lxd-net${ovn_a_id}-instance-${c1_uuid}-eth0"
+  c2_lsp="lxd-net${ovn_a_id}-instance-${c2_uuid}-eth0"
+  c1_ip4="$(ovn-nbctl get logical_switch_port "${c1_lsp}" dynamic_addresses | tr -d '"' | cut -d' ' -f2)"
+  c2_ip4="$(ovn-nbctl get logical_switch_port "${c2_lsp}" dynamic_addresses | tr -d '"' | cut -d' ' -f2)"
+  lxc exec acl-c1 -- ip -4 addr add "${c1_ip4}/24" dev eth0
+  lxc exec acl-c1 -- ip -4 route add default via 10.10.21.1 dev eth0
+  lxc exec acl-c2 -- ip -4 addr add "${c2_ip4}/24" dev eth0
+  lxc exec acl-c2 -- ip -4 route add default via 10.10.21.1 dev eth0
+
+  # 2. Egress ACLs use from-lport with apply-after-lb=true and block VIP DNAT bypass (0003).
+  local c1_egress_uuid
+  c1_egress_uuid="$(ovn-nbctl --bare --columns=_uuid find acl "match=\"inport == \\\"${c1_lsp}\\\"\"" | head -n1)"
+  [ -n "${c1_egress_uuid}" ]
+  [ "$(ovn-nbctl get acl "${c1_egress_uuid}" direction)" = "from-lport" ]
+  [ "$(ovn-nbctl get acl "${c1_egress_uuid}" options:apply-after-lb)" = '"true"' ]
+
+  # Create a network forward VIP pointing to acl-c2 and allow only the VIP (not acl-c2's backend IP).
+  # Because egress ACLs run after LB/DNAT (apply-after-lb=true), pinging the VIP must still be blocked.
+  lxc network forward create "${ovn_a}" 192.0.2.50 target_address="${c2_ip4}"
+  lxc network acl rule add "${acl_deny}" egress action=allow protocol=icmp4 destination=192.0.2.50/32
+  lxc network acl rule add "${acl_deny}" ingress action=allow protocol=icmp4 source="${c1_ip4}/32"
+  ! lxc exec acl-c1 -- ping -c1 -W2 192.0.2.50 || false
+
+  # Allowing the real backend IP permits traffic as expected.
+  lxc network acl rule add "${acl_deny}" egress action=allow protocol=icmp4 destination="${c2_ip4}/32"
+  lxc exec acl-c1 -- ping -c1 -W2 "${c2_ip4}"
+
+  lxc network forward delete "${ovn_a}" 192.0.2.50
+  lxc network acl rule remove "${acl_deny}" egress action=allow protocol=icmp4 destination=192.0.2.50/32
+  lxc network acl rule remove "${acl_deny}" egress action=allow protocol=icmp4 destination="${c2_ip4}/32"
+  lxc network acl rule remove "${acl_deny}" ingress action=allow protocol=icmp4 source="${c1_ip4}/32"
+
+  # 3. Referenced ACL port group is created when updating an already-attached ACL (0004),
+  #    and security.acls.default.egress.logged=true is honored on from-lport default rule.
+  lxc network acl create "${acl_log}"
+  lxc network acl rule add "${acl_deny}" ingress action=allow source="${acl_log}"
+  local acl_log_id
+  acl_log_id="$(lxd sql global --format csv "SELECT id FROM networks_acls WHERE name = '${acl_log}'")"
+  ovn-nbctl --bare --columns=name find port_group | grep -Fx "lxd_acl${acl_log_id}"
+  lxc network acl rule remove "${acl_deny}" ingress action=allow source="${acl_log}"
+
+  lxc network set "${ovn_a}" security.acls="${acl_log}" security.acls.default.egress.logged=true
+  c1_egress_uuid="$(ovn-nbctl --bare --columns=_uuid find acl "match=\"inport == \\\"${c1_lsp}\\\"\"" | head -n1)"
+  [ "$(ovn-nbctl get acl "${c1_egress_uuid}" direction)" = "from-lport" ]
+  [ "$(ovn-nbctl get acl "${c1_egress_uuid}" log)" = "true" ]
+  lxc network unset "${ovn_a}" security.acls.default.egress.logged
+  lxc network set "${ovn_a}" security.acls="${acl_deny}"
+  lxc network acl delete "${acl_log}"
+
+  # 4. Cross-network peer references are rejected across all attachment vectors and reverse order (0005),
+  #    and egress-only peer references block peer deletion (0009).
+  lxc network acl create "${acl_peer}"
+  lxc network acl rule add "${acl_peer}" egress action=allow destination="@${ovn_a}/peera"
+
+  # Egress-only peer reference must prevent deleting peera (0009).
+  ! lxc network peer delete "${ovn_a}" peera || false
+
+  # Network attachment on ovn_b must fail.
+  ! lxc network set "${ovn_b}" security.acls="${acl_peer}" || false
+
+  # Direct instance NIC attachment on ovn_b must fail.
+  ! lxc init testimage acl-peer-inst --network "${ovn_b}" --device "eth0,security.acls=${acl_peer}" || false
+
+  # Profile NIC attachment on ovn_b must fail.
+  lxc profile create "prof-peer-$$"
+  ! lxc profile device add "prof-peer-$$" eth0 nic network="${ovn_b}" security.acls="${acl_peer}" || false
+  lxc profile delete "prof-peer-$$"
+
+  # Reverse order: attach empty ACL to ovn_b, then add rule referencing ovn_a's peer — must fail.
+  lxc network acl create "${acl_rev}"
+  lxc network set "${ovn_b}" security.acls="${acl_rev}"
+  ! lxc network acl rule add "${acl_rev}" egress action=allow destination="@${ovn_a}/peera" || false
+  lxc network unset "${ovn_b}" security.acls
+  lxc network acl delete "${acl_rev}"
+
+  # 5. CIDR host bits and IPv4-mapped IPv6 subjects are canonicalized (0006).
+  lxc network acl create "${acl_cidr}"
+  lxc network acl rule add "${acl_cidr}" ingress action=allow source=192.0.2.5/24
+  lxc network acl rule add "${acl_cidr}" ingress action=allow source=2001:db8::5/64
+  lxc network acl rule add "${acl_cidr}" ingress action=allow source=::ffff:192.0.2.1
+  lxc network set "${ovn_a}" security.acls="${acl_deny},${acl_cidr}"
+  ovn-nbctl --bare --columns=match find acl | grep -F 'ip4.src == 192.0.2.0/24'
+  ovn-nbctl --bare --columns=match find acl | grep -F 'ip6.src == 2001:db8::/64'
+  ovn-nbctl --bare --columns=match find acl | grep -F 'ip4.src == 192.0.2.1'
+  lxc network set "${ovn_a}" security.acls="${acl_deny}"
+  lxc network acl delete "${acl_cidr}"
+
+  # 6. ACL ID-prefix deletion safety in both directions (0007).
+  local short_acl long_acl short_id long_id
+  short_acl="acl-id-short-$$"
+  lxc network acl create "${short_acl}"
+  short_id="$(lxd sql global --format csv "SELECT id FROM networks_acls WHERE name = '${short_acl}'")"
+  # Create ACLs until we obtain one whose ID starts with short_id (e.g. short_id*10).
+  local extra_acls=()
+  local target_id=$((short_id * 10))
+  local cur_id="${short_id}"
+  while [ "${cur_id}" -lt "${target_id}" ]; do
+    local tmp_acl="acl-pad-${cur_id}-$$"
+    lxc network acl create "${tmp_acl}"
+    cur_id="$(lxd sql global --format csv "SELECT id FROM networks_acls WHERE name = '${tmp_acl}'")"
+    if [ "${cur_id}" -eq "${target_id}" ]; then
+      long_acl="${tmp_acl}"
+    else
+      extra_acls+=("${tmp_acl}")
+    fi
+  done
+  for tmp_acl in "${extra_acls[@]}"; do
+    lxc network acl delete "${tmp_acl}"
+  done
+  long_id="${target_id}"
+
+  lxc network set "${ovn_a}" security.acls="${short_acl},${long_acl}"
+  ovn-nbctl --bare --columns=name find port_group | grep -Fx "lxd_acl${short_id}"
+  ovn-nbctl --bare --columns=name find port_group | grep -Fx "lxd_acl${long_id}"
+
+  # Detach/delete short_id ACL and verify long_id port group survives.
+  lxc network set "${ovn_a}" security.acls="${long_acl}"
+  lxc network acl delete "${short_acl}"
+  ! ovn-nbctl --bare --columns=name find port_group | grep -Fx "lxd_acl${short_id}" || false
+  ovn-nbctl --bare --columns=name find port_group | grep -Fx "lxd_acl${long_id}"
+
+  # Clean up long_acl and restore acl_deny.
+  lxc network set "${ovn_a}" security.acls="${acl_deny}"
+  lxc network acl delete "${long_acl}"
+
+  # 7. Long NIC name with default ACL logging does not exceed OVN's 63-char name limit (0008).
+  lxc network set "${ovn_a}" security.acls.default.ingress.logged=true security.acls.default.egress.logged=true
+  lxc init testimage acl-longnic --network "${ovn_a}"
+  lxc config device remove acl-longnic eth0
+  lxc config device add acl-longnic "eth01234567890123456789012345678901234567890" nic network="${ovn_a}"
+  lxc start acl-longnic
+  local acl_name
+  while IFS= read -r acl_name; do
+    [ -z "${acl_name}" ] && continue
+    [ "${#acl_name}" -le 63 ]
+  done <<< "$(ovn-nbctl --bare --columns=name find acl)"
+  lxc delete -f acl-longnic
+  lxc network unset "${ovn_a}" security.acls.default.ingress.logged
+  lxc network unset "${ovn_a}" security.acls.default.egress.logged
+
+  # 8. Per-NIC security.acls.default.*.action cannot bypass network default action (0013).
+  # Network has security.acls=acl_deny (default reject); NIC cannot override to allow.
+  ! lxc config device set acl-c1 eth0 security.acls="${acl_deny}" security.acls.default.egress.action=allow || false
+
+  # Restricted project enforces the same rule.
+  local default_pool
+  default_pool="$(lxc profile device get default root pool)"
+  lxc project create "proj-acl-$$" \
+    -c features.images=false -c features.profiles=true -c features.networks=false \
+    -c restricted=true -c "restricted.networks.access=${ovn_a}"
+  lxc profile device add default root disk path=/ pool="${default_pool}" --project "proj-acl-$$"
+  if lxc init testimage acl-proj-c1 --project "proj-acl-$$" --network "${ovn_a}" \
+    --device "eth0,security.acls=${acl_deny}" \
+    --device "eth0,security.acls.default.egress.action=allow"; then
+    echo "ERROR: Restricted project NIC unexpectedly overrode network ACL default action" >&2
+    exit 1
+  fi
+  lxc project delete "proj-acl-$$"
+
+  # Runtime tightening: network allow -> reject updates NIC default egress ACL to reject.
+  lxc network set "${ovn_a}" security.acls.default.egress.action=allow
+  lxc config device set acl-c1 eth0 security.acls="${acl_deny}" security.acls.default.egress.action=allow
+  lxc network set "${ovn_a}" security.acls.default.egress.action=reject
+  c1_egress_uuid="$(ovn-nbctl --bare --columns=_uuid find acl "match=\"inport == \\\"${c1_lsp}\\\"\"" | head -n1)"
+  [ "$(ovn-nbctl get acl "${c1_egress_uuid}" action)" = "reject" ]
+  lxc config device unset acl-c1 eth0 security.acls.default.egress.action
+  lxc config device unset acl-c1 eth0 security.acls
+
+  # Backward compatibility: when network has NO security.acls, NIC may set default.egress.action=allow.
+  lxc init testimage acl-compat --network "${ovn_b}" \
+    --device "eth0,security.acls=${acl_deny}" \
+    --device "eth0,security.acls.default.egress.action=allow"
+  lxc delete -f acl-compat
+
+  # 9. Startup patch network_ovn_acl_rules retries when OVN is unreachable and upgrades legacy to-lport egress default ACLs (0012).
+  local c2_egress_uuid orig_nb_conn
+  lxc config set acl-c2 boot.autostart=false
+  c2_egress_uuid="$(ovn-nbctl --bare --columns=_uuid find acl "match=\"inport == \\\"${c2_lsp}\\\"\"" | head -n1)"
+  ovn-nbctl set acl "${c2_egress_uuid}" direction=to-lport action=allow
+  ovn-nbctl remove acl "${c2_egress_uuid}" options apply-after-lb
+  lxd sql local "DELETE FROM patches WHERE name='network_ovn_acl_rules'"
+
+  # Retry resilience: with OVN unreachable, LXD starts without crashing and leaves the patch unrecorded.
+  orig_nb_conn="$(lxc config get network.ovn.northbound_connection)"
+  lxc config set network.ovn.northbound_connection="tcp:127.0.0.1:1"
+  shutdown_lxd "${LXD_DIR}"
+  respawn_lxd "${LXD_DIR}" true
+  ! lxd sql local --format csv "SELECT name FROM patches WHERE name='network_ovn_acl_rules'" | grep -Fx "network_ovn_acl_rules" || false
+
+  # Restore OVN connection and restart; patch must now run, record itself, and upgrade the legacy ACL.
+  lxc config set network.ovn.northbound_connection="${orig_nb_conn}"
+  shutdown_lxd "${LXD_DIR}"
+  respawn_lxd "${LXD_DIR}" true
+  lxd sql local --format csv "SELECT name FROM patches WHERE name='network_ovn_acl_rules'" | grep -Fx "network_ovn_acl_rules"
+  c2_egress_uuid="$(ovn-nbctl --bare --columns=_uuid find acl "match=\"inport == \\\"${c2_lsp}\\\"\"" | head -n1)"
+  [ "$(ovn-nbctl get acl "${c2_egress_uuid}" direction)" = "from-lport" ]
+  [ "$(ovn-nbctl get acl "${c2_egress_uuid}" action)" = "allow-related" ]
+  [ "$(ovn-nbctl get acl "${c2_egress_uuid}" options:apply-after-lb)" = '"true"' ]
+
+  # Cleanup everything so assert_row_count verifies zero leaked OVN NB rows.
+  lxc delete -f acl-c1 acl-c2
+  lxc network unset "${ovn_a}" security.acls
+  lxc network unset "${ovn_a}" security.acls.default.egress.action
+  lxc network acl delete "${acl_peer}"
+  lxc network acl delete "${acl_deny}"
+  lxc network peer delete "${ovn_a}" peera
+  lxc network peer delete "${ovn_b}" peerb
+  lxc network delete "${ovn_a}"
+  lxc network delete "${ovn_b}"
+  lxc network delete "${uplink}"
 }
 
 wait_for_pool_status() {
