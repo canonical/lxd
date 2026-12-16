@@ -1800,6 +1800,11 @@ func identityDelete(d *Daemon, r *http.Request) response.Response {
 func newIdentityNotificationFunc(s *state.State, r *http.Request, networkCert *shared.CertInfo, serverCert *shared.CertInfo) identityNotificationFunc {
 	return func(action lifecycle.IdentityAction, authenticationMethod string, identifier string, updateCache bool) (*api.EventLifecycle, error) {
 		if updateCache {
+			// Reload the local identity cache before notifying other cluster members, so that a failed
+			// notification cannot leave a removed or replaced certificate trusted on this member.
+			authConnRelease(r.Context())
+			s.UpdateIdentityCache()
+
 			// Send a notification to other cluster members to refresh their identity cache.
 			notifier, err := cluster.NewNotifier(s, networkCert, serverCert, cluster.NotifyAlive)
 			if err != nil {
@@ -1980,7 +1985,7 @@ func updateIdentityCache(d *Daemon) {
 		logger.Warn("Failed to update identity cache", logger.Ctx{"err": err})
 	}
 
-	// Close any active event or SFTP streams whose certificate is no longer trusted.
+	// Close any active connections whose certificate is no longer trusted.
 	d.authConns.closeUntrusted()
 }
 

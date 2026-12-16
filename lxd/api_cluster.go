@@ -2090,6 +2090,7 @@ func clusterNodeDelete(d *Daemon, r *http.Request) response.Response {
 				return response.SmartError(err)
 			}
 
+			authConnRelease(r.Context())
 			s.UpdateIdentityCache()
 		}
 
@@ -2241,6 +2242,7 @@ func clusterNodeDelete(d *Daemon, r *http.Request) response.Response {
 	// Refresh the trusted certificate cache now that the member certificate has been removed.
 	// We do not need to notify the other members here because the next heartbeat will trigger member change
 	// detection and updateIdentityCache is called as part of that.
+	authConnRelease(r.Context())
 	s.UpdateIdentityCache()
 
 	// Ensure all images are available after this node has been deleted.
@@ -2453,8 +2455,12 @@ func updateClusterCertificate(ctx context.Context, s *state.State, gateway *clus
 	s.Endpoints.NetworkUpdateCert(cert)
 	gateway.NetworkUpdateCert(cert)
 
-	// LoadClusterCert also reloads the CA and revocation list from disk. Refreshing the identity cache closes any event
-	// or SFTP streams whose certificate they no longer accept.
+	// LoadClusterCert also reloads the CA and revocation list from disk. Refreshing the identity cache closes any
+	// connections whose certificate they no longer accept.
+	if r != nil {
+		authConnRelease(r.Context())
+	}
+
 	s.UpdateIdentityCache()
 
 	// Resolve warning of this type

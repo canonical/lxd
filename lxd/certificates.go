@@ -1120,6 +1120,11 @@ func doCertificateUpdate(ctx context.Context, d *Daemon, dbInfo api.Certificate,
 		return response.SmartError(err)
 	}
 
+	// Reload the identity cache before notifying other cluster members, so that a failed notification cannot
+	// leave a replaced certificate trusted on this member.
+	authConnRelease(r.Context())
+	s.UpdateIdentityCache()
+
 	// Notify other cluster members to update their identity cache.
 	notifier, err := cluster.NewNotifier(s, networkCert, s.ServerCert(), cluster.NotifyAlive)
 	if err != nil {
@@ -1237,6 +1242,12 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	// Reload the local cache immediately after the deletion is committed, independently of the peer notification
+	// below. This refreshes the local identity cache and closes any connections authenticated with the removed
+	// certificate even when notifying another cluster member fails.
+	authConnRelease(r.Context())
+	s.UpdateIdentityCache()
 
 	// Notify other cluster members so that they update their identity cache.
 	notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
