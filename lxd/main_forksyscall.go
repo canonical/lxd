@@ -398,6 +398,11 @@ static void mount_emulate(void)
 		data = advance_arg(false);
 	}
 
+	// FUSE gets the caller's IDs in the container's user namespace, -1
+	// when unmapped, which seteuid() and setegid() would ignore.
+	if (use_fuse && (uid == (uid_t)-1 || gid == (gid_t)-1))
+		_exit(EXIT_FAILURE);
+
 	fd_userns = preserve_ns(-ESRCH, ns_fd, "user");
 	if (fd_userns < 0)
 		_exit(EXIT_FAILURE);
