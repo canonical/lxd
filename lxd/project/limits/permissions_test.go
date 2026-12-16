@@ -862,6 +862,33 @@ func TestCheckProject_Restricted(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// An empty restriction value is the same as an unset key, so the default of the restriction applies.
+func TestAllowProjectUpdate_EmptyRestrictionUsesDefault(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	devices, err := cluster.APIToDevices(map[string]map[string]string{"host": {"type": "disk", "source": "/srv", "path": "/mnt"}})
+	require.NoError(t, err)
+
+	err = cluster.CreateInstanceDevices(ctx, tx.Tx(), instanceID, devices)
+	require.NoError(t, err)
+
+	// The default restricted.devices.disk value only allows disks backed by a pool.
+	config := map[string]string{"restricted": "true", "features.profiles": "true", "restricted.devices.disk": ""}
+	err = limits.AllowProjectUpdate(ctx, nil, tx, "p1", config, []string{"restricted.devices.disk"})
+	assert.Error(t, err)
+}
+
 // A restricted project cannot use push mode migration, which would make the server connect out.
 func TestAllowPushModeMigration_Restricted(t *testing.T) {
 	err := limits.AllowPushModeMigration(map[string]string{"restricted": "true"})
