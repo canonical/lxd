@@ -575,6 +575,7 @@ You can specify this option instead of specifying the `nictype` directly.
 :type: "bool"
 Set this option to `true` to prevent the instance from spoofing another instance’s IPv4 address.
 This option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.
+The parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.
 ```
 
 ```{config:option} security.ipv6_filtering device-nic-bridged-device-conf
@@ -584,6 +585,7 @@ This option enables {config:option}`device-nic-bridged-device-conf:security.mac_
 :type: "bool"
 Set this option to `true` to prevent the instance from spoofing another instance’s IPv6 address.
 This option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.
+The parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.
 ```
 
 ```{config:option} security.mac_filtering device-nic-bridged-device-conf
@@ -592,6 +594,7 @@ This option enables {config:option}`device-nic-bridged-device-conf:security.mac_
 :shortdesc: "Whether to prevent the instance from spoofing a MAC address"
 :type: "bool"
 Set this option to `true` to prevent the instance from spoofing another instance’s MAC address.
+On an Open vSwitch bridge, only the source MAC address is enforced and the `nftables` firewall driver is required.
 ```
 
 ```{config:option} security.port_isolation device-nic-bridged-device-conf
@@ -653,6 +656,7 @@ In `l2` mode, this option specifies the IPv4 address of the gateway.
 :shortdesc: "Custom policy routing table ID to add IPv4 static routes to"
 :type: "integer"
 The custom policy routing table is in addition to the main routing table.
+The `unspec` (0) and `local` (255) routing tables cannot be used.
 ```
 
 ```{config:option} ipv6.address device-nic-ipvlan-device-conf
@@ -676,6 +680,7 @@ In `l2` mode, this option specifies the IPv6 address of the gateway.
 :shortdesc: "Custom policy routing table ID to add IPv6 static routes to"
 :type: "integer"
 The custom policy routing table is in addition to the main routing table.
+The `unspec` (0) and `local` (255) routing tables cannot be used.
 ```
 
 ```{config:option} mode device-nic-ipvlan-device-conf
@@ -1155,6 +1160,7 @@ Possible values are `auto` and `none`.
 :shortdesc: "Custom policy routing table ID to add IPv4 static routes to"
 :type: "integer"
 The custom policy routing table is in addition to the main routing table.
+The `unspec` (0) and `local` (255) routing tables cannot be used.
 ```
 
 ```{config:option} ipv4.neighbor_probe device-nic-routed-device-conf
@@ -1194,6 +1200,7 @@ Possible values are `auto` and `none`.
 :shortdesc: "Custom policy routing table ID to add IPv6 static routes to"
 :type: "integer"
 The custom policy routing table is in addition to the main routing table.
+The `unspec` (0) and `local` (255) routing tables cannot be used.
 ```
 
 ```{config:option} ipv6.neighbor_probe device-nic-routed-device-conf
