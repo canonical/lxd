@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/x509"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"io/fs"
@@ -85,6 +87,9 @@ const qemuNetDevIDPrefix = "lxd_"
 
 // qemuSparseUSBPorts is the amount of sparse USB ports for VMs.
 const qemuSparseUSBPorts = 4
+
+// qemuAgentCertMaxSize is the maximum size of an agent certificate or key file.
+const qemuAgentCertMaxSize = 64 * 1024
 
 var errQemuAgentOffline = fmt.Errorf("LXD VM agent isn't currently running")
 
@@ -568,7 +573,42 @@ func (d *qemu) generateAgentCert() (string, string, string, string, error) {
 		return "", "", "", "", err
 	}
 
+	for _, f := range []struct {
+		name     string
+		contents []byte
+	}{
+		{name: "agent.crt", contents: agentCert},
+		{name: "agent-client.crt", contents: clientCert},
+		{name: "agent-client.key", contents: clientKey},
+	} {
+		if len(f.contents) > qemuAgentCertMaxSize {
+			return "", "", "", "", fmt.Errorf("Agent TLS material %q is larger than %d bytes", f.name, qemuAgentCertMaxSize)
+		}
+	}
+
+	// The files can come with an image or a backup, and signing with a large RSA key costs a lot of CPU on
+	// each agent connection. LXD only generates EC keys.
+	err = validateAgentClientKey(clientKey)
+	if err != nil {
+		return "", "", "", "", err
+	}
+
 	return string(agentCert), string(agentKey), string(clientCert), string(clientKey), nil
+}
+
+// validateAgentClientKey checks that the agent client key is an EC private key.
+func validateAgentClientKey(key []byte) error {
+	block, _ := pem.Decode(key)
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		return errors.New("Agent client key is not an EC private key")
+	}
+
+	_, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("Failed parsing agent client key: %w", err)
+	}
+
+	return nil
 }
 
 // Freeze freezes the instance.
