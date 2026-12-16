@@ -802,6 +802,31 @@ func TestAllowProfileUpdate_MissingProfileFails(t *testing.T) {
 	assert.True(t, api.StatusErrorCheck(err, 404))
 }
 
+// A restricted key recorded since the request was checked, here on an instance, must fail the project check.
+func TestCheckProject_Restricted(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = limits.CheckProject(ctx, nil, tx, "p1")
+	assert.NoError(t, err)
+
+	err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instanceID, map[string]string{"security.privileged": "true"})
+	require.NoError(t, err)
+
+	err = limits.CheckProject(ctx, nil, tx, "p1")
+	assert.Error(t, err)
+}
+
 // A restricted project cannot use push mode migration, which would make the server connect out.
 func TestAllowPushModeMigration_Restricted(t *testing.T) {
 	err := limits.AllowPushModeMigration(map[string]string{"restricted": "true"})
