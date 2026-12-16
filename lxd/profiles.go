@@ -24,6 +24,7 @@ import (
 	"github.com/canonical/lxd/lxd/lifecycle"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project"
+	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
@@ -418,6 +419,22 @@ func profilesPost(d *Daemon, r *http.Request) response.Response {
 		current, _ := dbCluster.GetProfile(ctx, tx.Tx(), p.Name, req.Name)
 		if current != nil {
 			return errors.New("The profile already exists")
+		}
+
+		// Check the project restrictions in the transaction that records the profile, so that a concurrent
+		// change cannot record a profile the project does not allow. A project that inherits the profiles
+		// of the profile project is checked as well.
+		checkProjects := []string{p.Name}
+		requestProjectName := request.ProjectParam(r)
+		if requestProjectName != p.Name {
+			checkProjects = append(checkProjects, requestProjectName)
+		}
+
+		for _, checkProject := range checkProjects {
+			err = limits.AllowProfileCreation(ctx, s.GlobalConfig, tx, checkProject, req)
+			if err != nil {
+				return err
+			}
 		}
 
 		profile := dbCluster.Profile{
