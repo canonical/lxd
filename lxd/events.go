@@ -108,11 +108,11 @@ func eventsSocket(s *state.State, authConns *authConnTracker, authConnTrusted fu
 		return err
 	}
 
-	// User requested types
-	types := strings.Split(r.FormValue("type"), ",")
-	if len(types) == 1 && types[0] == "" {
+	// User requested types.
+	typeStr := r.FormValue("type")
+	types := []string{}
+	if typeStr == "" {
 		// If no types were requested, return all event types the caller has permission to view.
-		types = []string{}
 		for _, entry := range eventTypes {
 			if !canViewServerEvents && slices.Contains(privilegedEventTypes, entry) {
 				continue
@@ -122,13 +122,21 @@ func eventsSocket(s *state.State, authConns *authConnTracker, authConnTrusted fu
 		}
 	} else {
 		// Otherwise, validate the provided types.
-		for _, entry := range types {
+		requestedTypes := strings.Split(typeStr, ",")
+		for _, entry := range requestedTypes {
 			if !slices.Contains(eventTypes, entry) {
 				return api.StatusErrorf(http.StatusBadRequest, "%q isn't a supported event type", entry)
 			}
 
 			if !canViewServerEvents && slices.Contains(privilegedEventTypes, entry) {
 				return api.StatusErrorf(http.StatusForbidden, "Forbidden")
+			}
+		}
+
+		// Keep each requested type once, as every event is matched against the whole list.
+		for _, entry := range eventTypes {
+			if slices.Contains(requestedTypes, entry) {
+				types = append(types, entry)
 			}
 		}
 	}
