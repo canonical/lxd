@@ -1126,6 +1126,7 @@ func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 	})
 
 	// Run any update triggers.
+	authConnRelease(r.Context())
 	err = doAPI10UpdateTriggers(d, nodeChanged, clusterChanged, oldNodeConfig, newNodeConfig, newClusterConfig)
 	if err != nil {
 		return response.SmartError(err)
@@ -1154,7 +1155,7 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		case "core.https_trusted_proxy":
 			s.Endpoints.NetworkUpdateTrustedProxy(clusterChanged[key])
 		case "core.trust_ca_certificates":
-			// Close any event or SFTP streams of CA-signed clients that are no longer trusted.
+			// Close any connections of CA-signed clients that are no longer trusted.
 			d.authConns.closeUntrusted()
 		case "core.proxy_http":
 			fallthrough

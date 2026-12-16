@@ -2702,6 +2702,7 @@ func newIdentityNotificationFunc(s *state.State, r *http.Request, networkCert *s
 		if updateCache {
 			// Reload the local identity cache before notifying other cluster members, so that a failed
 			// notification cannot leave a removed or replaced certificate trusted on this member.
+			authConnRelease(r.Context())
 			s.UpdateIdentityCache()
 
 			// Send a notification to other cluster members to refresh their identity cache.
@@ -2921,7 +2922,7 @@ func updateIdentityCache(d *Daemon) {
 
 	d.identityCache.ReplaceAll(serverCerts, clientCerts, metricsCerts, secrets, initialUITokenSecret)
 
-	// Close any active event or SFTP streams whose certificate is no longer trusted.
+	// Close any active connections whose certificate is no longer trusted.
 	d.authConns.closeUntrusted()
 }
 
