@@ -135,6 +135,15 @@ var devlxdEventsGet = devLxdHandler{"/1.0/events", func(d *Daemon, c instance.In
 		typeStr = "config,device"
 	}
 
+	// Keep each known event type once, as every event is matched against the whole list.
+	requestedTypes := strings.Split(typeStr, ",")
+	types := []string{}
+	for _, entry := range []string{"config", "device"} {
+		if shared.StringInSlice(entry, requestedTypes) {
+			types = append(types, entry)
+		}
+	}
+
 	var listenerConnection events.EventListenerConnection
 	var resp response.Response
 
@@ -171,7 +180,7 @@ var devlxdEventsGet = devLxdHandler{"/1.0/events", func(d *Daemon, c instance.In
 		resp = response.DevLxdResponse(http.StatusOK, "", "raw", c.Type() == instancetype.VM)
 	}
 
-	listener, err := d.devlxdEvents.AddListener(c.ID(), listenerConnection, strings.Split(typeStr, ","))
+	listener, err := d.devlxdEvents.AddListener(c.ID(), listenerConnection, types)
 	if err != nil {
 		return response.DevLxdErrorResponse(api.StatusErrorf(http.StatusInternalServerError, "internal server error"), c.Type() == instancetype.VM)
 	}

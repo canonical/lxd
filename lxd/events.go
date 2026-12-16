@@ -82,6 +82,15 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 		return api.StatusErrorf(http.StatusForbidden, "Forbidden")
 	}
 
+	// Keep each requested type once, as every event is matched against the whole list.
+	requestedTypes := types
+	types = []string{}
+	for _, entry := range eventTypes {
+		if shared.StringInSlice(entry, requestedTypes) {
+			types = append(types, entry)
+		}
+	}
+
 	l := logger.AddContext(logger.Ctx{"remote": r.RemoteAddr})
 
 	var excludeLocations []string
