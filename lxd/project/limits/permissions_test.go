@@ -823,6 +823,20 @@ func TestAllowProfileUpdate_MissingProfileFails(t *testing.T) {
 	assert.True(t, api.StatusErrorCheck(err, 404))
 }
 
+// Creating a profile with a restricted key must be rejected.
+func TestAllowProfileCreation_RestrictedKeyRejected(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	req := api.ProfilesPost{Name: "p", ProfilePut: api.ProfilePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd = /bin/sh"}}}
+	err := limits.AllowProfileCreation(context.Background(), nil, tx, "p1", req)
+	assert.Error(t, err)
+
+	req.Config = map[string]string{"user.foo": "bar"}
+	err = limits.AllowProfileCreation(context.Background(), nil, tx, "p1", req)
+	assert.NoError(t, err)
+}
+
 // A restricted key recorded since the request was checked, here on an instance, must fail the project check.
 func TestCheckProject_Restricted(t *testing.T) {
 	tx, cleanup := setupRestrictedProfileProject(t)
