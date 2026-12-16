@@ -82,11 +82,21 @@ func (s *DevLXDServer) broadcast(instanceID int, event api.Event) error {
 			continue
 		}
 
+		err := listener.enqueue(event)
+		if err != nil {
+			// Drop a listener that does not read its events fast enough.
+			delete(s.listeners, listener.id)
+			listener.Close()
+			continue
+		}
+
 		go func(listener *DevLXDListener, event api.Event) {
 			// Check that the listener still exists
 			if listener == nil {
 				return
 			}
+
+			defer listener.dequeue(event)
 
 			// Make sure we're not done already
 			if listener.IsClosed() {
