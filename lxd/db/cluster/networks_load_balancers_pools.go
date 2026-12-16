@@ -247,6 +247,23 @@ func DeleteNetworksLoadBalancerPoolInstanceRow(ctx context.Context, tx *sql.Tx, 
 	return query.DeleteOne[NetworksLoadBalancerPoolInstanceRow](ctx, tx, "WHERE network_load_balancer_pool_id = ? AND instance_id = ?", poolID, instanceID)
 }
 
+// SetNetworksLoadBalancerPoolInstanceRows replaces the instance rows of the networks load balancer pool with the given ID.
+func SetNetworksLoadBalancerPoolInstanceRows(ctx context.Context, tx *sql.Tx, poolID int64, rows []NetworksLoadBalancerPoolInstanceRow) error {
+	_, err := query.DeleteMany[NetworksLoadBalancerPoolInstanceRow](ctx, tx, "WHERE network_load_balancer_pool_id = ?", poolID)
+	if err != nil {
+		return err
+	}
+
+	for _, row := range rows {
+		_, err := query.Create(ctx, tx, row)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // GetNetworksLoadBalancerPoolInstances returns all instances of the networks_load_balancer_pools_instances table,
 // or only the config for the pool with the given ID if provided.
 func GetNetworksLoadBalancerPoolInstances(ctx context.Context, tx *sql.Tx, poolID *int64) (map[int64][]NetworksLoadBalancerPoolInstance, error) {
