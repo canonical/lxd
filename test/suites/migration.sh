@@ -1331,7 +1331,7 @@ migration_secrets() {
 
 # test_migration_device_node checks that device nodes received through migration are rejected.
 test_migration_device_node() {
-  local LXD2_DIR LXD2_ADDR pool1 pool2 token mode out rejected lxd_backend files lockedPath locked
+  local LXD2_DIR LXD2_ADDR pool1 pool2 token mode out rejected lxd_backend lxd2_backend files lockedPath locked
 
   # Optimized transfers (and hosts without AppArmor) reject device nodes in the security scan, but the AppArmor
   # profile of the rsync receiver denies CAP_MKNOD, so rsync fails first when creating them.
@@ -1345,6 +1345,11 @@ test_migration_device_node() {
   spawn_lxd "${LXD2_DIR}" true
   LXD2_ADDR="$(< "${LXD2_DIR}/lxd.addr")"
   LXD_DIR="${LXD2_DIR}" ensure_import_testimage
+
+  # With LXD_BACKEND=random the target may use another backend than the source, in which case the transfer is not
+  # optimized. Device nodes must be rejected either way, but some of the ways a rejected transfer is cleaned up
+  # depend on the backend of the target.
+  lxd2_backend="$(storage_backend "${LXD2_DIR}")"
 
   token="$(lxc config trust add --name foo -q)"
   lxc_remote remote add l1 "${LXD_ADDR}" --token "${token}"
@@ -1457,8 +1462,9 @@ test_migration_device_node() {
   rm "${TEST_DIR}/target-marker"
 
   if [ "${lxd_backend}" = "zfs" ]; then
-    # Refreshing with snapshots uses ZFS send. A device node in an immutable directory cannot be removed from the
-    # target, as ZFS send preserves the flag. c-imm2 shares no snapshot with the source, so it gets a full stream.
+    # Refreshing with snapshots uses ZFS send when the target is also ZFS. A device node in an immutable directory
+    # cannot be removed from such a target, as ZFS send preserves the flag. c-imm2 shares no snapshot with the
+    # source, so it gets a full stream. Other targets receive the instance through rsync, which rejects it.
     lxc_remote init testimage l1:c-imm -d "${SMALL_ROOT_DISK}" -c security.privileged=true
     lxc_remote copy l1:c-imm l2:c-imm2
     lxc_remote snapshot l1:c-imm snap0
@@ -1479,16 +1485,22 @@ test_migration_device_node() {
     echo "${out}" | grep -E "${rejected}"
     lxc_remote query "l2:/1.0/instances/c-imm/files?path=/root" | jq --exit-status 'all(. != "locked")'
 
-    sub_test "Delete the target if a device node cannot be removed after a rejected refresh"
+    sub_test "Reject refreshing an instance with an immutable device node and no common snapshot"
     if out="$(lxc_remote copy l1:c-imm l2:c-imm2 --refresh 2>&1)"; then
       echo "ERROR: Refreshing an instance with an immutable device node unexpectedly succeeded" >&2
       exit 1
     fi
 
-    echo "${out}" | grep -F 'deleted received volume as its untrusted content could not be removed'
-    if lxc_remote query "l2:/1.0/instances/c-imm2/files?path=/root" > /dev/null 2>&1; then
-      echo "ERROR: Target instance c-imm2 is unexpectedly readable after its volume was deleted" >&2
-      exit 1
+    if [ "${lxd2_backend}" = "zfs" ]; then
+      # The device node cannot be removed from the target, so its volume is deleted.
+      echo "${out}" | grep -F 'deleted received volume as its untrusted content could not be removed'
+      if lxc_remote query "l2:/1.0/instances/c-imm2/files?path=/root" > /dev/null 2>&1; then
+        echo "ERROR: Target instance c-imm2 is unexpectedly readable after its volume was deleted" >&2
+        exit 1
+      fi
+    else
+      echo "${out}" | grep -E "${rejected}"
+      lxc_remote query "l2:/1.0/instances/c-imm2/files?path=/root" | jq --exit-status 'all(. != "locked")'
     fi
 
     lxc_remote delete l1:c-imm l2:c-imm l2:c-imm2
@@ -1511,7 +1523,8 @@ test_migration_device_node() {
 
   lxc_remote stop -f l1:c-meta
 
-  # The marker is created after the last common snapshot, so ZFS and Ceph RBD, which roll back to it, discard it.
+  # The marker is created after the last common snapshot, so ZFS and Ceph RBD targets, which roll back to it,
+  # discard it.
   echo target > "${TEST_DIR}/target-marker"
   lxc_remote file push "${TEST_DIR}/target-marker" l2:c-meta/root/target-marker
   rm "${TEST_DIR}/target-marker"
@@ -1528,7 +1541,7 @@ test_migration_device_node() {
     exit 1
   fi
 
-  if [ "${lxd_backend}" != "zfs" ] && [ "${lxd_backend}" != "ceph" ]; then
+  if [ "${lxd2_backend}" != "zfs" ] && [ "${lxd2_backend}" != "ceph" ]; then
     lxc_remote query "l2:/1.0/instances/c-meta/files?path=/root" | jq --exit-status 'any(. == "target-marker")'
   fi
 
@@ -1539,8 +1552,10 @@ test_migration_device_node() {
 
   lxc_remote delete -f l1:c-meta l2:c-meta
 
-  if [ "${lxd_backend}" = "btrfs" ]; then
-    # The disk image file of a btrfs custom block volume is received as part of its subvolume.
+  if [ "${lxd_backend}" = "btrfs" ] || [ "${lxd_backend}" = "dir" ]; then
+    # The disk image file of a btrfs or dir custom block volume is a file in the volume's mount path. The source
+    # refuses to send it if it is a symlink. An optimized btrfs transfer receives it as part of the subvolume, and
+    # the target rejects it.
     lxc_remote storage volume create "l1:${pool1}" blk1 --type=block size=1MiB
     ln -sf /etc/shadow "${LXD_DIR}/storage-pools/${pool1}/custom/default_blk1/root.img"
 
@@ -1550,7 +1565,7 @@ test_migration_device_node() {
       exit 1
     fi
 
-    echo "${out}" | grep -F 'Metadata file "root.img" is not a regular file'
+    echo "${out}" | grep -E 'Metadata file "root.img" is not a regular file|root\.img": .*too many levels of symbolic links'
     if lxc_remote storage volume show "l2:${pool2}" blk2 > /dev/null 2>&1; then
       echo "ERROR: Custom volume blk2 unexpectedly exists after a rejected copy" >&2
       exit 1
