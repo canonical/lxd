@@ -218,6 +218,7 @@ func Test_btrfs_ioctlVolArgsSize(t *testing.T) {
 
 	require.Equal(t, ioctlSize(ioctlBtrfsSnapCreateV2), unsafe.Sizeof(btrfsIoctlVolArgsV2{}))
 	require.Equal(t, ioctlSize(ioctlBtrfsSnapDestroy), unsafe.Sizeof(btrfsIoctlVolArgs{}))
+	require.Equal(t, ioctlSize(ioctlBtrfsSetReceivedSubvol), unsafe.Sizeof(btrfsIoctlReceivedSubvolArgs{}))
 }
 
 // Test_btrfs_openVolumeDir asserts that nested subvolume paths are opened without following symlinks or
