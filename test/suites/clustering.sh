@@ -2529,13 +2529,16 @@ test_clustering_address() {
 }
 
 test_clustering_image_replication() {
-  spawn_lxd_and_bootstrap_cluster
+  local poolDriver pool
+  poolDriver="$(storage_backend "${LXD_INITIAL_DIR}")"
+  spawn_lxd_and_bootstrap_cluster "${poolDriver}"
+  pool="$(LXD_DIR="${LXD_ONE_DIR}" lxc profile device get default root pool)"
 
   local cert
   cert="$(cert_to_yaml "${LXD_ONE_DIR}/cluster.crt")"
 
   # Spawn a second node
-  spawn_lxd_and_join_cluster "${cert}" 2 1 "${LXD_ONE_DIR}"
+  spawn_lxd_and_join_cluster "${cert}" 2 1 "${LXD_ONE_DIR}" "${poolDriver}"
 
   # Image replication will be performed across all nodes in the cluster by default
   images_minimal_replica1=$(LXD_DIR="${LXD_ONE_DIR}" lxc config get cluster.images_minimal_replica)
@@ -2550,17 +2553,30 @@ test_clustering_image_replication() {
   LXD_DIR="${LXD_ONE_DIR}" lxc image list | grep -wF testimage
   LXD_DIR="${LXD_TWO_DIR}" lxc image list | grep -wF testimage
 
-  # Configure dedicated images storage on node2
-  LXD_DIR="${LXD_TWO_DIR}" lxc storage volume create data images
-  LXD_DIR="${LXD_TWO_DIR}" lxc config set storage.images_volume "data/images"
+  local node2ImagesDir output
+  LXD_DIR="${LXD_TWO_DIR}" lxc storage volume create "${pool}" images
+  if [ "${poolDriver}" = "ceph" ] || [ "${poolDriver}" = "pure" ]; then
+    # Remote block volumes cannot be mounted as image storage by multiple members.
+    if output=$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_DIR="${LXD_TWO_DIR}" lxc config set storage.images_volume "${pool}/images" 2>&1); then
+      echo "ERROR: A ${poolDriver} volume was accepted as image storage" >&2
+      return 1
+    fi
+
+    [[ "${output}" == *"Failed validation of \"storage.images_volume\": Remote storage pool \"${pool}\" cannot be used" ]]
+    node2ImagesDir="${LXD_TWO_DIR}/images"
+  else
+    LXD_DIR="${LXD_TWO_DIR}" lxc config set storage.images_volume "${pool}/images"
+    # The volume is mounted in node2's mount namespace.
+    node2ImagesDir="/proc/$(< "${LXD_TWO_DIR}/lxd.pid")/root${LXD_TWO_DIR}/storage-pools/${pool}/custom/default_images/images"
+  fi
 
   # The image tarball is available on both nodes
   fingerprint=$(LXD_DIR="${LXD_ONE_DIR}" lxc image info testimage | awk '/^Fingerprint/ {print $2}')
   [ -f "${LXD_ONE_DIR}/images/${fingerprint}" ]
-  [ -f "${LXD_TWO_DIR}/storage-pools/data/custom/default_images/images/${fingerprint}" ]
+  [ -f "${node2ImagesDir}/${fingerprint}" ]
 
   # Spawn a third node
-  spawn_lxd_and_join_cluster "${cert}" 3 1 "${LXD_ONE_DIR}"
+  spawn_lxd_and_join_cluster "${cert}" 3 1 "${LXD_ONE_DIR}" "${poolDriver}"
 
   # Wait for the test image to be synced into the joined node on the background
   retries=10
@@ -2582,7 +2598,7 @@ test_clustering_image_replication() {
   LXD_DIR="${LXD_ONE_DIR}" lxc image delete testimage
   [ ! -f "${LXD_ONE_DIR}/images/${fingerprint}" ] || false
   [ ! -f "${LXD_TWO_DIR}/images/${fingerprint}" ] || false
-  [ ! -f "${LXD_TWO_DIR}/storage-pools/data/custom/default_images/images/${fingerprint}" ] || false
+  [ ! -f "${node2ImagesDir}/${fingerprint}" ] || false
   [ ! -f "${LXD_THREE_DIR}/images/${fingerprint}" ] || false
 
   # Import the test image on node3
@@ -2596,19 +2612,19 @@ test_clustering_image_replication() {
   # The image tarball is available on all three nodes
   fingerprint=$(LXD_DIR="${LXD_ONE_DIR}" lxc image info testimage | awk '/^Fingerprint/ {print $2}')
   [ -f "${LXD_ONE_DIR}/images/${fingerprint}" ]
-  [ -f "${LXD_TWO_DIR}/storage-pools/data/custom/default_images/images/${fingerprint}" ]
+  [ -f "${node2ImagesDir}/${fingerprint}" ]
   [ -f "${LXD_THREE_DIR}/images/${fingerprint}" ]
 
   # Delete the imported image
   LXD_DIR="${LXD_ONE_DIR}" lxc image delete testimage
   [ ! -f "${LXD_ONE_DIR}/images/${fingerprint}" ]
   [ ! -f "${LXD_TWO_DIR}/images/${fingerprint}" ]
-  [ ! -f "${LXD_TWO_DIR}/storage-pools/data/custom/default_images/images/${fingerprint}" ] || false
+  [ ! -f "${node2ImagesDir}/${fingerprint}" ] || false
   [ ! -f "${LXD_THREE_DIR}/images/${fingerprint}" ]
 
   # Import the image from the container
   LXD_DIR="${LXD_ONE_DIR}" ensure_import_testimage
-  LXD_DIR="${LXD_ONE_DIR}" lxc launch testimage c1
+  LXD_DIR="${LXD_ONE_DIR}" lxc launch testimage c1 -d "${SMALL_ROOT_DISK}"
 
   # Modify the container's rootfs and create a new image from the container
   LXD_DIR="${LXD_ONE_DIR}" lxc exec c1 -- touch /a
@@ -2617,14 +2633,14 @@ test_clustering_image_replication() {
 
   fingerprint=$(LXD_DIR="${LXD_ONE_DIR}" lxc image info new-image | awk '/^Fingerprint/ {print $2}')
   [ -f "${LXD_ONE_DIR}/images/${fingerprint}" ]
-  [ -f "${LXD_TWO_DIR}/storage-pools/data/custom/default_images/images/${fingerprint}" ]
+  [ -f "${node2ImagesDir}/${fingerprint}" ]
   [ -f "${LXD_THREE_DIR}/images/${fingerprint}" ]
 
   # Delete the imported image
   LXD_DIR="${LXD_TWO_DIR}" lxc image delete new-image
   [ ! -f "${LXD_ONE_DIR}/images/${fingerprint}" ] || false
   [ ! -f "${LXD_TWO_DIR}/images/${fingerprint}" ] || false
-  [ ! -f "${LXD_TWO_DIR}/storage-pools/data/custom/default_images/images/${fingerprint}" ] || false
+  [ ! -f "${node2ImagesDir}/${fingerprint}" ] || false
   [ ! -f "${LXD_THREE_DIR}/images/${fingerprint}" ] || false
 
   # Delete the container
@@ -2635,7 +2651,7 @@ test_clustering_image_replication() {
   LXD_DIR="${LXD_ONE_DIR}" lxc image delete testimage
   [ ! -f "${LXD_ONE_DIR}/images/${fingerprint}" ] || false
   [ ! -f "${LXD_TWO_DIR}/images/${fingerprint}" ] || false
-  [ ! -f "${LXD_TWO_DIR}/storage-pools/data/custom/default_images/images/${fingerprint}" ] || false
+  [ ! -f "${node2ImagesDir}/${fingerprint}" ] || false
   [ ! -f "${LXD_THREE_DIR}/images/${fingerprint}" ] || false
 
   # Disable the image replication
@@ -2654,7 +2670,7 @@ test_clustering_image_replication() {
 
   # The image tarball is only available on node2
   fingerprint=$(LXD_DIR="${LXD_TWO_DIR}" lxc image info testimage | awk '/^Fingerprint/ {print $2}')
-  [ -f "${LXD_TWO_DIR}/storage-pools/data/custom/default_images/images/${fingerprint}" ]
+  [ -f "${node2ImagesDir}/${fingerprint}" ]
   [ ! -f "${LXD_ONE_DIR}/images/${fingerprint}" ] || false
   [ ! -f "${LXD_THREE_DIR}/images/${fingerprint}" ] || false
 
@@ -2662,12 +2678,16 @@ test_clustering_image_replication() {
   LXD_DIR="${LXD_TWO_DIR}" lxc image delete testimage
   [ ! -f "${LXD_ONE_DIR}/images/${fingerprint}" ] || false
   [ ! -f "${LXD_TWO_DIR}/images/${fingerprint}" ] || false
-  [ ! -f "${LXD_TWO_DIR}/storage-pools/data/custom/default_images/images/${fingerprint}" ] || false
+  [ ! -f "${node2ImagesDir}/${fingerprint}" ] || false
   [ ! -f "${LXD_THREE_DIR}/images/${fingerprint}" ] || false
 
-  # Unset the dedicated image storage on node2
-  LXD_DIR="${LXD_TWO_DIR}" lxc config unset storage.images_volume
-  LXD_DIR="${LXD_TWO_DIR}" lxc storage volume delete data images
+  if [ -n "$(LXD_DIR="${LXD_TWO_DIR}" lxc config get storage.images_volume)" ]; then
+    LXD_DIR="${LXD_TWO_DIR}" lxc config unset storage.images_volume
+  fi
+
+  LXD_DIR="${LXD_TWO_DIR}" lxc storage volume delete "${pool}" images
+  LXD_DIR="${LXD_ONE_DIR}" lxc profile device remove default root
+  LXD_DIR="${LXD_ONE_DIR}" lxc storage delete "${pool}"
 
   LXD_DIR="${LXD_ONE_DIR}" lxd shutdown
   LXD_DIR="${LXD_TWO_DIR}" lxd shutdown
