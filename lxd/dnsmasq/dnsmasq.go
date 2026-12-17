@@ -3,6 +3,7 @@ package dnsmasq
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net"
 	"os"
@@ -177,6 +178,20 @@ func DHCPStaticAllocation(network, projectName, instanceName, deviceName, entryF
 	return mac, IPv4, IPv6, nil
 }
 
+// leaseLineMax is the maximum size of a line of a dnsmasq leases file.
+// It is above the size of a lease line whose client ID has 65535 bytes, the largest a DHCPv6 option holds, written as colon separated hex.
+const leaseLineMax = 1024 * 1024
+
+// NewLeaseScanner returns a scanner over the lines of a dnsmasq leases file read from r.
+// Lease lines hold the client supplied DUID, so they can exceed the default bufio.Scanner line limit.
+// The scanner stops with bufio.ErrTooLong on a line longer than leaseLineMax.
+func NewLeaseScanner(r io.Reader) *bufio.Scanner {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(nil, leaseLineMax)
+
+	return scanner
+}
+
 // DHCPAllAllocations returns a map of IPs currently allocated (statically and dynamically)
 // in dnsmasq for a specific network. The returned map is keyed by a 16 byte array representing
 // the net.IP format. The value of each map item is a DHCPAllocation struct containing at least
@@ -224,7 +239,7 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 	}
 	defer file.Close()
 
-	scanner := bufio.NewScanner(file)
+	scanner := NewLeaseScanner(file)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) == 5 {
