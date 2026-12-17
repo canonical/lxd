@@ -39,6 +39,36 @@ test_exec() {
   lxc delete --force x1
 }
 
+test_exec_stdin_truncation() {
+  ensure_import_testimage
+  ensure_has_localhost_remote "${LXD_ADDR}"
+
+  lxc launch testimage x1
+
+  # Closing the stdin websocket too early used to truncate the input over a remote (TLS) connection.
+  # Run the loop in a subshell with xtrace disabled to avoid flooding test logs with hundreds of iterations.
+  (
+    { set +x; } 2>/dev/null
+    for size in 1024 3324 65536; do
+      for i in $(seq 1 50); do
+        got="$(head -c "${size}" /dev/zero | SHELL_TRACING="" lxc_remote exec localhost:x1 -- wc -c)"
+        if [ "${got}" != "${size}" ]; then
+          echo "stdin truncated (size=${size}, iter=${i}, got=${got})" >&2
+          exit 1
+        fi
+
+        got="$(head -c "${size}" /dev/zero | SHELL_TRACING="" lxc_remote exec localhost:x1 --force-noninteractive -- wc -c)"
+        if [ "${got}" != "${size}" ]; then
+          echo "stdin truncated with --force-noninteractive (size=${size}, iter=${i}, got=${got})" >&2
+          exit 1
+        fi
+      done
+    done
+  )
+
+  lxc delete --force x1
+}
+
 test_concurrent_exec() {
   ensure_import_testimage
 

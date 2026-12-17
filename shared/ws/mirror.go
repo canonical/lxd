@@ -35,7 +35,10 @@ func MirrorRead(conn *websocket.Conn, rc io.Reader) chan error {
 		logger.Debug("Websocket: Stopped read mirror", logger.Ctx{"address": conn.RemoteAddr().String(), "err": err})
 
 		// Send write barrier.
-		connRWC.Close()
+		closeErr := connRWC.Close()
+		if err == nil {
+			err = closeErr
+		}
 
 		chDone <- err
 		close(chDone)
