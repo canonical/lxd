@@ -1575,7 +1575,8 @@ auth_project_features() {
   lxc delete blah-instance --project blah
 
   lxc project create blah-hidden -c features.images=false -c features.profiles=false
-  lxc init "${test_image_fingerprint}" hidden-instance --project blah-hidden
+  # The image was imported through project blah, so it is only associated with the default profile of project blah.
+  lxc init "${test_image_fingerprint}" hidden-instance --project blah-hidden --profile default
   [ "$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"instance","name":"hidden-instance"}}' 2>&1 || true)" = "Error: Not Found" ]
   lxc snapshot hidden-instance snap0 --project blah-hidden
   [ "$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"snapshot","name":"hidden-instance/snap0"}}' 2>&1 || true)" = "Error: Not Found" ]
