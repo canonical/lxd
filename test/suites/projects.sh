@@ -102,7 +102,6 @@ test_projects_containers() {
   lxc project switch foo
 
   ensure_import_testimage
-  fingerprint="$(lxc image list -f csv -c F testimage)"
 
   # Add a root device to the default profile of the project
   pool="lxdtest-$(basename "${LXD_DIR}")"
@@ -120,13 +119,6 @@ test_projects_containers() {
 
   # The root volume is reported through the instance, not as a storage volume, in the project used-by list.
   lxc query /1.0/projects/foo | jq --exit-status '.used_by | contains(["/1.0/instances/c1?project=foo"]) and (any(.[]; contains("/volumes/container/")) | not)'
-
-  # For backends with optimized storage, we can see the image volume inside the
-  # project.
-  driver="$(storage_backend "$LXD_DIR")"
-  if [ "${driver}" != "dir" ]; then
-      lxc storage volume list "${pool}" | grep -wF image | grep -F "${fingerprint}"
-  fi
 
   # Start the container
   lxc start c1
@@ -262,6 +254,14 @@ test_projects_snapshots() {
 
   echo "Create a container in the project"
   lxc init testimage c1 -d "${SMALL_ROOT_DISK}"
+
+  sub_test "Check the optimized image volume is visible in the project"
+  local fingerprint volumes
+  fingerprint="$(lxc config get c1 volatile.base_image)"
+  volumes="$(lxc storage volume list "${pool}" --format json)"
+  lxc query "/1.0/storage-pools/${pool}" | jq --exit-status --arg fingerprint "${fingerprint}" --argjson volumes "${volumes}" '
+    (.driver != "dir" and (.driver != "lvm" or (.config["lvm.thinpool_name"] // "") != "")) as $optimized |
+    any($volumes[]; .type == "image" and .name == $fingerprint) == $optimized'
 
   echo "Create, rename, restore and delete a snapshot"
   lxc snapshot c1
