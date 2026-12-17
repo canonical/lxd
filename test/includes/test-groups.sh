@@ -56,6 +56,7 @@ readonly test_group_cluster=(
     "clustering_link_unidirectional"
     "clustering_link_public"
     "clustering_acme"
+    "clustering_replicator_metrics"
 )
 
 readonly test_group_cluster_storage=(
@@ -78,7 +79,6 @@ readonly test_group_replicator_storage=(
     "clustering_replicator_scheduled"
     "clustering_replicator_dr"
     "clustering_replicator_snapshot"
-    "clustering_replicator_metrics"
     "clustering_replicator_multi_member"
     "clustering_replicator_evacuated_member"
     "clustering_replicator_vm"
