@@ -263,3 +263,50 @@ func TestIsMountPointSpacedBindMount(t *testing.T) {
 		})
 	}
 }
+
+// TestSetMountNoSuidNoDevFallback checks the bind remount that runs when the kernel has no mount_setattr.
+// Mounting needs root, for example in a user and mount namespace with `unshare -Urm`.
+func TestSetMountNoSuidNoDevFallback(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to create mounts")
+	}
+
+	origMountSetattr := mountSetattr
+	mountSetattr = func(int, string, uint, *unix.MountAttr) error { return unix.ENOSYS }
+	t.Cleanup(func() { mountSetattr = origMountSetattr })
+
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	dst := filepath.Join(base, "dst")
+	require.NoError(t, os.Mkdir(src, 0o700))
+	require.NoError(t, os.Mkdir(dst, 0o700))
+
+	require.NoError(t, unix.Mount("tmpfs", src, "tmpfs", 0, ""))
+	t.Cleanup(func() { _ = unix.Unmount(src, unix.MNT_DETACH) })
+	require.NoError(t, os.Mkdir(filepath.Join(src, "sub"), 0o700))
+	require.NoError(t, unix.Mount("tmpfs", filepath.Join(src, "sub"), "tmpfs", 0, ""))
+
+	// A read-only and noexec recursive bind mount, as a read-only disk share can have.
+	require.NoError(t, unix.Mount(src, dst, "none", unix.MS_BIND|unix.MS_REC, ""))
+	t.Cleanup(func() { _ = unix.Unmount(dst, unix.MNT_DETACH) })
+	require.NoError(t, unix.Mount("", dst, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOEXEC, ""))
+
+	require.NoError(t, SetMountNoSuidNoDev(dst))
+
+	flags := func(path string) int64 {
+		var st unix.Statfs_t
+		require.NoError(t, unix.Statfs(path, &st))
+		return int64(st.Flags)
+	}
+
+	for _, flag := range []int64{unix.ST_NOSUID, unix.ST_NODEV, unix.ST_RDONLY, unix.ST_NOEXEC} {
+		assert.NotZero(t, flags(dst)&flag, "%q misses flag 0x%x", dst, flag)
+	}
+
+	// The remount does not reach the mounts below the share.
+	assert.Zero(t, flags(filepath.Join(dst, "sub"))&unix.ST_NOSUID, "submount became nosuid")
+
+	// The flags belong to the bind mount, so the source mount keeps its own.
+	assert.Zero(t, flags(src)&unix.ST_NOSUID, "source mount became nosuid")
+	assert.Zero(t, flags(src)&unix.ST_RDONLY, "source mount became read-only")
+}
