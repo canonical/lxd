@@ -639,8 +639,8 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 			err := doProfileUpdateCluster(ctx, s, details.effectiveProject.Name, details.profileName, old)
 
 			// Tell the notifying member to revert the profile.
-			var revertErr profileRevertRequestError
-			if errors.As(err, &revertErr) {
+			_, ok := errors.AsType[profileRevertRequestError](err)
+			if ok {
 				mdErr := op.ExtendMetadata(map[string]any{profileRevertRequestedKey: true})
 				if mdErr != nil {
 					logger.Error("Failed requesting profile update revert", logger.Ctx{"project": details.effectiveProject.Name, "profile": details.profileName, "err": mdErr})

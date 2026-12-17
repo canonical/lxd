@@ -97,8 +97,8 @@ func TestProfileUpdateFailuresIsTyped(t *testing.T) {
 	inst := db.InstanceArgs{Project: "default", Name: "c1"}
 	err := profileUpdateFailures(map[*db.InstanceArgs]error{&inst: errors.New("Boom")})
 
-	var instancesErr profileInstancesError
-	if !errors.As(err, &instancesErr) {
+	_, ok := errors.AsType[profileInstancesError](err)
+	if !ok {
 		t.Fatalf("Expected a profileInstancesError, got %T", err)
 	}
 }
