@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -265,7 +266,7 @@ func sortedEntityTypes(entityToEntitlements map[entity.Type][]entitlement) []ent
 		entityTypes = append(entityTypes, entityType)
 	}
 
-	sort.Slice(entityTypes, func(i, j int) bool { return entityTypes[i] < entityTypes[j] })
+	slices.Sort(entityTypes)
 
 	return entityTypes
 }
