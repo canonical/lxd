@@ -2195,6 +2195,17 @@ func (o *OVN) AddressSetRemove(addressSetPrefix OVNAddressSet, addresses ...net.
 	return nil
 }
 
+// AddressSetAddresses returns the addresses of the address set "<addressSetPrefix>_ip<ipVersion>".
+// Returns an empty list if the address set doesn't exist.
+func (o *OVN) AddressSetAddresses(addressSetPrefix OVNAddressSet, ipVersion uint) ([]string, error) {
+	output, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=addresses", "find", "address_set", fmt.Sprintf("name=%s_ip%d", addressSetPrefix, ipVersion))
+	if err != nil {
+		return nil, err
+	}
+
+	return strings.Fields(strings.ReplaceAll(output, `"`, "")), nil
+}
+
 // AddressSetDelete deletes address sets for IP versions 4 and 6 in the format "<addressSetPrefix>_ip<IP version>".
 func (o *OVN) AddressSetDelete(addressSetPrefix OVNAddressSet) error {
 	_, err := o.nbctl(

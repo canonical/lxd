@@ -3110,19 +3110,6 @@ func (n *ovn) logicalRouterPolicySetup(client *openvswitch.OVN, excludePeers ...
 			Action:   "allow",
 		},
 		{
-			// Drop IPv6 packets arriving on external uplink port with an internal source address.
-			// This prevents spoofing of the internal address set that ACL rules (@internal/@external) rely on.
-			Priority: ovnRouterPolicyPeerDropPriority,
-			Match:    fmt.Sprintf(`(inport == "%s" && ip6 && ip6.src == $%s_ip6)`, extRouterPort, addrSetPrefix),
-			Action:   "drop",
-		},
-		{
-			// Drop IPv4 packets arriving on external uplink port with an internal source address.
-			Priority: ovnRouterPolicyPeerDropPriority,
-			Match:    fmt.Sprintf(`(inport == "%s" && ip4 && ip4.src == $%s_ip4)`, extRouterPort, addrSetPrefix),
-			Action:   "drop",
-		},
-		{
 			// Drop all other traffic arriving from internal router port.
 			// This prevents packets with a source address that is not valid to be dropped, and ensures
 			// that we can use the internal address set in ACL rules and trust that this represents all
@@ -3133,10 +3120,19 @@ func (n *ovn) logicalRouterPolicySetup(client *openvswitch.OVN, excludePeers ...
 		},
 	}
 
+	// Add rules to drop inbound traffic arriving on external uplink port with an internal source address.
+	// This prevents spoofing of the internal address set that ACL rules (@internal/@external) rely on.
+	dropPolicies, err := ovnUplinkSpoofingDropPolicies(client, extRouterPort, addrSetPrefix, "")
+	if err != nil {
+		return err
+	}
+
+	policies = append(policies, dropPolicies...)
+
 	// Add rules to drop inbound traffic arriving on external uplink port from peer connection addresses.
 	// This prevents source address spoofing of peer connection routes from the external network, which in
 	// turn allows us to use the peer connection's address set for referencing traffic from the peer in ACL.
-	err := n.forPeers(func(targetOVNNet *ovn) error {
+	err = n.forPeers(func(targetOVNNet *ovn) error {
 		if slices.Contains(excludePeers, targetOVNNet.ID()) {
 			return nil // Don't setup rules for this peer network connection.
 		}
@@ -3145,15 +3141,12 @@ func (n *ovn) logicalRouterPolicySetup(client *openvswitch.OVN, excludePeers ...
 
 		// Associate the rules with the local peering port so we can identify them later if needed.
 		comment := n.getLogicalRouterPeerPortName(targetOVNNet.ID())
-		policies = append(policies, openvswitch.OVNRouterPolicy{
-			Priority: ovnRouterPolicyPeerDropPriority,
-			Match:    fmt.Sprintf(`(inport == "%s" && ip6 && ip6.src == $%s_ip6) // %s`, extRouterPort, targetAddrSetPrefix, comment),
-			Action:   "drop",
-		}, openvswitch.OVNRouterPolicy{
-			Priority: ovnRouterPolicyPeerDropPriority,
-			Match:    fmt.Sprintf(`(inport == "%s" && ip4 && ip4.src == $%s_ip4) // %s`, extRouterPort, targetAddrSetPrefix, comment),
-			Action:   "drop",
-		})
+		dropPolicies, err := ovnUplinkSpoofingDropPolicies(client, extRouterPort, targetAddrSetPrefix, " // "+string(comment))
+		if err != nil {
+			return err
+		}
+
+		policies = append(policies, dropPolicies...)
 
 		return nil
 	})
@@ -3162,6 +3155,64 @@ func (n *ovn) logicalRouterPolicySetup(client *openvswitch.OVN, excludePeers ...
 	}
 
 	return client.LogicalRouterPolicyApply(n.getRouterName(), policies...)
+}
+
+// ovnUplinkSpoofingDropPolicies returns the router policies dropping traffic that arrives on the uplink port with
+// a source address in the given address sets. An IP family is skipped if its address set contains a default route
+// (e.g. from a NIC routing 0.0.0.0/0 to an instance acting as a gateway), as the address set then contains every
+// address and the policy would drop all traffic arriving from the uplink.
+func ovnUplinkSpoofingDropPolicies(client *openvswitch.OVN, extRouterPort openvswitch.OVNRouterPort, addrSetPrefix openvswitch.OVNAddressSet, comment string) ([]openvswitch.OVNRouterPolicy, error) {
+	policies := make([]openvswitch.OVNRouterPolicy, 0, 2)
+	for _, family := range []struct {
+		version     uint
+		defaultCIDR string
+	}{
+		{version: 6, defaultCIDR: "::/0"},
+		{version: 4, defaultCIDR: "0.0.0.0/0"},
+	} {
+		addresses, err := client.AddressSetAddresses(addrSetPrefix, family.version)
+		if err != nil {
+			return nil, fmt.Errorf("Failed getting address set %q entries: %w", fmt.Sprintf("%s_ip%d", addrSetPrefix, family.version), err)
+		}
+
+		if slices.Contains(addresses, family.defaultCIDR) {
+			continue
+		}
+
+		policies = append(policies, openvswitch.OVNRouterPolicy{
+			Priority: ovnRouterPolicyPeerDropPriority,
+			Match:    fmt.Sprintf(`(inport == "%s" && ip%d && ip%d.src == $%s_ip%d)%s`, extRouterPort, family.version, family.version, addrSetPrefix, family.version, comment),
+			Action:   "drop",
+		})
+	}
+
+	return policies, nil
+}
+
+// routerPoliciesRefresh re-applies the router policies of the network and its peers if any of the prefixes is a
+// default route, as the uplink spoofing policies depend on whether the address set contains one.
+func (n *ovn) routerPoliciesRefresh(client *openvswitch.OVN, prefixes []net.IPNet) error {
+	hasDefaultRoute := slices.ContainsFunc(prefixes, func(prefix net.IPNet) bool {
+		ones, _ := prefix.Mask.Size()
+		return ones == 0
+	})
+	if !hasDefaultRoute {
+		return nil
+	}
+
+	err := n.logicalRouterPolicySetup(client)
+	if err != nil {
+		return fmt.Errorf("Failed applying local router security policy: %w", err)
+	}
+
+	return n.forPeers(func(targetOVNNet *ovn) error {
+		err := targetOVNNet.logicalRouterPolicySetup(client)
+		if err != nil {
+			return fmt.Errorf("Failed applying router security policy of peer network %q in project %q: %w", targetOVNNet.Name(), targetOVNNet.Project(), err)
+		}
+
+		return nil
+	})
 }
 
 // RouterPolicySetup re-applies the security policies of the network's logical router.
@@ -3881,6 +3932,11 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 		err = client.AddressSetAdd(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), localNICRoutes...)
 		if err != nil {
 			return fmt.Errorf("Failed adding active NIC routes to switch address set: %w", err)
+		}
+
+		err = n.routerPoliciesRefresh(client, localNICRoutes)
+		if err != nil {
+			return err
 		}
 
 		// Remove any old unused subnet addresses from the internal switch's address set.
@@ -4873,8 +4929,14 @@ func (n *ovn) InstanceDevicePortStart(opts *OVNInstanceNICSetupOpts, securityACL
 			removePrefixes, err := n.nicPrefixesNotRoutedElsewhere(client, routePrefixes, routes)
 			if err == nil {
 				_ = client.AddressSetRemove(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), removePrefixes...)
+				_ = n.routerPoliciesRefresh(client, removePrefixes)
 			}
 		})
+
+		err = n.routerPoliciesRefresh(client, routePrefixes)
+		if err != nil {
+			return "", err
+		}
 
 		routerIntPortIPv4, _, err := n.parseRouterIntPortIPv4Net()
 		if err != nil {
@@ -5233,6 +5295,11 @@ func (n *ovn) InstanceDevicePortRemove(instanceUUID string, deviceName string, d
 		err = client.AddressSetRemove(acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()), sharedRoutes...)
 		if err != nil {
 			return fmt.Errorf("Failed deleting switch address set entries: %w", err)
+		}
+
+		err = n.routerPoliciesRefresh(client, sharedRoutes)
+		if err != nil {
+			return err
 		}
 
 		// Delete routes from peer routers.

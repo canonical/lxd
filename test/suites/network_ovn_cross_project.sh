@@ -53,6 +53,9 @@ test_network_ovn_cross_project() {
   ! lxc profile device set default eth0 ipv4.routes=10.24.151.0/24 --project "${project}" || false
   [ "$(lxc profile device get default eth0 ipv4.routes --project "${project}" || echo fail)" = "" ]
 
+  local addr_set
+  addr_set="lxd_net$(lxd sql global --format csv "SELECT id FROM networks WHERE name = '${ovn_network}'")_routes_ip4"
+
   echo "==> Removing a NIC's routes leaves the router's default route alone."
   lxc init --empty c-route -s "${pool}"
   lxc config device add c-route eth1 nic network="${ovn_network}" ipv4.routes=10.24.152.0/24
@@ -62,8 +65,12 @@ test_network_ovn_cross_project() {
   ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext'
 
   echo "==> A NIC can replace the router's default route, which is restored when it is removed."
-  lxc config device add c-route eth1 nic network="${ovn_network}" ipv4.routes=0.0.0.0/0
+  lxc config device add c-route eth1 nic network="${ovn_network}" ipv4.address=10.24.150.10 ipv4.routes=0.0.0.0/0
   ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-int'
+
+  echo "==> The uplink spoofing policy is skipped for a family whose internal addresses include a default route."
+  ! ovn-nbctl lr-policy-list "${router}" | grep -F 'lrp-ext"' | grep -F '_ip4' || false
+  ovn-nbctl lr-policy-list "${router}" | grep -F 'lrp-ext"' | grep -F '_ip6'
 
   echo "==> Updating the network keeps the NIC's default route."
   lxc network set "${ovn_network}" user.foo=bar
@@ -71,8 +78,15 @@ test_network_ovn_cross_project() {
   ! ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext' || false
   lxc network unset "${ovn_network}" user.foo
 
+  echo "==> Deleting a copy that never owned the default route keeps the original NIC's route."
+  lxc copy c-route c-copy
+  lxc delete c-copy
+  ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-int'
+  ovn-nbctl get address_set "${addr_set}" addresses | grep -F '0.0.0.0/0'
+
   lxc config device remove c-route eth1
   ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext'
+  ovn-nbctl lr-policy-list "${router}" | grep -F 'lrp-ext"' | grep -F '_ip4'
   lxc delete c-route
 
   echo "==> A NIC can't replace a peered network's routes."
@@ -92,8 +106,6 @@ test_network_ovn_cross_project() {
   ovn-nbctl lr-route-list "${peer_router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext'
 
   echo "==> A NIC can't take over another NIC's route on the same network."
-  local addr_set
-  addr_set="lxd_net$(lxd sql global --format csv "SELECT id FROM networks WHERE name = '${ovn_network}'")_routes_ip4"
   lxc init --empty c-peer2 -s "${pool}"
   lxc config device add c-peer eth1 nic network="${ovn_network}" ipv4.routes=10.24.154.0/24
   ! lxc config device add c-peer2 eth1 nic network="${ovn_network}" ipv4.routes=10.24.154.0/24 || false
