@@ -1001,7 +1001,7 @@ func GetNeighbourIPs(interfaceName string, hwaddr net.HardwareAddr) ([]ip.Neigh,
 // GetLeaseAddresses returns the lease addresses for a network and hwaddr.
 func GetLeaseAddresses(networkName string, hwaddr string) ([]net.IP, error) {
 	leaseFile := shared.VarPath("networks", networkName, "dnsmasq.leases")
-	content, err := os.ReadFile(leaseFile)
+	file, err := os.Open(leaseFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("Leases file not found for network %q", networkName)
@@ -1010,9 +1010,15 @@ func GetLeaseAddresses(networkName string, hwaddr string) ([]net.IP, error) {
 		return nil, err
 	}
 
+	defer func() { _ = file.Close() }()
+
 	addresses := []net.IP{}
 
-	for lease := range strings.SplitSeq(string(content), "\n") {
+	for lease, err := range dnsmasq.LeaseLines(file) {
+		if err != nil {
+			return nil, err
+		}
+
 		fields := strings.Fields(lease)
 		if len(fields) < 5 {
 			continue
