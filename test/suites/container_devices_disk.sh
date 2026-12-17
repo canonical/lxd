@@ -29,8 +29,9 @@ test_container_root_disk_update_revert() {
   ensure_import_testimage
   lxc launch testimage c1 -d "${SMALL_ROOT_DISK}"
 
-  local pool rootSize
+  local pool origSize rootSize
   pool="$(lxc config device get c1 root pool)"
+  origSize="$(lxc config device get c1 root size)"
   rootSize="$(lxc exec c1 -- df -k / | awk 'NR == 2 {print $2}')"
 
   sub_test "A failed update does not resize the root disk"
@@ -40,7 +41,7 @@ test_container_root_disk_update_revert() {
     exit 1
   fi
 
-  [ "$(lxc config device get c1 root size)" = "${DEFAULT_VOLUME_SIZE}" ]
+  [ "$(lxc config device get c1 root size)" = "${origSize}" ]
   [ "$(lxc exec c1 -- df -k / | awk 'NR == 2 {print $2}')" = "${rootSize}" ]
 
   lxc delete --force c1
