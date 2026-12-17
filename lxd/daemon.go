@@ -167,6 +167,10 @@ type Daemon struct {
 
 	// Authorization.
 	authorizer auth.Authorizer
+
+	// clientCertsMu serializes certificate cache refreshes, so that a refresh that read the database earlier
+	// cannot replace the result of one that read it later.
+	clientCertsMu sync.Mutex
 }
 
 // DaemonConfig holds configuration values for Daemon.

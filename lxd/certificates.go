@@ -182,6 +182,9 @@ func certificatesGet(d *Daemon, r *http.Request) response.Response {
 func updateCertificateCache(d *Daemon) {
 	s := d.State()
 
+	d.clientCertsMu.Lock()
+	defer d.clientCertsMu.Unlock()
+
 	logger.Debug("Refreshing trusted certificate cache")
 
 	newCerts := map[certificate.Type]map[string]x509.Certificate{}
@@ -256,6 +259,9 @@ func updateCertificateCache(d *Daemon) {
 
 // updateCertificateCacheFromLocal loads trusted server certificates from local database into memory.
 func updateCertificateCacheFromLocal(d *Daemon) error {
+	d.clientCertsMu.Lock()
+	defer d.clientCertsMu.Unlock()
+
 	logger.Debug("Refreshing local trusted certificate cache")
 
 	newCerts := map[certificate.Type]map[string]x509.Certificate{}
