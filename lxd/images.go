@@ -609,6 +609,47 @@ func imagePostProperties(tokenProperties any, imageProperties map[string]string)
 	}
 }
 
+// imagePostExpiry returns the expiry date stored in the image upload token metadata.
+// The value is a time.Time if the token was created by this member, or a string if the
+// token metadata was retrieved from another cluster member.
+func imagePostExpiry(value any) (time.Time, error) {
+	switch expiry := value.(type) {
+	case time.Time:
+		return expiry, nil
+	case string:
+		t, err := time.Parse(time.RFC3339Nano, expiry)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("Invalid expiry format for field \"expires_at\": %w", err)
+		}
+
+		return t, nil
+	default:
+		return time.Time{}, errors.New("Invalid type for field \"expires_at\"")
+	}
+}
+
+// imagePostAliases returns the image aliases stored in the image upload token metadata.
+// The value is a []api.ImageAlias if the token was created by this member, or decoded JSON
+// if the token metadata was retrieved from another cluster member.
+func imagePostAliases(value any) ([]api.ImageAlias, error) {
+	aliases, ok := value.([]api.ImageAlias)
+	if ok {
+		return aliases, nil
+	}
+
+	b, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid image alias metadata: %w", err)
+	}
+
+	err = json.Unmarshal(b, &aliases)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid image alias metadata: %w", err)
+	}
+
+	return aliases, nil
+}
+
 // cloneProperties returns a non-nil copy of the given properties.
 func cloneProperties(props map[string]string) map[string]string {
 	properties := make(map[string]string, len(props))
@@ -752,7 +793,10 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 
 	expiresAt, ok := metadata["expires_at"]
 	if ok {
-		info.ExpiresAt = expiresAt.(time.Time)
+		info.ExpiresAt, err = imagePostExpiry(expiresAt)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		info.ExpiresAt = time.Unix(imageMeta.ExpiryDate, 0)
 	}
@@ -836,7 +880,10 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 	} else {
 		public, ok := metadata["public"]
 		if ok {
-			info.Public = public.(bool)
+			info.Public, ok = public.(bool)
+			if !ok {
+				return nil, errors.New("Invalid type for key \"public\"")
+			}
 		}
 
 		// Create the database entry
@@ -1163,7 +1210,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			// Keep secret if available
 			secret, ok := op.Metadata()["secret"]
 			if ok {
-				metadata["secret"] = secret.(string)
+				secretStr, ok := secret.(string)
+				if ok {
+					metadata["secret"] = secretStr
+				}
 			}
 
 			_ = op.UpdateMetadata(metadata)
@@ -1181,7 +1231,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		// Apply any provided alias
 		aliases, ok := imageMetadata["aliases"]
 		if ok {
-			req.Aliases = aliases.([]api.ImageAlias)
+			req.Aliases, err = imagePostAliases(aliases)
+			if err != nil {
+				return err
+			}
 		}
 
 		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
