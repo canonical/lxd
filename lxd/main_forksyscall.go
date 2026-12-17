@@ -30,7 +30,6 @@ package main
 #include "include/process_utils.h"
 #include "include/syscall_numbers.h"
 #include "include/syscall_wrappers.h"
-#include "include/process_utils.h"
 
 extern char* advance_arg(bool required);
 extern void attach_userns_fd(int ns_fd);
