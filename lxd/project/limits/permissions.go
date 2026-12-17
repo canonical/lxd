@@ -197,7 +197,7 @@ func getInstanceCountLimit(info *ProjectInfo, instanceType instancetype.Type) (i
 // An update driven by LXD itself (for example a snapshot restore) can pass allowRemoval to
 // drop keys that a user is not allowed to set or change.
 func checkRestrictionsOnVolatileConfig(project api.Project, instanceType instancetype.Type, instanceName string, config, currentConfig map[string]string, strip bool, allowRemoval bool) error {
-	if project.Config["restrict"] == "false" {
+	if !shared.IsTrue(project.Config["restricted"]) {
 		return nil
 	}
 
