@@ -219,6 +219,23 @@ static bool acquire_caller_creds(cap_t caps, int userns_fd, uid_t uid, gid_t gid
 	return true;
 }
 
+// Checks @mode access to the directory @fd with the real IDs set to the
+// effective ones, for kernels without faccessat2(). Only for use in a child.
+// Looking up "." also needs search access and refuses a non-directory @fd, so
+// this only refuses more than faccessat2(), which is fine for whiteouts.
+static bool caller_may_access_compat(int fd, int mode)
+{
+	uid_t uid = geteuid();
+	gid_t gid = getegid();
+
+	// access() checks with the real IDs, and with the permitted capabilities
+	// only when the real UID is root in the current user namespace.
+	if (setresgid(gid, gid, gid) || setresuid(uid, uid, uid))
+		return false;
+
+	return faccessat(fd, ".", mode, 0) == 0;
+}
+
 // The caller's capabilities only cover what its user namespace owns, while
 // acquire_final_creds() raises them in our user namespace where they cover
 // everything. So first have the kernel check, as the caller, that it has
@@ -240,7 +257,8 @@ static bool caller_may_access(pid_t pid, int userns_fd, int fd, int mode,
 			_exit(EXIT_FAILURE);
 		}
 
-		if (lxd_faccessat2(fd, "", mode, AT_EACCESS | AT_EMPTY_PATH)) {
+		if (lxd_faccessat2(fd, "", mode, AT_EACCESS | AT_EMPTY_PATH) &&
+		    (errno != ENOSYS || !caller_may_access_compat(fd, mode))) {
 			fprintf(stderr, "%d", errno);
 			_exit(EXIT_FAILURE);
 		}
