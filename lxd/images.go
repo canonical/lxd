@@ -536,6 +536,16 @@ func imgPostURLInfo(d *Daemon, r *http.Request, req api.ImagesPost, op *operatio
 	return info, nil
 }
 
+// cloneProperties returns a non-nil copy of the given properties.
+func cloneProperties(props map[string]string) map[string]string {
+	properties := make(map[string]string, len(props))
+	for k, v := range props {
+		properties[k] = v
+	}
+
+	return properties
+}
+
 func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string, post *os.File) (*api.Image, error) {
 	info := api.Image{}
 	var imageMeta *api.ImageMetadata
@@ -657,7 +667,7 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 	info.CreatedAt = time.Unix(imageMeta.CreationDate, 0)
 	info.ExpiresAt = time.Unix(imageMeta.ExpiryDate, 0)
 
-	info.Properties = imageMeta.Properties
+	info.Properties = cloneProperties(imageMeta.Properties)
 	if len(propHeaders) > 0 {
 		for _, ph := range propHeaders {
 			p, _ := url.ParseQuery(ph)
