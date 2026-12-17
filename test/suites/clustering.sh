@@ -3318,15 +3318,24 @@ test_clustering_ha() {
   LXD_ONE_PORT="$(echo "${LXD_ONE_ADDR}" | cut -d: -f2)"
 
   echo "Configure HAproxy"
+  FRONTEND_ADDR="127.1.2.3"
   HOSTNAME="$(hostname)"
   PROXY_PROTOCOL="true"
   CONN_RATE="20"
   setup_haproxy
-  configure_haproxy "${HOSTNAME}" "${PROXY_PROTOCOL}" "${CONN_RATE}" "${LXD_ONE_ADDR}" "${LXD_TWO_ADDR}" > /etc/haproxy/haproxy.cfg
+  configure_haproxy "${FRONTEND_ADDR}" "${HOSTNAME}" "${PROXY_PROTOCOL}" "${CONN_RATE}" "${LXD_ONE_ADDR}" "${LXD_TWO_ADDR}" > /etc/haproxy/haproxy.cfg
   start_haproxy
 
-  # Add a host entry for the HAproxy frontend address
-  echo "127.1.2.3 ${HOSTNAME}" >> /etc/hosts
+  # Prepend a host entry for the HAProxy frontend address so existing hostname entries do not shadow it.
+  sed -i "1i ${FRONTEND_ADDR} ${HOSTNAME}" /etc/hosts
+
+  # A connection refusal would also pass the PROXY protocol rejection check below.
+  if ! waitTCPPort "${HOSTNAME}" 443 open 50; then
+    echo "Timed out connecting to the HAProxy frontend at ${HOSTNAME}:443" >&2
+    ss -lntp 'sport = :443'
+    journalctl --boot --unit=haproxy.service --lines=30 --no-pager
+    return 1
+  fi
 
   echo "Get a remote add token"
   token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name foo --quiet)"
@@ -3348,7 +3357,7 @@ test_clustering_ha() {
 
   echo "Test the HTTP listener for ACME support"
   # Wrong vhost
-  [ "$(curl -s -o /dev/null -w "%{http_code}" "http://localhost/.well-known/acme-challenge/")" = "403" ]
+  [ "$(curl -s -o /dev/null -w "%{http_code}" --resolve "localhost:80:${FRONTEND_ADDR}" "http://localhost/.well-known/acme-challenge/")" = "403" ]
   # Wrong path
   [ "$(curl -s -o /dev/null -w "%{http_code}" "http://${HOSTNAME}/.well-known/foo-bar")" = "403" ]
   # Valid path
