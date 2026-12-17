@@ -690,7 +690,7 @@ EOF
 
   [ "$(readlink -e "${LXD_DIR}/containers/${c3_dir}")" = "${LXD_DIR}/storage-pools/pool_2/containers/${c3_dir}" ]
   local import_err
-  import_err="$(! lxc import "${LXD_DIR}/c3.tar.gz" -s "${default_pool}" 2>&1 || echo fail)"
+  import_err="$(! lxc import --quiet "${LXD_DIR}/c3.tar.gz" -s "${default_pool}" 2>&1 || echo fail)"
   echo "${import_err}"
   [ "$(tail -1 <<< "${import_err}")" = 'Error: Instance "c3" already exists' ]
   [ "$(readlink -e "${LXD_DIR}/containers/${c3_dir}")" = "${LXD_DIR}/storage-pools/pool_2/containers/${c3_dir}" ]
