@@ -1829,13 +1829,16 @@ test_clustering_upgrade_large() {
 }
 
 test_clustering_publish() {
-  spawn_lxd_and_bootstrap_cluster
+  local poolDriver pool
+  poolDriver="$(storage_backend "${LXD_INITIAL_DIR}")"
+  spawn_lxd_and_bootstrap_cluster "${poolDriver}"
+  pool="$(LXD_DIR="${LXD_ONE_DIR}" lxc profile device get default root pool)"
 
   local cert
   cert="$(cert_to_yaml "${LXD_ONE_DIR}/cluster.crt")"
 
   # Spawn a second node
-  spawn_lxd_and_join_cluster "${cert}" 2 1 "${LXD_ONE_DIR}"
+  spawn_lxd_and_join_cluster "${cert}" 2 1 "${LXD_ONE_DIR}" "${poolDriver}"
 
   # Give LXD a couple of seconds to get event API connected properly
   sleep 2
@@ -1843,7 +1846,7 @@ test_clustering_publish() {
   # Init a container on node2, using a client connected to node1
   sub_test "Test image publishing from instance and snapshot"
   LXD_DIR="${LXD_TWO_DIR}" ensure_import_testimage
-  LXD_DIR="${LXD_ONE_DIR}" lxc init --target node2 testimage foo
+  LXD_DIR="${LXD_ONE_DIR}" lxc init --target node2 testimage foo -d "${SMALL_ROOT_DISK}"
 
   LXD_DIR="${LXD_ONE_DIR}" lxc publish foo --alias=foo-image
   LXD_DIR="${LXD_ONE_DIR}" lxc image show foo-image | grep -F "public: false"
@@ -1864,13 +1867,17 @@ test_clustering_publish() {
   LXD_DIR="${LXD_ONE_DIR}" lxc project set "${project}" features.profiles=false
 
   # Create and publish instance as an image in that project.
-  LXD_DIR="${LXD_ONE_DIR}" lxc init testimage foo --project "${project}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc init testimage foo --project "${project}" -d "${SMALL_ROOT_DISK}"
   LXD_DIR="${LXD_ONE_DIR}" lxc publish foo --project "${project}" --alias foo-image
 
   # Cleanup
   LXD_DIR="${LXD_ONE_DIR}" lxc image delete foo-image --project "${project}"
   LXD_DIR="${LXD_ONE_DIR}" lxc delete foo --force --project "${project}"
   LXD_DIR="${LXD_ONE_DIR}" lxc project delete "${project}"
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc image delete testimage
+  LXD_DIR="${LXD_ONE_DIR}" lxc profile device remove default root
+  LXD_DIR="${LXD_ONE_DIR}" lxc storage delete "${pool}"
 
   LXD_DIR="${LXD_TWO_DIR}" lxd shutdown
   LXD_DIR="${LXD_ONE_DIR}" lxd shutdown
