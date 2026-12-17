@@ -23,12 +23,6 @@ func TaskSchedulerTrigger(srcType instancetype.Type, srcName string, srcStatus s
 
 // ParseCPU parses CPU allowances.
 func ParseCPU(cpuAllowance string, cpuPriority string) (cpuShares int64, cpuCfsQuota int64, cpuCfsPeriod int64, err error) {
-	// Max shares depending on backend.
-	maxShares := int64(1024)
-	if cgControllers["cpu"] == V2 {
-		maxShares = 100
-	}
-
 	// Parse priority
 	cpuShares = 0
 	cpuPriorityInt := 10
@@ -42,10 +36,7 @@ func ParseCPU(cpuAllowance string, cpuPriority string) (cpuShares int64, cpuCfsQ
 
 	// Parse allowance
 	cpuCfsQuota = -1
-	cpuCfsPeriod = 100000
-	if cgControllers["cpu"] == V2 {
-		cpuCfsPeriod = -1
-	}
+	cpuCfsPeriod = -1
 
 	if cpuAllowance != "" {
 		percentStr, isPercentage := strings.CutSuffix(cpuAllowance, "%")
@@ -56,7 +47,7 @@ func ParseCPU(cpuAllowance string, cpuPriority string) (cpuShares int64, cpuCfsQ
 				return -1, -1, -1, err
 			}
 
-			cpuShares += int64(float64(maxShares) / float64(100) * float64(percent))
+			cpuShares += int64(percent)
 		} else {
 			// Time based allocation
 			quotaStr, periodStr, found := strings.Cut(cpuAllowance, "/")
@@ -77,11 +68,11 @@ func ParseCPU(cpuAllowance string, cpuPriority string) (cpuShares int64, cpuCfsQ
 			// Set limit in ms
 			cpuCfsQuota = int64(quota * 1000)
 			cpuCfsPeriod = int64(period * 1000)
-			cpuShares += maxShares
+			cpuShares += 100
 		}
 	} else {
 		// Default is 100%
-		cpuShares += maxShares
+		cpuShares += 100
 	}
 
 	// Deal with a potential negative score

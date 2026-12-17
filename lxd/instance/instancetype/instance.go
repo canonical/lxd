@@ -628,14 +628,13 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	"limits.memory.swap": validate.Optional(validate.IsBool),
 
 	// lxdmeta:generate(entities=instance; group=resource-limits; key=limits.memory.swap.priority)
-	// Specify an integer between 0 and 10.
-	// The higher the value, the less likely the instance is to be swapped to disk.
+	// Retained for existing configurations. Cgroup v2 does not provide per-container swappiness.
 	// ---
 	//  type: integer
 	//  defaultdesc: `10` (maximum)
 	//  liveupdate: yes
 	//  condition: container
-	//  shortdesc: Prevents the instance from being swapped to disk
+	//  shortdesc: Legacy swap priority (has no effect)
 	"limits.memory.swap.priority": validate.Optional(validate.IsPriority),
 	// lxdmeta:generate(entities=instance; group=resource-limits; key=limits.processes)
 	// If left empty, no limit is set.

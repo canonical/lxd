@@ -1570,7 +1570,7 @@ func (d *disk) generateLimits(runConf *deviceConfig.RunConfig) error {
 		return nil
 	}
 
-	if !d.state.OS.CGInfo.Supports(cgroup.Blkio, nil) {
+	if !d.state.OS.CGInfo.Supports(cgroup.IO) {
 		return errors.New("Cannot apply disk limits as blkio cgroup controller is missing")
 	}
 
@@ -1579,7 +1579,7 @@ func (d *disk) generateLimits(runConf *deviceConfig.RunConfig) error {
 		return err
 	}
 
-	cg, err := cgroup.New(&cgroupWriter{runConf})
+	cg, err := d.state.OS.CGInfo.New(&cgroupWriter{runConf})
 	if err != nil {
 		return err
 	}
@@ -1622,12 +1622,12 @@ type cgroupWriter struct {
 }
 
 // Get returns the cgroup's controller key.
-func (w *cgroupWriter) Get(version cgroup.Backend, controller string, key string) (string, error) {
+func (w *cgroupWriter) Get(key string) (string, error) {
 	return "", errors.New("This cgroup handler does not support reading")
 }
 
 // Set applies the cgroup's controller key value.
-func (w *cgroupWriter) Set(version cgroup.Backend, controller string, key string, value string) error {
+func (w *cgroupWriter) Set(key string, value string) error {
 	w.runConf.CGroups = append(w.runConf.CGroups, deviceConfig.RunConfigItem{
 		Key:   key,
 		Value: value,

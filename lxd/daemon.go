@@ -1367,7 +1367,7 @@ func (d *Daemon) init() (err error) {
 
 	dbWarnings = append(dbWarnings, d.os.CGInfo.Warnings()...)
 
-	logger.Infof(" - cgroup layout: %s", d.os.CGInfo.Layout)
+	logger.Info(" - cgroup layout: cgroup2")
 
 	for _, w := range dbWarnings {
 		logger.Warnf(" - %s, %s", warningtype.TypeNames[warningtype.Type(w.TypeCode)], w.LastMessage)

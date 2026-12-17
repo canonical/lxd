@@ -2686,8 +2686,8 @@
 							"condition": "container",
 							"defaultdesc": "`10` (maximum)",
 							"liveupdate": "yes",
-							"longdesc": "Specify an integer between 0 and 10.\nThe higher the value, the less likely the instance is to be swapped to disk.",
-							"shortdesc": "Prevents the instance from being swapped to disk",
+							"longdesc": "Retained for existing configurations. Cgroup v2 does not provide per-container swappiness.",
+							"shortdesc": "Legacy swap priority (has no effect)",
 							"type": "integer"
 						}
 					},

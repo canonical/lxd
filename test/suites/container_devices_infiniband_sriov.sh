@@ -62,10 +62,9 @@ test_container_devices_infiniband_sriov() {
     false
   fi
 
-  # Check unprivileged cgroup device rule count.
-  cgroupDeviceCount=$(wc -l < /sys/fs/cgroup/devices/lxc.payload/"${ctName}"/devices.list)
-  if [ "$cgroupDeviceCount" != "1" ]; then
-    echo "unexpected unprivileged cgroup device rule count after creation"
+  # Unprivileged containers use the host's device restrictions.
+  if grep -F 'lxc.cgroup2.devices.allow =' "${LXD_DIR}/logs/${ctName}/lxc.conf"; then
+    echo "unexpected unprivileged device allow rule"
     false
   fi
 
@@ -105,12 +104,11 @@ test_container_devices_infiniband_sriov() {
   lxc config set "${ctName}" security.privileged true
   lxc start "${ctName}"
 
-  # Check privileged cgroup device rule count.
-  cgroupDeviceCount=$(wc -l < /sys/fs/cgroup/devices/lxc.payload/"${ctName}"/devices.list)
-  if [ "$cgroupDeviceCount" != "19" ]; then
-    echo "unexpected privileged cgroup device rule count after creation"
-    false
-  fi
+  # Check the device allow rule for each InfiniBand device.
+  for dev in "${LXD_DIR}/devices/${ctName}"/*; do
+    [ -c "${dev}" ] || continue
+    grep -Fx "lxc.cgroup2.devices.allow = c $(stat -c '%Hr:%Lr' "${dev}") rwm" "${LXD_DIR}/logs/${ctName}/lxc.conf"
+  done
 
   # Check ownership of char devices.
   rootDeviceCount=$(find "${LXD_DIR}"/devices/"${ctName}" -uid 0 -type c | wc -l)
