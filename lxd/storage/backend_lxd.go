@@ -4476,7 +4476,7 @@ func (b *lxdBackend) CreateCustomVolumeFromMigration(projectName string, conn io
 			// If the source snapshot config is available, use that.
 			if srcInfo != nil && srcInfo.Config != nil {
 				for _, srcSnap := range srcInfo.Config.VolumeSnapshots {
-					if srcSnap.Name != snapName {
+					if srcSnap == nil || srcSnap.Name != snapName {
 						continue
 					}
 
