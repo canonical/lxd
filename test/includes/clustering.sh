@@ -170,6 +170,13 @@ spawn_lxd_and_bootstrap_cluster() {
       ;;
   esac
 
+  local poolName="data"
+  if [ "${driver}" = "pure" ]; then
+    # The pool name is also the pod name on the array. Keep it unique to this test.
+    poolName="lxdtest-$(basename "${LXD_DIR}")"
+    pure_configure "${LXD_DIR}" "${poolName}"
+  fi
+
   local preseed
   preseed="config:
   core.https_address: 100.64.1.10${index}:8443"
@@ -182,7 +189,7 @@ spawn_lxd_and_bootstrap_cluster() {
   preseed+="
   images.auto_update_interval: 0
 storage_pools:
-- name: data
+- name: ${poolName}
   driver: ${driver}"
 
     if [ "${driver}" = "btrfs" ]; then
@@ -226,7 +233,7 @@ profiles:
   devices:
     root:
       path: /
-      pool: data
+      pool: ${poolName}
       type: disk
 cluster:
   server_name: node${index}
@@ -316,10 +323,8 @@ ${cert}
   cluster_token: ${token}
   member_config:"
 
-    # Declare the pool only if the driver is not ceph, because
-    # the ceph pool doesn't need to be created on the joining
-    # node (it's shared with the bootstrap one).
-    if [ "${driver}" != "ceph" ]; then
+    # Remote block pools are shared with the bootstrap member.
+    if [ "${driver}" != "ceph" ] && [ "${driver}" != "pure" ]; then
     preseed+="
   - entity: storage-pool
     name: data
