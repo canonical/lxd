@@ -3940,3 +3940,8 @@ The value is the name of another `p2p` NIC on the same instance. The parent NIC 
 Up to seven nested NICs are supported per parent. Nested `p2p` NICs and parents with nested NICs cannot be hotplugged and are only supported on PCIe machine types. The guest is responsible for enabling the VFs; LXD does not write `sriov_numvfs`.
 
 Nested `p2p` NICs follow the same restricted-project rules as other `p2p` NICs: they are allowed when `peer` is set, and a parent without `peer` is refused in a `restricted.devices.nic=managed` project.
+
+(extension-event-lifecycle-instance-shutdown-action)=
+## `event_lifecycle_instance_shutdown_action`
+
+The `instance-shutdown` lifecycle event now has an `action` field in its context, set to `reboot` if the instance is about to start again or `stop` if it stays stopped.
