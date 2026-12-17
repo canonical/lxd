@@ -8,7 +8,6 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
-	"google.golang.org/protobuf/proto"
 )
 
 // NewMetricSet returns a new MetricSet.
@@ -91,8 +90,8 @@ func (m *Metrics) DropInvalidUTF8Names() {
 func newMetricFamily(metricType MetricType, familyType dto.MetricType, samples []Sample, labelNames []string) (*dto.MetricFamily, []string) {
 	name := MetricNames[metricType]
 	family := &dto.MetricFamily{
-		Name:   proto.String(name),
-		Help:   proto.String(strings.TrimPrefix(MetricHeaders[metricType], "# HELP "+name+" ")),
+		Name:   new(name),
+		Help:   new(strings.TrimPrefix(MetricHeaders[metricType], "# HELP "+name+" ")),
 		Type:   familyType.Enum(),
 		Metric: make([]*dto.Metric, 0, len(samples)),
 	}
