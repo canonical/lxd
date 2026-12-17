@@ -68,17 +68,21 @@ test_storage_profiles() {
     # actually using it.
     lxc profile device remove test rootfs
 
-    # Add back a root device to the profile.
+    # Adding a root device with a different name to "test" fails because c1..c3 already have a local "rootfs" device.
     ! lxc profile device add test rootfs1 disk path="/" pool="lxdtest-$(basename "${LXD_DIR}")-pool1" || false
+
+    # Use a separate profile for the duplicate-path and multi-profile root disk checks.
+    lxc profile create test2
+    lxc profile device add test2 rootfs1 disk path="/" pool="lxdtest-$(basename "${LXD_DIR}")-pool1"
 
     # Try to add another root device to the profile that tries to set a pool
     # property. This should fail. This is also a test for whether it is possible
     # to put multiple disk devices on the same path. This must fail!
-    ! lxc profile device add test rootfs2 disk path="/" pool="lxdtest-$(basename "${LXD_DIR}")-pool2" || false
+    ! lxc profile device add test2 rootfs2 disk path="/" pool="lxdtest-$(basename "${LXD_DIR}")-pool2" || false
 
     # Add another root device to the profile that does not set a pool property.
     # This should not work since it would use the same path.
-    ! lxc profile device add test rootfs3 disk path="/" || false
+    ! lxc profile device add test2 rootfs3 disk path="/" || false
 
     # Create a second profile.
     lxc profile create testDup
@@ -90,10 +94,10 @@ test_storage_profiles() {
 
     # Verify that we cannot create a container with profiles that have
     # contradicting root devices.
-    ! lxc launch testimage cConflictingProfiles -p test -p testDup -p testNoDup || false
+    ! lxc launch testimage cConflictingProfiles -p test2 -p testDup -p testNoDup || false
 
     # And that even with a local disk, a container can't have multiple root devices
-    ! lxc launch testimage cConflictingProfiles -s "lxdtest-$(basename "${LXD_DIR}")-pool2" -p test -p testDup -p testNoDup || false
+    ! lxc launch testimage cConflictingProfiles -s "lxdtest-$(basename "${LXD_DIR}")-pool2" -p test2 -p testDup -p testNoDup || false
 
     # Check that we cannot assign conflicting profiles to a container that
     # relies on another profiles root disk device.
@@ -102,10 +106,10 @@ test_storage_profiles() {
 
     # Verify that we can create a container with two profiles that specify the
     # same root disk device.
-    lxc launch testimage cNonConflictingProfiles -p test -p testDup
+    lxc launch testimage cNonConflictingProfiles -p test2 -p testDup
 
     # Try to remove the root disk device from one of the profiles.
-    lxc profile device remove test rootfs1
+    lxc profile device remove test2 rootfs1
 
     # Try to remove the root disk device from the second profile.
     ! lxc profile device remove testDup rootfs1 || false
