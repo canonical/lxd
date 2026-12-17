@@ -630,6 +630,9 @@ func parseHostIDMapRange(isUID bool, isGID bool, listValue string) ([]idmap.Idma
 	return idmaps, nil
 }
 
+// nicMaxListEntries is the maximum number of addresses or routes of a NIC in a restricted project.
+const nicMaxListEntries = 256
+
 // Check that the project's restrictions are not violated across the given
 // instances and profiles.
 func checkInstanceRestrictions(proj api.Project, instances []api.Instance, profiles []api.Profile) error {
@@ -822,6 +825,21 @@ func checkInstanceRestrictions(proj api.Project, instances []api.Instance, profi
 				} else if device["parent"] != "" {
 					if !project.NetworkAllowed(proj.Config, device["parent"], false) {
 						return errors.New("Network not allowed in project")
+					}
+				}
+
+				// Each address and route of a NIC is set up on the host or in OVN. The NIC type is not checked
+				// because it is inferred from the network when "network" is set.
+				for _, key := range []string{"ipv4.address", "ipv6.address", "ipv4.routes", "ipv6.routes", "ipv4.routes.external", "ipv6.routes.external"} {
+					count := 0
+					for entry := range strings.SplitSeq(device[key], ",") {
+						if strings.TrimSpace(entry) != "" {
+							count++
+						}
+					}
+
+					if count > nicMaxListEntries {
+						return fmt.Errorf("Too many entries in %q (%d), the limit is %d", key, count, nicMaxListEntries)
 					}
 				}
 
