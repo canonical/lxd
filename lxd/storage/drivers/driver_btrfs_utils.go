@@ -120,10 +120,7 @@ func openVolumeDir(rootPath string, subPath string) (*os.File, error) {
 
 	defer func() { _ = unix.Close(rootFd) }()
 
-	fd, err := unix.Openat2(rootFd, subPath, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
-	})
+	fd, err := openBeneath(rootFd, subPath, unix.O_RDONLY|unix.O_DIRECTORY, true)
 	if err != nil {
 		return nil, fmt.Errorf("Failed opening subvolume path %q: %w", filepath.Join(rootPath, subPath), err)
 	}
