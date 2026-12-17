@@ -290,6 +290,7 @@ readonly test_group_standalone_storage=(
     "backup_volume_export"
     "backup_volume_import_optimized_size"
     "backup_metadata"
+    "backup_metadata_on_disk"
     "backup_volume_expiry"
     "backup_export_import_recover"
     "container_copy_incremental"
