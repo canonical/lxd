@@ -19,6 +19,7 @@ See {ref}`ref-releases-snap` for more information.
 :titlesonly:
 :maxdepth: 1
 
+LXD 6.10.4 LTS <release-notes-6.10.4>
 LXD 6.10.3 LTS <release-notes-6.10.3>
 LXD 6.10.2 LTS <release-notes-6.10.2>
 LXD 6.10.1 LTS <release-notes-6.10.1>
