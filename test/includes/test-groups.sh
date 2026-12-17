@@ -57,6 +57,7 @@ readonly test_group_cluster=(
     "clustering_link_public"
     "clustering_acme"
     "clustering_replicator_metrics"
+    "clustering_replicator_unclustered"
 )
 
 readonly test_group_cluster_storage=(
@@ -83,7 +84,6 @@ readonly test_group_replicator_storage=(
     "clustering_replicator_evacuated_member"
     "clustering_replicator_vm"
     "clustering_replicator_container"
-    "clustering_replicator_unclustered"
     "clustering_replicator_volumes"
     "clustering_replicator_ceph_mirror"
 )
