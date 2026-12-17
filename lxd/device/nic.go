@@ -340,12 +340,14 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		// lxdmeta:generate(entities=device-nic-ipvlan; group=device-conf; key=ipv4.address)
 		// Specify a comma-delimited list of IPv4 static addresses to add to the instance.
 		// In `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/24`.
+		// In restricted projects, at most 256 addresses can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv4 static addresses to add to the instance
 
 		// lxdmeta:generate(entities=device-nic-routed; group=device-conf; key=ipv4.address)
 		// Specify a comma-delimited list of IPv4 static addresses to add to the instance.
+		// In restricted projects, at most 256 addresses can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv4 static addresses to add to the instance
@@ -367,18 +369,21 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		// lxdmeta:generate(entities=device-nic-ipvlan; group=device-conf; key=ipv6.address)
 		// Specify a comma-delimited list of IPv6 static addresses to add to the instance.
 		// In `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/64`.
+		// In restricted projects, at most 256 addresses can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv6 static addresses to add to the instance
 
 		// lxdmeta:generate(entities=device-nic-routed; group=device-conf; key=ipv6.address)
 		// Specify a comma-delimited list of IPv6 static addresses to add to the instance.
+		// In restricted projects, at most 256 addresses can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv6 static addresses to add to the instance
 		"ipv6.address": validate.Optional(validate.IsNetworkAddressV6),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=ipv4.routes)
 		// Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -386,6 +391,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-ovn; group=device-conf; key=ipv4.routes)
 		// Specify a comma-delimited list of IPv4 static routes to route for this NIC.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -393,18 +399,21 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-routed; group=device-conf; key=ipv4.routes)
 		// Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv4 static routes for the NIC to add on the host
 
 		// lxdmeta:generate(entities=device-nic-p2p; group=device-conf; key=ipv4.routes)
 		// Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv4 static routes for the NIC to add on the host
 		"ipv4.routes": validate.Optional(validate.IsListOf(validate.IsNetworkV4)),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=ipv6.routes)
 		// Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -412,6 +421,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-ovn; group=device-conf; key=ipv6.routes)
 		// Specify a comma-delimited list of IPv6 static routes to route to the NIC.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -419,12 +429,14 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-p2p; group=device-conf; key=ipv6.routes)
 		// Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv6 static routes for the NIC to add on the host
 
 		// lxdmeta:generate(entities=device-nic-routed; group=device-conf; key=ipv6.routes)
 		// Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv6 static routes for the NIC to add on the host
@@ -526,6 +538,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		"queue.tx.length": validate.Optional(validate.IsUint32),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=ipv4.routes.external)
 		// Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network (BGP).
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -533,6 +546,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-ovn; group=device-conf; key=ipv4.routes.external)
 		// Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -540,6 +554,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		"ipv4.routes.external": validate.Optional(validate.IsListOf(validate.IsNetworkV4)),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=ipv6.routes.external)
 		// Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network (BGP).
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -547,6 +562,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-ovn; group=device-conf; key=ipv6.routes.external)
 		// Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
