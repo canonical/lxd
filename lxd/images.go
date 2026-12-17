@@ -1338,6 +1338,13 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
+	// Revert handling. Registered before any further error return so the
+	// build directory and request body are always removed on failure.
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	reverter.Add(func() { cleanup(builddir, post) })
+
 	// Possibly set a quota on the amount of disk space this project is
 	// allowed to use.
 	var budget int64
@@ -1415,16 +1422,17 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 	// Publishing reads the source instance from the requested project, while can_create_images was checked on
 	// the image project, which is the default project when the requested project has features.images disabled.
-	if !imageUpload && slices.Contains([]api.SourceType{"container", "instance", "virtual-machine", "snapshot"}, req.Source.Type) && req.Source.Name != "" {
+	if !imageUpload && slices.Contains([]string{"container", "instance", "virtual-machine", "snapshot"}, req.Source.Type) && req.Source.Name != "" {
 		var sourceURL *api.URL
 		instanceName, snapshotName, isSnapshot := api.GetParentAndSnapshotName(req.Source.Name)
 		if isSnapshot {
-			sourceURL = entity.InstanceSnapshotURL(dbProject.Name, instanceName, snapshotName)
+			sourceURL = entity.InstanceSnapshotURL(projectName, instanceName, snapshotName)
 		} else {
-			sourceURL = entity.InstanceURL(dbProject.Name, req.Source.Name)
+			sourceURL = entity.InstanceURL(projectName, req.Source.Name)
 		}
 
-		err = s.Authorizer.CheckPermission(r.Context(), sourceURL, auth.EntitlementCanView)
+		sourceCtx := context.WithValue(r.Context(), request.CtxEffectiveProjectName, projectName)
+		err = s.Authorizer.CheckPermission(sourceCtx, sourceURL, auth.EntitlementCanView)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -1447,6 +1455,8 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			}
 
 			if resp != nil {
+				// Keep the request body open, as the forwarded response reads it once rendered.
+				reverter.Success()
 				cleanup(builddir, nil)
 				return resp
 			}
@@ -1584,10 +1594,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 	imageOp, err := operations.OperationCreate(r.Context(), s, projectName, operations.OperationClassTask, operationtype.ImageDownload, nil, metadata, run, nil, nil)
 	if err != nil {
-		cleanup(builddir, post)
 		return response.InternalError(err)
 	}
 
+	reverter.Success()
 	return operations.OperationResponse(imageOp)
 }
 

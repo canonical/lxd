@@ -29,7 +29,16 @@ func TestEmbeddedOpenFGAPermissionCheckerIsComplete(t *testing.T) {
 	datastore := memory.New()
 	defer datastore.Close()
 
-	authorizer, err := LoadAuthorizer(context.Background(), DriverEmbeddedOpenFGA, logger.Log, WithOpenFGADatastore(datastore))
+	identityCache := &identity.Cache{}
+	err := identityCache.ReplaceAll([]identity.CacheEntry{{
+		Identifier:           "jane@example.com",
+		AuthenticationMethod: api.AuthenticationMethodOIDC,
+		IdentityType:         api.IdentityTypeOIDCClient,
+		Groups:               []string{groupName},
+	}}, nil)
+	require.NoError(t, err)
+
+	authorizer, err := LoadAuthorizer(context.Background(), DriverEmbeddedOpenFGA, logger.Log, identityCache, WithOpenFGADatastore(datastore))
 	require.NoError(t, err)
 
 	groupObject := fmt.Sprintf("%s:%s#member", entity.TypeAuthGroup, entity.AuthGroupURL(groupName).String())
@@ -52,13 +61,7 @@ func TestEmbeddedOpenFGAPermissionCheckerIsComplete(t *testing.T) {
 	}
 
 	r := &http.Request{RemoteAddr: "127.0.0.1:53423"}
-	err = request.SetRequestor(r, func(ctx context.Context, authenticationMethod string, identifier string) (*request.RequestorHookResult, error) {
-		return &request.RequestorHookResult{
-			IdentityID:   1,
-			IdentityType: identity.OIDCClient{},
-			AuthGroups:   []string{groupName},
-		}, nil
-	}, request.RequestorArgs{Trusted: true, Username: "jane@example.com", Protocol: api.AuthenticationMethodOIDC})
+	err = request.SetRequestor(r, identityCache, request.RequestorArgs{Trusted: true, Username: "jane@example.com", Protocol: api.AuthenticationMethodOIDC})
 	require.NoError(t, err)
 
 	canView, err := authorizer.GetPermissionChecker(r.Context(), auth.EntitlementCanView, entity.TypeProject)

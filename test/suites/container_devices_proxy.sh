@@ -912,7 +912,7 @@ container_devices_proxy_listen_error() {
     exit 1
   fi
 
-  grep -F "Failed listening on" "${TEST_DIR}/proxy.err"
+  grep -F "Failed to listen on" "${TEST_DIR}/proxy.err"
   ! proxy_instance_forkproxy_running proxyTester || false
 
   sub_test "Start with busy listen address"
@@ -923,7 +923,7 @@ container_devices_proxy_listen_error() {
     exit 1
   fi
 
-  grep -F "Failed listening on" "${TEST_DIR}/proxy.err"
+  grep -F "Failed to listen on" "${TEST_DIR}/proxy.err"
   ! proxy_instance_forkproxy_running proxyTester || false
 
   rm "${TEST_DIR}/proxy.err"

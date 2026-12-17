@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -577,7 +578,7 @@ func (e *embeddedOpenFGA) getPermissionChecker(ctx context.Context, entitlement 
 	// OpenFGA returns the objects found so far without an error when ctx ends.
 	err = ctx.Err()
 	if err != nil {
-		return nil, fmt.Errorf("Failed listing OpenFGA objects of type %q with entitlement %q for user %q: %w", entityType.String(), entitlement, requestor.Username, err)
+		return nil, fmt.Errorf("Failed listing OpenFGA objects of type %q with entitlement %q for user %q: %w", entityType.String(), entitlement, id.Identifier, err)
 	}
 
 	// Build a set of the objects, so that checking every entity of a large listing does not compare against each object.
