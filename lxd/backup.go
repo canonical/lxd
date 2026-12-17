@@ -182,13 +182,20 @@ func backupCreate(ctx context.Context, s *state.State, args db.InstanceBackup, s
 		var writeErr error
 		if compress != "none" {
 			writeErr = compressFile(s.OS, compress, tarPipeReader, writerWrapper(tarFileWriter))
-
-			// If a compression error occurred, close the tarPipeWriter to end the export.
-			if writeErr != nil {
-				_ = tarPipeWriter.Close()
-			}
 		} else {
 			_, writeErr = io.Copy(writerWrapper(tarFileWriter), tarPipeReader)
+		}
+
+		// Report a cancellation rather than the error it caused in the writer.
+		if writeErr != nil && ctx.Err() != nil {
+			writeErr = ctx.Err()
+		}
+
+		// If a write error occurred, close the tarPipeReader to end the export.
+		// Closing the reader rather than the writer keeps the first close error, so the remaining tarball writes
+		// fail with the cancellation error instead of io.ErrClosedPipe.
+		if writeErr != nil {
+			_ = tarPipeReader.CloseWithError(writeErr)
 		}
 
 		resCh <- writeErr
@@ -673,13 +680,20 @@ func volumeBackupCreate(ctx context.Context, s *state.State, args db.StoragePool
 		var writeErr error
 		if compress != "none" {
 			writeErr = compressFile(s.OS, compress, tarPipeReader, tarFileWriter)
-
-			// If a compression error occurred, close the tarPipeWriter to end the export.
-			if writeErr != nil {
-				_ = tarPipeWriter.Close()
-			}
 		} else {
 			_, writeErr = io.Copy(tarFileWriter, tarPipeReader)
+		}
+
+		// Report a cancellation rather than the error it caused in the writer.
+		if writeErr != nil && ctx.Err() != nil {
+			writeErr = ctx.Err()
+		}
+
+		// If a write error occurred, close the tarPipeReader to end the export.
+		// Closing the reader rather than the writer keeps the first close error, so the remaining tarball writes
+		// fail with the cancellation error instead of io.ErrClosedPipe.
+		if writeErr != nil {
+			_ = tarPipeReader.CloseWithError(writeErr)
 		}
 
 		resCh <- writeErr
