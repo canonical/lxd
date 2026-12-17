@@ -1,7 +1,6 @@
 package device
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
@@ -1329,9 +1328,12 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 
 	var dstDUID string
 	errs := []error{}
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+	for line, err := range dnsmasq.LeaseLines(file) {
+		if err != nil {
+			return err
+		}
+
+		fields := strings.Fields(line)
 		fieldsLen := len(fields)
 
 		// Handle lease lines
@@ -1382,11 +1384,6 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 
 	if len(errs) > 0 {
 		return fmt.Errorf("%v", errs)
-	}
-
-	err = scanner.Err()
-	if err != nil {
-		return err
 	}
 
 	return nil
