@@ -1578,9 +1578,12 @@ auth_project_features() {
   # The image was imported through project blah, so it has no profiles in the default project. Use the default profile
   # of the default project, which project blah-hidden shares, to get a root disk.
   lxc init "${test_image_fingerprint}" hidden-instance --project blah-hidden --profile default
-  [ "$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"instance","name":"hidden-instance"}}' 2>&1 || true)" = "Error: Not Found" ]
+  # Only compare the last line, as xtrace output (LXD_VERBOSE) is also captured by 2>&1.
+  err="$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"instance","name":"hidden-instance"}}' 2>&1 || true)"
+  [ "${err##*$'\n'}" = "Error: Not Found" ]
   lxc snapshot hidden-instance snap0 --project blah-hidden
-  [ "$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"snapshot","name":"hidden-instance/snap0"}}' 2>&1 || true)" = "Error: Not Found" ]
+  err="$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"snapshot","name":"hidden-instance/snap0"}}' 2>&1 || true)"
+  [ "${err##*$'\n'}" = "Error: Not Found" ]
   lxc delete hidden-instance --project blah-hidden
   lxc project delete blah-hidden
 
