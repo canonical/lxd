@@ -5990,6 +5990,8 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		return nil, err
 	}
 
+	defer func() { _ = wStatus.Close() }()
+	defer func() { _ = rGate.Close() }()
 	defer func() { _ = wGate.Close() }()
 
 	var attachedPid int
