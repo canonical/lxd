@@ -3940,3 +3940,10 @@ The value is the name of another `p2p` NIC on the same instance. The parent NIC 
 Up to seven nested NICs are supported per parent. Nested `p2p` NICs and parents with nested NICs cannot be hotplugged and are only supported on PCIe machine types. The guest is responsible for enabling the VFs; LXD does not write `sriov_numvfs`.
 
 Nested `p2p` NICs follow the same restricted-project rules as other `p2p` NICs: they are allowed when `peer` is set, and a parent without `peer` is refused in a `restricted.devices.nic=managed` project.
+
+(extension-server-config-redacted)=
+## `server_config_redacted`
+
+Adds a `redacted` query parameter to `GET /1.0`. When set to `true`, the values of secret server configuration keys (`loki.auth.password`, `network.ovn.client_key` and `oidc.client.secret`) are replaced with `[redacted]` in the response. Passwords embedded in the proxy URLs set in `core.proxy_http` and `core.proxy_https` are also replaced with `[redacted]`.
+
+This makes it possible to share the output of `lxc info --redacted` without leaking credentials.
