@@ -783,6 +783,11 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 
 	// Remove any snapshots that were transferred but are not needed.
 	for _, entry := range entries {
+		// Refuse a dataset received below the volume, as only snapshots of the volume are expected.
+		if !strings.HasPrefix(entry, "@") {
+			return fmt.Errorf("Received unexpected dataset %q below volume %q", entry, vol.name)
+		}
+
 		if !keepDataset(entry) {
 			_, err := shared.RunCommand("zfs", "destroy", fmt.Sprintf("%s%s", d.dataset(vol, false), entry))
 			if err != nil {
