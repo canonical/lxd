@@ -325,6 +325,7 @@ readonly test_group_standalone_storage=(
     "migration_device_node"
     "init_auto"
     "init_interactive"
+    "init_interactive_storage"
     "init_preseed"
     "projects_copy"
     "projects_snapshots"
