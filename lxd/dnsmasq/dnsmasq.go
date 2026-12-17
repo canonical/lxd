@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"iter"
 	"net"
 	"os"
 	"path/filepath"
@@ -198,6 +200,30 @@ func DHCPStaticAllocation(network string, deviceStaticFileName string) (mac net.
 	return mac, IPv4, IPv6, nil
 }
 
+// leaseLineMax is the maximum size of a line of a dnsmasq leases file.
+// It is above the size of a lease line whose client ID has 65535 bytes, the largest a DHCPv6 option holds, written as colon separated hex.
+const leaseLineMax = 1024 * 1024
+
+// LeaseLines returns an iterator over the lines of a dnsmasq leases file read from r.
+// Lease lines hold the client supplied DUID, so they can exceed the default bufio.Scanner line limit.
+// The iteration stops after yielding the first read error, including bufio.ErrTooLong for a line longer than leaseLineMax.
+func LeaseLines(r io.Reader) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		scanner := bufio.NewScanner(r)
+		scanner.Buffer(nil, leaseLineMax)
+		for scanner.Scan() {
+			if !yield(scanner.Text(), nil) {
+				return
+			}
+		}
+
+		err := scanner.Err()
+		if err != nil {
+			yield("", err)
+		}
+	}
+}
+
 // DHCPAllAllocations returns a map of IPs currently allocated (statically and dynamically)
 // in dnsmasq for a specific network. The returned map is keyed by a 16 byte array representing
 // the net.IP format. The value of each map item is a DHCPAllocation struct containing at least
@@ -248,9 +274,12 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 
 	defer func() { _ = file.Close() }()
 
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+	for line, err := range LeaseLines(file) {
+		if err != nil {
+			return nil, nil, err
+		}
+
+		fields := strings.Fields(line)
 		if len(fields) == 5 {
 			IP := net.ParseIP(fields[2])
 			if IP == nil {
@@ -295,11 +324,6 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 				}
 			}
 		}
-	}
-
-	err = scanner.Err()
-	if err != nil {
-		return nil, nil, err
 	}
 
 	return IPv4s, IPv6s, nil
