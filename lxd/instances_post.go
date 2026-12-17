@@ -581,8 +581,8 @@ func createFromCopy(s *state.State, r *http.Request, projectName string, profile
 }
 
 func createFromBackup(s *state.State, r *http.Request, projectName string, data io.Reader, pool string, instanceName string) response.Response {
-	revert := revert.New()
-	defer revert.Fail()
+	reverter := revert.New()
+	defer reverter.Fail()
 
 	// Create temporary file to store uploaded backup data.
 	backupFile, err := os.CreateTemp(shared.VarPath("backups"), fmt.Sprintf("%s_", backup.WorkingDirPrefix))
@@ -591,7 +591,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	defer func() { _ = os.Remove(backupFile.Name()) }()
-	revert.Add(func() { _ = backupFile.Close() })
+	reverter.Add(func() { _ = backupFile.Close() })
 
 	// Stream uploaded backup data into temporary file.
 	uploadRes, err := reserveUploadSpace(r.Context(), s, projectName)
@@ -599,7 +599,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		return response.SmartError(err)
 	}
 
-	revert.Add(uploadRes.Release)
+	reverter.Add(uploadRes.Release)
 
 	written, err := io.Copy(shared.NewQuotaWriter(backupFile, uploadRes.Budget()), data)
 	if err != nil {
@@ -822,7 +822,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	// Copy reverter so far so we can use it inside run after this function has finished.
-	runRevert := revert.Clone()
+	runRevert := reverter.Clone()
 
 	run := func(op *operations.Operation) error {
 		defer uploadRes.Release()
@@ -848,6 +848,10 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 		defer unlock()
 
+		// Registered after the unlock so that a failed import is cleaned up while still holding the lock.
+		importRevert := revert.New()
+		defer importRevert.Fail()
+
 		err = checkInstanceNameAvailable(s.ShutdownCtx, s, bInfo.Project, bInfo.Name)
 		if err != nil {
 			return err
@@ -863,7 +867,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 			return fmt.Errorf("Create instance from backup: %w", err)
 		}
 
-		runRevert.Add(revertHook)
+		importRevert.Add(revertHook)
 
 		err = internalImportFromBackup(s, bInfo, instanceName != "")
 		if err != nil {
@@ -876,7 +880,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		}
 
 		// Clean up created instance if the post hook fails below.
-		runRevert.Add(func() { _ = inst.Delete(true) })
+		importRevert.Add(func() { _ = inst.Delete(true) })
 
 		// Run the storage post hook to perform any final actions now that the instance has been created
 		// in the database (this normally includes unmounting volumes that were mounted).
@@ -888,6 +892,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 			}
 		}
 
+		importRevert.Success()
 		runRevert.Success()
 		return nil
 	}
@@ -900,7 +905,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		return response.InternalError(err)
 	}
 
-	revert.Success()
+	reverter.Success()
 	return operations.OperationResponse(op)
 }
 
