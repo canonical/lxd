@@ -436,6 +436,33 @@ func logicalRouterRouteMatches(ipPrefix string, nextHop string, outputPort strin
 	return true
 }
 
+// logicalRouterRouteUUIDsMatching returns the UUIDs of the router's static routes matching any of routes.
+// routerOutput is the router's static_routes column and routesOutput the _uuid, ip_prefix, nexthop and
+// output_port columns of the logical_router_static_route table, both listed in bare CSV format.
+func logicalRouterRouteUUIDsMatching(routerOutput string, routesOutput string, routes []OVNRouterRoute) []string {
+	routerRouteUUIDs := strings.Fields(routerOutput)
+	if len(routerRouteUUIDs) == 0 {
+		return nil
+	}
+
+	var uuids []string
+	for line := range strings.SplitSeq(strings.TrimSpace(routesOutput), "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ",")
+		if len(fields) != 4 || !slices.Contains(routerRouteUUIDs, fields[0]) {
+			continue
+		}
+
+		for _, route := range routes {
+			if logicalRouterRouteMatches(fields[1], fields[2], fields[3], route) {
+				uuids = append(uuids, fields[0])
+				break
+			}
+		}
+	}
+
+	return uuids
+}
+
 // LogicalRouterRouteDelete deletes static routes from the logical router.
 // Only the routes matching the prefix, and the next hop and port when set, are deleted, leaving other
 // routes for the same prefix alone.
@@ -444,42 +471,29 @@ func (o *OVN) LogicalRouterRouteDelete(routerName OVNRouter, routes ...OVNRouter
 		return nil
 	}
 
-	// Get the static routes of the router.
-	output, err := o.nbctl("--data=bare", "--no-headings", "get", "logical_router", string(routerName), "static_routes")
+	// Get the static routes of the router. Unlike "get", "list" honors --data=bare and prints the set
+	// as space separated UUIDs (or nothing if empty).
+	routerOutput, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=static_routes", "list", "logical_router", string(routerName))
 	if err != nil {
 		return err
 	}
 
-	routerRouteUUIDs := strings.Fields(output)
-	if len(routerRouteUUIDs) == 0 {
+	if strings.TrimSpace(routerOutput) == "" {
 		return nil
 	}
 
-	output, err = o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=_uuid,ip_prefix,nexthop,output_port", "list", "logical_router_static_route")
+	routesOutput, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=_uuid,ip_prefix,nexthop,output_port", "list", "logical_router_static_route")
 	if err != nil {
 		return err
 	}
 
 	args := []string{}
-	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
-		fields := strings.Split(strings.TrimSpace(line), ",")
-		if len(fields) != 4 || !slices.Contains(routerRouteUUIDs, fields[0]) {
-			continue
+	for _, routeUUID := range logicalRouterRouteUUIDsMatching(routerOutput, routesOutput, routes) {
+		if len(args) > 0 {
+			args = append(args, "--")
 		}
 
-		for _, route := range routes {
-			if !logicalRouterRouteMatches(fields[1], fields[2], fields[3], route) {
-				continue
-			}
-
-			if len(args) > 0 {
-				args = append(args, "--")
-			}
-
-			args = append(args, "remove", "logical_router", string(routerName), "static_routes", fields[0])
-
-			break
-		}
+		args = append(args, "remove", "logical_router", string(routerName), "static_routes", routeUUID)
 	}
 
 	if len(args) > 0 {
@@ -2123,6 +2137,11 @@ func (o *OVN) LogicalRouterRoutes(routerName OVNRouter) ([]OVNRouterRoute, error
 		return nil, err
 	}
 
+	return logicalRouterRoutesParse(output)
+}
+
+// logicalRouterRoutesParse parses the output of "lr-route-list" into the routes of the main route table.
+func logicalRouterRoutesParse(output string) ([]OVNRouterRoute, error) {
 	lines := shared.SplitNTrimSpace(strings.TrimSpace(output), "\n", -1, true)
 	routes := make([]OVNRouterRoute, 0)
 
@@ -2176,7 +2195,13 @@ func (o *OVN) LogicalRouterRoutes(routerName OVNRouter) ([]OVNRouterRoute, error
 		}
 
 		route.Prefix = *prefix
-		route.NextHop = net.ParseIP(fields[1])
+
+		// E.g. "10.97.31.0/24 discard dst-ip"
+		if fields[1] == "discard" {
+			route.Discard = true
+		} else {
+			route.NextHop = net.ParseIP(fields[1])
+		}
 
 		if fieldsLen > 3 {
 			route.Port = OVNRouterPort(fields[3])
