@@ -2794,3 +2794,9 @@ This adds support for the {config:option}`server-oidc:oidc.email.verification_cl
 The default value is `email_verified`.
 On authentication, LXD will verify that this claim is `true` or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.
 Changing the value does not re-verify existing OIDC identities.
+
+(extension-network-ovn-acl-egress-from-lport)=
+## `network_ovn_acl_egress_from_lport`
+
+OVN networks now apply the egress rules of network ACLs and the egress default rules of instance NICs as the traffic leaves the instance NIC, rather than as it reaches its destination.
+This extension does not change the API. In a cluster, it makes the upgraded members wait until all members are upgraded, as the members of a cluster running different versions would apply conflicting rules.
