@@ -1,7 +1,6 @@
 package device
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -1339,7 +1338,7 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 
 	leaseFile := shared.VarPath("networks", network, "dnsmasq.leases")
 
-	// Check that we are in fact running a dnsmasq for the network
+	// Check that we are in fact running a dnsmasq for the network.
 	file, err := os.Open(leaseFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1389,9 +1388,12 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 	// Iterate the dnsmasq leases file looking for matching leases for this instance to release.
 	var dstDUID string
 	errs := []error{}
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+	for line, err := range dnsmasq.LeaseLines(file) {
+		if err != nil {
+			return err
+		}
+
+		fields := strings.Fields(line)
 		fieldsLen := len(fields)
 
 		// Handle lease lines
@@ -1442,11 +1444,6 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 
 	if len(errs) > 0 {
 		return fmt.Errorf("%v", errs)
-	}
-
-	err = scanner.Err()
-	if err != nil {
-		return err
 	}
 
 	return nil
