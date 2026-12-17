@@ -220,14 +220,14 @@ func networkACLsGet(d *Daemon, r *http.Request) response.Response {
 	resultMap := []*api.NetworkACL{}
 	urlToNetworkACL := make(map[*api.URL]auth.EntitlementReporter)
 	for projectName, acls := range aclNames {
-		authProjectName := projectName
+		loadProjectName := projectName
 		if !allProjects {
-			authProjectName = effectiveProjectName
+			loadProjectName = effectiveProjectName
 		}
 
 		allowedACLNames := make([]string, 0, len(acls))
 		for _, aclName := range acls {
-			if userHasPermission(entity.NetworkACLURL(authProjectName, aclName)) {
+			if userHasPermission(entity.NetworkACLURL(projectName, aclName)) {
 				allowedACLNames = append(allowedACLNames, aclName)
 			}
 		}
@@ -241,10 +241,10 @@ func networkACLsGet(d *Daemon, r *http.Request) response.Response {
 		}
 
 		// Find the users of all listed ACLs of the project in one pass, as each pass reads every network, profile and instance.
-		usedBy, _ := acl.UsedByNames(r.Context(), s, authProjectName, allowedACLNames...) // Ignore errors in UsedBy, will return nil.
+		usedBy, _ := acl.UsedByNames(r.Context(), s, loadProjectName, allowedACLNames...) // Ignore errors in UsedBy, will return nil.
 
 		for _, aclName := range allowedACLNames {
-			netACL, err := acl.LoadByName(r.Context(), s, authProjectName, aclName)
+			netACL, err := acl.LoadByName(r.Context(), s, loadProjectName, aclName)
 			if err != nil {
 				return response.SmartError(err)
 			}
@@ -254,7 +254,7 @@ func networkACLsGet(d *Daemon, r *http.Request) response.Response {
 			netACLInfo.Project = projectName
 
 			resultMap = append(resultMap, netACLInfo)
-			urlToNetworkACL[entity.NetworkACLURL(authProjectName, aclName)] = netACLInfo
+			urlToNetworkACL[entity.NetworkACLURL(projectName, aclName)] = netACLInfo
 		}
 	}
 
