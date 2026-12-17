@@ -419,7 +419,14 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 		return err
 	}
 
-	restore := make(chan error)
+	// The channel is buffered so that the worker can always end, also when the sink returns before it reads the result.
+	restore := make(chan error, 1)
+
+	// endTransfer closes the connections and waits for the worker, so that no filesystem write continues after return.
+	endTransfer := func() {
+		c.disconnect()
+		<-restore //nolint:errcheck // The transfer already failed, so the error of the worker is not needed.
+	}
 
 	go func(c *migrationSink) {
 		// We do the fs receive in parallel so we don't have to reason about when to receive
@@ -478,13 +485,13 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 			return nil
 		case msg := <-c.controlChannel():
 			if msg.Err != nil {
-				c.disconnect()
+				endTransfer()
 
 				return fmt.Errorf("Got error reading migration source: %w", msg.Err)
 			}
 
 			if !msg.GetSuccess() {
-				c.disconnect()
+				endTransfer()
 
 				return errors.New(msg.GetMessage())
 			}
