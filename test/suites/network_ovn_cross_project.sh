@@ -51,7 +51,33 @@ test_network_ovn_cross_project() {
   lxc config device remove c-route eth1
   ! ovn-nbctl lr-route-list "${router}" | grep -wF '10.24.152.0/24' || false
   ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext'
+
+  echo "==> A NIC can replace the router's default route, which is restored when it is removed."
+  lxc config device add c-route eth1 nic network="${ovn_network}" ipv4.routes=0.0.0.0/0
+  ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-int'
+  lxc config device remove c-route eth1
+  ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext'
   lxc delete c-route
+
+  echo "==> A NIC can't replace a peered network's routes."
+  lxc network create ovnpeer --type=ovn network="${uplink_network}"
+  local peer_router
+  peer_router="lxd-net$(lxd sql global --format csv "SELECT id FROM networks WHERE name = 'ovnpeer'")-lr"
+  lxc network peer create "${ovn_network}" topeer ovnpeer
+  lxc network peer create ovnpeer fromovn "${ovn_network}"
+  lxc init --empty c-peer -s "${pool}"
+  ! lxc config device add c-peer eth1 nic network="${ovn_network}" ipv4.routes=0.0.0.0/0 || false
+  ovn-nbctl lr-route-list "${router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext'
+  ovn-nbctl lr-route-list "${peer_router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext'
+  lxc config device add c-peer eth1 nic network="${ovn_network}" ipv4.routes=10.24.153.0/24
+  ovn-nbctl lr-route-list "${peer_router}" | grep -wF '10.24.153.0/24'
+  lxc config device remove c-peer eth1
+  ! ovn-nbctl lr-route-list "${peer_router}" | grep -wF '10.24.153.0/24' || false
+  ovn-nbctl lr-route-list "${peer_router}" | grep -F '0.0.0.0/0' | grep -wF 'lrp-ext'
+  lxc delete c-peer
+  lxc network peer delete ovnpeer fromovn
+  lxc network peer delete "${ovn_network}" topeer
+  lxc network delete ovnpeer
 
   echo "==> Cleanup."
   lxc delete c1 --project "${project}"

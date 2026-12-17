@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -60,4 +61,53 @@ func Test_ovnUplinkContainsRouterIP(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func Test_ovnRouteConflict(t *testing.T) {
+	_, defaultRoute, _ := net.ParseCIDR("0.0.0.0/0")
+	_, subnet, _ := net.ParseCIDR("10.0.0.0/24")
+
+	existing := []openvswitch.OVNRouterRoute{
+		{Prefix: *defaultRoute, NextHop: net.ParseIP("192.0.2.1"), Port: "lrp-ext"},
+		{Prefix: *subnet, NextHop: net.ParseIP("10.0.0.5"), Port: "lrp-int"},
+	}
+
+	// Taking over the default route is refused.
+	require.Error(t, ovnRouteConflict(existing, []openvswitch.OVNRouterRoute{{Prefix: *defaultRoute, NextHop: net.ParseIP("10.0.0.6"), Port: "lrp-int"}}))
+
+	// Taking over another NIC's route is refused.
+	require.Error(t, ovnRouteConflict(existing, []openvswitch.OVNRouterRoute{{Prefix: *subnet, NextHop: net.ParseIP("10.0.0.6"), Port: "lrp-int"}}))
+
+	// Re-adding the same route is fine.
+	require.NoError(t, ovnRouteConflict(existing, []openvswitch.OVNRouterRoute{{Prefix: *subnet, NextHop: net.ParseIP("10.0.0.5"), Port: "lrp-int"}}))
+
+	// A new prefix is fine.
+	_, other, _ := net.ParseCIDR("10.0.1.0/24")
+	require.NoError(t, ovnRouteConflict(existing, []openvswitch.OVNRouterRoute{{Prefix: *other, NextHop: net.ParseIP("10.0.0.5"), Port: "lrp-int"}}))
+}
+
+func Test_ovnNICRouteConflict(t *testing.T) {
+	_, defaultRoute, _ := net.ParseCIDR("0.0.0.0/0")
+	_, subnet, _ := net.ParseCIDR("10.0.0.0/24")
+	_, peerSubnet, _ := net.ParseCIDR("10.1.0.0/24")
+	_, discardSubnet, _ := net.ParseCIDR("10.2.0.0/24")
+
+	existing := []openvswitch.OVNRouterRoute{
+		{Prefix: *defaultRoute, NextHop: net.ParseIP("192.0.2.1"), Port: "lrp-ext"},
+		{Prefix: *subnet, NextHop: net.ParseIP("10.0.0.5"), Port: "lrp-int"},
+		{Prefix: *peerSubnet, NextHop: net.ParseIP("169.254.0.2"), Port: "lrp-peer-1"},
+		{Prefix: *discardSubnet, Discard: true},
+	}
+
+	nicRoute := func(prefix *net.IPNet) []openvswitch.OVNRouterRoute {
+		return []openvswitch.OVNRouterRoute{{Prefix: *prefix, NextHop: net.ParseIP("10.0.0.6"), Port: "lrp-int"}}
+	}
+
+	// The router's default route towards the uplink and its discard routes may be replaced.
+	require.NoError(t, ovnNICRouteConflict(existing, nicRoute(defaultRoute), "lrp-ext"))
+	require.NoError(t, ovnNICRouteConflict(existing, nicRoute(discardSubnet), "lrp-ext"))
+
+	// Another NIC's route and a peering route may not.
+	require.Error(t, ovnNICRouteConflict(existing, nicRoute(subnet), "lrp-ext"))
+	require.Error(t, ovnNICRouteConflict(existing, nicRoute(peerSubnet), "lrp-ext"))
 }
