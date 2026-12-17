@@ -1556,29 +1556,27 @@ test_backup_export_import_instance_only() {
   lxc delete c1
 }
 
-test_backup_metadata() {
+_setup_backup_metadata_volumes() {
+  local custom_vol_pool="${1}"
   ensure_import_testimage
-
-  # Fetch the least and most recent supported backup metadata version from the range.
-  lowest_version="$(lxc query /1.0 | jq --exit-status --raw-output '.environment.backup_metadata_version_range[0]')"
-  highest_version="$(lxc query /1.0 | jq --exit-status --raw-output '.environment.backup_metadata_version_range[1]')"
-
-  [ "$lowest_version" = "1" ]
-  [ "$highest_version" = "2" ]
-
-  tmpDir=$(mktemp -d -p "${TEST_DIR}" metadata-XXX)
 
   # Create an instance with one snapshot.
   lxc init testimage c1 -d "${SMALL_ROOT_DISK}"
   lxc snapshot c1
 
   # Attach a disk from another pool with one snapshot.
-  custom_vol_pool="lxdtest-$(basename "${LXD_DIR}")-dir"
   lxc storage create "${custom_vol_pool}" dir
   lxc storage volume create "${custom_vol_pool}" foo
   lxc storage volume snapshot "${custom_vol_pool}" foo
   lxc storage volume attach "${custom_vol_pool}" foo c1 path=/mnt
   lxc query "/1.0/instances/c1" | jq --exit-status '.expanded_devices | map(select(.type=="disk")) | length == 2'
+}
+
+test_backup_metadata_on_disk() {
+  local highest_version backup_yaml_path custom_vol_pool
+  highest_version="$(lxc query /1.0 | jq --exit-status --raw-output '.environment.backup_metadata_version_range[1]')"
+  custom_vol_pool="lxdtest-$(basename "${LXD_DIR}")-dir"
+  _setup_backup_metadata_volumes "${custom_vol_pool}"
 
   lxc start c1
   backup_yaml_path="${LXD_DIR}/containers/c1/backup.yaml"
@@ -1631,7 +1629,25 @@ test_backup_metadata() {
   lxc storage volume unset "${custom_vol_pool}" foo/snap0 --property description
   yq --exit-status '.volumes.[] | select(.name == "foo" and .pool == "'"${custom_vol_pool}"'") | .snapshots.[] | select(.name == "snap0") | .description == ""' < "${backup_yaml_path}"
 
-  lxc stop -f c1
+  lxc delete -f c1
+  lxc storage volume delete "${custom_vol_pool}" foo
+  lxc storage delete "${custom_vol_pool}"
+}
+
+test_backup_metadata() {
+  local lowest_version highest_version tmpDir custom_vol_pool
+
+  # Fetch the least and most recent supported backup metadata version from the range.
+  lowest_version="$(lxc query /1.0 | jq --exit-status --raw-output '.environment.backup_metadata_version_range[0]')"
+  highest_version="$(lxc query /1.0 | jq --exit-status --raw-output '.environment.backup_metadata_version_range[1]')"
+
+  [ "$lowest_version" = "1" ]
+  [ "$highest_version" = "2" ]
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" metadata-XXX)
+
+  custom_vol_pool="lxdtest-$(basename "${LXD_DIR}")-dir"
+  _setup_backup_metadata_volumes "${custom_vol_pool}"
 
   # Export the instance without setting an export version.
   # The server should implicitly pick its latest supported version.
