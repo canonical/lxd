@@ -108,6 +108,7 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 	if err != nil {
 		return err
 	}
+
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		// Load instances associated with this profile inside the same transaction as the
 		// update so a concurrent profile attachment or root disk change cannot bypass the check.

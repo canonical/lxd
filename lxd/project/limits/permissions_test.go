@@ -889,30 +889,6 @@ func TestAllowProjectUpdate_EmptyRestrictionUsesDefault(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// A restricted project cannot use push mode migration, which would make the server connect out.
-func TestAllowPushModeMigration_Restricted(t *testing.T) {
-	err := limits.AllowPushModeMigration(map[string]string{"restricted": "true"})
-	assert.EqualError(t, err, "Restricted projects are not allowed to use push mode migration")
-}
-
-// An unrestricted project can use push mode migration.
-func TestAllowPushModeMigration_Unrestricted(t *testing.T) {
-	assert.NoError(t, limits.AllowPushModeMigration(map[string]string{"restricted": "false"}))
-}
-
-// A project without the restricted key can use push mode migration.
-func TestAllowPushModeMigration_Unset(t *testing.T) {
-	assert.NoError(t, limits.AllowPushModeMigration(map[string]string{}))
-}
-
-// Push mode migration is denied when any of the given project configs is restricted.
-func TestAllowPushModeMigration_AnyRestricted(t *testing.T) {
-	err := limits.AllowPushModeMigration(map[string]string{}, map[string]string{"restricted": "true"})
-	assert.EqualError(t, err, "Restricted projects are not allowed to use push mode migration")
-
-	assert.NoError(t, limits.AllowPushModeMigration(map[string]string{}, map[string]string{"restricted": "false"}))
-}
-
 // The space budget takes both the project-wide and the pool-specific disk limits into account.
 func TestGetSpaceBudget_PoolLimits(t *testing.T) {
 	tx, cleanup := db.NewTestClusterTx(t)

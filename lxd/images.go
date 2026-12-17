@@ -1387,7 +1387,6 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		cleanup(builddir, post)
 		return response.BadRequest(errors.New("Image source is required"))
 	}
-	}
 
 	if !imageUpload && req.Source.Mode == "push" {
 		cleanup(builddir, post)

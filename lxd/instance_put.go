@@ -101,7 +101,7 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 
 	// Parse the request before locking and loading the instance, so it is not applied to an outdated copy.
 	configRaw := api.InstancePut{}
-	err := json.NewDecoder(r.Body).Decode(&configRaw)
+	err = json.NewDecoder(r.Body).Decode(&configRaw)
 	if err != nil {
 		return response.BadRequest(err)
 	}

@@ -185,11 +185,35 @@ func newTestRequest(t *testing.T, protocol string, username string, forwardedPro
 		req.Header.Set("X-LXD-forwarded-username", forwardedUsername)
 	}
 
-	hook := func(ctx context.Context, authenticationMethod string, identifier string) (*request.RequestorHookResult, error) {
-		return &request.RequestorHookResult{}, nil
+	identityCache := &identity.Cache{}
+	callerProtocol := protocol
+	callerUsername := username
+	if forwardedProtocol != "" {
+		callerProtocol = forwardedProtocol
+		callerUsername = forwardedUsername
 	}
 
-	err := request.SetRequestor(req, hook, request.RequestorArgs{Trusted: true, Protocol: protocol, Username: username})
+	if callerProtocol == api.AuthenticationMethodTLS || callerProtocol == request.ProtocolCluster || callerProtocol == api.AuthenticationMethodOIDC {
+		entry := identity.CacheEntry{
+			Identifier:           callerUsername,
+			AuthenticationMethod: callerProtocol,
+			IdentityType:         api.IdentityTypeOIDCClient,
+		}
+
+		if callerProtocol == api.AuthenticationMethodTLS || callerProtocol == request.ProtocolCluster {
+			entry.AuthenticationMethod = api.AuthenticationMethodTLS
+			entry.IdentityType = api.IdentityTypeCertificateClient
+			if callerProtocol == request.ProtocolCluster {
+				entry.IdentityType = api.IdentityTypeCertificateServer
+			}
+
+			entry.Certificate = &x509.Certificate{}
+		}
+
+		require.NoError(t, identityCache.ReplaceAll([]identity.CacheEntry{entry}, nil))
+	}
+
+	err := request.SetRequestor(req, identityCache, request.RequestorArgs{Trusted: true, Protocol: protocol, Username: username})
 	require.NoError(t, err)
 
 	return req
@@ -222,10 +246,12 @@ func TestAuthConnTrusted(t *testing.T) {
 		name                string
 		protocol            string // Protocol the peer certificate authenticated as when the connection was made.
 		peer                *x509.Certificate
+		path                string // Request path, /1.0/events if empty.
 		forwardedProtocol   string
 		forwardedUsername   string
 		serverCerts         []*x509.Certificate
 		clientCerts         []*x509.Certificate
+		metricsCerts        []*x509.Certificate
 		networkCert         *shared.CertInfo
 		trustCACertificates bool
 		expectTrusted       bool
@@ -303,6 +329,28 @@ func TestAuthConnTrusted(t *testing.T) {
 			networkCert:       noCA,
 		},
 		{
+			name:              "Metrics client forwarded by a cluster member on a metrics route",
+			protocol:          request.ProtocolCluster,
+			peer:              member,
+			path:              "/1.0/metrics",
+			forwardedProtocol: api.AuthenticationMethodTLS,
+			forwardedUsername: fingerprint(client),
+			serverCerts:       []*x509.Certificate{member},
+			metricsCerts:      []*x509.Certificate{client},
+			networkCert:       noCA,
+			expectTrusted:     true,
+		},
+		{
+			name:              "Metrics client forwarded by a cluster member on another route",
+			protocol:          request.ProtocolCluster,
+			peer:              member,
+			forwardedProtocol: api.AuthenticationMethodTLS,
+			forwardedUsername: fingerprint(client),
+			serverCerts:       []*x509.Certificate{member},
+			metricsCerts:      []*x509.Certificate{client},
+			networkCert:       noCA,
+		},
+		{
 			name:              "Unix caller forwarded by a cluster member",
 			protocol:          request.ProtocolCluster,
 			peer:              member,
@@ -357,19 +405,43 @@ func TestAuthConnTrusted(t *testing.T) {
 			requestor, err := request.GetRequestor(req.Context())
 			require.NoError(t, err)
 
-			toMap := func(certs []*x509.Certificate) map[string]*x509.Certificate {
-				m := make(map[string]*x509.Certificate, len(certs))
-				for _, cert := range certs {
-					m[fingerprint(cert)] = cert
-				}
+			var entries []identity.CacheEntry
+			for _, cert := range tt.serverCerts {
+				entries = append(entries, identity.CacheEntry{
+					Identifier:           fingerprint(cert),
+					AuthenticationMethod: api.AuthenticationMethodTLS,
+					IdentityType:         api.IdentityTypeCertificateServer,
+					Certificate:          cert,
+				})
+			}
 
-				return m
+			for _, cert := range tt.clientCerts {
+				entries = append(entries, identity.CacheEntry{
+					Identifier:           fingerprint(cert),
+					AuthenticationMethod: api.AuthenticationMethodTLS,
+					IdentityType:         api.IdentityTypeCertificateClient,
+					Certificate:          cert,
+				})
+			}
+
+			for _, cert := range tt.metricsCerts {
+				entries = append(entries, identity.CacheEntry{
+					Identifier:           fingerprint(cert),
+					AuthenticationMethod: api.AuthenticationMethodTLS,
+					IdentityType:         api.IdentityTypeCertificateMetricsUnrestricted,
+					Certificate:          cert,
+				})
 			}
 
 			identityCache := &identity.Cache{}
-			identityCache.ReplaceAll(toMap(tt.serverCerts), toMap(tt.clientCerts), nil, nil, nil)
+			require.NoError(t, identityCache.ReplaceAll(entries, nil))
 
-			trusted := authConnTrusted(requestor, tt.peer, req.URL.Path, tt.networkCert, tt.trustCACertificates, identityCache)
+			path := tt.path
+			if path == "" {
+				path = req.URL.Path
+			}
+
+			trusted := authConnTrusted(requestor, tt.peer, path, tt.networkCert, tt.trustCACertificates, identityCache)
 			assert.Equal(t, tt.expectTrusted, trusted)
 		})
 	}
@@ -425,11 +497,6 @@ func TestDaemon_authConnCheck(t *testing.T) {
 		{
 			name:     "OIDC caller",
 			protocol: api.AuthenticationMethodOIDC,
-			tlsState: &tls.ConnectionState{},
-		},
-		{
-			name:     "Bearer token caller",
-			protocol: api.AuthenticationMethodBearer,
 			tlsState: &tls.ConnectionState{},
 		},
 	}

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
-
 )
 
 // MaxConfigKeys is the maximum number of config keys stored for an object.

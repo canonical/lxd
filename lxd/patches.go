@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,6 +30,8 @@ import (
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/network"
+	"github.com/canonical/lxd/lxd/network/acl"
+	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
@@ -116,6 +119,9 @@ var patches = []patch{
 	{name: "network_ovn_acl_rules", stage: patchPostDaemonStorage, run: patchGenericNetwork(patchNetworkOVNACLRules)},
 }
 
+// errRetryNextTime can be returned by a patch to skip marking it applied so it runs again on next startup.
+var errRetryNextTime = errors.New("Retry patch on next startup")
+
 type patch struct {
 	name  string
 	stage patchStage
@@ -124,6 +130,10 @@ type patch struct {
 
 func (p *patch) apply(d *Daemon) error {
 	err := p.run(p.name, d)
+	if errors.Is(err, errRetryNextTime) {
+		return nil
+	}
+
 	if err != nil {
 		return fmt.Errorf("Failed applying patch %q: %w", p.name, err)
 	}

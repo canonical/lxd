@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/canonical/lxd/lxd/identity"
@@ -125,7 +126,7 @@ func (d *Daemon) authConnCheck(r *http.Request) func() bool {
 	}
 
 	_, err = requestor.ClusterMemberTLSCertificateFingerprint()
-	if err != nil && !slices.Contains([]string{api.AuthenticationMethodTLS, request.ProtocolPKI}, requestor.Protocol) {
+	if err != nil && !slices.Contains([]string{api.AuthenticationMethodTLS, request.ProtocolPKI}, requestor.CallerProtocol()) {
 		return nil
 	}
 
@@ -149,15 +150,24 @@ func (d *Daemon) authConnCheck(r *http.Request) func() bool {
 // the same caller. A request sent by another cluster member was authenticated with the certificate of that member. If
 // that member forwarded the request for a trust store client, the client must also still be in the trust store.
 func authConnTrusted(requestor *request.Requestor, peerCertificate *x509.Certificate, path string, networkCert *shared.CertInfo, trustCACertificates bool, identityCache *identity.Cache) bool {
-	protocol := requestor.Protocol
-	username := requestor.Username
+	protocol := requestor.CallerProtocol()
+	username := requestor.CallerUsername()
 
 	memberFingerprint, err := requestor.ClusterMemberTLSCertificateFingerprint()
 	if err == nil {
 		// The certificate of a forwarded PKI client is not sent to this member. The member that the client connected to
 		// checks it, and closes the forwarded connection together with the client's.
-		if requestor.Protocol == api.AuthenticationMethodTLS && len(identityCache.GetClientCertificates(requestor.Username)) == 0 {
-			return false
+		if requestor.CallerProtocol() == api.AuthenticationMethodTLS {
+			// Match the identity types that authenticateTLS accepts for the path.
+			identityTypes := []string{api.IdentityTypeCertificateClientUnrestricted, api.IdentityTypeCertificateClientRestricted, api.IdentityTypeCertificateClient}
+			if strings.HasPrefix(path, "/1.0/metrics") {
+				identityTypes = append(identityTypes, api.IdentityTypeCertificateMetricsUnrestricted, api.IdentityTypeCertificateMetricsRestricted)
+			}
+
+			_, ok := identityCache.X509Certificates(identityTypes...)[requestor.CallerUsername()]
+			if !ok {
+				return false
+			}
 		}
 
 		protocol = request.ProtocolCluster

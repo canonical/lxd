@@ -913,8 +913,9 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 	// Delete the received volume and snapshots if a later step fails, as the caller does not always do so.
 	// The volume is deleted after its snapshots as the revert functions run in reverse order. Each is registered
 	// before or as soon as it is installed, as a later step can fail partway through installing the subvolumes.
+	progressOp := op
 	if !volTargetArgs.Refresh {
-		revert.Add(func() { _ = d.DeleteVolume(vol, progressReporter) })
+		revert.Add(func() { _ = d.DeleteVolume(vol, progressOp) })
 	}
 
 	installedSnapshots := map[string]bool{}
@@ -977,7 +978,7 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		if op.vol.IsSnapshot() && !installedSnapshots[op.vol.name] {
 			installedSnapshots[op.vol.name] = true
 			snapVol := op.vol
-			revert.Add(func() { _ = d.DeleteVolumeSnapshot(snapVol, progressReporter) })
+			revert.Add(func() { _ = d.DeleteVolumeSnapshot(snapVol, progressOp) })
 		}
 
 		// This sets the "Received UUID" field on the subvolume.

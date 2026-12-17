@@ -25,6 +25,7 @@ import (
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/linux"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -281,7 +282,7 @@ func (d *btrfs) deleteNestedSubvolume(rootPath string, subPath string) error {
 	fdPath := "/proc/" + strconv.Itoa(os.Getpid()) + "/fd/" + strconv.Itoa(int(subVol.Fd()))
 	qgroup, _, err := d.getQGroup(fdPath)
 	if err == nil {
-		_, _ = shared.RunCommand(context.TODO(), "btrfs", "qgroup", "destroy", qgroup, fdPath)
+		_, _ = shared.RunCommandContext(context.TODO(), "btrfs", "qgroup", "destroy", qgroup, fdPath)
 	}
 
 	// Temporarily change ownership & mode to help with nesting.

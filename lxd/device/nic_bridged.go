@@ -1329,6 +1329,8 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 		return err
 	}
 
+	defer func() { _ = file.Close() }()
+
 	// Convert MAC string to bytes to avoid any case comparison issues later.
 	srcMAC, err := net.ParseMAC(hwaddr)
 	if err != nil {
@@ -1365,13 +1367,6 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 	}
 
 	// Iterate the dnsmasq leases file looking for matching leases for this instance to release.
-	file, err := os.Open(leaseFile)
-	if err != nil {
-		return err
-	}
-
-	defer func() { _ = file.Close() }()
-
 	var dstDUID string
 	errs := []error{}
 	for line, err := range dnsmasq.LeaseLines(file) {

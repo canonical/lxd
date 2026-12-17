@@ -23,8 +23,13 @@ import (
 
 type tpmTestInstance struct {
 	instance.Instance
+	name        string
 	path        string
 	devicesPath string
+}
+
+func (i tpmTestInstance) Name() string {
+	return i.name
 }
 
 func (i tpmTestInstance) Path() string {

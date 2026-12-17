@@ -1052,7 +1052,7 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 			// a fresh dataset (it cannot overwrite a clone with a full stream).
 			volTargetArgs.Refresh = false
 
-			err = d.DeleteVolume(vol.Volume, progressReporter)
+			err = d.DeleteVolume(vol.Volume, op)
 			if err != nil {
 				return err
 			}

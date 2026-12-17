@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1342,13 +1344,10 @@ func (u *VolumeUsers) load(ctx context.Context) error {
 	}
 
 	u.daemonVolumes = make(map[string]struct{})
-	for configKey, value := range nodeConfig.Dump() {
-		_, storageType := config.ParseDaemonStorageConfigKey(configKey)
-		if storageType == "" {
-			continue
+	for _, value := range []string{nodeConfig.StorageBackupsVolume(), nodeConfig.StorageImagesVolume()} {
+		if value != "" {
+			u.daemonVolumes[value] = struct{}{}
 		}
-
-		u.daemonVolumes[value] = struct{}{}
 	}
 
 	// indexDevices indexes the disk devices by the volumes they can refer to. Any disk can refer to its source

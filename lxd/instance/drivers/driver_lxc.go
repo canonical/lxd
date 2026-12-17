@@ -63,6 +63,7 @@ import (
 	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project"
+	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/rsync"
 	"github.com/canonical/lxd/lxd/seccomp"
@@ -7906,7 +7907,7 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 
 	defer unlock()
 
-	var attachedPid int
+	var attachedPid int32
 	var attachErr error
 
 	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, argsFile, rGate}
@@ -7934,7 +7935,7 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		// Kill the attached child before closing the gate: once the gate is closed the child exits
 		// without running the command and forkexec reaps it, so its PID could be reused.
 		if attachedPid > 0 {
-			_ = unix.Kill(attachedPid, unix.SIGKILL)
+			_ = unix.Kill(int(attachedPid), unix.SIGKILL)
 		}
 
 		if cmd.Process != nil {

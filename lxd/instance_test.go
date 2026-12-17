@@ -362,15 +362,15 @@ func (suite *containerTestSuite) TestContainer_Rename() {
 }
 
 func (suite *containerTestSuite) TestContainer_RenameSnapshotKeepsParentPaths() {
-	c, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+	c, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
 		Name: "testFoo",
 	}, true)
 	suite.Req.NoError(err)
 	op.Done(nil)
-	defer func() { _ = c.Delete(suite.T().Context(), true, "", nil) }()
+	defer func() { _ = c.Delete(true) }()
 
-	snap, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+	snap, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type:     instancetype.Container,
 		Name:     "testFoo/disk.share.mnt",
 		Snapshot: true,
@@ -387,7 +387,7 @@ func (suite *containerTestSuite) TestContainer_RenameSnapshotKeepsParentPaths() 
 		suite.Req.NoError(os.WriteFile(path, nil, 0600))
 	}
 
-	suite.Req.NoError(snap.Rename(suite.T().Context(), "testFoo/snap1", false))
+	suite.Req.NoError(snap.Rename("testFoo/snap1", false))
 
 	for _, path := range []string{devicePath, shmountPath, logPath} {
 		suite.Req.FileExists(path, "Renaming a snapshot removed a path of its parent")
@@ -448,7 +448,7 @@ func (suite *containerTestSuite) TestContainer_findIdmap_sameNameOtherProject() 
 	})
 	suite.Req.NoError(err)
 
-	c1, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+	c1, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type:    instancetype.Container,
 		Project: "default",
 		Name:    "isol",
@@ -458,9 +458,9 @@ func (suite *containerTestSuite) TestContainer_findIdmap_sameNameOtherProject() 
 	}, true)
 	suite.Req.NoError(err)
 	op.Done(nil)
-	defer func() { _ = c1.Delete(suite.T().Context(), true, "", nil) }()
+	defer func() { _ = c1.Delete(true) }()
 
-	c2, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+	c2, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type:    instancetype.Container,
 		Project: "p2",
 		Name:    "isol",
@@ -470,7 +470,7 @@ func (suite *containerTestSuite) TestContainer_findIdmap_sameNameOtherProject() 
 	}, true)
 	suite.Req.NoError(err)
 	op.Done(nil)
-	defer func() { _ = c2.Delete(suite.T().Context(), true, "", nil) }()
+	defer func() { _ = c2.Delete(true) }()
 
 	map1, err := c1.(instance.Container).NextIdmap()
 	suite.Req.NoError(err)
@@ -489,13 +489,13 @@ func (suite *containerTestSuite) TestContainer_patchRestrictInstanceDevicesAcces
 		suite.T().Skip("Needs root to change the ownership of the directories")
 	}
 
-	c, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+	c, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
 		Name: "patched",
 	}, true)
 	suite.Req.NoError(err)
 	op.Done(nil)
-	defer func() { _ = c.Delete(suite.T().Context(), true, "", nil) }()
+	defer func() { _ = c.Delete(true) }()
 
 	ct, ok := c.(instance.Container)
 	suite.Req.True(ok)
@@ -561,13 +561,13 @@ func (suite *containerTestSuite) TestContainer_findIdmap_mixed() {
 }
 
 func (suite *containerTestSuite) TestContainer_findIdmap_profile() {
-	c1, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+	c1, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
 		Name: "isol-1",
 	}, true)
 	suite.Req.NoError(err)
 	op.Done(nil)
-	defer func() { _ = c1.Delete(suite.T().Context(), true, "", nil) }()
+	defer func() { _ = c1.Delete(true) }()
 
 	// Mark as isolated without allocating, as a profile change does before its instances are updated.
 	err = suite.d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -575,7 +575,7 @@ func (suite *containerTestSuite) TestContainer_findIdmap_profile() {
 	})
 	suite.Req.NoError(err)
 
-	c2, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+	c2, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
 		Name: "isol-2",
 		Config: map[string]string{
@@ -584,7 +584,7 @@ func (suite *containerTestSuite) TestContainer_findIdmap_profile() {
 	}, true)
 	suite.Req.NoError(err)
 	op.Done(nil)
-	defer func() { _ = c2.Delete(suite.T().Context(), true, "", nil) }()
+	defer func() { _ = c2.Delete(true) }()
 
 	map2, err := c2.(instance.Container).NextIdmap()
 	suite.Req.NoError(err)
@@ -681,13 +681,13 @@ func (suite *containerTestSuite) TestContainer_findIdmap_maxed() {
 }
 
 func (suite *containerTestSuite) TestContainer_Rebuild_keepsNextIdmap() {
-	c, op, _, err := instance.CreateInternal(suite.T().Context(), suite.d.State(), db.InstanceArgs{
+	c, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
 		Name: "rebuild-idmap",
 	}, true)
 	suite.Req.NoError(err)
 	op.Done(nil)
-	defer func() { _ = c.Delete(suite.T().Context(), true, "", nil) }()
+	defer func() { _ = c.Delete(true) }()
 
 	// Record the shared ID map as the one of an earlier start.
 	sharedIdmap, err := c.(instance.Container).NextIdmap()
@@ -702,21 +702,21 @@ func (suite *containerTestSuite) TestContainer_Rebuild_keepsNextIdmap() {
 	// Make the stopped container isolated, which allocates its ID map for the next start.
 	config := c.LocalConfig()
 	config["security.idmap.isolated"] = "true"
-	err = c.Update(suite.T().Context(), db.InstanceArgs{
+	err = c.Update(db.InstanceArgs{
 		Type:         c.Type(),
 		Architecture: c.Architecture(),
 		Config:       config,
 		Devices:      c.LocalDevices(),
 		Profiles:     c.Profiles(),
 		Project:      c.Project().Name,
-	}, instance.UpdateActionInternal)
+	}, false)
 	suite.Req.NoError(err)
 
 	isolatedIdmap, err := c.(instance.Container).NextIdmap()
 	suite.Req.NoError(err)
 	suite.Req.False(isolatedIdmap.Equals(sharedIdmap), "Isolated ID map should differ from the shared one")
 
-	err = c.Rebuild(suite.T().Context(), nil, nil)
+	err = c.Rebuild(nil, nil)
 	suite.Req.NoError(err)
 
 	c, err = instance.LoadByProjectAndName(suite.d.State(), "default", "rebuild-idmap")

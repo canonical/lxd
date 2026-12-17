@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1148,11 +1149,6 @@ func (d *common) isStartableStatusCode(statusCode api.StatusCode) error {
 	}
 
 	return nil
-}
-
-// isUserRequested returns whether the update action is user-requested.
-func (d *common) isUserRequested(actionType instance.UpdateAction) bool {
-	return actionType == instance.UpdateActionUser || actionType == instance.UpdateActionUserRefresh
 }
 
 // instanceOwnConfigChanged returns whether an update changes the config, devices or profile list of the instance
