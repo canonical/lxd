@@ -1534,7 +1534,13 @@ func (d *Daemon) init() error {
 		// Setup seccomp handler
 		if d.os.SeccompListener {
 			seccompServer, err := seccomp.NewSeccompServer(d.State(), shared.VarPath("seccomp.socket"), func(pid int32, state *state.State) (seccomp.Instance, error) {
-				return devlxdFindContainerForPID(state, pid)
+				c, _, err := getLXCMonitorContainer(state, pid)
+				if err != nil || c == nil {
+					logger.Warn("Could not match PID to container for seccomp", logger.Ctx{"pid": pid, "err": err})
+					return nil, pidNotInContainerErr // Don't return error to avoid leaking details about the process.
+				}
+
+				return c, nil
 			})
 			if err != nil {
 				return err
