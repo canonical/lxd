@@ -2214,13 +2214,16 @@ func (n *bridge) Leases(projectName string, clientType request.ClientType) ([]ap
 		return leases, nil
 	}
 
-	content, err := ioutil.ReadFile(leaseFile)
+	file, err := os.Open(leaseFile)
 	if err != nil {
 		return nil, err
 	}
 
-	for _, lease := range strings.Split(string(content), "\n") {
-		fields := strings.Fields(lease)
+	defer func() { _ = file.Close() }()
+
+	scanner := dnsmasq.NewLeaseScanner(file)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
 		if len(fields) >= 5 {
 			// Parse the MAC.
 			mac := GetMACSlice(fields[1])
@@ -2265,6 +2268,11 @@ func (n *bridge) Leases(projectName string, clientType request.ClientType) ([]ap
 				Location: serverName,
 			})
 		}
+	}
+
+	err = scanner.Err()
+	if err != nil {
+		return nil, err
 	}
 
 	// Collect leases from other servers.

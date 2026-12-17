@@ -702,15 +702,18 @@ func GetLeaseAddresses(networkName string, hwaddr string) ([]net.IP, error) {
 		return nil, fmt.Errorf("Leases file not found for network %q", networkName)
 	}
 
-	content, err := ioutil.ReadFile(leaseFile)
+	file, err := os.Open(leaseFile)
 	if err != nil {
 		return nil, err
 	}
 
+	defer func() { _ = file.Close() }()
+
 	addresses := []net.IP{}
 
-	for _, lease := range strings.Split(string(content), "\n") {
-		fields := strings.Fields(lease)
+	scanner := dnsmasq.NewLeaseScanner(file)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
 		if len(fields) < 5 {
 			continue
 		}
@@ -732,6 +735,11 @@ func GetLeaseAddresses(networkName string, hwaddr string) ([]net.IP, error) {
 		if ip != nil {
 			addresses = append(addresses, ip)
 		}
+	}
+
+	err = scanner.Err()
+	if err != nil {
+		return nil, err
 	}
 
 	return addresses, nil
