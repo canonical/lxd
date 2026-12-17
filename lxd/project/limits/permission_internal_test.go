@@ -1,6 +1,7 @@
 package limits
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -213,4 +214,59 @@ func TestProjectRestrictedContainerPrivilegeIsolated(t *testing.T) {
 		"security.idmap.isolated": "true",
 	})
 	require.NoError(t, err)
+}
+
+// checkContainerInstanceDeviceRestrictions runs the project restriction checks against a
+// single container instance carrying the given device.
+func checkContainerInstanceDeviceRestrictions(projectConfig map[string]string, device map[string]string) error {
+	proj := api.Project{
+		Name:   "proj1",
+		Config: projectConfig,
+	}
+
+	inst := api.Instance{
+		Name:    "c1",
+		Type:    string(api.InstanceTypeContainer),
+		Devices: map[string]map[string]string{"eth1": device},
+	}
+
+	return checkInstanceRestrictions(proj, []api.Instance{inst}, []api.Profile{})
+}
+
+func TestProjectRestrictedNICListEntries(t *testing.T) {
+	projectConfig := map[string]string{
+		"restricted":             "true",
+		"restricted.devices.nic": "allow",
+	}
+
+	list := func(n int) string {
+		return strings.TrimSuffix(strings.Repeat("192.0.2.1,", n), ",")
+	}
+
+	tests := []struct {
+		name    string
+		device  map[string]string
+		wantErr bool
+	}{
+		{name: "Routed addresses at the limit", device: map[string]string{"nictype": "routed", "ipv4.address": list(nicMaxListEntries)}},
+		{name: "Routed addresses above the limit", device: map[string]string{"nictype": "routed", "ipv6.address": list(nicMaxListEntries + 1)}, wantErr: true},
+		{name: "Routed routes above the limit", device: map[string]string{"nictype": "routed", "ipv4.routes": list(nicMaxListEntries + 1)}, wantErr: true},
+		{name: "IPVLAN addresses above the limit", device: map[string]string{"nictype": "ipvlan", "ipv4.address": list(nicMaxListEntries + 1)}, wantErr: true},
+		{name: "Bridged routes above the limit", device: map[string]string{"nictype": "bridged", "ipv4.routes": list(nicMaxListEntries + 1)}, wantErr: true},
+		{name: "Managed network external routes above the limit", device: map[string]string{"network": "lxdbr0", "ipv6.routes.external": list(nicMaxListEntries + 1)}, wantErr: true},
+		{name: "P2P routes at the limit", device: map[string]string{"nictype": "p2p", "ipv6.routes": list(nicMaxListEntries)}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.device["type"] = "nic"
+
+			err := checkContainerInstanceDeviceRestrictions(projectConfig, tc.device)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "Too many entries")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
