@@ -2004,10 +2004,8 @@ func storageVolumePostClusteringMigrate(s *state.State, srcPool storagePools.Poo
 			Name:        newVolumeName,
 			Type:        "custom",
 			ContentType: srcVol.ContentType,
-			StorageVolumePut: api.StorageVolumePut{
-				Config:      srcVol.Config,
-				Description: srcVol.Description,
-			},
+			Config:      srcVol.Config,
+			Description: srcVol.Description,
 			Source: api.StorageVolumeSource{
 				Type:        api.SourceTypeMigration,
 				Mode:        "pull",

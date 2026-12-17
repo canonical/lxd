@@ -70,8 +70,8 @@ func TestBackupConfigOmitsStoragePoolConfig(t *testing.T) {
 		Devices: map[string]map[string]string{"root": {"type": "disk", "path": "/", "pool": "pool1"}},
 	}
 
-	instanceVolume := &config.Volume{StorageVolume: api.StorageVolume{Name: "c1", Type: "container", Pool: "pool1"}}
-	customVolume := &config.Volume{StorageVolume: api.StorageVolume{Name: "vol1", Type: "custom", Pool: "pool2"}}
+	instanceVolume := &config.Volume{Name: "c1", Type: "container", Pool: "pool1"}
+	customVolume := &config.Volume{Name: "vol1", Type: "custom", Pool: "pool2"}
 
 	tests := []struct {
 		name          string

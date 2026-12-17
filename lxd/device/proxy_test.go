@@ -32,7 +32,7 @@ func TestProxyKillProxyProcFailsOnEscapingPIDFile(t *testing.T) {
 
 	defer func() { _ = devices.Close() }()
 
-	d := &proxy{deviceCommon: deviceCommon{config: map[string]string{"listen": "tcp:127.0.0.1:1234"}}}
+	d := &proxy{config: map[string]string{"listen": "tcp:127.0.0.1:1234"}}
 	err = d.killProxyProc(devices, "proxy.dev")
 	if err == nil {
 		t.Fatal("Expected killing a forkproxy with an escaping PID file to fail")

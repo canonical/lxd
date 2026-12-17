@@ -104,7 +104,7 @@ func TestLVMRsyncRefreshSnapshotName(t *testing.T) {
 
 func TestLVMCreateVolumeSnapshotNameInUse(t *testing.T) {
 	t.Setenv("LXD_DIR", t.TempDir())
-	d := &lvm{common: common{name: "pool"}}
+	d := &lvm{name: "pool"}
 	vol := NewVolume(d, d.name, VolumeTypeCustom, ContentTypeFS, "target", nil, nil)
 	snap, err := vol.NewSnapshot("a")
 	require.NoError(t, err)

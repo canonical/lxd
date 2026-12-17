@@ -150,9 +150,9 @@ func TestGenerateVMConfigDriveDoesNotUseDeviceMountPath(t *testing.T) {
 	d := &disk{}
 	d.name = "disk.share.mnt"
 	d.inst = diskConfigDriveTestInstance{
-		diskTestInstance: diskTestInstance{name: "v1", project: "default"},
-		path:             instPath,
-		devicesPath:      devicesPath,
+		name: "v1", project: "default",
+		path:        instPath,
+		devicesPath: devicesPath,
 	}
 
 	_, err = d.generateVMConfigDrive()

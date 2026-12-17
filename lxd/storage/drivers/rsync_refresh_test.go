@@ -15,7 +15,7 @@ import (
 
 func TestInterruptedRsyncRefresh(t *testing.T) {
 	t.Setenv("LXD_DIR", t.TempDir())
-	d := &dir{common: common{name: "pool", logger: logger.Log}}
+	d := &dir{name: "pool", logger: logger.Log}
 	vol := NewVolume(d, d.name, VolumeTypeCustom, ContentTypeFS, "target", nil, nil)
 	require.NoError(t, os.MkdirAll(vol.MountPath(), 0o700))
 	snapDir := GetVolumeSnapshotDir(d.name, vol.volType, vol.name)

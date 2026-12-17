@@ -80,11 +80,9 @@ func TestIdmappedStorageDoesNotCacheFailedProbe(t *testing.T) {
 	}()
 
 	d := &lxc{
-		common: common{
-			state: &state.State{
-				OS: &sys.OS{
-					IdmappedMounts: true,
-				},
+		state: &state.State{
+			OS: &sys.OS{
+				IdmappedMounts: true,
 			},
 		},
 	}

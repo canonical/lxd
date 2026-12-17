@@ -807,7 +807,7 @@ func TestAllowProfileCreation_RestrictedKeyRejected(t *testing.T) {
 	tx, cleanup := setupRestrictedProfileProject(t)
 	defer cleanup()
 
-	req := api.ProfilesPost{Name: "p", ProfilePut: api.ProfilePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd = /bin/sh"}}}
+	req := api.ProfilesPost{Name: "p", Config: map[string]string{"raw.lxc": "lxc.init.cmd = /bin/sh"}}
 	err := limits.AllowProfileCreation(context.Background(), nil, tx, "p1", req)
 	assert.Error(t, err)
 

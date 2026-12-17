@@ -108,14 +108,13 @@ func TestMigrateReceiveCustomVolumesSnapshotRestriction(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	inst := &lxc{common: common{
+	inst := &lxc{
 		state: s,
 		name:  "c1",
 		project: api.Project{
 			Name:   api.ProjectDefaultName,
 			Config: map[string]string{"restricted": "true", "restricted.snapshots": "block"},
-		},
-	}}
+		}}
 
 	snap := migration.VolumeSnapshotToProtobuf(&api.StorageVolumeSnapshot{Name: "snap0"})
 
@@ -147,7 +146,7 @@ func TestMigrateReceiveCustomVolumesSnapshotRestriction(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			indexHeader, err := json.Marshal(migration.Info{Config: &backupConfig.Config{
 				Volumes: []*backupConfig.Volume{{
-					StorageVolume: api.StorageVolume{Name: "vol1", Pool: "pool1", Type: "custom", ContentType: "filesystem"},
+					Name: "vol1", Pool: "pool1", Type: "custom", ContentType: "filesystem",
 				}},
 			}})
 			require.NoError(t, err)
@@ -170,7 +169,7 @@ func TestMigrateReceiveCustomVolumesSnapshotRestriction(t *testing.T) {
 
 func TestVolumeSnapshotsOfAttachedVolumes(t *testing.T) {
 	volume := func(projectName string, poolName string, name string) *db.StorageVolume {
-		return &db.StorageVolume{StorageVolume: api.StorageVolume{Project: projectName, Pool: poolName, Name: name}}
+		return &db.StorageVolume{Project: projectName, Pool: poolName, Name: name}
 	}
 
 	attachedVolumes := map[string]db.StorageVolume{

@@ -98,11 +98,10 @@ func TestTPMStopRemovesEncodedPIDFileForDashedName(t *testing.T) {
 		t.Fatalf("Failed creating raw-name PID canary: %v", err)
 	}
 
-	dev := tpm{deviceCommon: deviceCommon{
+	dev := tpm{
 		inst:  tpmTestInstance{name: name, devicesPath: devicesPath},
 		name:  name,
-		state: &state.State{OS: &sys.OS{}},
-	}}
+		state: &state.State{OS: &sys.OS{}}}
 
 	_, err = dev.Stop()
 	if err != nil {
@@ -134,11 +133,10 @@ func TestTPMStopDeletesContainerDeviceFiles(t *testing.T) {
 		}
 	}
 
-	dev := tpm{deviceCommon: deviceCommon{
+	dev := tpm{
 		inst:  tpmTestContainerInstance{tpmTestInstance{name: "test-dev1", devicesPath: devicesPath}},
 		name:  "test-dev1",
-		state: &state.State{OS: &sys.OS{}},
-	}}
+		state: &state.State{OS: &sys.OS{}}}
 
 	runConf, err := dev.Stop()
 	if err != nil {
@@ -175,11 +173,10 @@ func TestTPMStopDoesNotRemoveOutsidePIDFile(t *testing.T) {
 		t.Fatalf("Failed creating PID canary: %v", err)
 	}
 
-	dev := tpm{deviceCommon: deviceCommon{
+	dev := tpm{
 		inst:  tpmTestInstance{name: name, devicesPath: devicesPath},
 		name:  name,
-		state: &state.State{OS: &sys.OS{}},
-	}}
+		state: &state.State{OS: &sys.OS{}}}
 
 	_, err = dev.Stop()
 	if err != nil {
@@ -212,10 +209,9 @@ func TestTPMStopFailsOnEscapingPIDFile(t *testing.T) {
 		t.Fatalf("Failed creating PID file symlink: %v", err)
 	}
 
-	dev := tpm{deviceCommon: deviceCommon{
+	dev := tpm{
 		inst: tpmTestInstance{devicesPath: devicesPath},
-		name: "tpm0",
-	}}
+		name: "tpm0"}
 
 	_, err = dev.Stop()
 	if err == nil {
@@ -249,11 +245,10 @@ func TestTPMRemoveDoesNotRemoveOutsideStateDirectory(t *testing.T) {
 		t.Fatalf("Failed creating state canary: %v", err)
 	}
 
-	dev := tpm{deviceCommon: deviceCommon{
+	dev := tpm{
 		inst:  tpmTestInstance{name: name, path: instancePath},
 		name:  name,
-		state: &state.State{OS: &sys.OS{}},
-	}}
+		state: &state.State{OS: &sys.OS{}}}
 
 	err = dev.Remove()
 	if err != nil {
@@ -287,11 +282,10 @@ func TestTPMRemoveDeletesEncodedStateDirectoryForDashedName(t *testing.T) {
 		t.Fatalf("Failed creating raw-name TPM state directory: %v", err)
 	}
 
-	dev := tpm{deviceCommon: deviceCommon{
+	dev := tpm{
 		inst:  tpmTestInstance{name: name, path: instancePath},
 		name:  name,
-		state: &state.State{OS: &sys.OS{}},
-	}}
+		state: &state.State{OS: &sys.OS{}}}
 
 	err = dev.Remove()
 	if err != nil {
@@ -336,11 +330,10 @@ func TestTPMStopIgnoresDiskMountedAtLegacyPIDPath(t *testing.T) {
 	}
 
 	name := "disk.x.y"
-	dev := tpm{deviceCommon: deviceCommon{
+	dev := tpm{
 		inst:  tpmTestInstance{name: name, devicesPath: devicesPath},
 		name:  name,
-		state: &state.State{OS: &sys.OS{}},
-	}}
+		state: &state.State{OS: &sys.OS{}}}
 
 	_, err = dev.Stop()
 	if err != nil {

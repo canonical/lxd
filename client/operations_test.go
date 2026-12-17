@@ -12,17 +12,15 @@ import (
 // response that created the operation carries.
 func TestOperation_applyUpdate(t *testing.T) {
 	op := &operation{
-		Operation: api.Operation{
-			ID:         "op",
-			Class:      api.OperationClassWebsocket,
-			StatusCode: api.Pending,
-			Metadata: map[string]any{
-				api.SecretNameControl:    "control-secret",
-				api.SecretNameFilesystem: "fs-secret",
-				api.SecretNameState:      "state-secret",
-				api.MetadataFDs:          map[string]any{"0": "fd-secret"},
-				api.MetadataEntityURL:    "/1.0/instances/c1",
-			},
+		ID:         "op",
+		Class:      api.OperationClassWebsocket,
+		StatusCode: api.Pending,
+		Metadata: map[string]any{
+			api.SecretNameControl:    "control-secret",
+			api.SecretNameFilesystem: "fs-secret",
+			api.SecretNameState:      "state-secret",
+			api.MetadataFDs:          map[string]any{"0": "fd-secret"},
+			api.MetadataEntityURL:    "/1.0/instances/c1",
 		},
 	}
 
@@ -69,11 +67,9 @@ func TestOperation_applyUpdate(t *testing.T) {
 
 	// An operation without secrets does not get a metadata map.
 	taskOp := &operation{
-		Operation: api.Operation{
-			ID:         "task",
-			Class:      api.OperationClassTask,
-			StatusCode: api.Pending,
-		},
+		ID:         "task",
+		Class:      api.OperationClassTask,
+		StatusCode: api.Pending,
 	}
 
 	taskOp.applyUpdate(api.Operation{
