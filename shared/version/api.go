@@ -523,6 +523,7 @@ var APIExtensions = []string{
 	"instance_nic_p2p_peer_hotplug",
 	"instance_nic_p2p_nested",
 	"oidc_email_verification_claim",
+	"network_ovn_acl_egress_from_lport",
 }
 
 func init() {
