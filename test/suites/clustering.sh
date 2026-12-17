@@ -1847,15 +1847,23 @@ test_clustering_publish() {
   sub_test "Test image publishing from instance and snapshot"
   LXD_DIR="${LXD_TWO_DIR}" ensure_import_testimage
   LXD_DIR="${LXD_ONE_DIR}" lxc init --target node2 testimage foo -d "${SMALL_ROOT_DISK}"
+  echo snapshot | LXD_DIR="${LXD_TWO_DIR}" lxc file push - foo/marker
+  LXD_DIR="${LXD_TWO_DIR}" lxc snapshot foo backup
+  echo instance | LXD_DIR="${LXD_TWO_DIR}" lxc file push - foo/marker
 
   LXD_DIR="${LXD_ONE_DIR}" lxc publish foo --alias=foo-image
   LXD_DIR="${LXD_ONE_DIR}" lxc image show foo-image | grep -F "public: false"
+  LXD_DIR="${LXD_ONE_DIR}" lxc init --target node1 foo-image published -d "${SMALL_ROOT_DISK}"
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc file pull published/marker -)" = "instance" ]
+  LXD_DIR="${LXD_ONE_DIR}" lxc delete published
   LXD_DIR="${LXD_TWO_DIR}" lxc image delete foo-image
 
-  LXD_DIR="${LXD_TWO_DIR}" lxc snapshot foo backup
   LXD_DIR="${LXD_ONE_DIR}" lxc publish foo/backup --alias=foo-backup-image
   LXD_DIR="${LXD_ONE_DIR}" lxc image show foo-backup-image | grep -F "public: false"
 
+  LXD_DIR="${LXD_ONE_DIR}" lxc init --target node1 foo-backup-image published -d "${SMALL_ROOT_DISK}"
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc file pull published/marker -)" = "snapshot" ]
+  LXD_DIR="${LXD_ONE_DIR}" lxc delete published
   LXD_DIR="${LXD_ONE_DIR}" lxc image delete foo-backup-image
   LXD_DIR="${LXD_ONE_DIR}" lxc delete foo --force
 
