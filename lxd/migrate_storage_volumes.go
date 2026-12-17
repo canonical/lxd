@@ -295,8 +295,14 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 		// VolumeTargetArgs. So if VoluneOnly was requested, do not populate them.
 		if !args.VolumeOnly {
 			volTargetArgs.Snapshots = make([]string, 0, len(args.Snapshots))
-			for _, snap := range args.Snapshots {
-				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, *snap.Name)
+			for i, snap := range args.Snapshots {
+				// The snapshots are provided by the migration source and may be nil or unnamed.
+				snapName := snap.GetName()
+				if snapName == "" {
+					return fmt.Errorf("Invalid snapshot at index %d in migration header", i)
+				}
+
+				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, snapName)
 			}
 		}
 
