@@ -95,7 +95,7 @@ exit 0
 		t.Fatal(err)
 	}
 
-	for _, line := range strings.Split(string(rawLog), "\n") {
+	for line := range strings.SplitSeq(string(rawLog), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) > 0 && fields[0] == "receive" && !strings.Contains(" "+line+" ", " -u ") {
 			t.Fatalf("zfs receive called without -u: %q", line)

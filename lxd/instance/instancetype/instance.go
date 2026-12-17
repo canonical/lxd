@@ -38,7 +38,7 @@ var seccompSyscallName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 // rejected, as they would allow the list to alter the structure of the generated seccomp policy or
 // enable syscall interception that was not configured through the dedicated keys.
 func IsSeccompSyscallList(value string) error {
-	for _, line := range strings.Split(value, "\n") {
+	for line := range strings.SplitSeq(value, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue

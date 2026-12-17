@@ -62,8 +62,8 @@ func TestNftablesInstanceBridgeFilterNeighborAdvertisement(t *testing.T) {
 		`iifname "veth123" ether type ip6 drop`,
 	}
 
-	chains := strings.Split(out, "\nchain ")
-	for _, chain := range chains {
+	chains := strings.SplitSeq(out, "\nchain ")
+	for chain := range chains {
 		if !strings.HasPrefix(chain, "in") && !strings.HasPrefix(chain, "fwd") {
 			continue
 		}
