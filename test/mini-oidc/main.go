@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"time"
@@ -150,9 +151,7 @@ func (u user) toStorageUser() *storage.User {
 		storageUser.ExtraClaims["email_verified"] = u.EmailVerified
 	}
 
-	for k, v := range u.ExtraClaims {
-		storageUser.ExtraClaims[k] = v
-	}
+	maps.Copy(storageUser.ExtraClaims, u.ExtraClaims)
 
 	return storageUser
 }
