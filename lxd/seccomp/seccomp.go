@@ -1983,6 +1983,11 @@ func (s *Server) resolveMountSyscallShift(c Instance, procFd int, validate func(
 		return s.MountSyscallShift(c, fmt.Sprintf("/proc/self/fd/%d", srcFd)), nil
 	}
 
+	// Kernels without openat2() also lack idmapped mounts, so there the probe never looks at a path.
+	if errors.Is(err, unix.ENOSYS) {
+		return s.MountSyscallShift(c, ""), nil
+	}
+
 	// Never fall back to probing a host path when source does not exist
 	// inside the container. Only allow empty-path probing for non-bind
 	// filesystems when source is a non-path label (e.g. "tmpfs" or "none").
