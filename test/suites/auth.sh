@@ -1575,7 +1575,8 @@ auth_project_features() {
   lxc delete blah-instance --project blah
 
   lxc project create blah-hidden -c features.images=false -c features.profiles=false
-  # The image was imported through project blah, so it is only associated with the default profile of project blah.
+  # The image was imported through project blah, so it has no profiles in the default project. Use the default profile
+  # of the default project, which project blah-hidden shares, to get a root disk.
   lxc init "${test_image_fingerprint}" hidden-instance --project blah-hidden --profile default
   [ "$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"instance","name":"hidden-instance"}}' 2>&1 || true)" = "Error: Not Found" ]
   lxc snapshot hidden-instance snap0 --project blah-hidden
