@@ -796,6 +796,49 @@ func imgPostURLInfo(ctx context.Context, s *state.State, req api.ImagesPost, op 
 	return info, nil
 }
 
+// imagePostProperties returns a new map holding the image properties to use for an image upload.
+// The tokenProperties are taken from the image upload token metadata if set, otherwise the
+// imageProperties from the image metadata are used. A copy is always returned as the token
+// metadata is shared with the token operation and the result is modified by the caller.
+func imagePostProperties(tokenProperties any, imageProperties map[string]string) (map[string]string, error) {
+	switch props := tokenProperties.(type) {
+	case nil:
+		return cloneProperties(imageProperties), nil
+	case map[string]string:
+		if props == nil {
+			return cloneProperties(imageProperties), nil
+		}
+
+		return cloneProperties(props), nil
+	case map[string]any:
+		if props == nil {
+			return cloneProperties(imageProperties), nil
+		}
+
+		properties := make(map[string]string, len(props))
+		for k, v := range props {
+			value, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("Invalid type %T for image properties field %q", v, k)
+			}
+
+			properties[k] = value
+		}
+
+		return properties, nil
+	default:
+		return nil, errors.New("Invalid type for field \"properties\"")
+	}
+}
+
+// cloneProperties returns a non-nil copy of the given properties.
+func cloneProperties(props map[string]string) map[string]string {
+	properties := make(map[string]string, len(props))
+	maps.Copy(properties, props)
+
+	return properties
+}
+
 func getImgPostInfo(s *state.State, r *http.Request, builddir string, project string, post *os.File, metadata map[string]any) (*api.Image, error) {
 	info := api.Image{}
 	var imageMeta *api.ImageMetadata
@@ -948,14 +991,9 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 		info.ExpiresAt = time.Unix(imageMeta.ExpiryDate, 0)
 	}
 
-	properties, ok := metadata["properties"]
-	if ok {
-		info.Properties, ok = properties.(map[string]string)
-		if !ok {
-			return nil, errors.New("Invalid type for field \"properties\"")
-		}
-	} else {
-		info.Properties = imageMeta.Properties
+	info.Properties, err = imagePostProperties(metadata["properties"], imageMeta.Properties)
+	if err != nil {
+		return nil, err
 	}
 
 	if len(propHeaders) > 0 {
