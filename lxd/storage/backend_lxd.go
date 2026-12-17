@@ -1581,8 +1581,7 @@ func (b *lxdBackend) CreateInstanceFromCopy(ctx context.Context, inst instance.I
 
 		// Delete newly copied storage volumes if a subsequent check fails (before VolumeDBDelete runs).
 		revert.Add(func() {
-			for i := len(targetSnapshots) - 1; i >= 0; i-- {
-				snapVol := targetSnapshots[i]
+			for _, snapVol := range slices.Backward(targetSnapshots) {
 				if b.driver.Info().PopulateParentVolumeUUID {
 					snapVol.SetParentUUID(vol.Config()["volatile.uuid"])
 				}
@@ -3103,8 +3102,8 @@ func (b *lxdBackend) CreateInstanceFromMigration(ctx context.Context, inst insta
 
 	if !isRemoteClusterMove && !volumesReadonly && !args.MetadataOnly {
 		revert.Add(func() {
-			for i := len(newSnapshots) - 1; i >= 0; i-- {
-				_ = b.driver.DeleteVolumeSnapshot(newSnapshots[i], progressReporter)
+			for _, newSnapshot := range slices.Backward(newSnapshots) {
+				_ = b.driver.DeleteVolumeSnapshot(newSnapshot, progressReporter)
 			}
 
 			if !args.Refresh {
