@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/locking"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/request"
@@ -419,10 +421,12 @@ func storagePoolVolumesGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	volumeUsers := storagePools.NewVolumeUsers(s)
+
 	// Pre-fill UsedBy if using filtering.
 	if clauses != nil && len(clauses.Clauses) > 0 {
 		for i, vol := range dbVolumes {
-			volumeUsedBy, err := storagePoolVolumeUsedByGet(s, requestProjectName, poolName, vol)
+			volumeUsedBy, err := storagePoolVolumeUsedByGet(r.Context(), requestProjectName, poolName, vol, volumeUsers)
 			if err != nil {
 				return response.InternalError(err)
 			}
@@ -456,7 +460,7 @@ func storagePoolVolumesGet(d *Daemon, r *http.Request) response.Response {
 
 			// Fill in UsedBy if we haven't previously done so.
 			if clauses == nil || len(clauses.Clauses) == 0 {
-				volumeUsedBy, err := storagePoolVolumeUsedByGet(s, requestProjectName, poolName, dbVol)
+				volumeUsedBy, err := storagePoolVolumeUsedByGet(r.Context(), requestProjectName, poolName, dbVol, volumeUsers)
 				if err != nil {
 					return response.InternalError(err)
 				}
@@ -1315,6 +1319,13 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	if projectName != targetProjectName {
+		err = storagePoolVolumeCheckNotUsed(s, projectName, srcPoolName, dbVolume)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// Check if a running instance is using it.
 	err = storagePools.VolumeUsedByInstanceDevices(s, srcPoolName, projectName, &dbVolume.StorageVolume, true, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
 		inst, err := instance.Load(s, dbInst, project)
@@ -1604,10 +1615,13 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 			return err
 		}
 
-		// Update devices using the volume in instances and profiles.
-		err = storagePoolVolumeUpdateUsers(s, requestProjectName, pool.Name(), vol, newPool.Name(), &newVol, revert)
-		if err != nil {
-			return err
+		// Update devices using the volume in instances and profiles. Devices cannot follow the volume to another
+		// project, and storagePoolVolumePost refuses to move a volume in use to another project.
+		if requestProjectName == projectName {
+			err = storagePoolVolumeUpdateUsers(s, requestProjectName, pool.Name(), vol, newPool.Name(), &newVol, revert)
+			if err != nil {
+				return err
+			}
 		}
 
 		// Provide empty description and nil config to instruct CreateCustomVolumeFromCopy to copy it
@@ -1615,6 +1629,17 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 		err = newPool.CreateCustomVolumeFromCopy(projectName, requestProjectName, newVol.Name, "", nil, pool.Name(), vol.Name, true, op)
 		if err != nil {
 			return err
+		}
+
+		// Check again right before the source volume is deleted, as it may have been attached since the request
+		// was checked.
+		if requestProjectName != projectName {
+			err = storagePoolVolumeCheckNotUsed(s, requestProjectName, pool.Name(), &db.StorageVolume{StorageVolume: *vol})
+			if err != nil {
+				_ = newPool.DeleteCustomVolume(projectName, newVol.Name, op)
+
+				return err
+			}
 		}
 
 		err = pool.DeleteCustomVolume(requestProjectName, vol.Name, op)
@@ -1626,7 +1651,9 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 		return nil
 	}
 
-	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.VolumeMove, nil, nil, run, nil, nil, r)
+	// Use the request project, so that clients watching events of a project without its own storage volumes see the
+	// operation.
+	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.VolumeMove, nil, nil, run, nil, nil, r)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -1743,7 +1770,7 @@ func storagePoolVolumeGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	volumeUsedBy, err := storagePoolVolumeUsedByGet(s, requestProjectName, poolName, dbVolume)
+	volumeUsedBy, err := storagePoolVolumeUsedByGet(r.Context(), requestProjectName, poolName, dbVolume, storagePools.NewVolumeUsers(s))
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -1876,11 +1903,25 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 
 	checkVolumeUpdateLimits := func(putReq api.StorageVolumePut) error {
 		return s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return project.AllowVolumeUpdate(tx, projectName, volumeName, putReq, dbVolume.Config)
+			currentVolume, err := tx.GetStoragePoolVolume(ctx, pool.ID(), projectName, volumeType, volumeName, true)
+			if err != nil {
+				return err
+			}
+
+			return project.AllowVolumeUpdate(tx, projectName, pool.Name(), volumeName, putReq, currentVolume.Config)
 		})
 	}
 
 	if volumeType == db.StoragePoolVolumeTypeCustom {
+		// Serialize custom volume quota checks and updates per project so concurrent
+		// PUT/PATCH operations cannot both observe pre-update sizes and exceed limits.disk.
+		unlock, err := locking.Lock(r.Context(), "ProjectVolumeUpdate_"+projectName)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		defer unlock()
+
 		// Restore custom volume from snapshot if requested. This should occur first
 		// before applying config changes so that changes are applied to the
 		// restored volume.
@@ -2066,19 +2107,49 @@ func storagePoolVolumePatch(d *Daemon, r *http.Request) response.Response {
 		req.Config = map[string]string{}
 	}
 
-	// Merge current config with requested changes.
-	for k, v := range dbVolume.Config {
-		_, ok := req.Config[k]
-		if !ok {
-			req.Config[k] = v
+	patchConfig := maps.Clone(req.Config)
+
+	// Serialize custom volume quota checks and updates per project so concurrent
+	// PUT/PATCH operations cannot both observe pre-update sizes or clobber merged keys.
+	unlock, err := locking.Lock(r.Context(), "ProjectVolumeUpdate_"+projectName)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	defer unlock()
+
+	var mergedReq api.StorageVolumePut
+	var currentVolume *db.StorageVolume
+
+	// Merge the current config with the requested changes and check that applying it to the
+	// volume does not exceed project limits.
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		currentVolume, err = tx.GetStoragePoolVolume(ctx, pool.ID(), projectName, volumeType, volumeName, true)
+		if err != nil {
+			return err
 		}
+
+		mergedConfig := maps.Clone(currentVolume.Config)
+		if mergedConfig == nil {
+			mergedConfig = map[string]string{}
+		}
+
+		maps.Copy(mergedConfig, patchConfig)
+
+		mergedReq = req
+		mergedReq.Config = mergedConfig
+
+		return project.AllowVolumeUpdate(tx, projectName, pool.Name(), volumeName, mergedReq, currentVolume.Config)
+	})
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// Use an empty operation for this sync response to pass the requestor
 	op := &operations.Operation{}
 	op.SetRequestor(r)
 
-	err = pool.UpdateCustomVolume(projectName, dbVolume.Name, req.Description, req.Config, op)
+	err = pool.UpdateCustomVolume(projectName, currentVolume.Name, mergedReq.Description, mergedReq.Config, op)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2186,7 +2257,7 @@ func storagePoolVolumeDelete(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	volumeUsedBy, err := storagePoolVolumeUsedByGet(s, requestProjectName, poolName, dbVolume)
+	volumeUsedBy, err := storagePoolVolumeUsedByGet(r.Context(), requestProjectName, poolName, dbVolume, storagePools.NewVolumeUsers(s))
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2242,7 +2313,14 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	revert.Add(func() { _ = backupFile.Close() })
 
 	// Stream uploaded backup data into temporary file.
-	_, err = io.Copy(backupFile, data)
+	uploadRes, err := reserveUploadSpace(r.Context(), s, projectName)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	revert.Add(uploadRes.Release)
+
+	written, err := io.Copy(shared.NewQuotaWriter(backupFile, uploadRes.Budget()), data)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -2270,8 +2348,14 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 
 		defer func() { _ = os.Remove(tarFile.Name()) }()
 
-		// Decompress to tarFile temporary file.
-		err = archive.ExtractWithFds(s.OS, decomArgs[0], decomArgs[1:], nil, backupFile.Name(), nil, tarFile)
+		// Decompress to tarFile temporary file, bounded by the remaining upload budget while
+		// backupFile is still on disk.
+		decomBudget := uploadRes.Budget()
+		if decomBudget >= 0 {
+			decomBudget = max(decomBudget-written, 0)
+		}
+
+		err = archive.DecompressFile(s.OS, decomArgs[0], decomArgs[1:], backupFile.Name(), tarFile, decomBudget)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -2282,6 +2366,13 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 
 		// Replace the backup file handle with the handle to the tar file.
 		backupFile = tarFile
+
+		tarInfo, statErr := tarFile.Stat()
+		if statErr == nil {
+			uploadRes.Shrink(tarInfo.Size())
+		}
+	} else {
+		uploadRes.Shrink(written)
 	}
 
 	// Parse the backup information.
@@ -2361,6 +2452,7 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	runRevert := revert.Clone()
 
 	run := func(op *operations.Operation) error {
+		defer uploadRes.Release()
 		defer func() { _ = backupFile.Close() }()
 		defer runRevert.Fail()
 

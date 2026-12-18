@@ -76,6 +76,28 @@ test_image_expiry() {
   kill_lxd "$LXD2_DIR"
 }
 
+test_image_post_cleanup() {
+    # A request without an image source must be rejected without crashing the daemon
+    # and without leaving the build directory and request body behind.
+    ! lxc query -X POST /1.0/images -d '{}' || false
+    ! lxc query -X POST /1.0/images -d '{\"source\": null}' || false
+
+    # The daemon must still be responsive.
+    lxc query /1.0 > /dev/null
+
+    # shellcheck disable=SC2153
+    [ -z "$(find "${LXD_DIR}/images/" -maxdepth 1 -name 'lxd_build_*' -print -quit || echo fail)" ]
+
+    # A failing image space budget lookup must not leave the build directory behind either.
+    # Store an invalid limits.disk directly, as the API rejects it.
+    lxc project create image-post-cleanup -c features.images=true -c limits.disk=1GiB
+    lxd sql global "UPDATE projects_config SET value='invalid' WHERE key='limits.disk' AND project_id=(SELECT id FROM projects WHERE name='image-post-cleanup')"
+    ! lxc query -X POST "/1.0/images?project=image-post-cleanup" -d '{}' || false
+    [ -z "$(find "${LXD_DIR}/images/" -maxdepth 1 -name 'lxd_build_*' -print -quit || echo fail)" ]
+    lxd sql global "UPDATE projects_config SET value='1GiB' WHERE key='limits.disk' AND project_id=(SELECT id FROM projects WHERE name='image-post-cleanup')"
+    lxc project delete image-post-cleanup
+}
+
 test_image_list_all_aliases() {
     ensure_import_testimage
     # shellcheck disable=2039,2034,2155,3043
@@ -127,6 +149,12 @@ test_image_import_dir() {
 test_image_import_existing_alias() {
     ensure_import_testimage
     lxc init testimage c
+
+    sub_test "Verify a request with more aliases than the limit is rejected"
+    curl --silent --unix-socket "${LXD_DIR}/unix.socket" -X POST "lxd/1.0/images" \
+        -H "Content-Type: application/json" \
+        --data "$(jq --null-input --compact-output --exit-status '{source: {type: "instance", name: "c"}, aliases: [range(101) | {name: "alias-limit-\(.)"}]}')" \
+        | jq --exit-status '.error_code == 400 and .error == "Too many aliases (101), the limit is 100"'
     lxc publish c --alias newimage --alias image2
     lxc delete c
     lxc image export testimage testimage.file

@@ -259,7 +259,7 @@ func TestAllowVolumeUpdate_NilConfigFallsBackToCurrentConfig(t *testing.T) {
 	require.NoError(t, err)
 
 	err = c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeUpdate(tx, "p1", "vol1", api.StorageVolumePut{}, currentConfig)
+		return project.AllowVolumeUpdate(tx, "p1", "pool1", "vol1", api.StorageVolumePut{}, currentConfig)
 	})
 	assert.NoError(t, err)
 }
@@ -292,7 +292,45 @@ func TestAllowVolumeUpdate_NilConfigStillEnforcesLimit(t *testing.T) {
 	require.NoError(t, err)
 
 	err = c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeUpdate(tx, "p1", "vol1", api.StorageVolumePut{}, currentConfig)
+		return project.AllowVolumeUpdate(tx, "p1", "pool1", "vol1", api.StorageVolumePut{}, currentConfig)
+	})
+	assert.EqualError(t, err, `Failed checking if volume update allowed: Reached maximum aggregate value "10MiB" for "limits.disk" in project "p1"`)
+}
+
+// Updating a custom volume in one pool must not overwrite the config of a same-named
+// custom volume in another pool when computing aggregate disk limits.
+func TestAllowVolumeUpdate_SameNameDifferentPool(t *testing.T) {
+	c, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	err := c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+		if err != nil {
+			return err
+		}
+
+		return cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"limits.disk": "10MiB"})
+	})
+	require.NoError(t, err)
+
+	pool1ID, err := c.CreateStoragePool("pool1", "", "dir", nil)
+	require.NoError(t, err)
+
+	pool2ID, err := c.CreateStoragePool("pool2", "", "dir", nil)
+	require.NoError(t, err)
+
+	_, err = c.CreateStoragePoolVolume("p1", "shared", "", db.StoragePoolVolumeTypeCustom, pool1ID, map[string]string{"size": "8MiB"}, db.StoragePoolVolumeContentTypeFS)
+	require.NoError(t, err)
+
+	pool2Config := map[string]string{"size": "1MiB"}
+	_, err = c.CreateStoragePoolVolume("p1", "shared", "", db.StoragePoolVolumeTypeCustom, pool2ID, pool2Config, db.StoragePoolVolumeContentTypeFS)
+	require.NoError(t, err)
+
+	// Shrinking pool2/shared to 3MiB would leave 8MiB + 3MiB = 11MiB > 10MiB.
+	// If pool1/shared were also overwritten to 3MiB, the sum would falsely drop to 6MiB and pass.
+	err = c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowVolumeUpdate(tx, "p1", "pool2", "shared", api.StorageVolumePut{Config: map[string]string{"size": "3MiB"}}, pool2Config)
 	})
 	assert.EqualError(t, err, `Failed checking if volume update allowed: Reached maximum aggregate value "10MiB" for "limits.disk" in project "p1"`)
 }
@@ -569,7 +607,7 @@ func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
 	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
 	require.NoError(t, err)
 
-	_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+	renamedID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
 		Project:      "p1",
 		Name:         "c1-renamed",
 		Type:         instancetype.Container,
@@ -579,11 +617,85 @@ func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotPanics(t, func() {
-		err = project.AllowInstanceUpdate(tx, "p1", "c1", api.InstancePut{}, map[string]string{})
+		err = project.AllowInstanceUpdate(tx, "p1", "c1", int(renamedID), api.InstancePut{})
 	})
 
 	require.Error(t, err)
 	require.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
+}
+
+// If another instance took over the name of the instance being updated (for example through concurrent
+// renames), AllowInstanceUpdate must refuse the update instead of checking it against the other instance.
+func TestAllowInstanceUpdate_NameReused(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
+	require.NoError(t, err)
+
+	containerID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	vmID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "v1",
+		Type:         instancetype.VM,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(containerID), api.InstancePut{})
+	require.NoError(t, err)
+
+	// The VM is being updated, but the name it was loaded with now belongs to the container.
+	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(vmID), api.InstancePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd=/bin/sh"}})
+	require.Error(t, err)
+	require.True(t, api.StatusErrorCheck(err, http.StatusConflict))
+}
+
+// In a restricted project, volatile.* keys are checked against the recorded config of the instance.
+func TestAllowInstanceUpdate_RestrictedVolatileUsesRecordedConfig(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
+	require.NoError(t, err)
+
+	id, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = cluster.CreateInstanceConfig(ctx, tx.Tx(), id, map[string]string{"volatile.idmap.base": "1131072"})
+	require.NoError(t, err)
+
+	req := api.InstancePut{Config: map[string]string{"volatile.idmap.base": "1131072"}}
+	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(id), req)
+	require.NoError(t, err)
+
+	// A value the instance had before, such as one in a copy loaded before the request was read.
+	req.Config["volatile.idmap.base"] = "1065536"
+	err = project.AllowInstanceUpdate(tx, "p1", "c1", int(id), req)
+	require.EqualError(t, err, `Changing "volatile.idmap.base" on container "c1" in project "p1" is forbidden`)
 }
 
 func setupRestrictedProfileProject(t *testing.T) (*db.ClusterTx, func()) {
@@ -625,4 +737,91 @@ func TestAllowProfileUpdate_MissingProfileFails(t *testing.T) {
 	err := project.AllowProfileUpdate(tx, "p1", "p", req)
 	assert.Error(t, err)
 	assert.True(t, api.StatusErrorCheck(err, 404))
+}
+
+// Creating a profile with a restricted key must be rejected.
+func TestAllowProfileCreation_RestrictedKeyRejected(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	req := api.ProfilesPost{Name: "p", ProfilePut: api.ProfilePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd = /bin/sh"}}}
+	err := project.AllowProfileCreation(tx, "p1", req)
+	assert.Error(t, err)
+
+	req.Config = map[string]string{"user.foo": "bar"}
+	err = project.AllowProfileCreation(tx, "p1", req)
+	assert.NoError(t, err)
+}
+
+// An empty restriction value is the same as an unset key, so the default of the restriction applies.
+func TestAllowProjectUpdate_EmptyRestrictionUsesDefault(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	devices, err := cluster.APIToDevices(map[string]map[string]string{"host": {"type": "disk", "source": "/srv", "path": "/mnt"}})
+	require.NoError(t, err)
+
+	err = cluster.CreateInstanceDevices(ctx, tx.Tx(), instanceID, devices)
+	require.NoError(t, err)
+
+	// The default restricted.devices.disk value only allows disks backed by a pool.
+	config := map[string]string{"restricted": "true", "features.profiles": "true", "restricted.devices.disk": ""}
+	err = project.AllowProjectUpdate(tx, "p1", config, []string{"restricted.devices.disk"})
+	assert.Error(t, err)
+}
+
+// The space budget is what is left under "limits.disk".
+func TestGetSpaceBudget(t *testing.T) {
+	c, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	err := c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		_, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+		return err
+	})
+	require.NoError(t, err)
+
+	poolID, err := c.CreateStoragePool("pool1", "", "dir", nil)
+	require.NoError(t, err)
+
+	_, err = c.CreateStoragePoolVolume("p1", "v1", "", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{"size": "5B"}, db.StoragePoolVolumeContentTypeFS)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		config map[string]string
+		budget int64
+	}{
+		{name: "No disk limit", config: map[string]string{"limits.instances": "5"}, budget: -1},
+		{name: "Project disk limit", config: map[string]string{"limits.disk": "30B"}, budget: 25},
+		{name: "Disk limit used up", config: map[string]string{"limits.disk": "5B"}, budget: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var budget int64
+			err := c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				err := cluster.UpdateProject(ctx, tx.Tx(), "p1", api.ProjectPut{Config: tt.config})
+				if err != nil {
+					return err
+				}
+
+				budget, err = project.GetSpaceBudget(tx, "p1")
+				return err
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.budget, budget)
+		})
+	}
 }

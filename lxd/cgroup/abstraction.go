@@ -36,7 +36,7 @@ func (cg *CGroup) SetMaxProcesses(limit int64) error {
 	return ErrUnknownVersion
 }
 
-// GetMemorySoftLimit returns the soft limit for memory.
+// GetMemorySoftLimit returns the soft limit for memory, or -1 if there is none.
 func (cg *CGroup) GetMemorySoftLimit() (int64, error) {
 	version := cgControllers["memory"]
 	switch version {
@@ -58,6 +58,10 @@ func (cg *CGroup) GetMemorySoftLimit() (int64, error) {
 		val, err := cg.rw.Get(version, "memory", "memory.high")
 		if err != nil {
 			return -1, err
+		}
+
+		if val == "max" {
+			return -1, nil
 		}
 
 		n, err := strconv.ParseInt(val, 10, 64)
@@ -90,7 +94,7 @@ func (cg *CGroup) SetMemorySoftLimit(limit int64) error {
 	return ErrUnknownVersion
 }
 
-// GetMemoryLimit return the hard limit for memory.
+// GetMemoryLimit return the hard limit for memory, or -1 if there is none.
 func (cg *CGroup) GetMemoryLimit() (int64, error) {
 	version := cgControllers["memory"]
 	switch version {
@@ -114,6 +118,10 @@ func (cg *CGroup) GetMemoryLimit() (int64, error) {
 			return -1, err
 		}
 
+		if val == "max" {
+			return -1, nil
+		}
+
 		n, err := strconv.ParseInt(val, 10, 64)
 		if err != nil {
 			return -1, fmt.Errorf("Failed parsing %q: %w", val, err)
@@ -135,7 +143,7 @@ func (cg *CGroup) GetEffectiveMemoryLimit() (int64, error) {
 	}
 
 	memoryLimit, err := cg.GetMemoryLimit()
-	if err != nil || memoryLimit > memoryTotal {
+	if err != nil || memoryLimit < 0 || memoryLimit > memoryTotal {
 		return memoryTotal, nil
 	}
 

@@ -1,7 +1,6 @@
 package device
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
@@ -440,7 +439,7 @@ func (d *nicBridged) validateEnvironment() error {
 		return fmt.Errorf("Requires name property to start")
 	}
 
-	if !shared.PathExists(fmt.Sprintf("/sys/class/net/%s", d.config["parent"])) {
+	if !network.InterfaceExists(d.config["parent"]) {
 		return fmt.Errorf("Parent device %q doesn't exist", d.config["parent"])
 	}
 
@@ -858,9 +857,19 @@ func (d *nicBridged) postStop() error {
 	return nil
 }
 
+// isValidBridgeName returns true if name can be used as a bridge interface name.
+// Path-like names are rejected as the name is used to build file paths.
+func isValidBridgeName(name string) bool {
+	return validate.IsInterfaceName(name) == nil
+}
+
 // Remove is run when the device is removed from the instance or the instance is deleted.
 func (d *nicBridged) Remove() error {
-	if d.config["parent"] != "" {
+	// Only act on names that can be a bridge, as the name is used to build paths for dnsmasq
+	// files and to look up the dnsmasq process that gets signalled.
+	if d.config["parent"] != "" && !isValidBridgeName(d.config["parent"]) {
+		d.logger.Debug("Skipping dnsmasq cleanup for invalid bridge name", logger.Ctx{"parent": d.config["parent"]})
+	} else if d.config["parent"] != "" {
 		dnsmasq.ConfigMutex.Lock()
 		defer dnsmasq.ConfigMutex.Unlock()
 
@@ -957,6 +966,12 @@ func (d *nicBridged) setupHostFilters(oldConfig deviceConfig.Device) (revert.Hoo
 		}
 	}
 
+	// Check the filters can be enforced on the parent before clearing existing rules.
+	err := d.checkFiltersSupported()
+	if err != nil {
+		return nil, err
+	}
+
 	// Remove any old network filters if non-empty oldConfig supplied as part of update.
 	if oldConfig != nil && (shared.IsTrue(oldConfig["security.mac_filtering"]) || shared.IsTrue(oldConfig["security.ipv4_filtering"]) || shared.IsTrue(oldConfig["security.ipv6_filtering"])) {
 		d.removeFilters(oldConfig)
@@ -1017,6 +1032,12 @@ func (d *nicBridged) removeFilters(m deviceConfig.Device) {
 
 	// Read current static DHCP IP allocation configured from dnsmasq host config (if exists).
 	// This covers the case when IPs are not defined in config, but have been assigned in managed DHCP.
+	// The parent name is used to build the dnsmasq config path, so skip invalid names.
+	if !isValidBridgeName(m["parent"]) {
+		d.logger.Debug("Skipping dynamic filter cleanup for invalid bridge name", logger.Ctx{"parent": m["parent"]})
+		return
+	}
+
 	deviceStaticFileName := dnsmasq.StaticAllocationFileName(d.inst.Project().Name, d.inst.Name(), d.Name())
 	_, IPv4Alloc, IPv6Alloc, err := dnsmasq.DHCPStaticAllocation(m["parent"], deviceStaticFileName)
 	if err != nil {
@@ -1056,6 +1077,32 @@ func (d *nicBridged) removeFilters(m deviceConfig.Device) {
 	}
 }
 
+// checkFiltersSupported checks that the enabled filters can be enforced on the parent.
+// IP filtering relies on the bridge netfilter hooks, which traffic on Open vSwitch bridges doesn't go through.
+// MAC filtering is still enforced for the source MAC by the nftables ingress chain on the host interface
+// (GHSA-gwfc-v34g-cgvr), while the xtables driver has no rules that apply outside of a native bridge.
+func (d *nicBridged) checkFiltersSupported() error {
+	macFiltering := shared.IsTrue(d.config["security.mac_filtering"])
+	ipFiltering := shared.IsTrue(d.config["security.ipv4_filtering"]) || shared.IsTrue(d.config["security.ipv6_filtering"])
+	if !macFiltering && !ipFiltering {
+		return nil
+	}
+
+	if d.config["parent"] == "" || network.IsNativeBridge(d.config["parent"]) {
+		return nil
+	}
+
+	if ipFiltering {
+		return fmt.Errorf("Failed setting network filters: IP filtering requires parent %q to be a native Linux bridge", d.config["parent"])
+	}
+
+	if d.state.Firewall.String() != "nftables" {
+		return fmt.Errorf("Failed setting network filters: MAC filtering on parent %q that is not a native Linux bridge requires the nftables firewall driver", d.config["parent"])
+	}
+
+	return nil
+}
+
 // setFilters sets up any network level filters defined for the instance.
 // These are controlled by the security.mac_filtering, security.ipv4_Filtering and security.ipv6_filtering config keys.
 func (d *nicBridged) setFilters() (err error) {
@@ -1069,6 +1116,10 @@ func (d *nicBridged) setFilters() (err error) {
 
 	if d.config["parent"] == "" {
 		return fmt.Errorf("Failed to set network filters: require parent defined")
+	}
+
+	if !network.IsNativeBridge(d.config["parent"]) {
+		d.logger.Warn("MAC filtering only enforces the source MAC on a parent that is not a native Linux bridge", logger.Ctx{"parent": d.config["parent"]})
 	}
 
 	// Parse device config.
@@ -1220,6 +1271,11 @@ const (
 
 // networkClearLease clears leases from a running dnsmasq process.
 func (d *nicBridged) networkClearLease(name string, network string, hwaddr string, mode int) error {
+	// The network name is used to build the leases file path, so skip names that can't be a bridge.
+	if !isValidBridgeName(network) {
+		return nil
+	}
+
 	leaseFile := shared.VarPath("networks", network, "dnsmasq.leases")
 
 	// Check that we are in fact running a dnsmasq for the network
@@ -1272,9 +1328,12 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 
 	var dstDUID string
 	errs := []error{}
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+	for line, err := range dnsmasq.LeaseLines(file) {
+		if err != nil {
+			return err
+		}
+
+		fields := strings.Fields(line)
 		fieldsLen := len(fields)
 
 		// Handle lease lines
@@ -1325,11 +1384,6 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 
 	if len(errs) > 0 {
 		return fmt.Errorf("%v", errs)
-	}
-
-	err = scanner.Err()
-	if err != nil {
-		return err
 	}
 
 	return nil

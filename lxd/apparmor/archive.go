@@ -178,11 +178,11 @@ var compressProfileTpl = template.Must(template.New("compressProfile").Parse(`#i
 profile "{{.name}}" {
   #include <abstractions/base>
 {{range $index, $element := .allowedCommandPaths}}
-  {{$element}} mixr,
+  "{{$element}}" mixr,
 {{- end }}
 
 {{- if .hasDstPath }}
-	{{ .dstPath }} rw,
+	"{{ .dstPath }}" rw,
 {{- end }}
 
   signal (receive) set=("term"),
@@ -287,10 +287,10 @@ func compressProfileLoad(sysOS *sys.OS, allowedCommandPaths []string, dstPath st
 func compressProfile(name string, allowedCommandPaths []string, dstPath string) (string, error) {
 	sb := &strings.Builder{}
 	err := compressProfileTpl.Execute(sb, map[string]any{
-		"allowedCommandPaths": allowedCommandPaths,
+		"allowedCommandPaths": escapeRulePaths(allowedCommandPaths),
 		"name":                name,
 		"hasDstPath":          dstPath != "",
-		"dstPath":             dstPath,
+		"dstPath":             rulePathEscaper.Replace(dstPath),
 		"snap":                shared.InSnap(),
 	})
 	if err != nil {

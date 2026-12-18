@@ -2,46 +2,36 @@ package util
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
-
-	"github.com/canonical/lxd/shared"
 )
+
+// ChangedConfigKeys returns the keys whose value differs between oldConfig and newConfig.
+// A key missing from a config counts as set to an empty value.
+func ChangedConfigKeys(oldConfig map[string]string, newConfig map[string]string) []string {
+	changed := []string{}
+	for key, value := range oldConfig {
+		if newConfig[key] != value {
+			changed = append(changed, key)
+		}
+	}
+
+	for key, value := range newConfig {
+		_, found := oldConfig[key]
+		if !found && value != "" {
+			changed = append(changed, key)
+		}
+	}
+
+	return changed
+}
 
 // CompareConfigs compares two config maps and returns an error if they differ.
 func CompareConfigs(config1, config2 map[string]string, exclude []string) error {
-	if exclude == nil {
-		exclude = []string{}
-	}
-
-	delta := []string{}
-	for key, value := range config1 {
-		if shared.StringInSlice(key, exclude) {
-			continue
-		}
-
-		if config2[key] != value {
-			delta = append(delta, key)
-		}
-	}
-	for key, value := range config2 {
-		if shared.StringInSlice(key, exclude) {
-			continue
-		}
-
-		if config1[key] != value {
-			present := false
-			for i := range delta {
-				if delta[i] == key {
-					present = true
-					break
-				}
-			}
-			if !present {
-				delta = append(delta, key)
-			}
-		}
-	}
+	delta := slices.DeleteFunc(ChangedConfigKeys(config1, config2), func(key string) bool {
+		return slices.Contains(exclude, key)
+	})
 
 	sort.Strings(delta)
 	if len(delta) > 0 {

@@ -283,6 +283,7 @@ test_backup_import() {
 
 test_backup_import_with_project() {
   project="default"
+  pool="lxdtest-$(basename "${LXD_DIR}")"
 
   if [ "$#" -ne 0 ]; then
     # Create a projects
@@ -295,7 +296,6 @@ test_backup_import_with_project() {
     deps/import-busybox --project "$project-b" --alias testimage
 
     # Add a root device to the default profile of the project
-    pool="lxdtest-$(basename "${LXD_DIR}")"
     lxc profile device add default root disk path="/" pool="${pool}"
     lxc profile device add default root disk path="/" pool="${pool}" --project "$project-b"
   fi
@@ -351,7 +351,81 @@ test_backup_import_with_project() {
       grep -qF 'Subvolume path "../../../../etc/cron.d" must be within the volume' <<< "${import_err}"
       ! lxc info custom || false
 
-      rm -rf "${tamper_dir}" "${LXD_DIR}/c1-repacked-optimized.tar.gz" "${LXD_DIR}/c1-traversal-optimized.tar.gz"
+      sub_test "Reject a BTRFS optimized backup whose stream leaves a symlink instead of a subvolume"
+
+      # A send stream is a list of filesystem operations chosen by its author. Craft one that creates
+      # a subvolume and also a symlink next to it, pointing at another instance. The symlink sorts
+      # first in the receive directory and must not be taken as the received subvolume.
+      vol_prefix=""
+      if [ "${project}" != "default" ]; then
+        vol_prefix="${project}_"
+      fi
+
+      symlink_target="${LXD_DIR}/storage-pools/${pool}/containers/${vol_prefix}c2"
+      [ -d "${symlink_target}" ]
+      sed -i 's|^- path: ../../../../etc/cron.d$|- path: /|' "${tamper_dir}/backup/optimized_header.yaml"
+      python3 - "${symlink_target}" > "${tamper_dir}/backup/container.bin" << 'EOF'
+import struct
+import sys
+import uuid
+
+
+def crc32c(data):
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc
+
+
+def tlv(attr, value):
+    return struct.pack("<HH", attr, len(value)) + value
+
+
+def cmd(kind, attrs):
+    payload = b"".join(attrs)
+    crc = crc32c(struct.pack("<IHI", len(payload), kind, 0) + payload)
+    return struct.pack("<IHI", len(payload), kind, crc) + payload
+
+
+stream = b"btrfs-stream\0" + struct.pack("<I", 1)
+# BTRFS_SEND_C_SUBVOL with PATH, UUID and CTRANSID.
+stream += cmd(1, [tlv(15, b"subvol"), tlv(1, uuid.uuid4().bytes), tlv(2, struct.pack("<Q", 1))])
+# BTRFS_SEND_C_SYMLINK with PATH, INO and PATH_LINK, placed next to the subvolume.
+stream += cmd(8, [tlv(15, b"../a"), tlv(3, struct.pack("<Q", 257)), tlv(17, sys.argv[1].encode())])
+# BTRFS_SEND_C_END.
+stream += cmd(21, [])
+sys.stdout.buffer.write(stream)
+EOF
+      tar -czf "${LXD_DIR}/c1-symlink-optimized.tar.gz" -C "${tamper_dir}" backup
+      import_err="$(! lxc import "${LXD_DIR}/c1-symlink-optimized.tar.gz" 2>&1 || false)"
+      grep -qF 'Invalid received subvolume' <<< "${import_err}"
+      ! lxc info c1 || false
+      [ ! -L "${LXD_DIR}/storage-pools/${pool}/containers/${vol_prefix}c1" ]
+      [ ! -e "${LXD_DIR}/storage-pools/${pool}/containers/${vol_prefix}c1" ]
+
+      rm -rf "${tamper_dir}" "${LXD_DIR}/c1-repacked-optimized.tar.gz" "${LXD_DIR}/c1-traversal-optimized.tar.gz" "${LXD_DIR}/c1-symlink-optimized.tar.gz"
+
+      sub_test "Reset owner and mode of instance subvolumes received from a BTRFS optimized backup"
+
+      # The send stream carries the owner and mode of the subvolume root. An imported instance must
+      # not keep them, as the instance directory would then be reachable by host users.
+      lxc init testimage cowned
+      cowned_path="${LXD_DIR}/storage-pools/${pool}/containers/${vol_prefix}cowned"
+      cowned_snap_path="${LXD_DIR}/storage-pools/${pool}/containers-snapshots/${vol_prefix}cowned/snap0"
+      chown 1000:1000 "${cowned_path}"
+      chmod 0755 "${cowned_path}"
+      lxc snapshot cowned snap0
+      [ "$(stat -c %u:%g "${cowned_snap_path}")" = "1000:1000" ]
+      lxc export cowned "${LXD_DIR}/cowned-optimized.tar.gz" --optimized-storage
+      lxc delete cowned
+
+      lxc import "${LXD_DIR}/cowned-optimized.tar.gz"
+      [ "$(stat -c %u:%g:%a "${cowned_path}")" = "0:0:100" ]
+      [ "$(stat -c %u:%g:%a "${cowned_snap_path}")" = "0:0:100" ]
+      lxc delete cowned
+      rm "${LXD_DIR}/cowned-optimized.tar.gz"
     fi
   fi
 
@@ -526,7 +600,21 @@ test_backup_import_with_project() {
   # Specify pool explicitly
   lxc import "${LXD_DIR}/c3.tar.gz" -s pool_2
 
-  lxc delete -f c3
+  sub_test "Refuse importing a backup onto an existing instance on another pool"
+  local c3_dir="c3"
+  if [ "${project}" != "default" ]; then
+    c3_dir="${project}_c3"
+  fi
+
+  [ "$(readlink -e "${LXD_DIR}/containers/${c3_dir}")" = "${LXD_DIR}/storage-pools/pool_2/containers/${c3_dir}" ]
+  local import_err
+  import_err="$(! lxc import --quiet "${LXD_DIR}/c3.tar.gz" -s "${default_pool}" 2>&1 || echo fail)"
+  echo "${import_err}"
+  [ "$(tail -1 <<< "${import_err}")" = 'Error: Instance "c3" already exists' ]
+  [ "$(readlink -e "${LXD_DIR}/containers/${c3_dir}")" = "${LXD_DIR}/storage-pools/pool_2/containers/${c3_dir}" ]
+  [ -f "${LXD_DIR}/containers/${c3_dir}/backup.yaml" ]
+
+  lxc delete c3
 
   # Reset default storage pool
   lxc profile device add default root disk path=/ pool="${default_pool}"
@@ -1160,6 +1248,67 @@ EOF
     # Remove recovered instance.
     lxc delete -f c2
   )
+}
+
+test_backup_volume_import_optimized_size() {
+  local lxd_backend
+  lxd_backend=$(storage_backend "$LXD_DIR")
+  if [ "${lxd_backend}" != "zfs" ] && [ "${lxd_backend}" != "btrfs" ]; then
+    export TEST_UNMET_REQUIREMENT="Requires a storage driver with optimized volume backups (zfs or btrfs)"
+    return 0
+  fi
+
+  local pool tamper_dir
+  pool="lxdtest-$(basename "${LXD_DIR}")"
+  tamper_dir="${LXD_DIR}/volume-tamper"
+
+  lxc storage volume create "${pool}" vol1 --type=block size=20MiB
+  lxc storage volume export "${pool}" vol1 "${LXD_DIR}/vol1.tar.gz" --volume-only --optimized-storage
+  lxc storage volume delete "${pool}" vol1
+
+  # Declare a smaller size than the volume in the backup has.
+  mkdir "${tamper_dir}"
+  tar --warning=no-timestamp -xzf "${LXD_DIR}/vol1.tar.gz" -C "${tamper_dir}"
+  sed -i 's/size: 20MiB$/size: 1MiB/' "${tamper_dir}/backup/index.yaml"
+  grep -qF 'size: 1MiB' "${tamper_dir}/backup/index.yaml"
+  tar -czf "${LXD_DIR}/vol1-tampered.tar.gz" -C "${tamper_dir}" backup
+
+  sub_test "Optimized volume import refuses a volume larger than its declared size"
+  if lxc storage volume import "${pool}" "${LXD_DIR}/vol1-tampered.tar.gz" vol1; then
+    echo "ERROR: Import of a volume larger than its declared size succeeded"
+    exit 1
+  fi
+
+  ! lxc storage volume show "${pool}" vol1 || false
+
+  rm -rf "${tamper_dir}" "${LXD_DIR}/vol1.tar.gz" "${LXD_DIR}/vol1-tampered.tar.gz"
+
+  # Also check custom filesystem volumes whose real data exceeds the tampered size.
+  ensure_import_testimage
+  lxc storage volume create "${pool}" vol-fs --type=filesystem size=20MiB
+  lxc launch testimage c-vol-fs
+  lxc storage volume attach "${pool}" vol-fs c-vol-fs /mnt
+  lxc exec c-vol-fs -- dd if=/dev/urandom of=/mnt/data bs=1M count=10
+  lxc storage volume detach "${pool}" vol-fs c-vol-fs
+  lxc delete -f c-vol-fs
+  lxc storage volume export "${pool}" vol-fs "${LXD_DIR}/vol-fs.tar.gz" --volume-only --optimized-storage
+  lxc storage volume delete "${pool}" vol-fs
+
+  mkdir "${tamper_dir}"
+  tar --warning=no-timestamp -xzf "${LXD_DIR}/vol-fs.tar.gz" -C "${tamper_dir}"
+  sed -i 's/size: 20MiB$/size: 1MiB/' "${tamper_dir}/backup/index.yaml"
+  grep -qF 'size: 1MiB' "${tamper_dir}/backup/index.yaml"
+  tar -czf "${LXD_DIR}/vol-fs-tampered.tar.gz" -C "${tamper_dir}" backup
+
+  sub_test "Optimized filesystem volume import refuses a volume larger than its declared size"
+  if lxc storage volume import "${pool}" "${LXD_DIR}/vol-fs-tampered.tar.gz" vol-fs; then
+    echo "ERROR: Import of a filesystem volume larger than its declared size succeeded"
+    exit 1
+  fi
+
+  ! lxc storage volume show "${pool}" vol-fs || false
+
+  rm -rf "${tamper_dir}" "${LXD_DIR}/vol-fs.tar.gz" "${LXD_DIR}/vol-fs-tampered.tar.gz"
 }
 
 test_backup_export_import_instance_only() {

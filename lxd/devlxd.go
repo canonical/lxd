@@ -3,11 +3,11 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +23,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/ucred"
+	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
@@ -36,9 +37,10 @@ type hoistFunc func(f func(*Daemon, instance.Instance, http.ResponseWriter, *htt
 // /dev/lxd Unix socket endpoint created inside containers.
 func devLxdServer(d *Daemon) *http.Server {
 	return &http.Server{
-		Handler:     devLxdAPI(d, hoistReq),
-		ConnState:   pidMapper.ConnStateHandler,
-		ConnContext: request.SaveConnectionInContext,
+		Handler:        devLxdAPI(d, hoistReq),
+		ConnState:      pidMapper.ConnStateHandler,
+		ConnContext:    request.SaveConnectionInContext,
+		MaxHeaderBytes: util.HTTPServerMaxHeaderBytes,
 	}
 }
 
@@ -133,6 +135,15 @@ var devlxdEventsGet = devLxdHandler{"/1.0/events", func(d *Daemon, c instance.In
 		typeStr = "config,device"
 	}
 
+	// Keep each known event type once, as every event is matched against the whole list.
+	requestedTypes := strings.Split(typeStr, ",")
+	types := []string{}
+	for _, entry := range []string{"config", "device"} {
+		if shared.StringInSlice(entry, requestedTypes) {
+			types = append(types, entry)
+		}
+	}
+
 	var listenerConnection events.EventListenerConnection
 	var resp response.Response
 
@@ -169,7 +180,7 @@ var devlxdEventsGet = devLxdHandler{"/1.0/events", func(d *Daemon, c instance.In
 		resp = response.DevLxdResponse(http.StatusOK, "", "raw", c.Type() == instancetype.VM)
 	}
 
-	listener, err := d.devlxdEvents.AddListener(c.ID(), listenerConnection, strings.Split(typeStr, ","))
+	listener, err := d.devlxdEvents.AddListener(c.ID(), listenerConnection, types)
 	if err != nil {
 		return response.DevLxdErrorResponse(api.StatusErrorf(http.StatusInternalServerError, "internal server error"), c.Type() == instancetype.VM)
 	}
@@ -234,7 +245,7 @@ func hoistReq(f func(*Daemon, instance.Instance, http.ResponseWriter, *http.Requ
 
 		s := d.State()
 
-		c, err := findContainerForPid(cred.Pid, s)
+		c, err := devlxdFindContainerForPID(s, cred.Pid)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -482,7 +493,97 @@ func (m *ConnPidMapper) PeerAlive(conn *net.UnixConn) bool {
 
 var pidNotInContainerErr = fmt.Errorf("pid not in container?")
 
-func findContainerForPid(pid int32, s *state.State) (instance.Container, error) {
+// getLXCMonitorContainer returns the container instance for the candidateMonitorPID, but only if:
+// 1. The process is a LXC monitor process (identified by the command line starting with "[lxc monitor]").
+// 2. The process does not have a PID in another PID namespace (checked via the NSpid in /proc/<pid>/status).
+// 3. The process name contains the container's name (extracted from /proc/<pid>/cmdline).
+// If the process is not a LXC monitor process or has a PID in another PID namespace, it returns nil and the parent PID.
+func getLXCMonitorContainer(s *state.State, candidateMonitorPID int32) (c instance.Container, parentPID int32, err error) {
+	candidateMonitorPIDStr := strconv.FormatInt(int64(candidateMonitorPID), 10)
+
+	// Extract the parent process ID and whether the NSpid matches the PID.
+	{
+		statusBytes, err := os.ReadFile("/proc/" + candidateMonitorPIDStr + "/status")
+		if err != nil {
+			return nil, -1, fmt.Errorf("Failed to read status for PID %d: %w", candidateMonitorPID, err)
+		}
+
+		// Parse status file to find the parent PID and check if the NSpid matches the PID.
+		nsPIDMatchesPID := false
+		for line := range strings.SplitSeq(string(statusBytes), "\n") {
+			ppidStr, found := strings.CutPrefix(line, "PPid:")
+			if found {
+				// ParseUint to avoid scanning for `-` sign.
+				ppid, err := strconv.ParseUint(strings.TrimSpace(ppidStr), 10, 32)
+				if err != nil {
+					return nil, -1, fmt.Errorf("Failed to parse parent PID from status for PID %d: %w", candidateMonitorPID, err)
+				}
+
+				if ppid > math.MaxInt32 {
+					return nil, -1, fmt.Errorf("PPid value too large for PID %d: Upper bound exceeded", candidateMonitorPID)
+				}
+
+				parentPID = int32(ppid)
+			}
+
+			nspidStr, found := strings.CutPrefix(line, "NSpid:")
+			if found {
+				nsPIDMatchesPID = strings.TrimSpace(nspidStr) == candidateMonitorPIDStr
+			}
+		}
+
+		if !nsPIDMatchesPID {
+			// Process is not monitor as has a PID in another PID namespace.
+			return nil, parentPID, nil
+		}
+	}
+
+	// Read command line of the monitor process, extract the container name and load the container instance.
+	{
+		cmdLineBytes, err := os.ReadFile("/proc/" + candidateMonitorPIDStr + "/cmdline")
+		if err != nil {
+			return nil, -1, fmt.Errorf("Failed to read command line for PID %d: %w", candidateMonitorPID, err)
+		}
+
+		cmdLine := strings.TrimSuffix(string(cmdLineBytes), "\x00")
+
+		// Check if command line starts with "[lxc monitor]".
+		if !strings.HasPrefix(cmdLine, "[lxc monitor]") {
+			return nil, parentPID, nil
+		}
+
+		// Extract the container name from the command line.
+		parts := strings.Split(cmdLine, " ") // Container names can't have spaces.
+		name := parts[len(parts)-1]
+
+		projectName := api.ProjectDefaultName
+		if strings.Contains(name, "_") {
+			projectName, name, _ = strings.Cut(name, "_")
+		}
+
+		// Load the container instance by project and name.
+		inst, err := instance.LoadByProjectAndName(s, projectName, name)
+		if err != nil {
+			return nil, -1, fmt.Errorf("Failed to load instance %q in project %q: %w", name, projectName, err)
+		}
+
+		if inst.Type() != instancetype.Container {
+			return nil, -1, api.StatusErrorf(http.StatusNotFound, "Instance %q in project %q is not a container", inst.Name(), inst.Project().Name)
+		}
+
+		c, ok := inst.(instance.Container)
+		if !ok {
+			return nil, -1, fmt.Errorf("Invalid container type %T for %q in project %q", inst, inst.Name(), inst.Project().Name)
+		}
+
+		return c, parentPID, nil // Successfully loaded the container instance.
+	}
+}
+
+// devlxdFindContainerForPID finds the container for a given devlxd origin process ID (originPID).
+// The originPID does not need to be the LXC monitor process, but it should be in the same PID namespace as the
+// container (this is enforced by the function).
+func devlxdFindContainerForPID(s *state.State, originPID int32) (instance.Container, error) {
 	/*
 	 * Try and figure out which container a pid is in. There is probably a
 	 * better way to do this. Based on rharper's initial performance
@@ -492,6 +593,7 @@ func findContainerForPid(pid int32, s *state.State) (instance.Container, error) 
 	 *
 	 * 1. Walk up the process tree until you see something that looks like
 	 *    an lxc monitor process and extract its name from there.
+	 *    This approach is used when a process is started within the container.
 	 *
 	 * 2. If this fails, it may be that someone did an `lxc exec foo -- bash`,
 	 *    so the process isn't actually a descendant of the container's
@@ -499,73 +601,63 @@ func findContainerForPid(pid int32, s *state.State) (instance.Container, error) 
 	 *    we find an init with a matching pid namespace. This is probably
 	 *    uncommon, so hopefully the slowness won't hurt us.
 	 */
-
-	origpid := pid
-
+	pid := originPID
 	for pid > 1 {
-		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		c, ppid, err := getLXCMonitorContainer(s, pid)
 		if err != nil {
-			return nil, err
+			logger.Warn("Failed matching PID to container for devlxd", logger.Ctx{"pid": pid, "err": err})
+			return nil, pidNotInContainerErr // Don't return error to avoid leaking details about the process.
 		}
 
-		if strings.HasPrefix(string(cmdline), "[lxc monitor]") {
-			// container names can't have spaces
-			parts := strings.Split(string(cmdline), " ")
-			name := strings.TrimSuffix(parts[len(parts)-1], "\x00")
-
-			projectName := api.ProjectDefaultName
-			if strings.Contains(name, "_") {
-				fields := strings.SplitN(name, "_", 2)
-				projectName = fields[0]
-				name = fields[1]
-			}
-
-			inst, err := instance.LoadByProjectAndName(s, projectName, name)
-			if err != nil {
-				return nil, err
-			}
-
-			if inst.Type() != instancetype.Container {
-				return nil, fmt.Errorf("Instance is not container type")
-			}
-
-			// Explicitly ignore type assertion check. We've just checked that it's a container.
-			c, _ := inst.(instance.Container)
-			return c, nil
+		if c != nil {
+			return c, nil // Matched to a container, stop the search.
 		}
 
-		status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
-		if err != nil {
-			return nil, err
-		}
-
-		re, err := regexp.Compile(`^PPid:\s+([0-9]+)$`)
-		if err != nil {
-			return nil, err
-		}
-
-		for _, line := range strings.Split(string(status), "\n") {
-			m := re.FindStringSubmatch(line)
-			if len(m) > 1 {
-				result, err := strconv.Atoi(m[1])
-				if err != nil {
-					return nil, err
-				}
-
-				pid = int32(result)
-				break
-			}
-		}
+		// Continue walking up the process tree looking for LXC monitor processes.
+		pid = ppid
 	}
 
-	origPidNs, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", origpid))
+	// Get origin PID namespace.
+	// This is used to check if the origin is in the same PID namespace as the container we are trying to find.
+	originPIDNamespace, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", originPID))
 	if err != nil {
-		return nil, err
+		logger.Warn("Failed to read devlxd origin PID namespace", logger.Ctx{"pid": originPID, "err": err})
+
+		// Don't return error to avoid leaking details about the process.
+		return nil, pidNotInContainerErr
 	}
 
+	// Fallback to loading all containers and checking their PID namespaces.
+	// This is the approach used when the process isn't actually a descendant of the container's init process,
+	// such as when using `lxc exec`.
 	instances, err := instance.LoadNodeAll(s, instancetype.Container)
 	if err != nil {
-		return nil, err
+		logger.Warn("Failed loading instances for devlxd", logger.Ctx{"pid": originPID, "err": err})
+
+		// Don't return error to avoid leaking details about the process.
+		return nil, pidNotInContainerErr
+	}
+
+	// Check if the container's PID namespace matches the originPIDNamespace.
+	// Doesn't return an error to avoid leaking details about the process.
+	checkPIDNamespace := func(c instance.Container, originPIDNamespace string) bool {
+		initPID := c.InitPID()
+		if initPID <= 0 {
+			return false
+		}
+
+		pidNs, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", initPID))
+		if err != nil {
+			logger.Warn("Failed to read process init PID namespace", logger.Ctx{"project": c.Project().Name, "instance": c.Name(), "pid": initPID, "err": err})
+
+			return false
+		}
+
+		if originPIDNamespace != pidNs {
+			return false
+		}
+
+		return true
 	}
 
 	for _, inst := range instances {
@@ -573,21 +665,21 @@ func findContainerForPid(pid int32, s *state.State) (instance.Container, error) 
 			continue
 		}
 
-		if !inst.IsRunning() {
+		c, ok := inst.(instance.Container)
+		if !ok {
 			continue
 		}
 
-		initpid := inst.InitPID()
-		pidNs, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", initpid))
-		if err != nil {
-			return nil, err
+		if !c.IsRunning() {
+			continue
 		}
 
-		if origPidNs == pidNs {
-			// Explicitly ignore type assertion check. The instance must be a container if we've found it via the process ID.
-			c, _ := inst.(instance.Container)
-			return c, nil
+		ok = checkPIDNamespace(c, originPIDNamespace)
+		if !ok {
+			continue
 		}
+
+		return c, nil
 	}
 
 	return nil, pidNotInContainerErr

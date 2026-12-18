@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -331,6 +333,39 @@ func (suite *containerTestSuite) TestContainer_Rename() {
 	suite.Req.Equal(shared.VarPath("containers", "testFoo2"), c.Path())
 }
 
+func (suite *containerTestSuite) TestContainer_RenameSnapshotKeepsParentPaths() {
+	c, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "testFoo",
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c.Delete(true) }()
+
+	snap, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type:     instancetype.Container,
+		Name:     "testFoo/disk.share.mnt",
+		Snapshot: true,
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+
+	// Entries of the parent that are also the snapshot's own paths.
+	devicePath := filepath.Join(c.DevicesPath(), "disk.share.mnt", "disk.x")
+	shmountPath := filepath.Join(shared.VarPath("shmounts", c.Name()), "disk.share.mnt", "keep")
+	logPath := filepath.Join(c.LogPath(), "disk.share.mnt", "keep")
+	for _, path := range []string{devicePath, shmountPath, logPath} {
+		suite.Req.NoError(os.MkdirAll(filepath.Dir(path), 0700))
+		suite.Req.NoError(os.WriteFile(path, nil, 0600))
+	}
+
+	suite.Req.NoError(snap.Rename("testFoo/snap1", false))
+
+	for _, path := range []string{devicePath, shmountPath, logPath} {
+		suite.Req.FileExists(path, "Renaming a snapshot removed a path of its parent")
+	}
+}
+
 func (suite *containerTestSuite) TestContainer_findIdmap_isolated() {
 	c1, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
@@ -374,6 +409,86 @@ func (suite *containerTestSuite) TestContainer_findIdmap_isolated() {
 	}
 }
 
+func (suite *containerTestSuite) TestContainer_findIdmap_sameNameOtherProject() {
+	err := suite.d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p2"})
+		if err != nil {
+			return err
+		}
+
+		return cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"features.profiles": "false"})
+	})
+	suite.Req.NoError(err)
+
+	c1, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type:    instancetype.Container,
+		Project: "default",
+		Name:    "isol",
+		Config: map[string]string{
+			"security.idmap.isolated": "true",
+		},
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c1.Delete(true) }()
+
+	c2, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type:    instancetype.Container,
+		Project: "p2",
+		Name:    "isol",
+		Config: map[string]string{
+			"security.idmap.isolated": "true",
+		},
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c2.Delete(true) }()
+
+	map1, err := c1.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+	map2, err := c2.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+
+	host := suite.d.os.IdmapSet.Idmap[0]
+	suite.Req.Equal(host.Hostid+65536, map1.Idmap[0].Hostid)
+	suite.Req.Equal(host.Hostid+65536*2, map2.Idmap[0].Hostid, "same-named container in another project got an overlapping range")
+}
+
+// TestContainer_patchRestrictInstanceDevicesAccess checks that the upgrade patch restricts the directories of an existing container.
+// Changing ownership needs root, for example in a user namespace with `unshare --map-auto --map-root-user`.
+func (suite *containerTestSuite) TestContainer_patchRestrictInstanceDevicesAccess() {
+	if os.Geteuid() != 0 {
+		suite.T().Skip("Needs root to change the ownership of the directories")
+	}
+
+	c, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "patched",
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c.Delete(true) }()
+
+	ct, ok := c.(instance.Container)
+	suite.Req.True(ok)
+
+	// Directories left by a container started before the upgrade.
+	dirPaths := []string{ct.DevicesPath(), ct.ShmountsPath()}
+	for _, dirPath := range dirPaths {
+		suite.Req.NoError(os.MkdirAll(dirPath, 0o711))
+		suite.Req.NoError(os.Chmod(dirPath, 0o711))
+		defer func() { _ = os.RemoveAll(dirPath) }()
+	}
+
+	suite.Req.NoError(patchRestrictInstanceDevicesAccess("instance_restrict_devices_access", suite.d))
+
+	for _, dirPath := range dirPaths {
+		fi, err := os.Stat(dirPath)
+		suite.Req.NoError(err)
+		suite.Req.Equal(os.FileMode(0o710), fi.Mode().Perm(), dirPath)
+	}
+}
+
 func (suite *containerTestSuite) TestContainer_findIdmap_mixed() {
 	c1, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
@@ -414,6 +529,41 @@ func (suite *containerTestSuite) TestContainer_findIdmap_mixed() {
 		suite.Req.Equal(host.Hostid+65536, map2.Idmap[i].Hostid, "hostids don't match")
 		suite.Req.Equal(int64(0), map2.Idmap[i].Nsid, "nsid nonzero")
 		suite.Req.Equal(int64(65536), map2.Idmap[i].Maprange, "incorrect maprange")
+	}
+}
+
+func (suite *containerTestSuite) TestContainer_findIdmap_profile() {
+	c1, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "isol-1",
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c1.Delete(true) }()
+
+	// Mark as isolated without allocating, as a profile change does before its instances are updated.
+	err = suite.d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return tx.UpdateInstanceConfig(c1.ID(), map[string]string{"security.idmap.isolated": "true"})
+	})
+	suite.Req.NoError(err)
+
+	c2, op, _, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "isol-2",
+		Config: map[string]string{
+			"security.idmap.isolated": "true",
+		},
+	}, true)
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c2.Delete(true) }()
+
+	map2, err := c2.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+
+	host := suite.d.os.IdmapSet.Idmap[0]
+	for _, entry := range map2.Idmap {
+		suite.Req.Equal(host.Hostid+65536, entry.Hostid, "range is outside of the host's one")
 	}
 }
 

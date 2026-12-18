@@ -3,6 +3,7 @@ package openvswitch
 import (
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -409,22 +410,97 @@ func (o *OVN) LogicalRouterRouteAdd(routerName OVNRouter, mayExist bool, routes 
 	return nil
 }
 
-// LogicalRouterRouteDelete deletes a static route from the logical router.
-func (o *OVN) LogicalRouterRouteDelete(routerName OVNRouter, prefixes ...net.IPNet) error {
-	args := []string{}
+// logicalRouterRouteMatches checks if an existing static route is the one described by route.
+// The next hop and port are only compared when set in route.
+func logicalRouterRouteMatches(ipPrefix string, nextHop string, outputPort string, route OVNRouterRoute) bool {
+	// Normal CIDR entry or IP-only entry.
+	if ipPrefix != route.Prefix.String() {
+		ones, bits := route.Prefix.Mask.Size()
+		if ones != bits || ipPrefix != route.Prefix.IP.String() {
+			return false
+		}
+	}
 
-	// Delete specific destination routes on router.
-	for _, prefix := range prefixes {
+	if (nextHop == "discard") != route.Discard {
+		return false
+	}
+
+	if route.NextHop != nil && !route.NextHop.Equal(net.ParseIP(nextHop)) {
+		return false
+	}
+
+	if route.Port != "" && outputPort != string(route.Port) {
+		return false
+	}
+
+	return true
+}
+
+// logicalRouterRouteUUIDsMatching returns the UUIDs of the router's static routes matching any of routes.
+// routerOutput is the router's static_routes column and routesOutput the _uuid, ip_prefix, nexthop and
+// output_port columns of the logical_router_static_route table, both listed in bare CSV format.
+func logicalRouterRouteUUIDsMatching(routerOutput string, routesOutput string, routes []OVNRouterRoute) []string {
+	routerRouteUUIDs := strings.Fields(routerOutput)
+	if len(routerRouteUUIDs) == 0 {
+		return nil
+	}
+
+	var uuids []string
+	for line := range strings.SplitSeq(strings.TrimSpace(routesOutput), "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ",")
+		if len(fields) != 4 || !slices.Contains(routerRouteUUIDs, fields[0]) {
+			continue
+		}
+
+		for _, route := range routes {
+			if logicalRouterRouteMatches(fields[1], fields[2], fields[3], route) {
+				uuids = append(uuids, fields[0])
+				break
+			}
+		}
+	}
+
+	return uuids
+}
+
+// LogicalRouterRouteDelete deletes static routes from the logical router.
+// Only the routes matching the prefix, and the next hop and port when set, are deleted, leaving other
+// routes for the same prefix alone.
+func (o *OVN) LogicalRouterRouteDelete(routerName OVNRouter, routes ...OVNRouterRoute) error {
+	if len(routes) == 0 {
+		return nil
+	}
+
+	// Get the static routes of the router. Unlike "get", "list" honors --data=bare and prints the set
+	// as space separated UUIDs (or nothing if empty).
+	routerOutput, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=static_routes", "list", "logical_router", string(routerName))
+	if err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(routerOutput) == "" {
+		return nil
+	}
+
+	routesOutput, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=_uuid,ip_prefix,nexthop,output_port", "list", "logical_router_static_route")
+	if err != nil {
+		return err
+	}
+
+	args := []string{}
+	for _, routeUUID := range logicalRouterRouteUUIDsMatching(routerOutput, routesOutput, routes) {
 		if len(args) > 0 {
 			args = append(args, "--")
 		}
 
-		args = append(args, "--if-exists", "lr-route-del", string(routerName), prefix.String())
+		args = append(args, "remove", "logical_router", string(routerName), "static_routes", routeUUID)
 	}
 
-	_, err := o.nbctl(args...)
-	if err != nil {
-		return err
+	if len(args) > 0 {
+		_, err = o.nbctl(args...)
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -2025,6 +2101,17 @@ func (o *OVN) AddressSetRemove(addressSetPrefix OVNAddressSet, addresses ...net.
 	return nil
 }
 
+// AddressSetAddresses returns the addresses of the address set "<addressSetPrefix>_ip<ipVersion>".
+// Returns an empty list if the address set doesn't exist.
+func (o *OVN) AddressSetAddresses(addressSetPrefix OVNAddressSet, ipVersion uint) ([]string, error) {
+	output, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=addresses", "find", "address_set", fmt.Sprintf("name=%s_ip%d", addressSetPrefix, ipVersion))
+	if err != nil {
+		return nil, err
+	}
+
+	return strings.Fields(strings.ReplaceAll(output, `"`, "")), nil
+}
+
 // AddressSetDelete deletes address sets for IP versions 4 and 6 in the format "<addressSetPrefix>_ip<IP version>".
 func (o *OVN) AddressSetDelete(addressSetPrefix OVNAddressSet) error {
 	_, err := o.nbctl(
@@ -2061,6 +2148,11 @@ func (o *OVN) LogicalRouterRoutes(routerName OVNRouter) ([]OVNRouterRoute, error
 		return nil, err
 	}
 
+	return logicalRouterRoutesParse(output)
+}
+
+// logicalRouterRoutesParse parses the output of "lr-route-list" into the routes of the main route table.
+func logicalRouterRoutesParse(output string) ([]OVNRouterRoute, error) {
 	lines := shared.SplitNTrimSpace(strings.TrimSpace(output), "\n", -1, true)
 	routes := make([]OVNRouterRoute, 0)
 
@@ -2114,7 +2206,13 @@ func (o *OVN) LogicalRouterRoutes(routerName OVNRouter) ([]OVNRouterRoute, error
 		}
 
 		route.Prefix = *prefix
-		route.NextHop = net.ParseIP(fields[1])
+
+		// E.g. "10.97.31.0/24 discard dst-ip"
+		if fields[1] == "discard" {
+			route.Discard = true
+		} else {
+			route.NextHop = net.ParseIP(fields[1])
+		}
 
 		if fieldsLen > 3 {
 			route.Port = OVNRouterPort(fields[3])

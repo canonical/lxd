@@ -1,12 +1,15 @@
 package device
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/network/acl"
-	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/validate"
 )
 
@@ -15,7 +18,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 	// Define a set of default validators for each field name.
 	defaultValidators := map[string]func(value string) error{
 		"acceleration":                         validate.Optional(validate.IsOneOf("none", "sriov")),
-		"name":                                 validate.Optional(validate.IsInterfaceName, func(_ string) error { return nicCheckNamesUnique(instConf) }),
+		"name":                                 validate.Optional(validate.IsInterfaceName, func(value string) error { return nicCheckNameUnique(instConf, value) }),
 		"parent":                               validate.IsAny,
 		"network":                              validate.IsAny,
 		"mtu":                                  validate.Optional(validate.IsNetworkMTU),
@@ -42,8 +45,8 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		"ipv6.gateway":                         networkValidGateway,
 		"ipv4.host_address":                    validate.Optional(validate.IsNetworkAddressV4),
 		"ipv6.host_address":                    validate.Optional(validate.IsNetworkAddressV6),
-		"ipv4.host_table":                      validate.Optional(validate.IsUint32),
-		"ipv6.host_table":                      validate.Optional(validate.IsUint32),
+		"ipv4.host_table":                      validate.Optional(validate.IsUint32, nicValidHostTable),
+		"ipv6.host_table":                      validate.Optional(validate.IsUint32, nicValidHostTable),
 		"ipv4.routes.external":                 validate.Optional(validate.IsListOf(validate.IsNetworkV4)),
 		"ipv6.routes.external":                 validate.Optional(validate.IsListOf(validate.IsNetworkV6)),
 		"security.acls":                        validate.IsAny,
@@ -107,20 +110,21 @@ func nicHasAutoGateway(value string) bool {
 	return false
 }
 
-// nicCheckNamesUnique checks that all the NICs in the instConf's expanded devices have a unique (or unset) name.
-func nicCheckNamesUnique(instConf instance.ConfigReader) error {
-	seenNICNames := []string{}
+// nicCheckNameUnique checks that no other NIC in the instConf's expanded devices uses the name.
+// Each NIC validates its own name, so checking only that name keeps validating all NICs linear per NIC.
+func nicCheckNameUnique(instConf instance.ConfigReader, name string) error {
+	found := false
 
 	for _, devConfig := range instConf.ExpandedDevices() {
-		if devConfig["type"] != "nic" || devConfig["name"] == "" {
+		if devConfig["type"] != "nic" || devConfig["name"] != name {
 			continue
 		}
 
-		if shared.StringInSlice(devConfig["name"], seenNICNames) {
-			return fmt.Errorf("Duplicate NIC name detected %q", devConfig["name"])
+		if found {
+			return fmt.Errorf("Duplicate NIC name detected %q", name)
 		}
 
-		seenNICNames = append(seenNICNames, devConfig["name"])
+		found = true
 	}
 
 	return nil
@@ -129,4 +133,25 @@ func nicCheckNamesUnique(instConf instance.ConfigReader) error {
 // nicCheckDNSNameConflict returns if instNameA matches instNameB (case insensitive).
 func nicCheckDNSNameConflict(instNameA string, instNameB string) bool {
 	return strings.EqualFold(instNameA, instNameB)
+}
+
+// nicValidHostTable validates a host routing table ID.
+// The kernel's unspecified table (0) is rejected as it maps to the main table.
+// The kernel's local table is rejected as routes in it take precedence over all other tables
+// and would allow taking over addresses of the host or other instances.
+func nicValidHostTable(value string) error {
+	table, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return fmt.Errorf("Invalid routing table ID %q: %w", value, err)
+	}
+
+	if table == unix.RT_TABLE_UNSPEC {
+		return errors.New("The unspecified routing table cannot be used")
+	}
+
+	if table == unix.RT_TABLE_LOCAL {
+		return errors.New("The local routing table cannot be used")
+	}
+
+	return nil
 }

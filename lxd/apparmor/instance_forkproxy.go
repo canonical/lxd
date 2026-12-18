@@ -31,6 +31,7 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   capability fowner,
   capability fsetid,
   capability kill,
+  capability net_admin,
   capability net_bind_service,
   capability setgid,
   capability setuid,
@@ -63,7 +64,7 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   {{ .rootPath }}/{etc,lib,usr/lib}/os-release r,
 {{if .sockets -}}
 {{range $index, $element := .sockets}}
-  {{$element}} rw,
+  "{{$element}}" rw,
 {{- end }}
 {{- end }}
 
@@ -148,6 +149,14 @@ func forkproxyProfile(inst instance, dev device) (string, error) {
 		}
 	}
 
+	// The socket paths come from the device config and from links on disk, neither of which is validated.
+	for _, socket := range sockets {
+		err := validateRulePath(socket)
+		if err != nil {
+			return "", err
+		}
+	}
+
 	execPath := util.GetExecPath()
 	execPathFull, err := filepath.EvalSymlinks(execPath)
 	if err == nil {
@@ -164,7 +173,7 @@ func forkproxyProfile(inst instance, dev device) (string, error) {
 		"exePath":     execPath,
 		"logPath":     inst.LogPath(),
 		"libraryPath": strings.Split(os.Getenv("LD_LIBRARY_PATH"), ":"),
-		"sockets":     sockets,
+		"sockets":     escapeRulePaths(sockets),
 	})
 	if err != nil {
 		return "", err

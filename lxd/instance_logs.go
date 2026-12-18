@@ -1,10 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/mux"
@@ -15,8 +19,12 @@ import (
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/shared"
+	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/version"
 )
+
+// instanceDirMaxEntries is the maximum number of entries listed from a directory of an instance volume.
+const instanceDirMaxEntries = 50000
 
 var instanceLogCmd = APIEndpoint{
 	Name: "instanceLog",
@@ -130,20 +138,22 @@ func instanceLogsGet(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	result := []string{}
-
 	fullName := project.Instance(projectName, name)
-	dents, err := os.ReadDir(shared.LogPath(fullName))
+	logRoot, err := os.OpenRoot(shared.LogPath(fullName))
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	for _, f := range dents {
-		if !validLogFileName(f.Name()) {
-			continue
-		}
+	defer func() { _ = logRoot.Close() }()
 
-		result = append(result, fmt.Sprintf("/%s/instances/%s/logs/%s", version.APIVersion, name, f.Name()))
+	fileNames, err := instanceDirNames(logRoot, func(f fs.DirEntry) bool { return validLogFileName(f.Name()) })
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	result := make([]string, 0, len(fileNames))
+	for _, fileName := range fileNames {
+		result = append(result, fmt.Sprintf("/%s/instances/%s/logs/%s", version.APIVersion, name, fileName))
 	}
 
 	return response.SyncResponse(true, result)
@@ -338,4 +348,43 @@ func instanceLogDelete(d *Daemon, r *http.Request) response.Response {
 	s.Events.SendLifecycle(projectName, lifecycle.InstanceLogDeleted.Event(file, inst, request.CreateRequestor(r), nil))
 
 	return response.EmptySyncResponse
+}
+
+// instanceDirNames returns the sorted names of the matching entries of the directory opened as root, failing past instanceDirMaxEntries.
+func instanceDirNames(root *os.Root, match func(entry fs.DirEntry) bool) ([]string, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = dir.Close() }()
+
+	// Read in batches so that memory use does not follow the size of the directory.
+	names := []string{}
+	for {
+		entries, err := dir.ReadDir(1000)
+		for _, entry := range entries {
+			if !match(entry) {
+				continue
+			}
+
+			if len(names) >= instanceDirMaxEntries {
+				return nil, api.StatusErrorf(http.StatusBadRequest, "Too many entries to list (limit is %d)", instanceDirMaxEntries)
+			}
+
+			names = append(names, entry.Name())
+		}
+
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	slices.Sort(names)
+
+	return names, nil
 }

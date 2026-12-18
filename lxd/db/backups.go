@@ -312,13 +312,13 @@ func (c *Cluster) GetExpiredInstanceBackups() ([]InstanceBackup, error) {
 func (c *ClusterTx) GetExpiredStorageVolumeBackups(ctx context.Context) ([]StoragePoolVolumeBackup, error) {
 	var backups []StoragePoolVolumeBackup
 
-	q := `SELECT storage_volumes_backups.name, storage_volumes_backups.expiry_date, storage_volumes_backups.storage_volume_id FROM storage_volumes_backups`
+	q := `SELECT storage_volumes_backups.id, storage_volumes_backups.name, storage_volumes_backups.expiry_date, storage_volumes_backups.storage_volume_id FROM storage_volumes_backups`
 
 	err := query.Scan(ctx, c.Tx(), q, func(scan func(dest ...any) error) error {
 		var b StoragePoolVolumeBackup
 		var expiryTime sql.NullTime
 
-		err := scan(&b.Name, &expiryTime, &b.VolumeID)
+		err := scan(&b.ID, &b.Name, &expiryTime, &b.VolumeID)
 		if err != nil {
 			return err
 		}
@@ -422,7 +422,7 @@ ORDER BY storage_volumes_backups.id`
 
 // CreateStoragePoolVolumeBackup creates a new storage volume backup.
 func (c *Cluster) CreateStoragePoolVolumeBackup(args StoragePoolVolumeBackup) error {
-	_, err := c.getStoragePoolVolumeBackupID(args.Name)
+	_, err := c.getStoragePoolVolumeBackupID(args.VolumeID, args.Name)
 	if err == nil {
 		return api.StatusErrorf(http.StatusConflict, "Backup for storage volume %q already exists", args.Name)
 	}
@@ -463,11 +463,11 @@ func (c *Cluster) CreateStoragePoolVolumeBackup(args StoragePoolVolumeBackup) er
 	return err
 }
 
-// Returns the ID of the storage volume backup with the given name.
-func (c *Cluster) getStoragePoolVolumeBackupID(name string) (int, error) {
-	q := "SELECT id FROM storage_volumes_backups WHERE name=?"
+// Returns the ID of the backup with the given name belonging to the given storage volume.
+func (c *Cluster) getStoragePoolVolumeBackupID(volumeID int64, name string) (int, error) {
+	q := "SELECT id FROM storage_volumes_backups WHERE storage_volume_id=? AND name=?"
 	id := -1
-	arg1 := []any{name}
+	arg1 := []any{volumeID, name}
 	arg2 := []any{&id}
 
 	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
@@ -480,22 +480,25 @@ func (c *Cluster) getStoragePoolVolumeBackupID(name string) (int, error) {
 	return id, err
 }
 
-// DeleteStoragePoolVolumeBackup removes the storage volume backup with the given name from the database.
-func (c *Cluster) DeleteStoragePoolVolumeBackup(name string) error {
-	id, err := c.getStoragePoolVolumeBackupID(name)
-	if err != nil {
-		return err
-	}
+// DeleteStoragePoolVolumeBackup removes the storage volume backup with the given ID from the database.
+func (c *Cluster) DeleteStoragePoolVolumeBackup(backupID int) error {
+	return c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		result, err := tx.tx.ExecContext(ctx, "DELETE FROM storage_volumes_backups WHERE id=?", backupID)
+		if err != nil {
+			return err
+		}
 
-	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		_, err := tx.tx.ExecContext(ctx, "DELETE FROM storage_volumes_backups WHERE id=?", id)
-		return err
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+
+		if rowsAffected <= 0 {
+			return api.StatusErrorf(http.StatusNotFound, "Storage volume backup not found")
+		}
+
+		return nil
 	})
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
 // GetStoragePoolVolumeBackup returns the volume backup with the given name.
@@ -513,9 +516,10 @@ SELECT
 FROM storage_volumes_backups AS backups
 JOIN storage_volumes ON storage_volumes.id=backups.storage_volume_id
 JOIN projects ON projects.id=storage_volumes.project_id
-WHERE projects.name=? AND backups.name=?
+JOIN storage_pools ON storage_pools.id=storage_volumes.storage_pool_id
+WHERE projects.name=? AND storage_pools.name=? AND storage_volumes.type=? AND backups.name=?
 `
-	arg1 := []any{projectName, backupName}
+	arg1 := []any{projectName, poolName, StoragePoolVolumeTypeCustom, backupName}
 	outfmt := []any{&args.ID, &args.VolumeID, &args.Name, &args.CreationDate, &args.ExpiryDate, &args.VolumeOnly, &args.OptimizedStorage}
 
 	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
@@ -566,11 +570,10 @@ WHERE backups.id=?
 	return args, nil
 }
 
-// RenameVolumeBackup renames a volume backup from the given current name
-// to the new one.
-func (c *Cluster) RenameVolumeBackup(oldName, newName string) error {
+// RenameVolumeBackup renames the volume backup with the given ID.
+func (c *Cluster) RenameVolumeBackup(backupID int, newName string) error {
 	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		str := "UPDATE storage_volumes_backups SET name = ? WHERE name = ?"
+		str := "UPDATE storage_volumes_backups SET name = ? WHERE id = ?"
 		stmt, err := tx.tx.Prepare(str)
 		if err != nil {
 			return err
@@ -581,12 +584,21 @@ func (c *Cluster) RenameVolumeBackup(oldName, newName string) error {
 		logger.Debug(
 			"Calling SQL Query",
 			logger.Ctx{
-				"query":   "UPDATE storage_volumes_backups SET name = ? WHERE name = ?",
-				"oldName": oldName,
-				"newName": newName})
-		_, err = stmt.Exec(newName, oldName)
+				"query":    "UPDATE storage_volumes_backups SET name = ? WHERE id = ?",
+				"backupID": backupID,
+				"newName":  newName})
+		result, err := stmt.Exec(newName, backupID)
 		if err != nil {
 			return err
+		}
+
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+
+		if rowsAffected <= 0 {
+			return api.StatusErrorf(http.StatusNotFound, "Storage volume backup not found")
 		}
 
 		return nil

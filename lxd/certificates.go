@@ -182,6 +182,9 @@ func certificatesGet(d *Daemon, r *http.Request) response.Response {
 func updateCertificateCache(d *Daemon) {
 	s := d.State()
 
+	d.clientCertsMu.Lock()
+	defer d.clientCertsMu.Unlock()
+
 	logger.Debug("Refreshing trusted certificate cache")
 
 	newCerts := map[certificate.Type]map[string]x509.Certificate{}
@@ -252,10 +255,16 @@ func updateCertificateCache(d *Daemon) {
 	}
 
 	d.clientCerts.SetCertificatesAndProjects(newCerts, newProjects)
+
+	// Close any active connections whose certificate is no longer trusted.
+	d.authConns.closeUntrusted()
 }
 
 // updateCertificateCacheFromLocal loads trusted server certificates from local database into memory.
 func updateCertificateCacheFromLocal(d *Daemon) error {
+	d.clientCertsMu.Lock()
+	defer d.clientCertsMu.Unlock()
+
 	logger.Debug("Refreshing local trusted certificate cache")
 
 	newCerts := map[certificate.Type]map[string]x509.Certificate{}
@@ -766,6 +775,10 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
+		// Reload the cache to add the new certificate. This runs before the notification below so that the local
+		// cache is refreshed even when notifying another cluster member fails.
+		s.UpdateCertificateCache()
+
 		// Notify other nodes about the new certificate.
 		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
@@ -786,10 +799,10 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 		if err != nil {
 			return response.SmartError(err)
 		}
+	} else {
+		// Reload the cache.
+		s.UpdateCertificateCache()
 	}
-
-	// Reload the cache.
-	s.UpdateCertificateCache()
 
 	lc := lifecycle.CertificateCreated.Event(fingerprint, request.CreateRequestor(r), nil)
 	s.Events.SendLifecycle(api.ProjectDefaultName, lc)
@@ -1135,6 +1148,11 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 			return response.SmartError(err)
 		}
 
+		// Reload the cache before notifying other cluster members, so that a failed notification cannot leave a
+		// replaced certificate trusted on this member.
+		authConnRelease(r.Context())
+		s.UpdateCertificateCache()
+
 		// Notify other nodes about the new certificate.
 		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
@@ -1147,10 +1165,11 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 		if err != nil {
 			return response.SmartError(err)
 		}
+	} else {
+		// Reload the cache.
+		authConnRelease(r.Context())
+		s.UpdateCertificateCache()
 	}
-
-	// Reload the cache.
-	s.UpdateCertificateCache()
 
 	s.Events.SendLifecycle(api.ProjectDefaultName, lifecycle.CertificateUpdated.Event(dbInfo.Fingerprint, request.CreateRequestor(r), nil))
 
@@ -1241,6 +1260,12 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
+		// Reload the cache before notifying other cluster members, so that a failed notification cannot leave a
+		// removed certificate trusted on this member. This also closes any connections authenticated with the
+		// removed certificate.
+		authConnRelease(r.Context())
+		s.UpdateCertificateCache()
+
 		// Notify other nodes about the new certificate.
 		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
@@ -1253,10 +1278,11 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 		if err != nil {
 			return response.SmartError(err)
 		}
+	} else {
+		// Reload the cache.
+		authConnRelease(r.Context())
+		s.UpdateCertificateCache()
 	}
-
-	// Reload the cache.
-	s.UpdateCertificateCache()
 
 	s.Events.SendLifecycle(api.ProjectDefaultName, lifecycle.CertificateDeleted.Event(fingerprint, request.CreateRequestor(r), nil))
 

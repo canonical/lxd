@@ -3,14 +3,15 @@ package drivers
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"net"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,6 +67,7 @@ import (
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
 	"github.com/canonical/lxd/lxd/storage/filesystem"
+	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -173,6 +176,39 @@ func lxcStatusCode(state liblxc.State) api.StatusCode {
 	}[int(state)]
 }
 
+// lxcCheckCommandSocket checks that the instance name does not share its liblxc command socket with another container.
+func lxcCheckCommandSocket(ctx context.Context, tx *db.ClusterTx, lxcPath string, projectName string, instanceName string, instanceID int) error {
+	cname := project.Instance(projectName, instanceName)
+
+	// Short names use the raw path as the address and cannot be shared.
+	if lxcCommandSocket(lxcPath, cname) == "@"+lxcPath+"/"+cname+"/command" {
+		return nil
+	}
+
+	instType := instancetype.Container
+	dbInstances, err := cluster.GetInstances(ctx, tx.Tx(), cluster.InstanceFilter{Type: &instType})
+	if err != nil {
+		return err
+	}
+
+	others := make([]string, 0, len(dbInstances))
+	for _, dbInst := range dbInstances {
+		if dbInst.ID == instanceID {
+			continue
+		}
+
+		others = append(others, project.Instance(dbInst.Project, dbInst.Name))
+	}
+
+	other, conflict := lxcCommandSocketConflict(lxcPath, cname, others)
+	if conflict {
+		logger.Warn("Refusing instance name sharing its LXC command socket", logger.Ctx{"project": projectName, "instance": instanceName, "other": other})
+		return fmt.Errorf("Instance name %q conflicts with the LXC command socket of another instance", instanceName)
+	}
+
+	return nil
+}
+
 // lxcCreate creates the DB storage records and sets up instance devices.
 // Returns a revert fail function that can be used to undo this function if a subsequent step fails.
 func lxcCreate(s *state.State, args db.InstanceArgs, p api.Project) (instance.Instance, revert.Hook, error) {
@@ -229,6 +265,16 @@ func lxcCreate(s *state.State, args db.InstanceArgs, p api.Project) (instance.In
 		return nil, nil, fmt.Errorf("Failed to expand config: %w", err)
 	}
 
+	if !args.Snapshot {
+		// Check the command socket once the instance is recorded, so that concurrent creations cannot all pass.
+		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return lxcCheckCommandSocket(ctx, tx, s.OS.LxcPath, d.project.Name, d.name, d.id)
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// Validate expanded config (allows mixed instance types for profiles).
 	err = instance.ValidConfig(s.OS, d.expandedConfig, true, instancetype.Any)
 	if err != nil {
@@ -278,6 +324,7 @@ func lxcCreate(s *state.State, args db.InstanceArgs, p api.Project) (instance.In
 	if !d.IsPrivileged() {
 		idmap, base, err = findIdmap(
 			s,
+			d.project.Name,
 			args.Name,
 			d.expandedConfig["security.idmap.isolated"],
 			d.expandedConfig["security.idmap.base"],
@@ -483,7 +530,7 @@ func idmapSize(state *state.State, isolatedStr string, size string) (int64, erro
 
 var idmapLock sync.Mutex
 
-func findIdmap(state *state.State, cName string, isolatedStr string, configBase string, configSize string, rawIdmap string) (*idmap.IdmapSet, int64, error) {
+func findIdmap(state *state.State, cProject string, cName string, isolatedStr string, configBase string, configSize string, rawIdmap string) (*idmap.IdmapSet, int64, error) {
 	isolated := false
 	if shared.IsTrue(isolatedStr) {
 		isolated = true
@@ -559,10 +606,8 @@ func findIdmap(state *state.State, cName string, isolatedStr string, configBase 
 			continue
 		}
 
-		name := container.Name()
-
-		/* Don't change our map Just Because. */
-		if name == cName {
+		/* Don't change our map Just Because. Instance names are only unique within a project. */
+		if container.Project().Name == cProject && container.Name() == cName {
 			continue
 		}
 
@@ -592,37 +637,18 @@ func findIdmap(state *state.State, cName string, isolatedStr string, configBase 
 
 	sort.Sort(mapentries)
 
-	for i := range mapentries {
-		if i == 0 {
-			if mapentries[0].Hostid < offset+size {
-				offset = mapentries[0].Hostid + mapentries[0].Maprange
-				continue
-			}
-
-			set, err := mkIdmap(offset, size)
-			if err != nil && err == idmap.ErrHostIdIsSubId {
-				return nil, 0, err
-			}
-
-			return set, offset, nil
-		}
-
-		if mapentries[i-1].Hostid+mapentries[i-1].Maprange > offset {
-			offset = mapentries[i-1].Hostid + mapentries[i-1].Maprange
+	// Find the first gap that fits, only ever moving the offset up.
+	for _, entry := range mapentries {
+		// Skip ranges ending below the offset, such as those of containers recording a base of 0.
+		if entry.Hostid+entry.Maprange <= offset {
 			continue
 		}
 
-		offset = mapentries[i-1].Hostid + mapentries[i-1].Maprange
-		if offset+size < mapentries[i].Hostid {
-			set, err := mkIdmap(offset, size)
-			if err != nil && err == idmap.ErrHostIdIsSubId {
-				return nil, 0, err
-			}
-
-			return set, offset, nil
+		if offset+size <= entry.Hostid {
+			break
 		}
 
-		offset = mapentries[i].Hostid + mapentries[i].Maprange
+		offset = entry.Hostid + entry.Maprange
 	}
 
 	if offset+size < state.OS.IdmapSet.Idmap[0].Hostid+state.OS.IdmapSet.Idmap[0].Maprange {
@@ -1385,8 +1411,87 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	return cc, err
 }
 
-var idmappedStorageMap map[unix.Fsid]idmap.IdmapStorageType = map[unix.Fsid]idmap.IdmapStorageType{}
-var idmappedStorageMapString map[string]idmap.IdmapStorageType = map[string]idmap.IdmapStorageType{}
+const idmappedStorageCacheMax = 1024
+
+type idmappedStorageCacheEntry[K comparable] struct {
+	key  K
+	mode idmap.IdmapStorageType
+}
+
+type idmappedStorageCache[K comparable] struct {
+	maxEntries int
+	entries    map[K]*list.Element
+	order      *list.List
+}
+
+func newIdmappedStorageCache[K comparable](maxEntries int) *idmappedStorageCache[K] {
+	return &idmappedStorageCache[K]{
+		maxEntries: maxEntries,
+		entries:    make(map[K]*list.Element),
+		order:      list.New(),
+	}
+}
+
+func (c *idmappedStorageCache[K]) get(key K) (idmap.IdmapStorageType, bool) {
+	elem, ok := c.entries[key]
+	if !ok {
+		return idmap.IdmapStorageNone, false
+	}
+
+	c.order.MoveToFront(elem)
+
+	entry, ok := elem.Value.(*idmappedStorageCacheEntry[K])
+	if !ok {
+		return idmap.IdmapStorageNone, false
+	}
+
+	return entry.mode, true
+}
+
+func (c *idmappedStorageCache[K]) set(key K, mode idmap.IdmapStorageType) {
+	elem, ok := c.entries[key]
+	if ok {
+		c.order.MoveToFront(elem)
+
+		entry, ok := elem.Value.(*idmappedStorageCacheEntry[K])
+		if ok {
+			entry.mode = mode
+		}
+
+		return
+	}
+
+	if c.maxEntries <= 0 {
+		return
+	}
+
+	if len(c.entries) >= c.maxEntries {
+		oldest := c.order.Back()
+		if oldest != nil {
+			c.order.Remove(oldest)
+
+			entry, ok := oldest.Value.(*idmappedStorageCacheEntry[K])
+			if ok {
+				delete(c.entries, entry.key)
+			}
+		}
+	}
+
+	elem = c.order.PushFront(&idmappedStorageCacheEntry[K]{key: key, mode: mode})
+	c.entries[key] = elem
+}
+
+func (c *idmappedStorageCache[K]) len() int {
+	return len(c.entries)
+}
+
+func (c *idmappedStorageCache[K]) clear() {
+	clear(c.entries)
+	c.order.Init()
+}
+
+var idmappedStorageMap = newIdmappedStorageCache[unix.Fsid](idmappedStorageCacheMax)
+var idmappedStorageMapString = newIdmappedStorageCache[string](idmappedStorageCacheMax)
 var idmappedStorageMapLock sync.Mutex
 
 // IdmappedStorage determines if the container can use idmapped mounts or shiftfs.
@@ -1418,28 +1523,36 @@ func (d *lxc) IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
 	defer idmappedStorageMapLock.Unlock()
 
 	if bindMount {
-		val, ok := idmappedStorageMap[buf.Fsid]
+		val, ok := idmappedStorageMap.get(buf.Fsid)
 		if ok {
 			// Return recorded idmapping type.
 			return val
 		}
 	} else {
-		val, ok := idmappedStorageMapString[fstype]
+		val, ok := idmappedStorageMapString.get(fstype)
 		if ok {
 			// Return recorded idmapping type.
 			return val
 		}
 	}
 
-	if idmap.CanIdmapMount(path, fstype) {
+	supported, probed := idmap.ProbeIdmapMount(path, fstype)
+	if supported {
 		// Use idmapped mounts.
 		mode = idmap.IdmapStorageIdmapped
 	}
 
-	if bindMount {
-		idmappedStorageMap[buf.Fsid] = mode
-	} else {
-		idmappedStorageMapString[fstype] = mode
+	// Cache the outcome whenever mount_setattr was actually tested (including
+	// IdmapStorageNone when a filesystem does not support idmapped mounts).
+	// Skip caching only when mount setup failed before mount_setattr, so an
+	// invalid source path or transient failure cannot poison the global
+	// fstype/fsid cache.
+	if probed {
+		if bindMount {
+			idmappedStorageMap.set(buf.Fsid, mode)
+		} else {
+			idmappedStorageMapString.set(fstype, mode)
+		}
 	}
 
 	return mode
@@ -1610,8 +1723,14 @@ func (d *lxc) deviceAttachNIC(configCopy map[string]string, netIF []deviceConfig
 		return err
 	}
 
-	// Add the interface to the container.
-	err = cc.AttachInterface(devName, configCopy["name"])
+	// Add the interface to the container, liblxc moves it into the namespace of the PID its LXC monitor reports.
+	running, err := d.monitorQuery(func() error {
+		return cc.AttachInterface(devName, configCopy["name"])
+	})
+	if err == nil && !running {
+		err = errors.New("Instance is not running")
+	}
+
 	if err != nil {
 		return fmt.Errorf("Failed to attach interface: %s to %s: %w", devName, configCopy["name"], err)
 	}
@@ -1699,20 +1818,32 @@ func (d *lxc) deviceDetachNIC(configCopy map[string]string, netIF []deviceConfig
 
 		defer func() { _ = cc.Release() }()
 
-		// Get interfaces inside container.
-		ifaces, err := cc.Interfaces()
-		if err != nil {
-			return fmt.Errorf("Failed to list network interfaces: %w", err)
-		}
+		// Get interfaces inside container and detach under monitorQuery so liblxc
+		// only talks to the container's own LXC monitor.
+		running, err := d.monitorQuery(func() error {
+			ifaces, err := cc.Interfaces()
+			if err != nil {
+				return fmt.Errorf("Failed to list network interfaces: %w", err)
+			}
 
-		// If interface doesn't exist inside container, cannot proceed.
-		if !shared.StringInSlice(configCopy["name"], ifaces) {
+			// If interface doesn't exist inside container, cannot proceed.
+			if !slices.Contains(ifaces, configCopy["name"]) {
+				return nil
+			}
+
+			err = cc.DetachInterfaceRename(configCopy["name"], devName)
+			if err != nil {
+				return fmt.Errorf("Failed to detach interface: %q to %q: %w", configCopy["name"], devName, err)
+			}
+
 			return nil
+		})
+		if err != nil {
+			return err
 		}
 
-		err = cc.DetachInterfaceRename(configCopy["name"], devName)
-		if err != nil {
-			return fmt.Errorf("Failed to detach interface: %q to %q: %w", configCopy["name"], devName, err)
+		if !running {
+			return errors.New("Container is not running")
 		}
 	} else {
 		// Currently liblxc does not move devices back to the host on stop that were added
@@ -2074,14 +2205,17 @@ func (d *lxc) startCommon() (string, []func() error, error) {
 		return "", nil, err
 	}
 
-	err = os.MkdirAll(d.DevicesPath(), 0711)
-	if err != nil {
-		return "", nil, err
-	}
+	// Only root in the container needs to traverse the devices and shared mounts directories.
+	for _, dirPath := range []string{d.DevicesPath(), d.ShmountsPath()} {
+		err = os.MkdirAll(dirPath, 0710)
+		if err != nil {
+			return "", nil, err
+		}
 
-	err = os.MkdirAll(d.ShmountsPath(), 0711)
-	if err != nil {
-		return "", nil, err
+		err = instance.RestrictContainerHostDir(dirPath, nextIdmap)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 
 	volatileSet := make(map[string]string)
@@ -3291,19 +3425,36 @@ func (d *lxc) getLxcState() (liblxc.State, error) {
 		return liblxc.StateMap["STOPPED"], err
 	}
 
-	monitor := make(chan liblxc.State, 1)
+	var lxcState liblxc.State
 
-	go func(c *liblxc.Container) {
-		monitor <- c.State()
-	}(cc)
+	// The container can only be running if its own LXC monitor is the one answering.
+	running, err := d.monitorQuery(func() error {
+		monitor := make(chan liblxc.State, 1)
 
-	select {
-	case state := <-monitor:
-		return state, nil
-	case <-time.After(5 * time.Second):
-		return liblxc.StateMap["FROZEN"], fmt.Errorf("Monitor is unresponsive")
+		go func(c *liblxc.Container) {
+			monitor <- c.State()
+		}(cc)
+
+		select {
+		case lxcState = <-monitor:
+			return nil
+		case <-time.After(5 * time.Second):
+			return errMonitorUnresponsive
+		}
+	})
+	if errors.Is(err, errMonitorUnresponsive) {
+		return liblxc.StateMap["FROZEN"], err
 	}
+
+	if err != nil || !running {
+		return liblxc.StateMap["STOPPED"], err
+	}
+
+	return lxcState, nil
 }
+
+// errMonitorUnresponsive is returned when the LXC monitor does not answer a state query in time.
+var errMonitorUnresponsive = errors.New("Monitor is unresponsive")
 
 // Render renders the state of the instance.
 func (d *lxc) Render(options ...func(response any) error) (state any, etag any, err error) {
@@ -3565,6 +3716,13 @@ func (d *lxc) Snapshot(name string, expiry time.Time, stateful bool) error {
 // Restore restores a snapshot.
 func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool) error {
 	var ctxMap logger.Ctx
+
+	// Check the root disk of the snapshot before stopping the container, as the update below fails on an
+	// invalid root disk and would leave the container stopped.
+	err := d.validateRestoreRootDisk(sourceContainer)
+	if err != nil {
+		return err
+	}
 
 	op, err := operationlock.Create(d.Project().Name, d.Name(), operationlock.ActionRestore, false, false)
 	if err != nil {
@@ -3957,17 +4115,32 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 		return err
 	}
 
+	if !d.IsSnapshot() {
+		// Check the command socket of the new name before touching storage.
+		err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return lxcCheckCommandSocket(ctx, tx, d.state.OS.LxcPath, d.project.Name, newName, d.id)
+		})
+		if err != nil {
+			return err
+		}
+	}
+
 	if d.IsRunning() {
 		return fmt.Errorf("Renaming of running instance not allowed")
 	}
 
-	// Clean things up.
-	d.cleanup()
+	// Clean things up. A snapshot's paths are nested in those of its instance, so leave them alone.
+	if !d.IsSnapshot() {
+		d.cleanup()
+	}
 
 	pool, err := storagePools.LoadByInstance(d.state, d)
 	if err != nil {
 		return fmt.Errorf("Failed loading instance storage pool: %w", err)
 	}
+
+	storageRevert := revert.New()
+	defer storageRevert.Fail()
 
 	if d.IsSnapshot() {
 		_, newSnapName, _ := api.GetParentAndSnapshotName(newName)
@@ -3975,11 +4148,26 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 		if err != nil {
 			return fmt.Errorf("Rename instance snapshot: %w", err)
 		}
+
+		storageRevert.Add(func() {
+			_, oldSnapName, _ := api.GetParentAndSnapshotName(oldName)
+			savedName := d.name
+			d.name = newName
+			_ = pool.RenameInstanceSnapshot(d, oldSnapName, nil)
+			d.name = savedName
+		})
 	} else {
 		err = pool.RenameInstance(d, newName, nil)
 		if err != nil {
 			return fmt.Errorf("Rename instance: %w", err)
 		}
+
+		storageRevert.Add(func() {
+			savedName := d.name
+			d.name = newName
+			_ = pool.RenameInstance(d, oldName, nil)
+			d.name = savedName
+		})
 
 		if applyTemplateTrigger {
 			err = d.DeferTemplateApply(instance.TemplateTriggerRename)
@@ -4019,6 +4207,12 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 			return cluster.RenameInstanceSnapshot(ctx, tx.Tx(), d.project.Name, oldParts[0], oldParts[1], newParts[1])
 		}
 
+		// Check again as the new name gets recorded.
+		err := lxcCheckCommandSocket(ctx, tx, d.state.OS.LxcPath, d.project.Name, newName, d.id)
+		if err != nil {
+			return err
+		}
+
 		return cluster.RenameInstance(ctx, tx.Tx(), d.project.Name, oldName, newName)
 	})
 	if err != nil {
@@ -4026,14 +4220,19 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 		return fmt.Errorf("Failed renaming instance: %w", err)
 	}
 
-	// Rename the logging path.
-	newFullName := project.Instance(d.Project().Name, d.Name())
-	_ = os.RemoveAll(shared.LogPath(newFullName))
-	if shared.PathExists(d.LogPath()) {
-		err := os.Rename(d.LogPath(), shared.LogPath(newFullName))
-		if err != nil {
-			d.logger.Error("Failed renaming instance", ctxMap)
-			return fmt.Errorf("Failed renaming instance: %w", err)
+	// Database rename succeeded; do not revert the storage rename on later failures.
+	storageRevert.Success()
+
+	// Rename the logging path. A snapshot has none of its own.
+	if !d.IsSnapshot() {
+		newFullName := project.Instance(d.Project().Name, d.Name())
+		_ = os.RemoveAll(shared.LogPath(newFullName))
+		if shared.PathExists(d.LogPath()) {
+			err := os.Rename(d.LogPath(), shared.LogPath(newFullName))
+			if err != nil {
+				d.logger.Error("Failed renaming instance", ctxMap)
+				return fmt.Errorf("Failed renaming instance: %w", err)
+			}
 		}
 	}
 
@@ -4172,8 +4371,13 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	}
 
 	if userRequested {
+		err := cluster.CheckGrowth(d.localConfig, args.Config, d.localDevices.CloneNative(), args.Devices.CloneNative())
+		if err != nil {
+			return err
+		}
+
 		// Validate the new config
-		err := instance.ValidConfig(d.state.OS, args.Config, false, d.dbType)
+		err = instance.ValidConfig(d.state.OS, args.Config, false, d.dbType)
 		if err != nil {
 			return fmt.Errorf("Invalid config: %w", err)
 		}
@@ -4296,22 +4500,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	}
 
 	// Diff the configurations
-	changedConfig := []string{}
-	for key := range oldExpandedConfig {
-		if oldExpandedConfig[key] != d.expandedConfig[key] {
-			if !shared.StringInSlice(key, changedConfig) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
-
-	for key := range d.expandedConfig {
-		if oldExpandedConfig[key] != d.expandedConfig[key] {
-			if !shared.StringInSlice(key, changedConfig) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
+	changedConfig := util.ChangedConfigKeys(oldExpandedConfig, d.expandedConfig)
 
 	// Diff the devices
 	removeDevices, addDevices, updateDevices, allUpdatedKeys := oldExpandedDevices.Update(d.expandedDevices, func(oldDevice deviceConfig.Device, newDevice deviceConfig.Device) []string {
@@ -4422,6 +4611,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 			// update the idmap
 			idmap, base, err = findIdmap(
 				d.state,
+				d.Project().Name,
 				d.Name(),
 				d.expandedConfig["security.idmap.isolated"],
 				d.expandedConfig["security.idmap.base"],
@@ -4455,7 +4645,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	isRunning := d.IsRunning()
 
 	// Use the device interface to apply update changes.
-	err = d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
+	rootDiskUpdate, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
 	if err != nil {
 		return err
 	}
@@ -4477,6 +4667,10 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	}
 
 	cpuLimitWasChanged := false
+
+	// Restore the live limits if a later step fails, so they never exceed what is on record.
+	limitsReverter := revert.New()
+	defer limitsReverter.Fail()
 
 	// Apply the live changes
 	if isRunning {
@@ -4557,6 +4751,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					priority = 10
 				}
 
+				oldPriorityInt := 5
+				if oldExpandedConfig["limits.disk.priority"] != "" {
+					oldPriorityInt, err = strconv.Atoi(oldExpandedConfig["limits.disk.priority"])
+					if err != nil {
+						return err
+					}
+				}
+
+				limitsReverter.Add(func() { _ = cg.SetBlkioWeight(max(int64(oldPriorityInt*100), 10)) })
+
 				err = cg.SetBlkioWeight(priority)
 				if err != nil {
 					return err
@@ -4595,37 +4799,42 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					}
 				}
 
-				// Store the old values for revert
+				// Store the old values for revert, where -1 is no limit. Fail if they cannot be read, as
+				// they could then not be restored. The swap limit of cgroup v2 reads as the total swap
+				// when there is none, which restores an equivalent limit.
 				oldMemswLimit := int64(-1)
 				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
 					oldMemswLimit, err = cg.GetMemorySwapLimit()
 					if err != nil {
-						oldMemswLimit = -1
+						return fmt.Errorf("Failed getting the swap limit: %w", err)
 					}
 				}
+
 				oldLimit, err := cg.GetMemoryLimit()
 				if err != nil {
-					oldLimit = -1
+					return fmt.Errorf("Failed getting the memory limit: %w", err)
 				}
 
 				oldSoftLimit, err := cg.GetMemorySoftLimit()
 				if err != nil {
-					oldSoftLimit = -1
+					return fmt.Errorf("Failed getting the memory soft limit: %w", err)
 				}
 
 				revertMemory := func() {
-					if oldSoftLimit != -1 {
-						_ = cg.SetMemorySoftLimit(oldSoftLimit)
+					// Lift the swap limit first, cgroup v1 refuses a memory limit above it.
+					if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
+						_ = cg.SetMemorySwapLimit(-1)
 					}
 
-					if oldLimit != -1 {
-						_ = cg.SetMemoryLimit(oldLimit)
-					}
+					_ = cg.SetMemorySoftLimit(oldSoftLimit)
+					_ = cg.SetMemoryLimit(oldLimit)
 
-					if oldMemswLimit != -1 {
+					if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
 						_ = cg.SetMemorySwapLimit(oldMemswLimit)
 					}
 				}
+
+				limitsReverter.Add(revertMemory)
 
 				// Reset everything
 				if d.state.OS.CGInfo.Supports(cgroup.MemorySwap, cg) {
@@ -4701,6 +4910,21 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 
 				// Configure the swappiness
 				if key == "limits.memory.swap" || key == "limits.memory.swap.priority" {
+					oldPriority := 10
+					if oldExpandedConfig["limits.memory.swap.priority"] != "" {
+						oldPriority, err = strconv.Atoi(oldExpandedConfig["limits.memory.swap.priority"])
+						if err != nil {
+							return err
+						}
+					}
+
+					oldSwappiness := int64(70 - oldPriority)
+					if shared.IsFalse(oldExpandedConfig["limits.memory.swap"]) {
+						oldSwappiness = 0
+					}
+
+					limitsReverter.Add(func() { _ = cg.SetMemorySwappiness(oldSwappiness) })
+
 					memorySwap := d.expandedConfig["limits.memory.swap"]
 					memorySwapPriority := d.expandedConfig["limits.memory.swap.priority"]
 					if shared.IsFalse(memorySwap) {
@@ -4743,6 +4967,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					return err
 				}
 
+				oldCPUShares, oldCPUCfsQuota, oldCPUCfsPeriod, err := cgroup.ParseCPU(oldExpandedConfig["limits.cpu.allowance"], oldExpandedConfig["limits.cpu.priority"])
+				if err != nil {
+					return err
+				}
+
+				limitsReverter.Add(func() {
+					_ = cg.SetCPUShare(oldCPUShares)
+					_ = cg.SetCPUCfsLimit(oldCPUCfsPeriod, oldCPUCfsQuota)
+				})
+
 				err = cg.SetCPUShare(cpuShares)
 				if err != nil {
 					return err
@@ -4756,6 +4990,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 				if !d.state.OS.CGInfo.Supports(cgroup.Pids, cg) {
 					continue
 				}
+
+				oldValueInt := int64(-1)
+				if oldExpandedConfig[key] != "" {
+					oldValueInt, err = strconv.ParseInt(oldExpandedConfig[key], 10, 64)
+					if err != nil {
+						return err
+					}
+				}
+
+				limitsReverter.Add(func() { _ = cg.SetMaxProcesses(oldValueInt) })
 
 				if value == "" {
 					err = cg.SetMaxProcesses(-1)
@@ -4799,6 +5043,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					}
 				}
 
+				oldValueInt := int64(-1)
+				if oldExpandedConfig[key] != "" {
+					oldValueInt, err = units.ParseByteSizeString(oldExpandedConfig[key])
+					if err != nil {
+						return err
+					}
+				}
+
+				limitsReverter.Add(func() { _ = cg.SetHugepagesLimit(pageType, oldValueInt) })
+
 				err = cg.SetHugepagesLimit(pageType, valueInt)
 				if err != nil {
 					return err
@@ -4815,7 +5069,18 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 		}
 	}
 
+	// Update the root disk last, as a resize cannot be reverted.
+	err = rootDiskUpdate()
+	if err != nil {
+		return err
+	}
+
 	// Finally, apply the changes to the database
+	// A user change of the instance itself was checked against the project restrictions and limits before it
+	// was applied, but the project or its profiles may have changed since. An update that only applies changed
+	// profiles was checked by the profile update.
+	checkProject := userRequested && instanceOwnConfigChanged(oldLocalConfig, d.localConfig, oldLocalDevices, d.localDevices, oldProfiles, d.profiles)
+
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Snapshots should update only their descriptions and expiry date.
 		if d.IsSnapshot() {
@@ -4825,6 +5090,11 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 		object, err := cluster.GetInstance(ctx, tx.Tx(), d.project.Name, d.name)
 		if err != nil {
 			return err
+		}
+
+		// Do not write to another instance that took over the name.
+		if object.ID != d.id {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q in project %q was replaced by another instance", d.name, d.project.Name)
 		}
 
 		object.Description = d.description
@@ -4857,11 +5127,23 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 			profileNames = append(profileNames, profile.Name)
 		}
 
-		return cluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		err = cluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		if err != nil {
+			return err
+		}
+
+		if checkProject {
+			return project.CheckProject(tx, d.project.Name)
+		}
+
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("Failed to update database: %w", err)
 	}
+
+	// The new limits are on record from here.
+	limitsReverter.Success()
 
 	err = d.UpdateBackupFile()
 	if err != nil && !os.IsNotExist(err) {
@@ -7090,11 +7372,17 @@ func (d *lxc) FileSFTPConn() (net.Conn, error) {
 			return
 		}
 
-		// Write PID file.
-		pidFile := filepath.Join(d.LogPath(), "forkfile.pid")
-		err = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", forkfile.Process.Pid)), 0600)
+		// Record the process identity and not just its PID, which may be reused once forkfile exits.
+		pidFile := filepath.Join(d.LogPath(), "forkfile.yaml")
+		proc, err := subprocess.NewProcessFromPID(forkfile.Path, forkfile.Args[1:], forkfile.Process.Pid)
+		if err == nil {
+			err = proc.Save(pidFile)
+		}
+
 		if err != nil {
-			chReady <- fmt.Errorf("Failed to write forkfile PID: %w", err)
+			_ = forkfile.Process.Kill()
+			_ = forkfile.Wait()
+			chReady <- fmt.Errorf("Failed writing forkfile PID: %w", err)
 			return
 		}
 
@@ -7182,41 +7470,28 @@ func (d *lxc) StopForkFile(force bool) {
 		return true
 	}
 
-	// readPID returns the PID recorded for the running forkfile. The spawner removes the PID file as soon
-	// as it has reaped forkfile, before unmounting the rootfs and releasing the lock.
-	readPID := func() (int, bool) {
-		content, err := os.ReadFile(filepath.Join(d.LogPath(), "forkfile.pid"))
-		if err != nil {
-			return 0, false
-		}
-
-		pid, err := strconv.ParseUint(strings.TrimSpace(string(content)), 10, 32)
-		if err != nil || pid > math.MaxInt {
-			return 0, false
-		}
-
-		return int(pid), true
-	}
-
-	validPID, ok := readPID()
-	if !ok {
+	// Import the process record. It only refers to the forkfile process that was recorded, through a pidfd,
+	// so a PID reused after forkfile exited is never signaled. The spawner removes the record as soon as it
+	// has reaped forkfile, before unmounting the rootfs and releasing the lock.
+	p, err := subprocess.ImportProcess(filepath.Join(d.LogPath(), "forkfile.yaml"))
+	if err != nil {
 		waitStopped(context.TODO())
 		return
 	}
 
-	d.logger.Debug("Stopping forkfile", logger.Ctx{"pid": validPID, "force": force})
+	d.logger.Debug("Stopping forkfile", logger.Ctx{"pid": p.PID, "force": force})
 
 	if force {
 		// Forcefully kill the running process.
-		_ = unix.Kill(validPID, unix.SIGTERM)
+		_ = p.Signal(int64(unix.SIGTERM))
 		waitStopped(context.TODO())
 		return
 	}
 
 	// Send SIGINT to indicate that forkfile should not accept any new connection and exit once the
 	// current ones are done. If it has already exited, only wait for the spawner to finish cleaning up.
-	err := unix.Kill(validPID, unix.SIGINT)
-	if errors.Is(err, unix.ESRCH) {
+	err = p.Signal(int64(unix.SIGINT))
+	if errors.Is(err, subprocess.ErrNotRunning) {
 		waitStopped(context.TODO())
 		return
 	}
@@ -7228,14 +7503,8 @@ func (d *lxc) StopForkFile(force bool) {
 		return
 	}
 
-	// Only kill forkfile if it is still recorded as running. Once its PID file is gone it has been reaped
-	// and the spawner is still cleaning up (for example unmounting the rootfs), and its PID may have been
-	// reused.
-	currentPID, ok := readPID()
-	if ok && currentPID == validPID {
-		d.logger.Warn("Forkfile did not stop in time, killing it", logger.Ctx{"pid": validPID, "timeout": forkfileStopTimeout})
-		_ = unix.Kill(validPID, unix.SIGKILL)
-	}
+	d.logger.Warn("Forkfile did not stop in time, killing it", logger.Ctx{"pid": p.PID, "timeout": forkfileStopTimeout})
+	_ = p.Signal(int64(unix.SIGKILL))
 
 	waitStopped(context.TODO())
 }
@@ -7328,8 +7597,33 @@ func (d *lxc) ConsoleLog(opts liblxc.ConsoleLogOptions) (string, error) {
 	return string(msg), nil
 }
 
+// lxcExecAttachTimeout is how long forkexec gets to attach to the container.
+const lxcExecAttachTimeout = 30 * time.Second
+
+// readAttachedPid reads the PID of the attached child sent by forkexec.
+// It returns os.ErrDeadlineExceeded if forkexec does not report within the timeout.
+func readAttachedPid(r *os.File, timeout time.Duration) (int32, error) {
+	err := r.SetReadDeadline(time.Now().Add(timeout))
+	if err != nil {
+		return -1, err
+	}
+
+	var pid int32
+	err = binary.Read(r, binary.NativeEndian, &pid)
+	if err != nil {
+		return -1, err
+	}
+
+	return pid, nil
+}
+
 // Exec executes a command inside the instance.
 func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, stderr *os.File) (instance.Cmd, error) {
+	// The instance may have been frozen since the request was validated.
+	if d.IsFrozen() {
+		return nil, errors.New("Instance is frozen")
+	}
+
 	// Generate the LXC config if missing.
 	configPath := filepath.Join(d.LogPath(), "lxc.conf")
 	if !shared.PathExists(configPath) {
@@ -7450,6 +7744,9 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 
+	// Use a separate process group so that a stalled attach can be killed as a whole.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
 	// Mitigation for CVE-2019-5736
 	useRexec := false
 	if d.expandedConfig["raw.idmap"] != "" {
@@ -7474,19 +7771,93 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		return nil, err
 	}
 
-	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, argsFile}
-	err = cmd.Start()
-	_ = wStatus.Close()
-	_ = argsFile.Close()
+	defer func() { _ = wStatus.Close() }()
+
+	// Setup the PIPE holding the command back until the LXC monitor has been checked.
+	rGate, wGate, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
 
-	attachedPid := linux.ReadPid(rStatus)
-	if attachedPid <= 0 {
+	defer func() { _ = rGate.Close() }()
+	defer func() { _ = wGate.Close() }()
+
+	// Attach one command at a time so that a container stalling the attach cannot pile up helpers.
+	lockCtx, lockCancel := context.WithTimeout(context.Background(), lxcExecAttachTimeout)
+	defer lockCancel()
+
+	unlock, err := locking.Lock(lockCtx, fmt.Sprintf("forkexec_%d", d.id))
+	if err != nil {
+		return nil, errors.New("Timed out attaching to the instance")
+	}
+
+	defer unlock()
+
+	var attachedPid int32
+	var readErr error
+
+	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, argsFile, rGate}
+
+	// liblxc attaches to the PID reported by the LXC monitor, so that must be the container's own.
+	running, err := d.monitorQuery(func() error {
+		err := cmd.Start()
+		_ = wStatus.Close()
+		_ = argsFile.Close()
+		_ = rGate.Close()
+		if err != nil {
+			return err
+		}
+
+		// A frozen cgroup in the container stalls the attach, so do not wait for it forever.
+		attachedPid, readErr = readAttachedPid(rStatus, lxcExecAttachTimeout)
+
+		return nil
+	})
+	if err == nil && !running {
+		err = errors.New("Instance is not running")
+	}
+
+	if err != nil {
+		// Kill the attached child before closing the gate: once the gate is closed the child exits
+		// without running the command and forkexec reaps it, so its PID could be reused.
+		if attachedPid > 0 {
+			_ = unix.Kill(int(attachedPid), unix.SIGKILL)
+		}
+
+		_ = wGate.Close()
+
+		if cmd.Process != nil {
+			// Kill the whole process group, the liblxc attach child may be what is stuck.
+			_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+			_ = cmd.Wait()
+		}
+
+		return nil, err
+	}
+
+	if readErr != nil || attachedPid <= 0 {
+		_ = wGate.Close()
+
+		// Kill the whole process group, the liblxc attach child may be what is stuck.
+		_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
 		_ = cmd.Wait()
-		d.logger.Error("Failed to retrieve PID of executing child process")
-		return nil, fmt.Errorf("Failed to retrieve PID of executing child process")
+
+		if errors.Is(readErr, os.ErrDeadlineExceeded) {
+			d.logger.Error("Timed out attaching to the instance")
+			return nil, errors.New("Timed out attaching to the instance")
+		}
+
+		d.logger.Error("Failed retrieving PID of executing child process")
+		return nil, errors.New("Failed retrieving PID of executing child process")
+	}
+
+	// Let the command run.
+	_, err = wGate.Write([]byte{0})
+	_ = wGate.Close()
+	if err != nil {
+		// The attached child is already gone and may have been reaped, so do not signal its PID.
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("Failed starting the command: %w", err)
 	}
 
 	d.logger.Debug("Retrieved PID of executing child process", logger.Ctx{"attachedPid": attachedPid})
@@ -7934,6 +8305,11 @@ func (d *lxc) insertMountLXD(source, target, fstype string, flags int, mntnsPID 
 }
 
 func (d *lxc) insertMountLXC(source, target, fstype string, flags int) error {
+	// liblxc trusts whatever answers on the command socket, so check the monitor first.
+	if d.InitPID() <= 0 {
+		return errors.New("Cannot insert mount into stopped container")
+	}
+
 	cname := project.Instance(d.Project().Name, d.Name())
 	configPath := filepath.Join(d.LogPath(), "lxc.conf")
 	if fstype == "" {
@@ -7944,20 +8320,29 @@ func (d *lxc) insertMountLXC(source, target, fstype string, flags int) error {
 		target = "/" + target
 	}
 
-	_, err := shared.RunCommand(
-		d.state.OS.ExecPath,
-		"forkmount",
-		"lxc-mount",
-		"--",
-		cname,
-		d.state.OS.LxcPath,
-		configPath,
-		source,
-		target,
-		fstype,
-		fmt.Sprintf("%d", flags))
+	running, err := d.monitorQuery(func() error {
+		_, err := shared.RunCommandContext(
+			context.TODO(),
+			d.state.OS.ExecPath,
+			"forkmount",
+			"lxc-mount",
+			"--",
+			cname,
+			d.state.OS.LxcPath,
+			configPath,
+			source,
+			target,
+			fstype,
+			strconv.Itoa(flags))
+
+		return err
+	})
 	if err != nil {
 		return err
+	}
+
+	if !running {
+		return errors.New("Cannot insert mount into stopped container")
 	}
 
 	return nil
@@ -8333,7 +8718,7 @@ func (d *lxc) removeDiskDevices() error {
 		}
 
 		// Always try to unmount the host side
-		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH)
+		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
 
 		// Remove the entry
 		diskPath := filepath.Join(d.DevicesPath(), f.Name())
@@ -8462,6 +8847,35 @@ func (d *lxc) LockExclusive() (*operationlock.InstanceOperation, error) {
 	return op, err
 }
 
+// monitorQuery runs a liblxc query of the container's LXC monitor and returns false if the container is not running.
+func (d *lxc) monitorQuery(query func() error) (bool, error) {
+	return lxcMonitorQuery(d.state.OS.LxcPath, project.Instance(d.Project().Name, d.Name()), query)
+}
+
+// monitorFd runs a liblxc query of the container's LXC monitor returning a file descriptor.
+func (d *lxc) monitorFd(query func() (*os.File, error)) (*os.File, error) {
+	var f *os.File
+
+	running, err := d.monitorQuery(func() error {
+		var err error
+		f, err = query()
+		return err
+	})
+	if err == nil && !running {
+		err = errors.New("Instance is not running")
+	}
+
+	if err != nil {
+		if f != nil {
+			_ = f.Close()
+		}
+
+		return nil, err
+	}
+
+	return f, nil
+}
+
 // InitPID returns PID of init process.
 func (d *lxc) InitPID() int {
 	// Load the go-lxc struct
@@ -8470,7 +8884,21 @@ func (d *lxc) InitPID() int {
 		return -1
 	}
 
-	return cc.InitPid()
+	pid := -1
+	running, err := d.monitorQuery(func() error {
+		pid = cc.InitPid()
+		return nil
+	})
+	if err != nil {
+		d.logger.Warn("Failed getting the init PID from the LXC monitor", logger.Ctx{"err": err})
+		return -1
+	}
+
+	if !running {
+		return -1
+	}
+
+	return pid
 }
 
 // InitPidFd returns pidfd of init process.
@@ -8481,7 +8909,7 @@ func (d *lxc) InitPidFd() (*os.File, error) {
 		return nil, err
 	}
 
-	return cc.InitPidFd()
+	return d.monitorFd(cc.InitPidFd)
 }
 
 // DevptsFd returns dirfd of devpts mount.
@@ -8498,7 +8926,7 @@ func (d *lxc) DevptsFd() (*os.File, error) {
 		return nil, fmt.Errorf("Missing devpts_fd extension")
 	}
 
-	return cc.DevptsFd()
+	return d.monitorFd(cc.DevptsFd)
 }
 
 // CurrentIdmap returns current IDMAP.

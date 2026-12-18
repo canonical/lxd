@@ -77,6 +77,9 @@ func (s *DevLXDServer) Send(instanceID int, eventType string, eventMessage any) 
 
 func (s *DevLXDServer) broadcast(instanceID int, event api.Event) error {
 	s.lock.Lock()
+
+	// Listeners are closed after the lock is released, so that closing one does not block other broadcasts.
+	var dropped []*DevLXDListener
 	listeners := s.listeners
 	for _, listener := range listeners {
 		if !shared.StringInSlice(event.Type, listener.messageTypes) {
@@ -87,11 +90,21 @@ func (s *DevLXDServer) broadcast(instanceID int, event api.Event) error {
 			continue
 		}
 
+		err := listener.enqueue(event)
+		if err != nil {
+			// Drop a listener that does not read its events fast enough.
+			delete(s.listeners, listener.id)
+			dropped = append(dropped, listener)
+			continue
+		}
+
 		go func(listener *DevLXDListener, event api.Event) {
 			// Check that the listener still exists
 			if listener == nil {
 				return
 			}
+
+			defer listener.dequeue(event)
 
 			// Make sure we're not done already
 			if listener.IsClosed() {
@@ -111,6 +124,10 @@ func (s *DevLXDServer) broadcast(instanceID int, event api.Event) error {
 	}
 
 	s.lock.Unlock()
+
+	for _, listener := range dropped {
+		listener.Close()
+	}
 
 	return nil
 }

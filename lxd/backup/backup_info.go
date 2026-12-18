@@ -8,6 +8,7 @@ import (
 
 	"github.com/canonical/lxd/lxd/backup/config"
 	"github.com/canonical/lxd/lxd/sys"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -81,7 +82,12 @@ func GetInfo(r io.ReadSeeker, sysOS *sys.OS) (*Info, error) {
 		}
 
 		if hdr.Name == backupIndexPath {
-			err = yaml.NewDecoder(tr).Decode(&result)
+			// The size limit is per file and decoding another index into result merges with the first one.
+			if hasIndexFile {
+				return nil, fmt.Errorf("Backup has more than one %q", backupIndexPath)
+			}
+
+			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&result)
 			if err != nil {
 				return nil, err
 			}

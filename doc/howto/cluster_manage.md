@@ -75,6 +75,8 @@ Instances are shut down cleanly, respecting the `boot.host_shutdown_timeout` con
 
 When the evacuated server is available again, use the `lxc cluster restore` command to move the server back into a normal running state.
 This command also moves the evacuated instances back from the servers that were temporarily holding them.
+If some instances cannot be restored, the command reports them, but the server still returns to a normal running state.
+Run the command again after resolving the issue to restore the remaining instances.
 
 (cluster-automatic-evacuation)=
 ### Automatic evacuation

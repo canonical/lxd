@@ -108,19 +108,24 @@ func ExampleRequired() {
 
 func ExampleIsValidCPUSet() {
 	tests := []string{
-		"1",       // valid
-		"1,2,3",   // valid
-		"1-3",     // valid
-		"1-3,4-6", // valid
-		"1-3,4",   // valid
-		"abc",     // invalid syntax
-		"1-",      // invalid syntax
-		"1,",      // invalid syntax
-		"-1",      // invalid syntax
-		",1",      // invalid syntax
-		"1,2,3,3", // invalid: Duplicate CPU
-		"1-2,2",   // invalid: Duplicate CPU
-		"1-2,2-3", // invalid: Duplicate CPU
+		"1",             // valid
+		"1,2,3",         // valid
+		"1-3",           // valid
+		"1-3,4-6",       // valid
+		"1-3,4",         // valid
+		"abc",           // invalid syntax
+		"1-",            // invalid syntax
+		"1,",            // invalid syntax
+		"-1",            // invalid syntax
+		",1",            // invalid syntax
+		"1,2,3,3",       // invalid: Duplicate CPU
+		"1-2,2",         // invalid: Duplicate CPU
+		"1-2,2-3",       // invalid: Duplicate CPU
+		"3-1",           // invalid: Reversed range
+		"8191",          // valid
+		"8192",          // invalid: Too large
+		"0-8192",        // invalid: Too large
+		"0-99999999999", // invalid: Too large
 	}
 
 	for _, t := range tests {
@@ -141,6 +146,11 @@ func ExampleIsValidCPUSet() {
 	// Cannot define CPU multiple times
 	// Cannot define CPU multiple times
 	// Cannot define CPU multiple times
+	// Invalid cpuset range: 3-1
+	// <nil>
+	// CPU value too large in "8192" (must be lower than 8192)
+	// CPU value too large in "0-8192" (must be lower than 8192)
+	// CPU value too large in "0-99999999999" (must be lower than 8192)
 }
 
 func Test_IsNvidiaConfigValue(t *testing.T) {
@@ -239,6 +249,9 @@ func Test_IsDeviceMountPath(t *testing.T) {
 		{"null byte", "/mnt/x\x00foo", true},
 		{"double quote", `/mnt/x"foo`, true},
 		{"delete control character", "/mnt/x\x7ffoo", true},
+		{"proc process root", "/proc/1/root/etc", true},
+		{"proc self cwd", "/proc/self/cwd/x", true},
+		{"proc sys path", "/proc/sys/kernel", false},
 	}
 
 	for _, tt := range tests {
@@ -246,6 +259,38 @@ func Test_IsDeviceMountPath(t *testing.T) {
 			err := validate.IsDeviceMountPath(tt.value)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("IsDeviceMountPath(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func Test_IsInstanceDevicePath(t *testing.T) {
+	tests := []struct {
+		value   string
+		wantErr bool
+	}{
+		{"", false},
+		{"/dev/tpm0", false},
+		{"dev/tpm0", false},
+		{"/proc", false},
+		{"/proc/sys/kernel", false},
+		{"/proc/1a/x", false},
+		{"/procx/1/root", false},
+		{"/dev/../etc", true},
+		{"/proc/1", true},
+		{"/proc/1/root/etc/shadow", true},
+		{"proc/1/root/etc", true},
+		{"//proc/./1/root", true},
+		{"/proc/4294967295/root", true},
+		{"/proc/self/root/x", true},
+		{"/proc/thread-self/cwd", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			err := validate.IsInstanceDevicePath(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("IsInstanceDevicePath(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
 			}
 		})
 	}

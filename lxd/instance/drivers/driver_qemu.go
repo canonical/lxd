@@ -88,6 +88,7 @@ import (
 	"github.com/canonical/lxd/shared/osarch"
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/units"
+	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
 )
 
@@ -114,6 +115,9 @@ const qemuBlockDevIDPrefix = "lxd_"
 
 // qemuMigrationNBDExportName is the name of the disk device export by the migration NBD server.
 const qemuMigrationNBDExportName = "lxd_root"
+
+// qemuAgentCertMaxSize is the maximum size of an agent certificate or key file.
+const qemuAgentCertMaxSize = 64 * 1024
 
 // qemuSparseUSBPorts is the amount of sparse USB ports for VMs.
 // 4 are reserved, and the other 4 can be used for any USB device.
@@ -523,10 +527,36 @@ func (d *qemu) readAgentCert() (agentCert string, clientCert string, clientKey s
 			return "", "", "", fmt.Errorf("Failed reading agent TLS material %q (the instance's config volume may not be mounted in this mount namespace): %w", f.name, err)
 		}
 
+		if len(contents) > qemuAgentCertMaxSize {
+			return "", "", "", fmt.Errorf("Agent TLS material %q is larger than %d bytes", f.name, qemuAgentCertMaxSize)
+		}
+
 		*f.out = string(contents)
 	}
 
+	// The files can come with an image or a backup, and signing with a large RSA key costs a lot of CPU on
+	// each agent connection. LXD only generates EC keys.
+	err = validateAgentClientKey([]byte(clientKey))
+	if err != nil {
+		return "", "", "", err
+	}
+
 	return agentCert, clientCert, clientKey, nil
+}
+
+// validateAgentClientKey checks that the agent client key is an EC private key.
+func validateAgentClientKey(key []byte) error {
+	block, _ := pem.Decode(key)
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		return errors.New("Agent client key is not an EC private key")
+	}
+
+	_, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("Failed parsing agent client key: %w", err)
+	}
+
+	return nil
 }
 
 // findOrGenCertRoot generates the certificate and key files inside root unless both already exist.
@@ -3515,6 +3545,10 @@ func (d *qemu) addCPUMemoryConfig(cfg *[]cfgSection, cpuInfo *cpuTopology) error
 
 	// Determine per-node memory limit.
 	memSizeMB := memSizeBytes / 1024 / 1024
+	if len(hostNodes) == 0 {
+		return errors.New("No NUMA nodes available for the requested CPUs")
+	}
+
 	nodeMemory := int64(memSizeMB / int64(len(hostNodes)))
 	cpuOpts.memory = nodeMemory
 
@@ -4017,11 +4051,7 @@ func (d *qemu) addNetDevConfig(busName string, qemuDev map[string]string, bootIn
 	// configureQueues modifies qemuDev with the queue configuration based on vCPUs.
 	// Returns the number of queues to use with NIC.
 	configureQueues := func(cpuCount int) int {
-		// Number of queues is the same as number of vCPUs. Run with a minimum of two queues.
-		queueCount := cpuCount
-		if queueCount < 2 {
-			queueCount = 2
-		}
+		queueCount := nicQueueCount(cpuCount)
 
 		// Number of vectors is number of vCPUs * 2 (RX/TX) + 2 (config/control MSI-X).
 		vectors := 2*queueCount + 2
@@ -4771,6 +4801,13 @@ func (d *qemu) Snapshot(name string, expiry time.Time, stateful bool) error {
 
 // Restore restores an instance snapshot.
 func (d *qemu) Restore(source instance.Instance, stateful bool) error {
+	// Check the root disk of the snapshot before stopping the instance, as the update below fails on an
+	// invalid root disk and would leave the instance stopped.
+	err := d.validateRestoreRootDisk(source)
+	if err != nil {
+		return err
+	}
+
 	op, err := operationlock.Create(d.Project().Name, d.Name(), operationlock.ActionRestore, false, false)
 	if err != nil {
 		return fmt.Errorf("Failed to create instance restore operation: %w", err)
@@ -4917,8 +4954,10 @@ func (d *qemu) Rename(newName string, applyTemplateTrigger bool) error {
 		return fmt.Errorf("Renaming of running instance not allowed")
 	}
 
-	// Clean things up.
-	d.cleanup()
+	// Clean things up. A snapshot's paths are nested in those of its instance, so leave them alone.
+	if !d.IsSnapshot() {
+		d.cleanup()
+	}
 
 	pool, err := storagePools.LoadByInstance(d.state, d)
 	if err != nil {
@@ -4982,14 +5021,16 @@ func (d *qemu) Rename(newName string, applyTemplateTrigger bool) error {
 		return err
 	}
 
-	// Rename the logging path.
-	newFullName := project.Instance(d.Project().Name, d.Name())
-	_ = os.RemoveAll(shared.LogPath(newFullName))
-	if shared.PathExists(d.LogPath()) {
-		err := os.Rename(d.LogPath(), shared.LogPath(newFullName))
-		if err != nil {
-			d.logger.Error("Failed renaming instance", ctxMap)
-			return err
+	// Rename the logging path. A snapshot has none of its own.
+	if !d.IsSnapshot() {
+		newFullName := project.Instance(d.Project().Name, d.Name())
+		_ = os.RemoveAll(shared.LogPath(newFullName))
+		if shared.PathExists(d.LogPath()) {
+			err := os.Rename(d.LogPath(), shared.LogPath(newFullName))
+			if err != nil {
+				d.logger.Error("Failed renaming instance", ctxMap)
+				return err
+			}
 		}
 	}
 
@@ -5103,8 +5144,13 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	}
 
 	if userRequested {
+		err := dbCluster.CheckGrowth(d.localConfig, args.Config, d.localDevices.CloneNative(), args.Devices.CloneNative())
+		if err != nil {
+			return err
+		}
+
 		// Validate the new config.
-		err := instance.ValidConfig(d.state.OS, args.Config, false, d.dbType)
+		err = instance.ValidConfig(d.state.OS, args.Config, false, d.dbType)
 		if err != nil {
 			return fmt.Errorf("Invalid config: %w", err)
 		}
@@ -5218,22 +5264,7 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	}
 
 	// Diff the configurations.
-	changedConfig := []string{}
-	for key := range oldExpandedConfig {
-		if oldExpandedConfig[key] != d.expandedConfig[key] {
-			if !shared.StringInSlice(key, changedConfig) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
-
-	for key := range d.expandedConfig {
-		if oldExpandedConfig[key] != d.expandedConfig[key] {
-			if !shared.StringInSlice(key, changedConfig) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
+	changedConfig := util.ChangedConfigKeys(oldExpandedConfig, d.expandedConfig)
 
 	// Diff the devices.
 	removeDevices, addDevices, updateDevices, allUpdatedKeys := oldExpandedDevices.Update(d.expandedDevices, func(oldDevice deviceConfig.Device, newDevice deviceConfig.Device) []string {
@@ -5291,10 +5322,15 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	isRunning := d.IsRunning()
 
 	// Use the device interface to apply update changes.
-	err = d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
+	rootDiskUpdate, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
 	if err != nil {
 		return err
 	}
+
+	// Raises of the vCPUs or memory are applied after every other live change, as they are only
+	// reverted if the guest gives the resources back. See the end of the update.
+	var cpuRaise func() error
+	var memoryRaise func() error
 
 	if isRunning {
 		// Only certain keys can be changed on a running VM.
@@ -5352,9 +5388,10 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 
 			if key == "limits.cpu" {
 				oldValue := oldExpandedConfig["limits.cpu"]
+				oldLimit := 1
 
 				if oldValue != "" {
-					_, err := strconv.Atoi(oldValue)
+					oldLimit, err = strconv.Atoi(oldValue)
 					if err != nil {
 						return fmt.Errorf("Cannot update key %q when using CPU pinning and the VM is running", key)
 					}
@@ -5370,16 +5407,61 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 					return fmt.Errorf("Cannot change CPU pinning when VM is running")
 				}
 
-				err = d.setCPUs(limit)
+				if limit <= oldLimit {
+					err = d.setCPUs(limit)
+					if err != nil {
+						return fmt.Errorf("Failed updating cpu limit: %w", err)
+					}
+
+					continue
+				}
+
+				// Check the raise can be applied now, and apply it last.
+				err = d.checkCPUsAvailable(limit)
 				if err != nil {
 					return fmt.Errorf("Failed updating cpu limit: %w", err)
 				}
-			} else if key == "limits.memory" {
-				err = d.updateMemoryLimit(value)
-				if err != nil {
+
+				cpuRaise = func() error {
+					// The vCPUs hotplugged before a failure are unplugged by setCPUs itself.
+					err := d.setCPUs(limit)
 					if err != nil {
-						return fmt.Errorf("Failed updating memory limit: %w", err)
+						return fmt.Errorf("Failed updating cpu limit: %w", err)
 					}
+
+					revert.Add(func() {
+						err := d.setCPUs(oldLimit)
+						if err != nil {
+							d.logger.Error("Failed reverting cpu limit", logger.Ctx{"limit": oldLimit, "err": err})
+						}
+					})
+
+					return nil
+				}
+			} else if key == "limits.memory" {
+				apply, undo, raise, err := d.updateMemoryLimit(value)
+				if err != nil {
+					return fmt.Errorf("Failed updating memory limit: %w", err)
+				}
+
+				if apply == nil {
+					continue
+				}
+
+				if raise {
+					memoryRaise = func() error {
+						// The balloon may have been resized even if waiting for the guest failed.
+						revert.Add(undo)
+
+						return apply()
+					}
+
+					continue
+				}
+
+				err = apply()
+				if err != nil {
+					return fmt.Errorf("Failed updating memory limit: %w", err)
 				}
 			} else if key == "security.csm" {
 				// Defer rebuilding nvram until next start.
@@ -5448,7 +5530,35 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 		}
 	}
 
+	// Apply the raised vCPUs and memory. Both depend on the guest, which can make them fail, so they
+	// must run before the root disk update below. On failure, they are reverted.
+	if cpuRaise != nil {
+		err = cpuRaise()
+		if err != nil {
+			return err
+		}
+	}
+
+	if memoryRaise != nil {
+		err = memoryRaise()
+		if err != nil {
+			return fmt.Errorf("Failed updating memory limit: %w", err)
+		}
+	}
+
+	// Update the root disk last, as a resize cannot be reverted. Only the database write may fail
+	// after this point: do not add any step here whose outcome the guest or the user controls.
+	err = rootDiskUpdate()
+	if err != nil {
+		return err
+	}
+
 	// Finally, apply the changes to the database.
+	// A user change of the instance itself was checked against the project restrictions and limits before it
+	// was applied, but the project or its profiles may have changed since. An update that only applies changed
+	// profiles was checked by the profile update.
+	checkProject := userRequested && instanceOwnConfigChanged(oldLocalConfig, d.localConfig, oldLocalDevices, d.localDevices, oldProfiles, d.profiles)
+
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Snapshots should update only their descriptions and expiry date.
 		if d.IsSnapshot() {
@@ -5458,6 +5568,11 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 		object, err := dbCluster.GetInstance(ctx, tx.Tx(), d.project.Name, d.name)
 		if err != nil {
 			return err
+		}
+
+		// Do not write to another instance that took over the name.
+		if object.ID != d.id {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q in project %q was replaced by another instance", d.name, d.project.Name)
 		}
 
 		object.Description = d.description
@@ -5490,7 +5605,16 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 			profileNames = append(profileNames, profile.Name)
 		}
 
-		return dbCluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		err = dbCluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		if err != nil {
+			return err
+		}
+
+		if checkProject {
+			return project.CheckProject(tx, d.project.Name)
+		}
+
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("Failed to update database: %w", err)
@@ -5535,20 +5659,22 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	return nil
 }
 
-// updateMemoryLimit live updates the VM's memory limit by reszing the balloon device.
-func (d *qemu) updateMemoryLimit(newLimit string) error {
+// updateMemoryLimit checks that the memory limit of the running VM can be set to newLimit by resizing the balloon
+// device. It returns a function that resizes it, or nil if there is nothing to do, a function that sets the balloon
+// back to its current size, and whether this raises the memory.
+func (d *qemu) updateMemoryLimit(newLimit string) (apply func() error, undo func(), raise bool, err error) {
 	if newLimit == "" {
-		return nil
+		return nil, nil, false, nil
 	}
 
 	if shared.IsTrue(d.expandedConfig["limits.memory.hugepages"]) {
-		return fmt.Errorf("Cannot live update memory limit when using huge pages")
+		return nil, nil, false, fmt.Errorf("Cannot live update memory limit when using huge pages")
 	}
 
 	// Check new size string is valid and convert to bytes.
 	newSizeBytes, err := units.ParseByteSizeString(newLimit)
 	if err != nil {
-		return fmt.Errorf("Invalid memory size: %w", err)
+		return nil, nil, false, fmt.Errorf("Invalid memory size: %w", err)
 	}
 
 	newSizeMB := newSizeBytes / 1024 / 1024
@@ -5556,60 +5682,72 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 	// Connect to the monitor.
 	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, d.getMonitorEventHandler())
 	if err != nil {
-		return err // The VM isn't running as no monitor socket available.
+		return nil, nil, false, err // The VM isn't running as no monitor socket available.
 	}
 
 	baseSizeBytes, err := monitor.GetMemorySizeBytes()
 	if err != nil {
-		return err
+		return nil, nil, false, err
 	}
 
 	baseSizeMB := baseSizeBytes / 1024 / 1024
 
 	curSizeBytes, err := monitor.GetMemoryBalloonSizeBytes()
 	if err != nil {
-		return err
+		return nil, nil, false, err
 	}
 
 	curSizeMB := curSizeBytes / 1024 / 1024
 
 	if curSizeMB == newSizeMB {
-		return nil
+		return nil, nil, false, nil
 	} else if baseSizeMB < newSizeMB {
-		return fmt.Errorf("Cannot increase memory size beyond boot time size when VM is running (Boot time size %dMiB, new size %dMiB)", baseSizeMB, newSizeMB)
+		return nil, nil, false, fmt.Errorf("Cannot increase memory size beyond boot time size when VM is running (Boot time size %dMiB, new size %dMiB)", baseSizeMB, newSizeMB)
 	}
 
-	// Set effective memory size.
-	err = monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
-	if err != nil {
-		return err
+	oldSizeBytes := curSizeBytes
+	undo = func() {
+		err := monitor.SetMemoryBalloonSizeBytes(oldSizeBytes)
+		if err != nil {
+			d.logger.Error("Failed reverting memory limit", logger.Ctx{"size": oldSizeBytes, "err": err})
+		}
 	}
 
-	// Changing the memory balloon can take time, so poll the effectice size to check it has shrunk within 1%
-	// of the target size, which we then take as success (it may still continue to shrink closer to target).
-	for i := 0; i < 10; i++ {
-		curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
+	apply = func() error {
+		// Set effective memory size.
+		err := monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
 		if err != nil {
 			return err
 		}
 
-		curSizeMB = curSizeBytes / 1024 / 1024
+		// Changing the memory balloon can take time, so poll the effectice size to check it has shrunk within 1%
+		// of the target size, which we then take as success (it may still continue to shrink closer to target).
+		for i := 0; i < 10; i++ {
+			curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
+			if err != nil {
+				return err
+			}
 
-		var diff int64
-		if curSizeMB < newSizeMB {
-			diff = newSizeMB - curSizeMB
-		} else {
-			diff = curSizeMB - newSizeMB
+			curSizeMB = curSizeBytes / 1024 / 1024
+
+			var diff int64
+			if curSizeMB < newSizeMB {
+				diff = newSizeMB - curSizeMB
+			} else {
+				diff = curSizeMB - newSizeMB
+			}
+
+			if diff <= (newSizeMB / 100) {
+				return nil // We reached to within 1% of our target size.
+			}
+
+			time.Sleep(500 * time.Millisecond)
 		}
 
-		if diff <= (newSizeMB / 100) {
-			return nil // We reached to within 1% of our target size.
-		}
-
-		time.Sleep(500 * time.Millisecond)
+		return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeMB)
 	}
 
-	return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeMB)
+	return apply, undo, newSizeMB > oldSizeBytes/1024/1024, nil
 }
 
 func (d *qemu) removeUnixDevices() error {
@@ -5660,7 +5798,7 @@ func (d *qemu) removeDiskDevices() error {
 		}
 
 		// Always try to unmount the host side.
-		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH)
+		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
 
 		// Remove the entry.
 		diskPath := filepath.Join(d.DevicesPath(), f.Name())
@@ -7635,7 +7773,10 @@ func (d *qemu) agentGetState() (*api.InstanceState, error) {
 
 // IsRunning returns whether or not the instance is running.
 func (d *qemu) IsRunning() bool {
-	return d.isRunningStatusCode(d.statusCode())
+	statusCode := d.statusCode()
+
+	// The QEMU process still exists in Error status, so it counts as running and only a forced stop removes it.
+	return d.isRunningStatusCode(statusCode) || statusCode == api.Error
 }
 
 // IsFrozen returns whether the instance frozen or not.
@@ -7972,6 +8113,16 @@ type cpuTopology struct {
 	nodes   map[uint64][]uint64
 }
 
+// nicQueueMax is the maximum number of queues the kernel allows on a TAP device.
+const nicQueueMax = 256
+
+// nicQueueCount returns the number of NIC queues to use for the given number of vCPUs.
+// The number of queues is the same as the number of vCPUs, with a minimum of two queues
+// and capped at the maximum number of queues supported by the kernel.
+func nicQueueCount(cpuCount int) int {
+	return min(max(cpuCount, 2), nicQueueMax)
+}
+
 // cpuTopology takes the CPU limit and computes the QEMU CPU topology.
 func (d *qemu) cpuTopology(limit string) (*cpuTopology, error) {
 	topology := &cpuTopology{}
@@ -7984,6 +8135,11 @@ func (d *qemu) cpuTopology(limit string) (*cpuTopology, error) {
 	// Check if pinned or floating.
 	nrLimit, err := strconv.Atoi(limit)
 	if err == nil {
+		// Bound the vCPU count to avoid unbounded loops and allocations for stored configurations.
+		if nrLimit < 1 || nrLimit >= validate.MaxCPUSetValue {
+			return nil, fmt.Errorf("Invalid CPU limit %q (must be between 1 and %d)", limit, validate.MaxCPUSetValue-1)
+		}
+
 		// We're not dealing with a pinned setup.
 		topology.sockets = 1
 		topology.cores = nrLimit
@@ -7992,14 +8148,19 @@ func (d *qemu) cpuTopology(limit string) (*cpuTopology, error) {
 		return topology, nil
 	}
 
-	// Get CPU topology.
-	cpus, err := resources.GetCPU()
+	// Expand the pins.
+	pins, err := resources.ParseCpuset(limit)
 	if err != nil {
 		return nil, err
 	}
 
-	// Expand the pins.
-	pins, err := resources.ParseCpuset(limit)
+	// An empty set (e.g. a reversed range such as "3-1") would result in an invalid topology.
+	if len(pins) == 0 {
+		return nil, fmt.Errorf("No CPUs requested: %s", limit)
+	}
+
+	// Get CPU topology.
+	cpus, err := resources.GetCPU()
 	if err != nil {
 		return nil, err
 	}
@@ -8529,6 +8690,25 @@ func (d *qemu) blockNodeName(name string) string {
 
 	// Apply the lxd_ prefix.
 	return fmt.Sprintf("%s%s", qemuBlockDevIDPrefix, name)
+}
+
+// checkCPUsAvailable checks that the running VM can be given count vCPUs.
+func (d *qemu) checkCPUsAvailable(count int) error {
+	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, d.getMonitorEventHandler())
+	if err != nil {
+		return err
+	}
+
+	cpus, err := monitor.QueryHotpluggableCPUs()
+	if err != nil {
+		return fmt.Errorf("Failed querying hotpluggable CPUs: %w", err)
+	}
+
+	if count > len(cpus) {
+		return fmt.Errorf("Cannot allocate more CPUs than available")
+	}
+
+	return nil
 }
 
 func (d *qemu) setCPUs(count int) error {

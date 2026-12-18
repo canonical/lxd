@@ -17,7 +17,7 @@ import (
 	"github.com/google/uuid"
 	liblxc "github.com/lxc/go-lxc"
 
-	"github.com/canonical/lxd/client"
+	lxd "github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
@@ -26,6 +26,7 @@ import (
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/migration"
+	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/seccomp"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/sys"
@@ -871,6 +872,12 @@ func CreateInternal(s *state.State, args db.InstanceArgs, clearLogDir bool) (Ins
 				return fmt.Errorf("Get instance %q in project %q", instanceName, args.Project)
 			}
 
+			// Snapshots copy the instance, so they are checked against what the instance stores.
+			err = cluster.CheckLimits(ctx, tx.Tx(), "instances", "instance", int64(instance.ID), args.Config, devices)
+			if err != nil {
+				return err
+			}
+
 			snapshot := cluster.InstanceSnapshot{
 				Project:      args.Project,
 				Instance:     instanceName,
@@ -917,6 +924,11 @@ func CreateInternal(s *state.State, args db.InstanceArgs, clearLogDir bool) (Ins
 			return nil
 		}
 
+		err = cluster.CheckLimits(ctx, tx.Tx(), "instances", "instance", -1, args.Config, devices)
+		if err != nil {
+			return err
+		}
+
 		// Create the instance entry.
 		dbInst = cluster.Instance{
 			Project:      args.Project,
@@ -954,6 +966,13 @@ func CreateInternal(s *state.State, args db.InstanceArgs, clearLogDir bool) (Ins
 		}
 
 		err = cluster.UpdateInstanceProfiles(ctx, tx.Tx(), int(instanceID), dbInst.Project, profileNames)
+		if err != nil {
+			return err
+		}
+
+		// Check the project restrictions and limits again now that the instance is recorded with its profiles,
+		// as the project or the profiles may have changed since the request was checked.
+		err = project.CheckProject(tx, args.Project)
 		if err != nil {
 			return err
 		}
@@ -1004,8 +1023,8 @@ func CreateInternal(s *state.State, args db.InstanceArgs, clearLogDir bool) (Ins
 
 	revert.Add(cleanup)
 
-	// Wipe any existing log for this instance name.
-	if clearLogDir {
+	// Wipe any existing log for this instance name. A snapshot's path is inside its parent's.
+	if clearLogDir && !inst.IsSnapshot() {
 		_ = os.RemoveAll(inst.LogPath())
 	}
 

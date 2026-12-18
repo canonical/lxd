@@ -987,6 +987,11 @@ func InterfaceRemove(nic string) error {
 
 // InterfaceExists returns true if network interface exists.
 func InterfaceExists(nic string) bool {
+	// Path-like names would resolve outside of /sys/class/net/.
+	if nic == "." || nic == ".." || strings.Contains(nic, "/") {
+		return false
+	}
+
 	if nic != "" && shared.PathExists(fmt.Sprintf("/sys/class/net/%s", nic)) {
 		return true
 	}
@@ -1004,6 +1009,16 @@ func IPInSlice(key net.IP, list []net.IP) bool {
 	return false
 }
 
+// subnetMaskSize returns the mask size of a subnet, with an IPv4-mapped IPv6 subnet sized as the IPv4 subnet it is.
+func subnetMaskSize(subnet *net.IPNet) (ones int, bits int) {
+	ones, bits = subnet.Mask.Size()
+	if bits == 128 && ones >= 96 && subnet.IP.To4() != nil {
+		return ones - 96, 32
+	}
+
+	return ones, bits
+}
+
 // SubnetContains returns true if outerSubnet contains innerSubnet.
 func SubnetContains(outerSubnet *net.IPNet, innerSubnet *net.IPNet) bool {
 	if outerSubnet == nil || innerSubnet == nil {
@@ -1014,8 +1029,8 @@ func SubnetContains(outerSubnet *net.IPNet, innerSubnet *net.IPNet) bool {
 		return false
 	}
 
-	outerOnes, outerBits := outerSubnet.Mask.Size()
-	innerOnes, innerBits := innerSubnet.Mask.Size()
+	outerOnes, outerBits := subnetMaskSize(outerSubnet)
+	innerOnes, innerBits := subnetMaskSize(innerSubnet)
 
 	// Check number of bits in mask match.
 	if innerBits != outerBits {
@@ -1137,6 +1152,10 @@ func ParsePortRange(r string) (int64, int64, error) {
 		return -1, -1, err
 	}
 
+	if base > 65535 {
+		return -1, -1, fmt.Errorf("Invalid port range %q, ports must be between 0 and 65535", r)
+	}
+
 	size := int64(1)
 	if len(entries) > 1 {
 		size, err = strconv.ParseInt(entries[1], 10, 64)
@@ -1146,6 +1165,10 @@ func ParsePortRange(r string) (int64, int64, error) {
 
 		if size <= base {
 			return -1, -1, fmt.Errorf("End port should be higher than start port")
+		}
+
+		if size > 65535 {
+			return -1, -1, fmt.Errorf("Invalid port range %q, ports must be between 0 and 65535", r)
 		}
 
 		size -= base

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/version"
@@ -204,6 +205,11 @@ func (c *Cluster) CreateNetworkACL(projectName string, info *api.NetworkACLsPost
 	}
 
 	err = c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_acls", "network_acl", -1, info.Config, nil)
+		if err != nil {
+			return err
+		}
+
 		// Insert a new Network ACL record.
 		result, err := tx.tx.Exec(`
 			INSERT INTO networks_acls (project_id, name, description, ingress, egress)
@@ -276,7 +282,12 @@ func (c *Cluster) UpdateNetworkACL(id int64, config *api.NetworkACLPut) error {
 	}
 
 	return c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		_, err := tx.tx.Exec(`
+		err := cluster.CheckLimits(ctx, tx.tx, "networks_acls", "network_acl", id, config.Config, nil)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.tx.Exec(`
 			UPDATE networks_acls
 			SET description=?, ingress = ?, egress = ?
 			WHERE id=?

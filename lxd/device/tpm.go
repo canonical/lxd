@@ -33,6 +33,30 @@ func tpmPathNameEncode(name string) string {
 	return strings.ReplaceAll(name, "/", "%2F")
 }
 
+// legacyTPMPIDFileName returns the swtpm PID file name used before the name was prefixed.
+func legacyTPMPIDFileName(deviceName string) string {
+	return tpmPathNameEncode(deviceName) + ".pid"
+}
+
+// MigrateLegacyTPMPIDFile renames a TPM device's unprefixed swtpm PID file to the prefixed name.
+// An upgrade patch uses it so that Stop can find an swtpm started before the name was prefixed.
+// It acts only when the legacy file exists, is a regular file owned by root and is not a mount point,
+// so a disk mounted at the legacy name is never renamed, which would reintroduce the name collision.
+func MigrateLegacyTPMPIDFile(devicesPath string, deviceName string) error {
+	legacyPath := filepath.Join(devicesPath, legacyTPMPIDFileName(deviceName))
+	currentPath := filepath.Join(devicesPath, tpmPIDFileName(deviceName))
+
+	return migrateLegacyPIDFile(legacyPath, currentPath, "")
+}
+
+// tpmPIDFileName returns the name of the swtpm PID file in the instance's devices directory.
+// A device name cannot start with a dot, so the leading dot keeps the name apart from any file or mount
+// that is named after a device, such as a disk mount or a PID file written before the name was prefixed.
+// The name is flattened, as nothing creates directories for it in the devices directory.
+func tpmPIDFileName(deviceName string) string {
+	return ".swtpm-" + filesystem.PathNameEncode(deviceName) + ".pid"
+}
+
 // CanMigrate returns whether the device can be migrated to any other cluster member.
 func (d *tpm) CanMigrate() bool {
 	return true
@@ -47,8 +71,8 @@ func (d *tpm) validateConfig(instConf instance.ConfigReader) error {
 	rules := map[string]func(string) error{}
 
 	if instConf.Type() == instancetype.Container {
-		rules["path"] = validate.Required(validate.IsNotEmpty, validate.IsNoParentPathComponent)
-		rules["pathrm"] = validate.Required(validate.IsNotEmpty, validate.IsNoParentPathComponent)
+		rules["path"] = validate.Required(validate.IsNotEmpty, validate.IsInstanceDevicePath, unixValidDestPath)
+		rules["pathrm"] = validate.Required(validate.IsNotEmpty, validate.IsInstanceDevicePath, unixValidDestPath)
 	} else {
 		rules["path"] = validate.Optional(validate.IsNotEmpty)
 		rules["pathrm"] = validate.Optional(validate.IsNotEmpty)
@@ -140,7 +164,7 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 	// Stop the TPM emulator if anything goes wrong.
 	revert.Add(func() { _ = proc.Stop() })
 
-	pidPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("%s.pid", escapedDeviceName))
+	pidPath := filepath.Join(d.inst.DevicesPath(), tpmPIDFileName(d.name))
 
 	err = proc.Save(pidPath)
 	if err != nil {
@@ -269,7 +293,7 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 
 	revert.Add(func() { _ = proc.Stop() })
 
-	pidPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("%s.pid", escapedDeviceName))
+	pidPath := filepath.Join(d.inst.DevicesPath(), tpmPIDFileName(d.name))
 
 	err = proc.Save(pidPath)
 	if err != nil {
@@ -283,8 +307,7 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 
 // Stop terminates the TPM emulator.
 func (d *tpm) Stop() (*deviceConfig.RunConfig, error) {
-	escapedDeviceName := tpmPathNameEncode(d.name)
-	pidPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("%s.pid", escapedDeviceName))
+	pidPath := filepath.Join(d.inst.DevicesPath(), tpmPIDFileName(d.name))
 	runConf := deviceConfig.RunConfig{}
 
 	defer func() { _ = os.Remove(pidPath) }()

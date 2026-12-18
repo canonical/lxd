@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/gorilla/mux"
 
@@ -295,6 +296,27 @@ func profilesPost(d *Daemon, r *http.Request) response.Response {
 			return fmt.Errorf("The profile already exists")
 		}
 
+		// Check the project restrictions in the transaction that records the profile, so that a concurrent
+		// change cannot record a profile the project does not allow. A project that inherits the profiles
+		// of the profile project is checked as well.
+		checkProjects := []string{p.Name}
+		requestProjectName := request.ProjectParam(r)
+		if requestProjectName != p.Name {
+			checkProjects = append(checkProjects, requestProjectName)
+		}
+
+		for _, checkProject := range checkProjects {
+			err = project.AllowProfileCreation(tx, checkProject, req)
+			if err != nil {
+				return err
+			}
+		}
+
+		err = dbCluster.CheckLimits(ctx, tx.Tx(), "profiles", "profile", -1, req.Config, devices)
+		if err != nil {
+			return err
+		}
+
 		profile := dbCluster.Profile{
 			Project:     p.Name,
 			Name:        req.Name,
@@ -468,7 +490,14 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 			return response.BadRequest(err)
 		}
 
-		err = doProfileUpdateCluster(s, p.Name, name, old)
+		err = doProfileUpdateCluster(r.Context(), s, p.Name, name, old)
+
+		// Tell the notifying member to revert the profile.
+		var revertErr profileRevertRequestError
+		if errors.As(err, &revertErr) {
+			return response.SmartError(api.StatusErrorf(http.StatusConflict, "%s", err.Error()))
+		}
+
 		return response.SmartError(err)
 	}
 
@@ -507,33 +536,69 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	err = doProfileUpdate(s, *p, name, id, profile, req)
+	// This also sets profile to the profile that got replaced.
+	profileUpdateErr := doProfileUpdate(s, *p, name, id, profile, req)
 
-	if err == nil && !isClusterNotification(r) {
-		err := profileUpdateNotify(s, p.Name, name, profile.ProfilePut)
-		if err != nil {
-			return response.SmartError(err)
-		}
+	// The profile is saved even when some local instances failed updating, so the other members must
+	// still apply it to their instances.
+	var instancesErr profileInstancesError
+	if profileUpdateErr != nil && !errors.As(profileUpdateErr, &instancesErr) {
+		return response.SmartError(profileUpdateErr)
+	}
+
+	err = profileUpdateNotify(r.Context(), s, p.Name, name, profile.Writable(), req)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	requestor := request.CreateRequestor(r)
 	s.Events.SendLifecycle(p.Name, lifecycle.ProfileUpdated.Event(name, p.Name, requestor, nil))
 
-	return response.SmartError(err)
+	return response.SmartError(profileUpdateErr)
 }
 
 // profileUpdateNotify notifies the other cluster members that a profile was updated, so that they apply it to
-// their instances. The old profile config is sent, as the new one is already in the database.
+// their instances. The old profile config is sent, as the new one (applied) is already in the database.
 // Members that are down are ignored.
-func profileUpdateNotify(s *state.State, projectName string, profileName string, old api.ProfilePut) error {
-	notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
-	if err != nil {
-		return err
+// If a member could not apply a lowered limit its project accounts for, it asks for a revert: the profile is
+// then restored, applied to the local instances and the other members are told about the revert.
+func profileUpdateNotify(ctx context.Context, s *state.State, projectName string, profileName string, old api.ProfilePut, applied api.ProfilePut) error {
+	notify := func(old api.ProfilePut) (error, error) {
+		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
+		if err != nil {
+			return nil, err
+		}
+
+		var revertErr error
+		var revertErrMu sync.Mutex
+
+		err = notifier(func(client lxd.InstanceServer) error {
+			err := client.UseProject(projectName).UpdateProfile(profileName, old, "")
+			if err != nil && api.StatusErrorCheck(err, http.StatusConflict) {
+				memberURL := ""
+				info, infoErr := client.GetConnectionInfo()
+				if infoErr == nil {
+					memberURL = info.URL
+				}
+
+				revertErrMu.Lock()
+				revertErr = fmt.Errorf("Cluster member %q: %w", memberURL, err)
+				revertErrMu.Unlock()
+
+				return nil
+			}
+
+			return err
+		})
+
+		return revertErr, err
 	}
 
-	return notifier(func(client lxd.InstanceServer) error {
-		return client.UseProject(projectName).UpdateProfile(profileName, old, "")
-	})
+	restore := func() error {
+		return profileUpdateRestore(ctx, s, projectName, profileName, applied, old)
+	}
+
+	return profileUpdateNotifyRevert(projectName, profileName, old, applied, notify, restore)
 }
 
 // swagger:operation PATCH /1.0/profiles/{name} profiles profile_patch
@@ -663,14 +728,25 @@ func profilePatch(d *Daemon, r *http.Request) response.Response {
 	}
 
 	requestor := request.CreateRequestor(r)
-	s.Events.SendLifecycle(p.Name, lifecycle.ProfileUpdated.Event(name, p.Name, requestor, nil))
 
-	err = doProfileUpdate(s, *p, name, id, profile, req)
+	// This also sets profile to the profile that got replaced.
+	profileUpdateErr := doProfileUpdate(s, *p, name, id, profile, req)
+
+	// The profile is saved even when some local instances failed updating, so the other members must
+	// still apply it to their instances.
+	var instancesErr profileInstancesError
+	if profileUpdateErr != nil && !errors.As(profileUpdateErr, &instancesErr) {
+		return response.SmartError(profileUpdateErr)
+	}
+
+	err = profileUpdateNotify(r.Context(), s, p.Name, name, profile.Writable(), req)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	return response.SmartError(profileUpdateNotify(s, p.Name, name, profile.ProfilePut))
+	s.Events.SendLifecycle(p.Name, lifecycle.ProfileUpdated.Event(name, p.Name, requestor, nil))
+
+	return response.SmartError(profileUpdateErr)
 }
 
 // swagger:operation POST /1.0/profiles/{name} profiles profile_post

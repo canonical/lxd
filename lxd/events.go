@@ -28,20 +28,22 @@ var eventsCmd = APIEndpoint{
 }
 
 type eventsServe struct {
-	req *http.Request
-	s   *state.State
+	req             *http.Request
+	s               *state.State
+	authConns       *authConnTracker
+	authConnTrusted func() bool
 }
 
 // Render starts event socket.
 func (r *eventsServe) Render(w http.ResponseWriter) error {
-	return eventsSocket(r.s, r.req, w)
+	return eventsSocket(r.s, r.authConns, r.authConnTrusted, r.req, w)
 }
 
 func (r *eventsServe) String() string {
 	return "event handler"
 }
 
-func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error {
+func eventsSocket(s *state.State, authConns *authConnTracker, authConnTrusted func() bool, r *http.Request, w http.ResponseWriter) error {
 	// Detect project mode.
 	projectName := request.QueryParam(r, "project")
 	allProjects := shared.IsTrue(request.QueryParam(r, "all-projects"))
@@ -80,6 +82,15 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 
 	if shared.StringInSlice(api.EventTypeLogging, types) && !s.Authorizer.UserIsAdmin(r) {
 		return api.StatusErrorf(http.StatusForbidden, "Forbidden")
+	}
+
+	// Keep each requested type once, as every event is matched against the whole list.
+	requestedTypes := types
+	types = []string{}
+	for _, entry := range eventTypes {
+		if shared.StringInSlice(entry, requestedTypes) {
+			types = append(types, entry)
+		}
 	}
 
 	l := logger.AddContext(logger.Ctx{"remote": r.RemoteAddr})
@@ -144,6 +155,13 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 		return nil
 	}
 
+	// If the caller authenticated with a TLS certificate, close this stream when that certificate no longer
+	// authenticates the caller.
+	if authConnTrusted != nil {
+		unregister := authConns.add(listener.Close, authConnTrusted)
+		defer unregister()
+	}
+
 	listener.Wait(r.Context())
 
 	return nil
@@ -183,5 +201,5 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func eventsGet(d *Daemon, r *http.Request) response.Response {
-	return &eventsServe{req: r, s: d.State()}
+	return &eventsServe{req: r, s: d.State(), authConns: d.authConns, authConnTrusted: d.authConnCheck(r)}
 }

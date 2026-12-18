@@ -50,6 +50,28 @@ func NewProcessWithFds(name string, args []string, stdin io.ReadCloser, stdout i
 	return &proc
 }
 
+// NewProcessFromPID returns a process object for a running process that was not started by this package.
+// It records the boot ID and start time of the process, so that a saved record whose PID was reused by
+// another process is not acted on once imported. It fails closed if either cannot be read.
+func NewProcessFromPID(name string, args []string, pid int) (*Process, error) {
+	starttime, err := processStartTime(pid)
+	if err != nil {
+		return nil, fmt.Errorf("Failed reading start time for PID %d: %w", pid, err)
+	}
+
+	bootID, err := currentBootID()
+	if err != nil {
+		return nil, fmt.Errorf("Failed reading current boot ID: %w", err)
+	}
+
+	proc := NewProcessWithFds(name, args, nil, nil, nil)
+	proc.PID = int64(pid)
+	proc.StartTime = starttime
+	proc.BootID = bootID
+
+	return proc, nil
+}
+
 // ImportProcess imports a saved process into a subprocess object.
 func ImportProcess(path string) (*Process, error) {
 	dat, err := os.ReadFile(path)
@@ -61,6 +83,33 @@ func ImportProcess(path string) (*Process, error) {
 	err = yaml.Unmarshal(dat, &proc)
 	if err != nil {
 		return nil, fmt.Errorf("Unable to parse YAML in PID file %q: %w", path, err)
+	}
+
+	if proc.PID <= 0 {
+		return nil, fmt.Errorf("%w %d in PID file %q", ErrBadPID, proc.PID, path)
+	}
+
+	if proc.BootID != "" {
+		bootID, err := currentBootID()
+		if err == nil {
+			if bootID != proc.BootID {
+				return &proc, nil
+			}
+		}
+	}
+
+	// On unix, FindProcess always returns successfully (with a 'done' process if pidfd_open
+	// returned with ESRCH).
+	proc.proc, _ = os.FindProcess(int(proc.PID))
+	if proc.StartTime != 0 {
+		starttime, err := processStartTime(int(proc.PID))
+		if err == nil {
+			if proc.StartTime != starttime {
+				_ = proc.proc.Release()
+				proc.proc = nil
+				return &proc, nil
+			}
+		}
 	}
 
 	return &proc, nil

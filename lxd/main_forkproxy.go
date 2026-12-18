@@ -241,11 +241,13 @@ void forkproxy(void)
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -453,10 +455,64 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 	if C.whoami == C.FORKPROXY_CHILD {
 		defer func() { _ = unix.Close(forkproxyUDSSockFDNum) }()
 
+		listenAddrGID := -1
+		listenAddrUID := -1
+
 		if lAddr.ConnType == "unix" && !lAddr.Abstract {
+			var listenDir *os.File
+			var listenName string
+
+			// Resolve the directory only once, local users may control part of the path.
+			for range 10 {
+				listenDir, listenName, err = openListenDir(lAddr.Address)
+				if !errors.Is(err, os.ErrNotExist) {
+					break
+				}
+
+				time.Sleep(500 * time.Millisecond)
+			}
+
+			if err != nil {
+				fmt.Printf("Error: Failed opening listen socket directory: %v\n", err)
+				return err
+			}
+
+			err = listenDir.Chdir()
+			_ = listenDir.Close()
+			if err != nil {
+				return err
+			}
+
+			// The prefix keeps a name starting with "@" from becoming an abstract socket.
+			lAddr.Address = "./" + listenName
+
 			err := os.Remove(lAddr.Address)
 			if err != nil && !os.IsNotExist(err) {
 				return err
+			}
+
+			if args[6] != "" {
+				listenAddrGID, err = strconv.Atoi(args[6])
+				if err != nil {
+					return err
+				}
+			}
+
+			if args[7] != "" {
+				listenAddrUID, err = strconv.Atoi(args[7])
+				if err != nil {
+					return err
+				}
+			}
+
+			if args[8] != "" {
+				listenAddrMode, err := strconv.ParseUint(args[8], 8, 32)
+				if err != nil {
+					return err
+				}
+
+				// Create the socket with its mode, as its path can be replaced before a later chmod.
+				unix.Umask(int(^listenAddrMode & 0777))
 			}
 		}
 
@@ -478,6 +534,13 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 				return err
 			}
 
+			if listenAddrGID != -1 || listenAddrUID != -1 {
+				err = chownUnixSocket(file, listenAddrUID, listenAddrGID)
+				if err != nil {
+					return err
+				}
+			}
+
 		sAgain:
 			err = netutils.AbstractUnixSendFd(forkproxyUDSSockFDNum, int(file.Fd()))
 			if err != nil {
@@ -490,47 +553,6 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 			}
 
 			_ = file.Close()
-		}
-
-		if lAddr.ConnType == "unix" && !lAddr.Abstract {
-			var err error
-
-			listenAddrGID := -1
-			if args[6] != "" {
-				listenAddrGID, err = strconv.Atoi(args[6])
-				if err != nil {
-					return err
-				}
-			}
-
-			listenAddrUID := -1
-			if args[7] != "" {
-				listenAddrUID, err = strconv.Atoi(args[7])
-				if err != nil {
-					return err
-				}
-			}
-
-			if listenAddrGID != -1 || listenAddrUID != -1 {
-				err = os.Chown(lAddr.Address, listenAddrUID, listenAddrGID)
-				if err != nil {
-					return err
-				}
-			}
-
-			var listenAddrMode os.FileMode
-			if args[8] != "" {
-				tmp, err := strconv.ParseUint(args[8], 8, 0)
-				if err != nil {
-					return err
-				}
-
-				listenAddrMode = os.FileMode(tmp)
-				err = os.Chmod(lAddr.Address, listenAddrMode)
-				if err != nil {
-					return err
-				}
-			}
 		}
 
 		return err
@@ -622,7 +644,15 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 	signal.Notify(sigs, unix.SIGTERM)
 
 	if lAddr.ConnType == "unix" && !lAddr.Abstract {
-		defer func() { _ = os.Remove(lAddr.Address) }()
+		defer func() {
+			listenDir, listenName, err := openListenDir(lAddr.Address)
+			if err != nil {
+				return
+			}
+
+			_ = unix.Unlinkat(int(listenDir.Fd()), listenName, 0)
+			_ = listenDir.Close()
+		}()
 	}
 
 	epFd := C.epoll_create1(C.EPOLL_CLOEXEC)
@@ -685,7 +715,7 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 				continue
 			}
 
-			err := listenerInstance(epFd, lAddr, cAddr, curFd, srcConn, args[11] == "true")
+			err := listenerInstance(epFd, lAddr, cAddr, curFd, srcConn, shared.IsTrue(args[11]))
 			if err != nil {
 				fmt.Printf("Warning: Failed to prepare new listener instance: %v\n", err)
 			}
@@ -947,6 +977,109 @@ func unixRelay(dst io.ReadWriteCloser, src io.ReadWriteCloser) {
 	<-chRecv
 }
 
+// openListenDir opens the directory of a unix socket path, only following symlinks owned by root.
+func openListenDir(path string) (*os.File, string, error) {
+	openFlags := unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC
+
+	dirPath, name := filepath.Split(path)
+	if name == "" {
+		return nil, "", fmt.Errorf("Invalid socket path %q", path)
+	}
+
+	root := "/"
+	if !strings.HasPrefix(dirPath, "/") {
+		root = "."
+	}
+
+	dirFd, err := unix.Open(root, openFlags|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, "", err
+	}
+
+	defer func() { _ = unix.Close(dirFd) }()
+
+	components := strings.Split(dirPath, "/")
+	links := 0
+
+	for len(components) > 0 {
+		component := components[0]
+		components = components[1:]
+
+		if component == "" || component == "." {
+			continue
+		}
+
+		// Directories are opened as such so that automounts get triggered.
+		fd, err := unix.Openat(dirFd, component, openFlags|unix.O_DIRECTORY, 0)
+		if err == nil {
+			_ = unix.Close(dirFd)
+			dirFd = fd
+
+			continue
+		}
+
+		if !errors.Is(err, unix.ENOTDIR) {
+			return nil, "", &os.PathError{Op: "open", Path: component, Err: err}
+		}
+
+		// Open without O_DIRECTORY so that symlinks can be told apart.
+		fd, err = unix.Openat(dirFd, component, openFlags, 0)
+		if err != nil {
+			return nil, "", &os.PathError{Op: "open", Path: component, Err: err}
+		}
+
+		var stat unix.Stat_t
+		err = unix.Fstat(fd, &stat)
+		if err != nil {
+			_ = unix.Close(fd)
+			return nil, "", err
+		}
+
+		if stat.Mode&unix.S_IFMT != unix.S_IFLNK {
+			_ = unix.Close(fd)
+			return nil, "", &os.PathError{Op: "open", Path: component, Err: unix.ENOTDIR}
+		}
+
+		if stat.Uid != 0 {
+			_ = unix.Close(fd)
+			return nil, "", fmt.Errorf("Refusing to follow symlink %q as it is not owned by root", component)
+		}
+
+		buf := make([]byte, unix.PathMax)
+		n, err := unix.Readlinkat(fd, "", buf)
+		_ = unix.Close(fd)
+		if err != nil {
+			return nil, "", err
+		}
+
+		links++
+		if links > 40 {
+			return nil, "", unix.ELOOP
+		}
+
+		target := string(buf[:n])
+		if strings.HasPrefix(target, "/") {
+			fd, err = unix.Open("/", openFlags|unix.O_DIRECTORY, 0)
+			if err != nil {
+				return nil, "", err
+			}
+
+			_ = unix.Close(dirFd)
+			dirFd = fd
+		}
+
+		components = append(strings.Split(target, "/"), components...)
+	}
+
+	// Hand over a duplicate as the descriptor used for the walk gets closed on return.
+	fd, err := unix.FcntlInt(uintptr(dirFd), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return os.NewFile(uintptr(fd), dirPath), name, nil
+}
+
 func tryListen(protocol string, addr string) (net.Listener, error) {
 	var listener net.Listener
 	var err error
@@ -1000,12 +1133,53 @@ func tryListenUDP(protocol string, addr string) (*os.File, error) {
 	return file, err
 }
 
-func getListenerFile(protocol string, addr string) (*os.File, error) {
-	if protocol == "udp" {
-		return tryListenUDP("udp", addr)
+// siocUnixFile is SIOCUNIXFILE from linux/un.h.
+const siocUnixFile = unix.SIOCPROTOPRIVATE
+
+// chownUnixSocket changes the owner of the socket file that the listener is bound to.
+func chownUnixSocket(listener *os.File, uid int, gid int) error {
+	// Get the socket file from the listener, as its path can be replaced. Needs CAP_NET_ADMIN.
+	fd, err := unix.IoctlRetInt(int(listener.Fd()), siocUnixFile)
+	if err != nil {
+		return fmt.Errorf("Failed opening socket file: %w", err)
 	}
 
-	listener, err := tryListen(protocol, addr)
+	defer func() { _ = unix.Close(fd) }()
+
+	err = unix.Fchownat(fd, "", uid, gid, unix.AT_EMPTY_PATH)
+	if err != nil {
+		return fmt.Errorf("Failed changing socket file owner: %w", err)
+	}
+
+	return nil
+}
+
+// listenNetwork returns the IPv4 only network for the IPv4 wildcard address, as Go
+// otherwise listens on IPv6 too.
+func listenNetwork(protocol string, addr string) string {
+	if protocol != "tcp" && protocol != "udp" {
+		return protocol
+	}
+
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return protocol
+	}
+
+	ip := net.ParseIP(host)
+	if ip == nil || ip.To4() == nil || !ip.IsUnspecified() {
+		return protocol
+	}
+
+	return protocol + "4"
+}
+
+func getListenerFile(protocol string, addr string) (*os.File, error) {
+	if protocol == "udp" {
+		return tryListenUDP(listenNetwork(protocol, addr), addr)
+	}
+
+	listener, err := tryListen(listenNetwork(protocol, addr), addr)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to listen on %s: %w", addr, err)
 	}

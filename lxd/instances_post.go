@@ -581,8 +581,8 @@ func createFromCopy(s *state.State, r *http.Request, projectName string, profile
 }
 
 func createFromBackup(s *state.State, r *http.Request, projectName string, data io.Reader, pool string, instanceName string) response.Response {
-	revert := revert.New()
-	defer revert.Fail()
+	reverter := revert.New()
+	defer reverter.Fail()
 
 	// Create temporary file to store uploaded backup data.
 	backupFile, err := os.CreateTemp(shared.VarPath("backups"), fmt.Sprintf("%s_", backup.WorkingDirPrefix))
@@ -591,10 +591,17 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	defer func() { _ = os.Remove(backupFile.Name()) }()
-	revert.Add(func() { _ = backupFile.Close() })
+	reverter.Add(func() { _ = backupFile.Close() })
 
 	// Stream uploaded backup data into temporary file.
-	_, err = io.Copy(backupFile, data)
+	uploadRes, err := reserveUploadSpace(r.Context(), s, projectName)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	reverter.Add(uploadRes.Release)
+
+	written, err := io.Copy(shared.NewQuotaWriter(backupFile, uploadRes.Budget()), data)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -622,8 +629,14 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 		defer func() { _ = os.Remove(tarFile.Name()) }()
 
-		// Decompress to tarFile temporary file.
-		err = archive.ExtractWithFds(s.OS, decomArgs[0], decomArgs[1:], nil, backupFile.Name(), nil, tarFile)
+		// Decompress to tarFile temporary file, bounded by the remaining upload budget while
+		// backupFile is still on disk.
+		decomBudget := uploadRes.Budget()
+		if decomBudget >= 0 {
+			decomBudget = max(decomBudget-written, 0)
+		}
+
+		err = archive.DecompressFile(s.OS, decomArgs[0], decomArgs[1:], backupFile.Name(), tarFile, decomBudget)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -634,6 +647,13 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 		// Replace the backup file handle with the handle to the tar file.
 		backupFile = tarFile
+
+		tarInfo, statErr := tarFile.Stat()
+		if statErr == nil {
+			uploadRes.Shrink(tarInfo.Size())
+		}
+	} else {
+		uploadRes.Shrink(written)
 	}
 
 	// Parse the backup information.
@@ -788,6 +808,12 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		return response.InternalError(err)
 	}
 
+	// Check that the instance name is not already in use before touching storage.
+	err = checkInstanceNameAvailable(r.Context(), s, bInfo.Project, bInfo.Name)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Ensure the backup's config included in the index reflects the current state.
 	// It is used later to create the actual backup's config.
 	err = backup.UpdateInstanceConfigInPlace(s.DB.Cluster, bInfo)
@@ -796,9 +822,10 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	// Copy reverter so far so we can use it inside run after this function has finished.
-	runRevert := revert.Clone()
+	runRevert := reverter.Clone()
 
 	run := func(op *operations.Operation) error {
+		defer uploadRes.Release()
 		defer func() { _ = backupFile.Close() }()
 		defer runRevert.Fail()
 
@@ -812,6 +839,24 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 			return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, pool.Driver().Info().Name)
 		}
 
+		// The volume is unpacked before the instance is created in the database, so serialize imports
+		// under the same name until the instance exists, and check the name again once holding the lock.
+		unlock, err := instanceOperationLock(s.ShutdownCtx, bInfo.Project, bInfo.Name)
+		if err != nil {
+			return err
+		}
+
+		defer unlock()
+
+		// Registered after the unlock so that a failed import is cleaned up while still holding the lock.
+		importRevert := revert.New()
+		defer importRevert.Fail()
+
+		err = checkInstanceNameAvailable(s.ShutdownCtx, s, bInfo.Project, bInfo.Name)
+		if err != nil {
+			return err
+		}
+
 		// Dump tarball to storage. Because the backup file is unpacked and restored onto the storage
 		// device before the instance is created in the database it is necessary to return two functions;
 		// a post hook that can be run once the instance has been created in the database to run any
@@ -822,7 +867,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 			return fmt.Errorf("Create instance from backup: %w", err)
 		}
 
-		runRevert.Add(revertHook)
+		importRevert.Add(revertHook)
 
 		err = internalImportFromBackup(s, bInfo, instanceName != "")
 		if err != nil {
@@ -835,7 +880,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		}
 
 		// Clean up created instance if the post hook fails below.
-		runRevert.Add(func() { _ = inst.Delete(true) })
+		importRevert.Add(func() { _ = inst.Delete(true) })
 
 		// Run the storage post hook to perform any final actions now that the instance has been created
 		// in the database (this normally includes unmounting volumes that were mounted).
@@ -847,6 +892,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 			}
 		}
 
+		importRevert.Success()
 		runRevert.Success()
 		return nil
 	}
@@ -859,8 +905,22 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		return response.InternalError(err)
 	}
 
-	revert.Success()
+	reverter.Success()
 	return operations.OperationResponse(op)
+}
+
+// checkInstanceNameAvailable returns a conflict error if an instance with the given name exists in the project.
+func checkInstanceNameAvailable(ctx context.Context, s *state.State, projectName string, instanceName string) error {
+	return s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		existingID, err := dbCluster.GetInstanceID(ctx, tx.Tx(), projectName, instanceName)
+		if err != nil && !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return fmt.Errorf("Failed checking for existing instance: %w", err)
+		} else if existingID > 0 {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q already exists", instanceName)
+		}
+
+		return nil
+	})
 }
 
 // swagger:operation POST /1.0/instances instances instances_post
@@ -1067,16 +1127,17 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 
 		// Load profiles.
 		if len(req.Profiles) > 0 {
-			profileFilters := make([]dbCluster.ProfileFilter, 0, len(req.Profiles))
+			seen := make(map[string]bool, len(req.Profiles))
 			for _, profileName := range req.Profiles {
-				profileName := profileName
-				profileFilters = append(profileFilters, dbCluster.ProfileFilter{
-					Project: &profileProject,
-					Name:    &profileName,
-				})
+				if seen[profileName] {
+					return api.StatusErrorf(http.StatusBadRequest, "Duplicate profile found in request")
+				}
+
+				seen[profileName] = true
 			}
 
-			dbProfiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), profileFilters...)
+			// Load all profiles of the project rather than building a query from the client provided list.
+			dbProfiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), dbCluster.ProfileFilter{Project: &profileProject})
 			if err != nil {
 				return err
 			}

@@ -16,16 +16,27 @@ import (
 	"github.com/canonical/lxd/shared/validate"
 )
 
-// unixHotplugIsOurDevice indicates whether the unixHotplug device event qualifies as part of our device.
-// This function is not defined against the unixHotplug struct type so that it can be used in event
-// callbacks without needing to keep a reference to the unixHotplug device struct.
-func unixHotplugIsOurDevice(config deviceConfig.Device, unixHotplug *UnixHotplugEvent) bool {
-	// Check if event matches criteria for this device, if not return.
-	if (config["vendorid"] != "" && config["vendorid"] != unixHotplug.Vendor) || (config["productid"] != "" && config["productid"] != unixHotplug.Product) {
+// unixHotplugDeviceMatch matches a unix-hotplug device based on vendorid and productid. USB bus and devices with a major number of 0 are ignored. This function is used to indicate whether a unix hotplug event qualifies as part of our registered devices, and to load matching devices.
+func unixHotplugDeviceMatch(config deviceConfig.Device, vendorid string, productid string, subsystem string, major uint32) bool {
+	match := false
+	vendorIDMatch := vendorid == config["vendorid"]
+	productIDMatch := productid == config["productid"]
+
+	// Ignore USB bus devices (handled by `usb` device type) since we don't want `unix-hotplug` and `usb` devices conflicting. We want to add all device nodes besides those with a `usb` subsystem.
+	// We ignore devices with a major number of 0, since this indicates they are unnamed devices (e.g. non-device mounts).
+	if strings.HasPrefix(subsystem, "usb") || major == 0 {
 		return false
 	}
 
-	return true
+	if config["vendorid"] != "" && config["productid"] != "" {
+		match = vendorIDMatch && productIDMatch
+	} else if config["vendorid"] != "" {
+		match = vendorIDMatch
+	} else if config["productid"] != "" {
+		match = productIDMatch
+	}
+
+	return match
 }
 
 type unixHotplug struct {
@@ -70,6 +81,8 @@ func (d *unixHotplug) Register() error {
 	// Extract variables needed to run the event hook so that the reference to this device
 	// struct is not needed to be kept in memory.
 	devicesPath := d.inst.DevicesPath()
+	projectName := d.inst.Project().Name
+	instanceName := d.inst.Name()
 	devConfig := d.config
 	deviceName := d.name
 	state := d.state
@@ -79,8 +92,13 @@ func (d *unixHotplug) Register() error {
 		runConf := deviceConfig.RunConfig{}
 
 		if e.Action == "add" {
-			if !unixHotplugIsOurDevice(devConfig, &e) {
+			if !unixHotplugDeviceMatch(devConfig, e.Vendor, e.Product, e.Subsystem, e.Major) {
 				return nil, nil
+			}
+
+			err := instanceCheckDevice(state, projectName, instanceName, deviceName, devConfig)
+			if err != nil {
+				return nil, err
 			}
 
 			if e.Subsystem == "block" {
@@ -208,26 +226,21 @@ func (d *unixHotplug) loadUnixDevice() *udev.Device {
 	}
 
 	devices, _ := e.Devices()
-	var device *udev.Device
 	for i := range devices {
-		device = devices[i]
+		device := devices[i]
 
-		if device == nil {
+		// We ignore devices without an associated device node file name, as this indicates they are not accessible via the standard interface in /dev/.
+		if device == nil || device.Devnum().Minor() == 0 || device.Devnode() == "" {
 			continue
 		}
 
-		devnum := device.Devnum()
-		if devnum.Major() == 0 || devnum.Minor() == 0 {
+		match := unixHotplugDeviceMatch(d.config, device.PropertyValue("ID_VENDOR_ID"), device.PropertyValue("ID_MODEL_ID"), device.Subsystem(), uint32(device.Devnum().Major()))
+
+		if !match {
 			continue
 		}
 
-		if device.Devnode() == "" {
-			continue
-		}
-
-		if !strings.HasPrefix(device.Subsystem(), "usb") {
-			return device
-		}
+		return device
 	}
 
 	return nil

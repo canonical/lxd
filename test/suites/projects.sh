@@ -188,7 +188,7 @@ test_projects_copy() {
   # Move storage volume between projects
   pool="lxdtest-$(basename "${LXD_DIR}")"
 
-  lxc --project foo storage volume create "${pool}" vol1
+  lxc --project foo storage volume create "${pool}" vol1 size=1MiB
   lxc --project foo --target-project bar storage volume move "${pool}"/vol1 "${pool}"/vol1
 
   # Moving a volume into a project must respect that project's limits.disk quota.
@@ -200,9 +200,34 @@ test_projects_copy() {
   lxc project unset bar limits.disk
   lxc --project foo --target-project bar storage volume move "${pool}"/vol2 "${pool}"/vol2
 
+  # A volume in use cannot move to another project, as devices only refer to volumes of their own project.
+  lxc --project foo storage volume create "${pool}" vol3 size=1MiB
+  lxc --project foo init testimage c2
+  lxc --project foo storage volume attach "${pool}" vol3 c2 /mnt
+  err="$(! lxc --project foo --target-project bar storage volume move "${pool}"/vol3 "${pool}"/vol3 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" = "Error: The storage volume is still in use" ]
+  lxc --project foo storage volume show "${pool}" vol3 > /dev/null
+  lxc --project foo storage volume detach "${pool}" vol3 c2
+  lxc --project foo --target-project bar storage volume move "${pool}"/vol3 "${pool}"/vol3
+  lxc --project foo delete c2
+
+  # A volume used by a profile is in use too, also when the move goes through a project without its own volumes.
+  lxc project create baz -c features.storage.volumes=false -c features.profiles=false -c features.images=false
+  lxc storage volume create "${pool}" vol4 size=1MiB
+  lxc profile create vol4-user
+  lxc profile device add vol4-user vol4 disk pool="${pool}" source=vol4 path=/mnt
+  err="$(! lxc --project baz --target-project bar storage volume move "${pool}"/vol4 "${pool}"/vol4 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" = "Error: The storage volume is still in use" ]
+  lxc storage volume show "${pool}" vol4 > /dev/null
+  lxc profile delete vol4-user
+  lxc --project baz --target-project bar storage volume move "${pool}"/vol4 "${pool}"/vol4
+  lxc project delete baz
+
   # Clean things up
   lxc --project bar storage volume delete "${pool}" vol1
   lxc --project bar storage volume delete "${pool}" vol2
+  lxc --project bar storage volume delete "${pool}" vol3
+  lxc --project bar storage volume delete "${pool}" vol4
   lxc project delete foo
   lxc project delete bar
 }
@@ -742,6 +767,14 @@ test_projects_limits() {
   ! lxc config device set c2 root size 110MiB || false
   ! lxc storage volume set "${pool}" v1 size 110MiB || false
 
+  sub_test "Volume PATCH is bounded by limits.disk"
+  if lxc query --wait -X PATCH "/1.0/storage-pools/${pool}/volumes/custom/v1?project=p1" --data '{\"config\": {\"size\": \"110MiB\"}}'; then
+    echo "ERROR: Volume PATCH exceeding limits.disk succeeded"
+    exit 1
+  fi
+
+  [ "$(lxc storage volume get "${pool}" v1 size)" = "50MiB" ]
+
   # Can't create a custom volume without specifying a size.
   ! lxc storage volume create "${pool}" v2 || false
 
@@ -934,6 +967,14 @@ test_projects_restrictions() {
   deps/import-busybox --project p1 --alias testimage
   fingerprint="$(lxc image list -c f --format json | jq -r .[0].fingerprint)"
 
+  # An empty restriction value is the same as an unset key, so enabling restrictions must still refuse the
+  # host path disk of an existing instance.
+  lxc init --empty c-disk
+  lxc config device add c-disk host-path disk source="${TEST_DIR}" path=/mnt
+  ! lxc query --request PATCH /1.0/projects/p1 --data '{\"config\": {\"restricted\": \"true\", \"restricted.devices.disk\": \"\"}}' || false
+  [ "$(lxc project get p1 restricted)" = "false" ]
+  lxc delete c-disk
+
   # Add a volume.
   lxc storage volume create "${pool}" "v-proj$$"
 
@@ -942,6 +983,7 @@ test_projects_restrictions() {
 
   # It's not possible to create nested containers.
   ! lxc profile set default security.nesting=true || false
+  ! lxc query -X POST -d '{\"name\": \"nested\", \"config\": {\"security.nesting\": \"true\"}}' "/1.0/profiles?project=p1" || false
   ! lxc init testimage c1 -c security.nesting=true || false
 
   # It's not possible to use forbidden low-level options

@@ -319,6 +319,26 @@ func GetImageSpaceBudget(tx *db.ClusterTx, projectName string) (int64, error) {
 		return -1, nil
 	}
 
+	return getSpaceBudget(info)
+}
+
+// GetSpaceBudget returns how much disk space is left in the given project under "limits.disk".
+//
+// If no limit is in place, return -1.
+func GetSpaceBudget(tx *db.ClusterTx, projectName string) (int64, error) {
+	info, err := FetchProject(tx, projectName, true)
+	if err != nil {
+		return -1, err
+	}
+
+	if info == nil {
+		return -1, nil
+	}
+
+	return getSpaceBudget(info)
+}
+
+func getSpaceBudget(info *ProjectInfo) (int64, error) {
 	// If "limits.disk" is not set, the budget is unlimited.
 	if info.Project.Config["limits.disk"] == "" {
 		return -1, nil
@@ -342,11 +362,7 @@ func GetImageSpaceBudget(tx *db.ClusterTx, projectName string) (int64, error) {
 		return -1, err
 	}
 
-	if totals["limits.disk"] < quota {
-		return quota - totals["limits.disk"], nil
-	}
-
-	return 0, nil
+	return max(quota-totals["limits.disk"], 0), nil
 }
 
 // Check that we would not violate the project limits or restrictions if we
@@ -357,7 +373,8 @@ func checkRestrictionsAndAggregateLimits(info *ProjectInfo) error {
 	aggregateKeys := []string{}
 	isRestricted := false
 	for key, value := range info.Project.Config {
-		if shared.StringInSlice(key, allAggregateLimits) {
+		// Check that the key is a known limits key and the value is not empty.
+		if value != "" && shared.StringInSlice(key, allAggregateLimits) {
 			aggregateKeys = append(aggregateKeys, key)
 			continue
 		}
@@ -476,6 +493,9 @@ func parseHostIDMapRange(isUID bool, isGID bool, listValue string) ([]idmap.Idma
 
 // Check that the project's restrictions are not violated across the given
 // instances and profiles.
+// nicMaxListEntries is the maximum number of addresses or routes of a NIC in a restricted project.
+const nicMaxListEntries = 256
+
 func checkRestrictions(project api.Project, instances []api.Instance, profiles []api.Profile) error {
 	containerConfigChecks := map[string]func(value string) error{}
 	devicesChecks := map[string]func(value map[string]string) error{}
@@ -486,11 +506,11 @@ func checkRestrictions(project api.Project, instances []api.Instance, profiles [
 
 	for i := range allRestrictions {
 		// Check if this particular restriction is defined explicitly in the project config.
-		// If not, use the default value. Assign to local var so it doesn't change to the default value of
-		// another restriction by time check functions run.
+		// If not, or if its value is empty, use the default value. Assign to local var so it doesn't change to
+		// the default value of another restriction by time check functions run.
 		restrictionKey := i
-		restrictionValue, ok := project.Config[restrictionKey]
-		if !ok {
+		restrictionValue := project.Config[restrictionKey]
+		if restrictionValue == "" {
 			restrictionValue = allRestrictions[restrictionKey]
 		}
 
@@ -636,6 +656,21 @@ func checkRestrictions(project api.Project, instances []api.Instance, profiles [
 				} else if device["parent"] != "" {
 					if !NetworkAllowed(project.Config, device["parent"], false) {
 						return fmt.Errorf("Network not allowed in project")
+					}
+				}
+
+				// Each address and route of a NIC is set up on the host or in OVN. The NIC type is not checked
+				// because it is inferred from the network when "network" is set.
+				for _, key := range []string{"ipv4.address", "ipv6.address", "ipv4.routes", "ipv6.routes", "ipv4.routes.external", "ipv6.routes.external"} {
+					count := 0
+					for _, entry := range strings.Split(device[key], ",") {
+						if strings.TrimSpace(entry) != "" {
+							count++
+						}
+					}
+
+					if count > nicMaxListEntries {
+						return fmt.Errorf("Too many entries in %q (%d), the limit is %d", key, count, nicMaxListEntries)
 					}
 				}
 
@@ -924,8 +959,20 @@ func isVMLowLevelOptionForbidden(key string) bool {
 
 // AllowInstanceUpdate returns an error if any project-specific limit or
 // restriction is violated when updating an existing instance.
-func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
+func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, instanceID int, req api.InstancePut) error {
 	var updatedInstance *api.Instance
+	var currentConfig map[string]string
+
+	// The checks below use the type of the named instance, so it must be the instance being updated.
+	currentID, err := cluster.GetInstanceID(context.TODO(), tx.Tx(), projectName, instanceName)
+	if err != nil {
+		return err
+	}
+
+	if int(currentID) != instanceID {
+		return api.StatusErrorf(http.StatusConflict, "Instance %q in project %q was replaced by another instance", instanceName, projectName)
+	}
+
 	info, err := FetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -940,6 +987,9 @@ func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 		if instance.Name != instanceName {
 			continue
 		}
+
+		// Compare the volatile.* keys against the recorded config rather than a copy loaded earlier.
+		currentConfig = instance.Config
 
 		info.Instances[i].Profiles = req.Profiles
 		info.Instances[i].Config = req.Config
@@ -975,7 +1025,7 @@ func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 
 // AllowVolumeUpdate returns an error if any project-specific limit or
 // restriction is violated when updating an existing custom volume.
-func AllowVolumeUpdate(tx *db.ClusterTx, projectName, volumeName string, req api.StorageVolumePut, currentConfig map[string]string) error {
+func AllowVolumeUpdate(tx *db.ClusterTx, projectName, poolName, volumeName string, req api.StorageVolumePut, currentConfig map[string]string) error {
 	info, err := FetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -997,7 +1047,7 @@ func AllowVolumeUpdate(tx *db.ClusterTx, projectName, volumeName string, req api
 
 	// Change the volume being updated.
 	for i, volume := range info.Volumes {
-		if volume.Name != volumeName {
+		if volume.PoolName != poolName || volume.Name != volumeName {
 			continue
 		}
 
@@ -1007,6 +1057,51 @@ func AllowVolumeUpdate(tx *db.ClusterTx, projectName, volumeName string, req api
 	err = checkRestrictionsAndAggregateLimits(info)
 	if err != nil {
 		return fmt.Errorf("Failed checking if volume update allowed: %w", err)
+	}
+
+	return nil
+}
+
+// CheckProject returns an error if the project's current instances, profiles and volumes violate its restrictions
+// or aggregate limits. It is meant to run in the transaction that records a new or changed instance or volume, as
+// the project or its profiles may have changed since the request was checked.
+func CheckProject(tx *db.ClusterTx, projectName string) error {
+	info, err := FetchProject(tx, projectName, true)
+	if err != nil {
+		return err
+	}
+
+	if info == nil {
+		return nil
+	}
+
+	return checkRestrictionsAndAggregateLimits(info)
+}
+
+// AllowProfileCreation checks that project limits and restrictions are not
+// violated when creating a profile.
+func AllowProfileCreation(tx *db.ClusterTx, projectName string, req api.ProfilesPost) error {
+	info, err := FetchProject(tx, projectName, true)
+	if err != nil {
+		return err
+	}
+
+	if info == nil {
+		return nil
+	}
+
+	// Add the profile being created.
+	info.Profiles = append(info.Profiles, api.Profile{
+		Name: req.Name,
+		ProfilePut: api.ProfilePut{
+			Config:  req.Config,
+			Devices: req.Devices,
+		},
+	})
+
+	err = checkRestrictionsAndAggregateLimits(info)
+	if err != nil {
+		return fmt.Errorf("Failed checking if profile creation allowed: %w", err)
 	}
 
 	return nil
@@ -1056,68 +1151,29 @@ func AllowProjectUpdate(tx *db.ClusterTx, projectName string, config map[string]
 		return err
 	}
 
-	info.Instances, err = expandInstancesConfigAndDevices(info.Instances, info.Profiles)
+	// Set the fetched project's config to new config for validation.
+	info.Project.Config = config
+
+	// Check instance restrictions and aggregate limits affected by instance-level values.
+	// This function will also set the "Instances" field for the fetched project.
+	err = checkRestrictionsAndAggregateLimits(info)
 	if err != nil {
-		return err
+		return fmt.Errorf("Conflict detected when updating project %q: %w", projectName, err)
 	}
 
-	// List of keys that need to check aggregate values across all project
-	// instances.
-	aggregateKeys := []string{}
-
+	// Handle the changed project limits not yet checked.
 	for _, key := range changed {
-		if strings.HasPrefix(key, "restricted.") {
-			project := api.Project{
-				Name: projectName,
-				ProjectPut: api.ProjectPut{
-					Config: config,
-				},
-			}
-
-			err := checkRestrictions(project, info.Instances, info.Profiles)
-			if err != nil {
-				return fmt.Errorf("Conflict detected when changing %q in project %q: %w", key, projectName, err)
-			}
-
-			continue
-		}
-
 		switch key {
 		case "limits.instances":
 			err := validateTotalInstanceCountLimit(info.Instances, config[key], projectName)
 			if err != nil {
-				return fmt.Errorf("Can't change limits.instances in project %q: %w", projectName, err)
-			}
-
-		case "limits.containers":
-			fallthrough
-		case "limits.virtual-machines":
-			err := validateInstanceCountLimit(info.Instances, key, config[key], projectName)
-			if err != nil {
 				return fmt.Errorf("Can't change %q in project %q: %w", key, projectName, err)
 			}
 
-		case "limits.processes":
-			fallthrough
-		case "limits.cpu":
-			fallthrough
-		case "limits.memory":
-			fallthrough
-		case "limits.disk":
-			aggregateKeys = append(aggregateKeys, key)
-		}
-	}
-
-	if len(aggregateKeys) > 0 {
-		totals, err := getTotalsAcrossProjectEntities(info, aggregateKeys, false)
-		if err != nil {
-			return err
-		}
-
-		for _, key := range aggregateKeys {
-			err := validateAggregateLimit(totals, key, config[key])
+		case "limits.containers", "limits.virtual-machines":
+			err := validateInstanceCountLimit(info.Instances, key, config[key], projectName)
 			if err != nil {
-				return err
+				return fmt.Errorf("Can't change %q in project %q: %w", key, projectName, err)
 			}
 		}
 	}
@@ -1181,28 +1237,6 @@ func validateInstanceCountLimit(instances []api.Instance, key, value, project st
 var countConfigInstanceType = map[string]api.InstanceType{
 	"limits.containers":       api.InstanceTypeContainer,
 	"limits.virtual-machines": api.InstanceTypeVM,
-}
-
-// Validates an aggregate limit, checking that the new value is not below the
-// current total amount.
-func validateAggregateLimit(totals map[string]int64, key, value string) error {
-	if value == "" {
-		return nil
-	}
-
-	parser := aggregateLimitConfigValueParsers[key]
-	limit, err := parser(value)
-	if err != nil {
-		return fmt.Errorf("Invalid value %q for limit %q: %w", value, key, err)
-	}
-
-	total := totals[key]
-	if limit < total {
-		printer := aggregateLimitConfigValuePrinters[key]
-		return fmt.Errorf("%q is too low: current total is %q", key, printer(total))
-	}
-
-	return nil
 }
 
 // Return true if the project has some limits or restrictions set.
@@ -1492,21 +1526,6 @@ var aggregateLimitConfigValueParsers = map[string]func(string) (int64, error){
 	},
 }
 
-var aggregateLimitConfigValuePrinters = map[string]func(int64) string{
-	"limits.memory": func(limit int64) string {
-		return units.GetByteSizeStringIEC(limit, 1)
-	},
-	"limits.processes": func(limit int64) string {
-		return fmt.Sprintf("%d", limit)
-	},
-	"limits.cpu": func(limit int64) string {
-		return fmt.Sprintf("%d", limit)
-	},
-	"limits.disk": func(limit int64) string {
-		return units.GetByteSizeStringIEC(limit, 1)
-	},
-}
-
 // FilterUsedBy filters a UsedBy list based on project access.
 func FilterUsedBy(authorizer auth.Authorizer, r *http.Request, entries []string) []string {
 	// Shortcut for admins and non-RBAC environments.
@@ -1548,8 +1567,9 @@ func projectHasRestriction(project *api.Project, restrictionKey string, blockVal
 		return false
 	}
 
-	restrictionValue, ok := project.Config[restrictionKey]
-	if !ok {
+	// An empty value is the same as an unset key.
+	restrictionValue := project.Config[restrictionKey]
+	if restrictionValue == "" {
 		restrictionValue = allRestrictions[restrictionKey]
 	}
 

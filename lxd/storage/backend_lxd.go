@@ -490,15 +490,11 @@ func (b *lxdBackend) ApplyPatch(name string) error {
 // stripImageMetadata strips disallowed entries from an unpacked image directory and errors if any were found.
 func stripImageMetadata(path string) error {
 	disallowed, err := filesystem.CheckInstanceMetadata(path, false, true)
-	if err != nil {
-		return err
-	}
-
 	if len(disallowed) > 0 {
-		return fmt.Errorf("Image metadata contained disallowed entries: %v", disallowed)
+		err = errors.Join(fmt.Errorf("Image metadata contained disallowed entries: %v", disallowed), err)
 	}
 
-	return nil
+	return err
 }
 
 // stripVolumeMetadata mounts the instance volume (or snapshot), checks and (for writable volumes)
@@ -517,16 +513,12 @@ func (b *lxdBackend) stripVolumeMetadata(vol drivers.Volume, op *operations.Oper
 
 	return vol.MountTask(func(mountPath string, _ *operations.Operation) error {
 		disallowed, err := filesystem.CheckInstanceMetadata(mountPath, isVM, remove)
-		if err != nil {
-			return err
-		}
-
 		if len(disallowed) > 0 {
 			b.logger.Warn("Disallowed entries found in instance metadata", logger.Ctx{"volume": vol.Name(), "paths": disallowed})
-			return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
+			err = errors.Join(fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed), err)
 		}
 
-		return nil
+		return err
 	}, op)
 }
 
@@ -814,6 +806,14 @@ func (b *lxdBackend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.
 		sourceSnapshots = append(sourceSnapshots, b.GetVolume(volType, contentType, snapshotStorageName, volSnap.Config))
 	}
 
+	// Refuse to take over the path of an existing instance whose volume lives elsewhere, such as on
+	// another pool. A dangling symlink is a leftover and may be replaced.
+	symlinkPath := InstancePath(instanceType, srcBackup.Project, srcBackup.Name, false)
+	symlinkTarget, err := os.Readlink(symlinkPath)
+	if err == nil && symlinkTarget != vol.MountPath() && shared.PathExists(symlinkTarget) {
+		return nil, nil, api.StatusErrorf(http.StatusConflict, "Cannot restore instance %q, it already exists on another storage pool", srcBackup.Name)
+	}
+
 	importRevert := revert.New()
 	defer importRevert.Fail()
 
@@ -915,7 +915,7 @@ func (b *lxdBackend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.
 			var volumeSnapExpiryDate time.Time
 
 			// Check if snapshot volume config is available for restore and matches snapshot name.
-			if srcBackup.Config != nil && len(srcBackup.Config.VolumeSnapshots) >= i-1 && srcBackup.Config.VolumeSnapshots[i] != nil && srcBackup.Config.VolumeSnapshots[i].Name == backupFileSnap {
+			if srcBackup.Config != nil && len(srcBackup.Config.VolumeSnapshots) > i && srcBackup.Config.VolumeSnapshots[i] != nil && srcBackup.Config.VolumeSnapshots[i].Name == backupFileSnap {
 				volumeSnapDescription = srcBackup.Config.VolumeSnapshots[i].Description
 				volumeSnapConfig = srcBackup.Config.VolumeSnapshots[i].Config
 
@@ -1774,6 +1774,14 @@ func (b *lxdBackend) RefreshInstance(inst instance.Instance, src instance.Instan
 		volCopy := drivers.NewVolumeCopy(vol, targetSnapshots...)
 		srcVolCopy := drivers.NewVolumeCopy(srcVol, sourceSnapshots...)
 
+		// A failed refresh cannot be reverted, so strip whatever it left behind in the instance volume.
+		revert.Add(func() {
+			err := b.stripVolumeMetadata(vol, op)
+			if err != nil {
+				l.Warn("Failed stripping instance metadata after failed refresh", logger.Ctx{"err": err})
+			}
+		})
+
 		err = b.driver.RefreshVolume(volCopy, srcVolCopy, snapshotNames, allowInconsistent, op)
 		if err != nil {
 			return err
@@ -2146,7 +2154,7 @@ func (b *lxdBackend) CreateInstanceFromMigration(inst instance.Instance, conn io
 
 			// If the source snapshot config is available, use that.
 			if srcInfo != nil && srcInfo.Config != nil {
-				if len(srcInfo.Config.VolumeSnapshots) >= i-1 && srcInfo.Config.VolumeSnapshots[i] != nil && srcInfo.Config.VolumeSnapshots[i].Name == snapName {
+				if len(srcInfo.Config.VolumeSnapshots) > i && srcInfo.Config.VolumeSnapshots[i] != nil && srcInfo.Config.VolumeSnapshots[i].Name == snapName {
 					// Check if snapshot volume config is available then use it.
 					snapDescription = srcInfo.Config.VolumeSnapshots[i].Description
 					snapConfig = srcInfo.Config.VolumeSnapshots[i].Config
@@ -2276,6 +2284,16 @@ func (b *lxdBackend) CreateInstanceFromMigration(inst instance.Instance, conn io
 				newSnapshots = append(newSnapshots, snapVol)
 			}
 		}
+	}
+
+	// A failed refresh cannot be reverted, so strip whatever it left behind in the instance volume.
+	if args.Refresh && !isRemoteClusterMove {
+		revert.Add(func() {
+			err := b.stripVolumeMetadata(vol, op)
+			if err != nil {
+				l.Warn("Failed stripping instance metadata after failed refresh", logger.Ctx{"err": err})
+			}
+		})
 	}
 
 	err = b.driver.CreateVolumeFromMigration(volCopy, conn, args, &preFiller, op)
@@ -3190,7 +3208,7 @@ func (b *lxdBackend) CreateInstanceSnapshot(inst instance.Instance, src instance
 
 	// Lock this operation to ensure that the only one snapshot is made at the time.
 	// Other operations will wait for this one to finish.
-	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("CreateInstanceSnapshot", b.name, vol.Type(), contentType, src.Name()))
+	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("CreateInstanceSnapshot", b.name, vol.Type(), contentType, project.Instance(src.Project().Name, src.Name())))
 	if err != nil {
 		return err
 	}
@@ -3439,6 +3457,14 @@ func (b *lxdBackend) RestoreInstanceSnapshot(inst instance.Instance, src instanc
 
 	snapshotStorageName := project.StorageVolume(src.Project().Name, dbSnapVol.Name)
 	snapVol := b.GetVolume(volType, contentType, snapshotStorageName, dbSnapVol.Config)
+
+	// A failed restore cannot be reverted, so strip whatever it left behind in the instance volume.
+	revert.Add(func() {
+		err := b.stripVolumeMetadata(vol, op)
+		if err != nil {
+			l.Warn("Failed stripping instance metadata after failed restore", logger.Ctx{"err": err})
+		}
+	})
 
 	err = b.driver.RestoreVolume(vol, snapVol, op)
 	if err != nil {
@@ -4383,6 +4409,12 @@ func (b *lxdBackend) CreateCustomVolumeFromMigration(projectName string, conn io
 		}
 	}
 
+	// Refuse snapshots from the migration source for content types that do not support them.
+	contentType := drivers.ContentType(args.ContentType)
+	if len(args.Snapshots) > 0 && contentType != drivers.ContentTypeFS && contentType != drivers.ContentTypeBlock {
+		return fmt.Errorf("Volume of content type %q does not support snapshots", contentType)
+	}
+
 	var volumeConfig map[string]string
 
 	// Check if the volume exists in database.
@@ -4476,7 +4508,7 @@ func (b *lxdBackend) CreateCustomVolumeFromMigration(projectName string, conn io
 			// If the source snapshot config is available, use that.
 			if srcInfo != nil && srcInfo.Config != nil {
 				for _, srcSnap := range srcInfo.Config.VolumeSnapshots {
-					if srcSnap.Name != snapName {
+					if srcSnap == nil || srcSnap.Name != snapName {
 						continue
 					}
 
@@ -4666,6 +4698,14 @@ func (b *lxdBackend) UpdateCustomVolume(projectName string, volName string, newD
 
 	// Get the volume name on storage.
 	volStorageName := project.StorageVolume(projectName, volName)
+
+	// Serialize updates, so that one cannot record a config that another has since changed on storage.
+	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("UpdateCustomVolume", b.name, drivers.VolumeTypeCustom, "", volStorageName))
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
 
 	// Get current config to compare what has changed.
 	curVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
@@ -5067,6 +5107,15 @@ func (b *lxdBackend) CreateCustomVolumeSnapshot(projectName, volName string, new
 
 	fullSnapshotName := drivers.GetSnapshotVolumeName(volName, newSnapshotName)
 
+	// Lock this operation to ensure that only one snapshot is made at a time.
+	// Lock before loading the volume as it may be replaced while waiting.
+	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("CreateCustomVolumeSnapshot", b.name, drivers.VolumeTypeCustom, "", project.StorageVolume(projectName, volName)))
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
 	// Check snapshot volume doesn't exist already.
 	volume, err := VolumeDBGet(b, projectName, fullSnapshotName, drivers.VolumeTypeCustom)
 	if err != nil && !response.IsNotFoundError(err) {
@@ -5114,15 +5163,6 @@ func (b *lxdBackend) CreateCustomVolumeSnapshot(projectName, volName string, new
 	}
 
 	revert.Add(func() { _ = VolumeDBDelete(b, projectName, fullSnapshotName, drivers.VolumeTypeCustom) })
-
-	// Lock this operation to ensure that the only one snapshot is made at the time.
-	// Other operations will wait for this one to finish.
-	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("CreateCustomVolumeSnapshot", b.name, vol.Type(), contentType, volName))
-	if err != nil {
-		return err
-	}
-
-	defer unlock()
 
 	// Create the snapshot on the storage device.
 	err = b.driver.CreateVolumeSnapshot(vol, op)

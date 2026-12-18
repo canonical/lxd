@@ -347,8 +347,14 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 		// VolumeTargetArgs. So if VoluneOnly was requested, do not populate them.
 		if !args.VolumeOnly {
 			volTargetArgs.Snapshots = make([]string, 0, len(args.Snapshots))
-			for _, snap := range args.Snapshots {
-				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, *snap.Name)
+			for i, snap := range args.Snapshots {
+				// The snapshots are provided by the migration source and may be nil or unnamed.
+				snapName := snap.GetName()
+				if snapName == "" {
+					return fmt.Errorf("Invalid snapshot at index %d in migration header", i)
+				}
+
+				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, snapName)
 			}
 		}
 
@@ -414,7 +420,14 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 		return err
 	}
 
-	restore := make(chan error)
+	// The channel is buffered so that the worker can always end, also when the sink returns before it reads the result.
+	restore := make(chan error, 1)
+
+	// endTransfer closes the connections and waits for the worker, so that no filesystem write continues after return.
+	endTransfer := func() {
+		c.disconnect()
+		<-restore //nolint:errcheck // The transfer already failed, so the error of the worker is not needed.
+	}
 
 	go func(c *migrationSink) {
 		// We do the fs receive in parallel so we don't have to reason about when to receive
@@ -462,7 +475,8 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 		select {
 		case err = <-restore:
 			if err != nil {
-				c.disconnect()
+				// Tell the source why the transfer failed so that it can report it in push mode.
+				c.sendControl(err)
 				return err
 			}
 
@@ -472,13 +486,13 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 			return nil
 		case msg := <-c.controlChannel():
 			if msg.Err != nil {
-				c.disconnect()
+				endTransfer()
 
 				return fmt.Errorf("Got error reading migration source: %w", msg.Err)
 			}
 
 			if !msg.GetSuccess() {
-				c.disconnect()
+				endTransfer()
 
 				return errors.New(msg.GetMessage())
 			}

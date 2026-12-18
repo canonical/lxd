@@ -17,6 +17,7 @@ import (
 	"github.com/canonical/lxd/lxd/network/acl"
 	"github.com/canonical/lxd/lxd/resources"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
@@ -402,25 +403,12 @@ func (n *common) configChanged(newNetwork api.NetworkPut) (bool, []string, api.N
 		dbUpdateNeeded = true
 	}
 
-	for k, v := range oldNetwork.Config {
-		if v != newNetwork.Config[k] {
-			dbUpdateNeeded = true
+	for _, k := range util.ChangedConfigKeys(oldNetwork.Config, newNetwork.Config) {
+		dbUpdateNeeded = true
 
-			// Add non-user changed key to list of changed keys.
-			if !strings.HasPrefix(k, "user.") && !shared.StringInSlice(k, changedKeys) {
-				changedKeys = append(changedKeys, k)
-			}
-		}
-	}
-
-	for k, v := range newNetwork.Config {
-		if v != oldNetwork.Config[k] {
-			dbUpdateNeeded = true
-
-			// Add non-user changed key to list of changed keys.
-			if !strings.HasPrefix(k, "user.") && !shared.StringInSlice(k, changedKeys) {
-				changedKeys = append(changedKeys, k)
-			}
+		// Add non-user changed key to list of changed keys.
+		if !strings.HasPrefix(k, "user.") {
+			changedKeys = append(changedKeys, k)
 		}
 	}
 
@@ -429,16 +417,20 @@ func (n *common) configChanged(newNetwork api.NetworkPut) (bool, []string, api.N
 
 // rename the network directory, update database record and update internal variables.
 func (n *common) rename(newName string) error {
-	// Clear new directory if exists.
-	if shared.PathExists(shared.VarPath("networks", newName)) {
-		_ = os.RemoveAll(shared.VarPath("networks", newName))
-	}
+	// The networks directory isn't project aware and is only used by networks in the default project.
+	// Don't touch it for other projects, as it may belong to a same-named network in the default project.
+	if n.project == api.ProjectDefaultName {
+		// Clear new directory if exists.
+		if shared.PathExists(shared.VarPath("networks", newName)) {
+			_ = os.RemoveAll(shared.VarPath("networks", newName))
+		}
 
-	// Rename directory to new name.
-	if shared.PathExists(shared.VarPath("networks", n.name)) {
-		err := os.Rename(shared.VarPath("networks", n.name), shared.VarPath("networks", newName))
-		if err != nil {
-			return err
+		// Rename directory to new name.
+		if shared.PathExists(shared.VarPath("networks", n.name)) {
+			err := os.Rename(shared.VarPath("networks", n.name), shared.VarPath("networks", newName))
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -474,8 +466,8 @@ func (n *common) delete() error {
 		return err
 	}
 
-	// Cleanup storage.
-	if shared.PathExists(shared.VarPath("networks", n.name)) {
+	// Cleanup storage. The networks directory is only used by networks in the default project.
+	if n.project == api.ProjectDefaultName {
 		_ = os.RemoveAll(shared.VarPath("networks", n.name))
 	}
 

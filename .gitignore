@@ -20,6 +20,9 @@ test/lxd-client/lxd-client
 test/rbac/rbac
 test/syscall/sysinfo/sysinfo
 test/syscall/threadmknod/threadmknod
+test/syscall/bpfload/bpfload
+test/syscall/setxattr/setxattr
+test/syscall/syscallmount/syscallmount
 
 # Sphinx
 doc/html/

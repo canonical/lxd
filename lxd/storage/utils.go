@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +31,7 @@ import (
 	"github.com/canonical/lxd/lxd/storage/drivers"
 	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/sys"
+	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -38,36 +42,16 @@ import (
 // ConfigDiff returns a diff of the provided configs. Additionally, it returns whether or not
 // only user properties have been changed.
 func ConfigDiff(oldConfig map[string]string, newConfig map[string]string) ([]string, bool) {
-	changedConfig := []string{}
-	userOnly := true
-	for key := range oldConfig {
-		if oldConfig[key] != newConfig[key] {
-			if !strings.HasPrefix(key, "user.") {
-				userOnly = false
-			}
-
-			if !shared.StringInSlice(key, changedConfig) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
-
-	for key := range newConfig {
-		if oldConfig[key] != newConfig[key] {
-			if !strings.HasPrefix(key, "user.") {
-				userOnly = false
-			}
-
-			if !shared.StringInSlice(key, changedConfig) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
+	changedConfig := util.ChangedConfigKeys(oldConfig, newConfig)
 
 	// Skip on no change
 	if len(changedConfig) == 0 {
 		return nil, false
 	}
+
+	userOnly := !slices.ContainsFunc(changedConfig, func(key string) bool {
+		return !strings.HasPrefix(key, "user.")
+	})
 
 	return changedConfig, userOnly
 }
@@ -282,13 +266,33 @@ func VolumeDBCreate(pool Pool, projectName string, volumeName string, volumeDesc
 		return err
 	}
 
-	// Create the database entry for the storage volume.
-	if snapshot {
-		_, err = p.state.DB.Cluster.CreateStorageVolumeSnapshot(projectName, volumeName, volumeDescription, volDBType, pool.ID(), vol.Config(), expiryDate)
-	} else {
-		_, err = p.state.DB.Cluster.CreateStoragePoolVolume(projectName, volumeName, volumeDescription, volDBType, pool.ID(), vol.Config(), volDBContentType)
-	}
+	err = p.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// Check the project's features again, as they may have changed since the request was checked.
+		if volType == drivers.VolumeTypeCustom {
+			dbProject, err := cluster.GetProject(ctx, tx.Tx(), projectName)
+			if err != nil {
+				return err
+			}
 
+			apiProject, err := dbProject.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			if project.StorageVolumeProjectFromRecord(apiProject, db.StoragePoolVolumeTypeCustom) != projectName {
+				return api.StatusErrorf(http.StatusBadRequest, "Project %q does not have features.storage.volumes enabled", projectName)
+			}
+		}
+
+		// Create the database entry for the storage volume.
+		if snapshot {
+			_, err = tx.CreateStorageVolumeSnapshot(ctx, projectName, volumeName, volumeDescription, volDBType, pool.ID(), vol.Config(), expiryDate)
+		} else {
+			_, err = tx.CreateStoragePoolVolume(ctx, projectName, volumeName, volumeDescription, volDBType, pool.ID(), vol.Config(), volDBContentType)
+		}
+
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("Error inserting volume %q for project %q in pool %q of type %q into database %q", volumeName, projectName, pool.Name(), volumeType, err)
 	}
@@ -876,6 +880,235 @@ func VolumeUsedByInstanceDevices(s *state.State, poolName string, projectName st
 
 		return nil
 	})
+}
+
+// volumeUsersDevice is a disk device of an instance or a profile, owner is the index of that instance or profile.
+type volumeUsersDevice struct {
+	owner int
+	name  string
+}
+
+// volumeUsersInstance is an instance loaded by VolumeUsers.
+type volumeUsersInstance struct {
+	inst    db.InstanceArgs
+	project api.Project
+}
+
+// volumeUsersProfile is a profile loaded by VolumeUsers.
+type volumeUsersProfile struct {
+	id      int64
+	profile api.Profile
+	project api.Project
+}
+
+// VolumeUsers finds the users of storage volumes. It loads the instances, profiles and daemon storage settings
+// once, on first use, so that a volume list does not reload them for every volume.
+type VolumeUsers struct {
+	state *state.State
+
+	loaded          bool
+	daemonVolumes   map[string]struct{}
+	instances       []volumeUsersInstance
+	instanceDevices map[string][]volumeUsersDevice
+	profiles        []volumeUsersProfile
+	profileDevices  map[string][]volumeUsersDevice
+}
+
+// NewVolumeUsers returns a VolumeUsers which has yet to load the volume users.
+func NewVolumeUsers(s *state.State) *VolumeUsers {
+	return &VolumeUsers{state: s}
+}
+
+// volumeUsersKey returns the key under which a disk device referring to the named volume of the pool is indexed.
+func volumeUsersKey(poolName string, volumeName string) string {
+	return poolName + "/" + volumeName
+}
+
+// load fills in the daemon storage volumes and the disk devices of all instances and profiles.
+func (u *VolumeUsers) load(ctx context.Context) error {
+	if u.loaded {
+		return nil
+	}
+
+	var storageBackups string
+	var storageImages string
+	err := u.state.DB.Node.Transaction(ctx, func(ctx context.Context, tx *db.NodeTx) error {
+		nodeConfig, err := node.ConfigLoad(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		storageBackups = nodeConfig.StorageBackupsVolume()
+		storageImages = nodeConfig.StorageImagesVolume()
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	u.daemonVolumes = make(map[string]struct{})
+	for _, value := range []string{storageBackups, storageImages} {
+		if value != "" {
+			u.daemonVolumes[value] = struct{}{}
+		}
+	}
+
+	// indexDevices indexes the disk devices by the pool and source volume they refer to.
+	indexDevices := func(index map[string][]volumeUsersDevice, owner int, devices map[string]map[string]string) {
+		for devName, dev := range devices {
+			if dev["type"] != cluster.TypeDisk.String() || dev["pool"] == "" || dev["source"] == "" {
+				continue
+			}
+
+			key := volumeUsersKey(dev["pool"], dev["source"])
+			index[key] = append(index[key], volumeUsersDevice{owner: owner, name: devName})
+		}
+	}
+
+	u.instanceDevices = make(map[string][]volumeUsersDevice)
+	u.profileDevices = make(map[string][]volumeUsersDevice)
+
+	err = u.state.DB.Cluster.InstanceList(ctx, func(inst db.InstanceArgs, p api.Project) error {
+		indexDevices(u.instanceDevices, len(u.instances), inst.Devices.CloneNative())
+		u.instances = append(u.instances, volumeUsersInstance{inst: inst, project: p})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	err = u.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		projects, err := cluster.GetProjects(ctx, tx.Tx())
+		if err != nil {
+			return fmt.Errorf("Failed loading projects: %w", err)
+		}
+
+		projectMap := make(map[string]*api.Project, len(projects))
+		for _, p := range projects {
+			projectMap[p.Name], err = p.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return fmt.Errorf("Failed loading config for project %q: %w", p.Name, err)
+			}
+		}
+
+		dbProfiles, err := cluster.GetProfiles(ctx, tx.Tx())
+		if err != nil {
+			return fmt.Errorf("Failed loading profiles: %w", err)
+		}
+
+		for _, dbProfile := range dbProfiles {
+			apiProfile, err := dbProfile.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return fmt.Errorf("Failed getting API Profile %q: %w", dbProfile.Name, err)
+			}
+
+			p := projectMap[dbProfile.Project]
+			if p == nil {
+				return fmt.Errorf("Failed finding project %q of profile %q", dbProfile.Project, dbProfile.Name)
+			}
+
+			indexDevices(u.profileDevices, len(u.profiles), apiProfile.Devices)
+			u.profiles = append(u.profiles, volumeUsersProfile{id: int64(dbProfile.ID), profile: *apiProfile, project: *p})
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	u.loaded = true
+
+	return nil
+}
+
+// candidates returns the indexed devices that refer to the volume of the pool, grouped by owner in ascending order.
+func (u *VolumeUsers) candidates(index map[string][]volumeUsersDevice, poolName string, vol *api.StorageVolume) ([]int, map[int][]string) {
+	byOwner := make(map[int][]string)
+	for _, dev := range index[volumeUsersKey(poolName, vol.Name)] {
+		if !slices.Contains(byOwner[dev.owner], dev.name) {
+			byOwner[dev.owner] = append(byOwner[dev.owner], dev.name)
+		}
+	}
+
+	return slices.Sorted(maps.Keys(byOwner)), byOwner
+}
+
+// UsedByDaemon indicates whether the volume is used by daemon storage.
+func (u *VolumeUsers) UsedByDaemon(ctx context.Context, poolName string, volumeName string) (bool, error) {
+	err := u.load(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	_, ok := u.daemonVolumes[volumeUsersKey(poolName, volumeName)]
+
+	return ok, nil
+}
+
+// InstancesUsing finds instances whose local devices use the volume and passes them to instanceFunc, like
+// VolumeUsedByInstanceDevices with expandDevices set to false.
+func (u *VolumeUsers) InstancesUsing(ctx context.Context, poolName string, projectName string, vol *api.StorageVolume, instanceFunc func(inst db.InstanceArgs, project api.Project, usedByDevices []string) error) error {
+	err := u.load(ctx)
+	if err != nil {
+		return err
+	}
+
+	volumeType, err := VolumeTypeNameToDBType(vol.Type)
+	if err != nil {
+		return err
+	}
+
+	owners, byOwner := u.candidates(u.instanceDevices, poolName, vol)
+	for _, owner := range owners {
+		inst := u.instances[owner].inst
+		p := u.instances[owner].project
+
+		if vol.Location != "" && inst.Node != vol.Location {
+			continue
+		}
+
+		if projectName != project.StorageVolumeProjectFromRecord(&p, volumeType) {
+			continue
+		}
+
+		err = instanceFunc(inst, p, byOwner[owner])
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ProfilesUsing finds profiles using the volume and passes them to profileFunc, like VolumeUsedByProfileDevices.
+func (u *VolumeUsers) ProfilesUsing(ctx context.Context, poolName string, projectName string, vol *api.StorageVolume, profileFunc func(profileID int64, profile api.Profile, project api.Project, usedByDevices []string) error) error {
+	err := u.load(ctx)
+	if err != nil {
+		return err
+	}
+
+	volumeType, err := VolumeTypeNameToDBType(vol.Type)
+	if err != nil {
+		return err
+	}
+
+	owners, byOwner := u.candidates(u.profileDevices, poolName, vol)
+	for _, owner := range owners {
+		profile := u.profiles[owner]
+
+		if projectName != project.StorageVolumeProjectFromRecord(&profile.project, volumeType) {
+			continue
+		}
+
+		err = profileFunc(profile.id, profile.profile, profile.project, byOwner[owner])
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // VolumeUsedByExclusiveRemoteInstancesWithProfiles checks if custom volume is exclusively attached to a remote

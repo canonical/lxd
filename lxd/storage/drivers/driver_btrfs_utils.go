@@ -1,37 +1,5 @@
 package drivers
 
-/*
-
-#include <linux/types.h>
-#include <sys/ioctl.h>
-#include <stdint.h>
-
-// definitions are borrowed from include/uapi/linux/btrfs.h
-
-#define BTRFS_IOCTL_MAGIC 0x94
-#define BTRFS_UUID_SIZE 16
-
-struct btrfs_ioctl_timespec {
-	__u64 sec;
-	__u32 nsec;
-};
-
-struct btrfs_ioctl_received_subvol_args {
-	char	uuid[BTRFS_UUID_SIZE];
-	__u64	stransid;
-	__u64	rtransid;
-	struct btrfs_ioctl_timespec stime;
-	struct btrfs_ioctl_timespec rtime;
-	__u64	flags;
-	__u64	reserved[16];
-};
-
-#define BTRFS_IOC_SET_RECEIVED_SUBVOL _IOWR(BTRFS_IOCTL_MAGIC, 37, \
-				struct btrfs_ioctl_received_subvol_args)
-
-*/
-import "C"
-
 import (
 	"bufio"
 	"bytes"
@@ -54,6 +22,8 @@ import (
 	"github.com/canonical/lxd/lxd/apparmor"
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/linux"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -68,20 +38,14 @@ var errBtrfsNoQGroup = fmt.Errorf("Unable to find quota group")
 // btrfsISOVolSuffix suffix used for iso content type volumes.
 const btrfsISOVolSuffix = ".iso"
 
-// setReceivedUUID sets the "Received UUID" field on a subvolume with the given path using ioctl.
-func setReceivedUUID(path string, UUID string) error {
-	type btrfsIoctlReceivedSubvolArgs struct {
-		uuid [16]byte
-		_    [22]uint64 // padding
-	}
+// btrfsIoctlReceivedSubvolArgs matches struct btrfs_ioctl_received_subvol_args.
+type btrfsIoctlReceivedSubvolArgs struct {
+	uuid [16]byte
+	_    [22]uint64 // padding
+}
 
-	f, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("Failed opening %s: %w", path, err)
-	}
-
-	defer func() { _ = f.Close() }()
-
+// setReceivedUUID sets the "Received UUID" field on the open subvolume using ioctl.
+func setReceivedUUID(f *os.File, UUID string) error {
 	args := btrfsIoctlReceivedSubvolArgs{}
 
 	strUUID, err := uuid.Parse(UUID)
@@ -96,7 +60,17 @@ func setReceivedUUID(path string, UUID string) error {
 
 	copy(args.uuid[:], binUUID)
 
-	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), C.BTRFS_IOC_SET_RECEIVED_SUBVOL, uintptr(unsafe.Pointer(&args)))
+	return setReceivedSubvol(f, &args)
+}
+
+// clearReceivedUUID clears the "Received UUID" field on the open subvolume using ioctl.
+func clearReceivedUUID(f *os.File) error {
+	return setReceivedSubvol(f, &btrfsIoctlReceivedSubvolArgs{})
+}
+
+// setReceivedSubvol calls BTRFS_IOC_SET_RECEIVED_SUBVOL on the open subvolume, which must be writable.
+func setReceivedSubvol(f *os.File, args *btrfsIoctlReceivedSubvolArgs) error {
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), linux.IoctlBtrfsSetReceivedSubvol, uintptr(unsafe.Pointer(args)))
 	if errno != 0 {
 		return fmt.Errorf("Failed setting received UUID: %w", unix.Errno(errno))
 	}
@@ -190,24 +164,288 @@ func (d *btrfs) getSubvolumes(path string) ([]string, error) {
 			return nil, err
 		}
 
-		path = strings.TrimPrefix(path, poolMountPath+"/")
-		scanner := bufio.NewScanner(&stdout)
-		for scanner.Scan() {
-			fields := strings.Fields(scanner.Text())
-
-			if len(fields) != 9 {
+		for _, subVolPath := range parseSubvolumeList(&stdout, strings.TrimPrefix(path, poolMountPath+"/")) {
+			// Only keep entries that really are subvolumes inside the volume.
+			if !isSubvolumeBeneath(path, subVolPath) {
 				continue
 			}
 
-			if !strings.HasPrefix(fields[8], path) {
-				continue
-			}
-
-			result = append(result, strings.TrimPrefix(fields[8], path))
+			result = append(result, subVolPath)
 		}
 	}
 
 	return result, nil
+}
+
+// parseSubvolumeList parses the output of "btrfs subvolume list" and returns the unique paths of the
+// subvolumes found below prefix, relative to prefix. As the paths are printed unescaped, a line break in a
+// file name can forge entries, so only clean relative paths are returned and the caller must check that
+// each of them really is a subvolume.
+func parseSubvolumeList(r io.Reader, prefix string) []string {
+	var result []string
+
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+
+		if len(fields) != 9 {
+			continue
+		}
+
+		subVolPath, found := strings.CutPrefix(fields[8], prefix)
+		if !found {
+			continue
+		}
+
+		if !filepath.IsLocal(subVolPath) || subVolPath != filepath.Clean(subVolPath) || slices.Contains(result, subVolPath) {
+			continue
+		}
+
+		result = append(result, subVolPath)
+	}
+
+	return result
+}
+
+// isSubvolumeBeneath checks that subPath is a subvolume reached from rootPath without following symlinks.
+func isSubvolumeBeneath(rootPath string, subPath string) bool {
+	subVol, err := openVolumeDir(rootPath, subPath)
+	if err != nil {
+		return false
+	}
+
+	defer func() { _ = subVol.Close() }()
+
+	stat := unix.Stat_t{}
+	err = unix.Fstat(int(subVol.Fd()), &stat)
+	if err != nil {
+		return false
+	}
+
+	// Check if BTRFS_FIRST_FREE_OBJECTID is the inode number. As openVolumeDir does not cross mounts, the
+	// subvolume is on the same btrfs filesystem as rootPath.
+	return stat.Ino == 256
+}
+
+// btrfsIoctlVolArgs matches struct btrfs_ioctl_vol_args.
+type btrfsIoctlVolArgs struct {
+	fd   int64
+	name [4088]byte
+}
+
+// btrfsIoctlVolArgsV2 matches struct btrfs_ioctl_vol_args_v2.
+type btrfsIoctlVolArgsV2 struct {
+	fd   int64
+	_    [6]uint64 // transid, flags, size/qgroup_inherit and unused.
+	name [4040]byte
+}
+
+// openVolumeDir opens the directory at subPath inside the volume at rootPath without following symlinks
+// or leaving the volume. The content of a volume can be changed by its user at any time, so subPath must
+// not be resolved again as a path string once it has been checked.
+func openVolumeDir(rootPath string, subPath string) (*os.File, error) {
+	if subPath != "." && !filepath.IsLocal(subPath) {
+		return nil, fmt.Errorf("Subvolume path %q must be within the volume", subPath)
+	}
+
+	rootFd, err := unix.Open(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening volume path %q: %w", rootPath, err)
+	}
+
+	defer func() { _ = unix.Close(rootFd) }()
+
+	fd, err := unix.Openat2(rootFd, subPath, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening subvolume path %q: %w", filepath.Join(rootPath, subPath), err)
+	}
+
+	return os.NewFile(uintptr(fd), filepath.Join(rootPath, subPath)), nil
+}
+
+// snapshotNestedSubvolume creates a snapshot of the subvolume at subPath inside the volume at path, at the
+// same location inside the volume at dest. Both locations are reached without following symlinks.
+func (d *btrfs) snapshotNestedSubvolume(path string, dest string, subPath string) error {
+	src, err := openVolumeDir(path, subPath)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = src.Close() }()
+
+	destParent, err := openVolumeDir(dest, filepath.Dir(subPath))
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = destParent.Close() }()
+
+	name := filepath.Base(subPath)
+
+	// Clear the empty directory left in place of the nested subvolume by the parent snapshot.
+	_ = unix.Unlinkat(int(destParent.Fd()), name, unix.AT_REMOVEDIR)
+
+	// Use the ioctl as "btrfs subvolume snapshot" would resolve both paths again.
+	args := btrfsIoctlVolArgsV2{fd: int64(src.Fd())}
+	copy(args.name[:len(args.name)-1], name)
+
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, destParent.Fd(), linux.IoctlBtrfsSnapCreateV2, uintptr(unsafe.Pointer(&args)))
+	if errno != 0 {
+		return fmt.Errorf("Failed creating snapshot of %q at %q: %w", src.Name(), filepath.Join(dest, subPath), unix.Errno(errno))
+	}
+
+	return nil
+}
+
+// deleteNestedSubvolume deletes the subvolume at subPath inside the volume at rootPath without following
+// symlinks.
+func (d *btrfs) deleteNestedSubvolume(rootPath string, subPath string) error {
+	subVol, err := openVolumeDir(rootPath, subPath)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = subVol.Close() }()
+
+	parent, err := openVolumeDir(rootPath, filepath.Dir(subPath))
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = parent.Close() }()
+
+	// Attempt (but don't fail on) to delete any qgroup on the subvolume.
+	// The btrfs command reaches the subvolume through the file descriptor held by this process.
+	fdPath := "/proc/" + strconv.Itoa(os.Getpid()) + "/fd/" + strconv.Itoa(int(subVol.Fd()))
+	qgroup, _, err := d.getQGroup(fdPath)
+	if err == nil {
+		_, _ = shared.RunCommand("btrfs", "qgroup", "destroy", qgroup, fdPath)
+	}
+
+	// Temporarily change ownership & mode to help with nesting.
+	_ = subVol.Chmod(0700)
+	_ = subVol.Chown(0, 0)
+
+	// Use the ioctl as "btrfs subvolume delete" would resolve the path again.
+	args := btrfsIoctlVolArgs{}
+	copy(args.name[:len(args.name)-1], filepath.Base(subPath))
+
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, parent.Fd(), linux.IoctlBtrfsSnapDestroy, uintptr(unsafe.Pointer(&args)))
+	if errno != 0 {
+		return unix.Errno(errno)
+	}
+
+	return nil
+}
+
+// setNestedSubvolumeReadonlyProperty sets the readonly property on the subvolume at subPath inside the volume
+// at rootPath without following symlinks.
+func (d *btrfs) setNestedSubvolumeReadonlyProperty(rootPath string, subPath string, readonly bool) error {
+	// Silently ignore requests when running in a user namespace (see setSubvolumeReadonlyProperty).
+	if d.state.OS.RunningInUserNS {
+		return nil
+	}
+
+	// Accept both relative paths and the absolute paths stored in BTRFSSubVolume, where "/" is the volume itself.
+	relPath := strings.TrimPrefix(subPath, string(filepath.Separator))
+	if relPath == "" {
+		relPath = "."
+	}
+
+	subVol, err := openVolumeDir(rootPath, relPath)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = subVol.Close() }()
+
+	return setSubvolumeFileReadonly(subVol, readonly)
+}
+
+// setSubvolumeFileReadonly sets the readonly property on the open subvolume. Use the ioctls as
+// "btrfs property set" would resolve the path again. Callers must skip this when running in a user namespace
+// (see setSubvolumeReadonlyProperty).
+func setSubvolumeFileReadonly(subVol *os.File, readonly bool) error {
+	var flags uint64
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, subVol.Fd(), linux.IoctlBtrfsSubvolGetflags, uintptr(unsafe.Pointer(&flags)))
+	if errno != 0 {
+		return fmt.Errorf("Failed getting flags of subvolume %q: %w", subVol.Name(), unix.Errno(errno))
+	}
+
+	wasReadonly := flags&linux.BtrfsSubvolRdonly != 0
+	if wasReadonly == readonly {
+		return nil
+	}
+
+	flags ^= linux.BtrfsSubvolRdonly
+
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, subVol.Fd(), linux.IoctlBtrfsSubvolSetflags, uintptr(unsafe.Pointer(&flags)))
+	if errno != 0 {
+		return fmt.Errorf("Failed setting readonly property on subvolume %q: %w", subVol.Name(), unix.Errno(errno))
+	}
+
+	// Like "btrfs property set -f", clear the received UUID of a subvolume made writable, as it would
+	// otherwise wrongly mark its changed content as matching the sent subvolume for incremental sends.
+	if wasReadonly {
+		err := clearReceivedUUID(subVol)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// isNestedSubvolumeReadonly checks whether the subvolume at subPath inside the volume at rootPath is
+// read-only without following symlinks.
+func isNestedSubvolumeReadonly(rootPath string, subPath string) bool {
+	subVol, err := openVolumeDir(rootPath, subPath)
+	if err != nil {
+		return false
+	}
+
+	defer func() { _ = subVol.Close() }()
+
+	var flags uint64
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, subVol.Fd(), linux.IoctlBtrfsSubvolGetflags, uintptr(unsafe.Pointer(&flags)))
+	if errno != 0 {
+		return false
+	}
+
+	return flags&linux.BtrfsSubvolRdonly != 0
+}
+
+// checkNestedSubvolume checks without following symlinks that the BTRFSSubVolume path subPath, where "/" is
+// the volume itself, is a subvolume inside the volume at rootPath. It returns the path relative to rootPath.
+func checkNestedSubvolume(rootPath string, subPath string) (string, error) {
+	relPath := strings.TrimPrefix(subPath, string(filepath.Separator))
+	if relPath == "" {
+		relPath = "."
+	}
+
+	subVol, err := openVolumeDir(rootPath, relPath)
+	if err != nil {
+		return "", err
+	}
+
+	defer func() { _ = subVol.Close() }()
+
+	stat := unix.Stat_t{}
+	err = unix.Fstat(int(subVol.Fd()), &stat)
+	if err != nil {
+		return "", fmt.Errorf("Failed getting info of %q: %w", subVol.Name(), err)
+	}
+
+	// Check if BTRFS_FIRST_FREE_OBJECTID is the inode number. As openVolumeDir does not cross mounts, the
+	// subvolume is on the same btrfs filesystem as rootPath.
+	if stat.Ino != 256 {
+		return "", fmt.Errorf("Path %q is not a btrfs subvolume", subVol.Name())
+	}
+
+	return relPath, nil
 }
 
 // snapshotSubvolume creates a snapshot of the specified path at the dest supplied. If recursion is true and
@@ -249,15 +487,12 @@ func (d *btrfs) snapshotSubvolume(path string, dest string, recursion bool) (rev
 		sort.Strings(subSubVols)
 
 		for _, subSubVol := range subSubVols {
-			subSubVolSnapPath := filepath.Join(dest, subSubVol)
-
-			// Clear the target for the subvol to use.
-			_ = os.Remove(subSubVolSnapPath)
-
-			err := snapshot(filepath.Join(path, subSubVol), subSubVolSnapPath)
+			err := d.snapshotNestedSubvolume(path, dest, subSubVol)
 			if err != nil {
 				return nil, err
 			}
+
+			revert.Add(func() { _ = d.deleteNestedSubvolume(dest, subSubVol) })
 		}
 	}
 
@@ -311,7 +546,7 @@ func (d *btrfs) deleteSubvolume(rootPath string, recursion bool) error {
 	sort.Sort(sort.StringSlice(subSubVols))
 	for _, subSubVol := range subSubVols {
 		subSubVolPath := filepath.Join(rootPath, subSubVol)
-		err = d.setSubvolumeReadonlyProperty(subSubVolPath, false)
+		err = d.setNestedSubvolumeReadonlyProperty(rootPath, subSubVol, false)
 		if err != nil {
 			d.logger.Warn("Failed setting subvolume writable", logger.Ctx{"path": subSubVolPath, "err": err})
 		}
@@ -321,7 +556,7 @@ func (d *btrfs) deleteSubvolume(rootPath string, recursion bool) error {
 	sort.Sort(sort.Reverse(sort.StringSlice(subSubVols)))
 	for _, subSubVol := range subSubVols {
 		subSubVolPath := filepath.Join(rootPath, subSubVol)
-		err := destroy(subSubVolPath)
+		err := d.deleteNestedSubvolume(rootPath, subSubVol)
 		if err != nil {
 			return fmt.Errorf("Failed deleting subvolume %q: %w", subSubVolPath, err)
 		}
@@ -489,7 +724,7 @@ func (d *btrfs) getSubvolumesMetaData(vol Volume) ([]BTRFSSubVolume, error) {
 		subVols = append(subVols, BTRFSSubVolume{
 			Snapshot: snapName,
 			Path:     fmt.Sprintf("%s%s", string(filepath.Separator), subVolPath),
-			Readonly: BTRFSSubVolumeIsRo(filepath.Join(vol.MountPath(), subVolPath)),
+			Readonly: isNestedSubvolumeReadonly(vol.MountPath(), subVolPath),
 		})
 	}
 
@@ -505,7 +740,7 @@ func (d *btrfs) getSubvolumesMetaData(vol Volume) ([]BTRFSSubVolume, error) {
 		}
 
 		uuidMap := make(map[string]string)
-		receivedUUIDMap := make(map[string]string)
+		duplicates := make(map[string]bool)
 
 		scanner := bufio.NewScanner(strings.NewReader(stdout.String()))
 
@@ -516,11 +751,20 @@ func (d *btrfs) getSubvolumesMetaData(vol Volume) ([]BTRFSSubVolume, error) {
 				continue
 			}
 
-			uuidMap[filepath.Join(poolMountPath, fields[12])] = fields[10]
+			subVolPath := filepath.Join(poolMountPath, fields[12])
 
-			if fields[8] != "-" {
-				receivedUUIDMap[filepath.Join(poolMountPath, fields[12])] = fields[8]
+			// Paths are printed unescaped, so a line break in a file name can forge an entry for the path
+			// of a real subvolume. Do not trust a UUID for a path listed more than once.
+			_, found := uuidMap[subVolPath]
+			if found {
+				duplicates[subVolPath] = true
 			}
+
+			uuidMap[subVolPath] = fields[10]
+		}
+
+		for subVolPath := range duplicates {
+			delete(uuidMap, subVolPath)
 		}
 
 		for i, subVol := range subVols {
@@ -542,6 +786,9 @@ func (d *btrfs) getSubVolumeReceivedUUID(vol Volume) (string, error) {
 		return "", err
 	}
 
+	var receivedUUID string
+	matches := 0
+
 	scanner := bufio.NewScanner(strings.NewReader(stdout.String()))
 
 	for scanner.Scan() {
@@ -551,12 +798,19 @@ func (d *btrfs) getSubVolumeReceivedUUID(vol Volume) (string, error) {
 			continue
 		}
 
-		if vol.MountPath() == filepath.Join(poolMountPath, fields[10]) && fields[8] != "-" {
-			return fields[8], nil
+		if vol.MountPath() == filepath.Join(poolMountPath, fields[10]) {
+			matches++
+			receivedUUID = fields[8]
 		}
 	}
 
-	return "", nil
+	// Paths are printed unescaped, so a line break in a file name can forge an entry for the path of a
+	// real subvolume. Do not trust a received UUID for a path listed more than once.
+	if matches != 1 || receivedUUID == "-" {
+		return "", nil
+	}
+
+	return receivedUUID, nil
 }
 
 // BTRFSMetaDataHeader is the meta data header about the volumes being sent/stored.
@@ -705,6 +959,22 @@ func (d *btrfs) resolveSubvolumeDest(volRoot string, subVolPath string) (dest st
 	return dest, closer, nil
 }
 
+// instanceRootfsSubvolumePath returns the path of the nested subvolume at subVolPath within an instance volume
+// relative to the instance root filesystem, or false if the subvolume is not within it.
+func instanceRootfsSubvolumePath(subVolPath string) (string, bool) {
+	cleanPath := filepath.Clean(subVolPath)
+	if cleanPath == "/rootfs" {
+		return string(filepath.Separator), true
+	}
+
+	rel, ok := strings.CutPrefix(cleanPath, "/rootfs/")
+	if !ok {
+		return "", false
+	}
+
+	return string(filepath.Separator) + rel, true
+}
+
 // loadOptimizedBackupHeader extracts optimized backup header from a given ReadSeeker.
 // Snapshot names in the header are validated against expectedSnapshots.
 func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, expectedSnapshots []string) (*BTRFSMetaDataHeader, error) {
@@ -729,7 +999,7 @@ func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, expectedSnapshots []s
 		}
 
 		if hdr.Name == "backup/optimized_header.yaml" {
-			err = yaml.NewDecoder(tr).Decode(&header)
+			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&header)
 			if err != nil {
 				return nil, fmt.Errorf("Error parsing optimized backup header file: %w", err)
 			}
@@ -824,5 +1094,208 @@ func (d *btrfs) receiveSubVolume(r io.Reader, receivePath string, tracker *iopro
 
 	subVolPath := filepath.Join(receivePath, filename)
 
+	// The stream is only confined to receivePath, so what it left there may not be a subvolume.
+	err = d.checkReceivedSubvolume(subVolPath)
+	if err != nil {
+		return "", err
+	}
+
 	return subVolPath, nil
+}
+
+// openSubvolumeBeneath opens path, which must be beneath rootPath, without following any symlink
+// and checks that it is the root of a btrfs subvolume.
+func openSubvolumeBeneath(rootPath string, path string) (*os.File, error) {
+	relPath, err := filepath.Rel(rootPath, path)
+	if err != nil || relPath == "." || !filepath.IsLocal(relPath) {
+		return nil, fmt.Errorf("Path %q is not beneath %q", path, rootPath)
+	}
+
+	root, err := os.OpenFile(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening %q: %w", rootPath, err)
+	}
+
+	defer func() { _ = root.Close() }()
+
+	fd, err := unix.Openat2(int(root.Fd()), relPath, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening subvolume %q: %w", path, err)
+	}
+
+	f := os.NewFile(uintptr(fd), path)
+
+	var statfs unix.Statfs_t
+	err = unix.Fstatfs(fd, &statfs)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("Failed getting filesystem info of %q: %w", path, err)
+	}
+
+	fsType, err := filesystem.FSTypeToName(int32(statfs.Type))
+	if err != nil || fsType != "btrfs" {
+		_ = f.Close()
+		return nil, fmt.Errorf("Path %q is not on a btrfs filesystem", path)
+	}
+
+	var stat unix.Stat_t
+	err = unix.Fstat(fd, &stat)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("Failed getting info of %q: %w", path, err)
+	}
+
+	// BTRFS_FIRST_FREE_OBJECTID is the inode number of the root directory of every subvolume.
+	if stat.Mode&unix.S_IFMT != unix.S_IFDIR || stat.Ino != 256 {
+		_ = f.Close()
+		return nil, fmt.Errorf("Path %q is not a btrfs subvolume", path)
+	}
+
+	return f, nil
+}
+
+// openReceivedSubvolume opens path, which must be a subvolume of the pool, without following any symlink.
+func (d *btrfs) openReceivedSubvolume(path string) (*os.File, error) {
+	f, err := openSubvolumeBeneath(GetPoolMountPath(d.name), path)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid received subvolume: %w", err)
+	}
+
+	return f, nil
+}
+
+// checkReceivedSubvolume checks that path is a subvolume of the pool reached without following any symlink.
+func (d *btrfs) checkReceivedSubvolume(path string) error {
+	f, err := d.openReceivedSubvolume(path)
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// prepareReceivedSubvolume opens the received subvolume at path and makes it writable before it is moved to
+// its final location. If resetRoot is true, it also resets its owner and mode to those of a newly created
+// instance volume, so that the stream cannot expose the instance's content to host users. Later streams may
+// have replaced path or a directory leading to it, so it is checked again, and the returned file must be used
+// rather than resolving path again.
+func (d *btrfs) prepareReceivedSubvolume(path string, resetRoot bool) (*os.File, error) {
+	f, err := d.openReceivedSubvolume(path)
+	if err != nil {
+		return nil, err
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	reverter.Add(func() { _ = f.Close() })
+
+	// Silently ignore requests when running in a user namespace (see setSubvolumeReadonlyProperty).
+	if !d.state.OS.RunningInUserNS {
+		err = setSubvolumeFileReadonly(f, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if resetRoot {
+		err = f.Chown(0, 0)
+		if err != nil {
+			return nil, fmt.Errorf("Failed chowning received subvolume %q: %w", path, err)
+		}
+
+		err = f.Chmod(0100)
+		if err != nil {
+			return nil, fmt.Errorf("Failed chmoding received subvolume %q: %w", path, err)
+		}
+	}
+
+	reverter.Success()
+
+	return f, nil
+}
+
+// deleteReceivedSubvolume deletes the received subvolume at path beneath rootPath without following any
+// symlink. Later streams may have replaced path or a directory leading to it, in which case nothing is deleted
+// and whatever was left in its place is unlinked when rootPath is removed.
+func (d *btrfs) deleteReceivedSubvolume(rootPath string, path string) error {
+	subVol, err := openSubvolumeBeneath(rootPath, path)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = subVol.Close() }()
+
+	// Silently ignore requests when running in a user namespace (see setSubvolumeReadonlyProperty).
+	if !d.state.OS.RunningInUserNS {
+		err = setSubvolumeFileReadonly(subVol, false)
+		if err != nil {
+			d.logger.Warn("Failed setting subvolume writable", logger.Ctx{"path": path, "err": err})
+		}
+	}
+
+	relPath, err := filepath.Rel(rootPath, path)
+	if err != nil {
+		return err
+	}
+
+	return d.deleteNestedSubvolume(rootPath, relPath)
+}
+
+// deleteReceivedSubvolumes deletes every subvolume left beneath rootPath by received streams without following
+// any symlink, so that rootPath can then be removed. This includes subvolumes that a stream created but that
+// were rejected after being received, or that a stream moved elsewhere beneath rootPath.
+func (d *btrfs) deleteReceivedSubvolumes(rootPath string) {
+	subVols, err := d.getSubvolumes(rootPath)
+	if err != nil {
+		d.logger.Warn("Failed listing received subvolumes", logger.Ctx{"path": rootPath, "err": err})
+		return
+	}
+
+	// Make all subvolumes writable first, as a subvolume cannot be deleted from a read-only parent.
+	if !d.state.OS.RunningInUserNS {
+		for _, subVol := range subVols {
+			f, err := openSubvolumeBeneath(rootPath, filepath.Join(rootPath, subVol))
+			if err != nil {
+				continue
+			}
+
+			_ = setSubvolumeFileReadonly(f, false)
+			_ = f.Close()
+		}
+	}
+
+	// Delete nested subvolumes before their parents.
+	sort.Sort(sort.Reverse(sort.StringSlice(subVols)))
+	for _, subVol := range subVols {
+		err := d.deleteReceivedSubvolume(rootPath, filepath.Join(rootPath, subVol))
+		if err != nil {
+			d.logger.Warn("Failed deleting received subvolume", logger.Ctx{"path": filepath.Join(rootPath, subVol), "err": err})
+		}
+	}
+}
+
+// checkMovedSubvolume checks that the subvolume now at dest is the open subvolume f. Every btrfs
+// subvolume has its own device number, so it identifies the subvolume.
+func checkMovedSubvolume(f *os.File, dest string) error {
+	var expected unix.Stat_t
+	err := unix.Fstat(int(f.Fd()), &expected)
+	if err != nil {
+		return fmt.Errorf("Failed getting info of %q: %w", f.Name(), err)
+	}
+
+	var actual unix.Stat_t
+	err = unix.Lstat(dest, &actual)
+	if err != nil {
+		return fmt.Errorf("Failed getting info of %q: %w", dest, err)
+	}
+
+	if actual.Dev != expected.Dev || actual.Ino != expected.Ino {
+		return fmt.Errorf("Subvolume moved to %q is not the received subvolume %q", dest, f.Name())
+	}
+
+	return nil
 }

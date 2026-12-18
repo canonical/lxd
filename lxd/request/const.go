@@ -20,6 +20,10 @@ const (
 	// CtxProtocol is the protocol field in request context.
 	CtxProtocol CtxKey = "protocol"
 
+	// CtxImplicitCATrust is set to true in request context if the client certificate is trusted because it is signed by
+	// the CA, and not because it is in the trust store. The protocol field is "tls" in both cases.
+	CtxImplicitCATrust CtxKey = "implicit_ca_trust"
+
 	// CtxForwardedAddress is the forwarded address field in request context.
 	CtxForwardedAddress CtxKey = "forwarded_address"
 
@@ -28,6 +32,10 @@ const (
 
 	// CtxForwardedProtocol is the forwarded protocol field in request context.
 	CtxForwardedProtocol CtxKey = "forwarded_protocol"
+
+	// CtxAuthConnUnregister is the function that stops closing the connection of the request when its certificate no
+	// longer authenticates the caller.
+	CtxAuthConnUnregister CtxKey = "auth_conn_unregister"
 
 	// CtxEffectiveProjectName is used to indicate that the effective project of a resource is different from the project
 	// specified in the URL. (For example, if a project has `features.networks=false`, any networks in this project actually

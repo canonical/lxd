@@ -351,7 +351,17 @@ func TestProcStartTime(t *testing.T) {
 		_ = peer.Wait()
 	}()
 
-	comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", peer.Process.Pid))
+	// Start can return before the kernel sets the new command name.
+	var comm []byte
+	for range 100 {
+		comm, err = os.ReadFile(fmt.Sprintf("/proc/%d/comm", peer.Process.Pid))
+		if err != nil || strings.TrimSuffix(string(comm), "\n") == name {
+			break
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	if err != nil || strings.TrimSuffix(string(comm), "\n") != name {
 		t.Fatalf("Unexpected command name %q (%v)", comm, err)
 	}

@@ -319,6 +319,31 @@ restore_and_compare_fs() {
   fi
 }
 
+test_snapshot_restore_invalid_root_disk() {
+  ensure_import_testimage
+  lxc init testimage c1 -d root,boot.priority=10
+  lxc snapshot c1 snap0
+  lxc config device set c1 root boot.priority=20
+
+  # Make the root disk of the snapshot invalid in the database, as the API validates snapshots.
+  # Only the snapshot has boot.priority 10, the instance has 20.
+  lxd sql global "UPDATE instances_snapshots_devices_config SET value = 'invalid' WHERE key = 'boot.priority' AND value = '10'" | grep -xF "Rows affected: 1"
+
+  sub_test "Restoring a snapshot with an invalid root disk fails"
+  restore_err="$(! lxc restore c1 snap0 2>&1 || false)"
+  grep -qF 'validation for device "root"' <<< "${restore_err}"
+  [ "$(lxc config device get c1 root boot.priority)" = "20" ]
+
+  sub_test "Restoring a snapshot with an invalid root disk leaves a running instance running"
+  lxc start c1
+  restore_err="$(! lxc restore c1 snap0 2>&1 || false)"
+  grep -qF 'validation for device "root"' <<< "${restore_err}"
+  [ "$(lxc list -f csv -c s c1)" = "RUNNING" ]
+  [ "$(lxc config device get c1 root boot.priority)" = "20" ]
+
+  lxc delete -f c1
+}
+
 test_snap_expiry() {
   # shellcheck disable=2039,3043
   local lxd_backend
@@ -370,6 +395,14 @@ test_snap_schedule() {
   lxc info c1 | grep -q snap1
 
   lxc rm -f c1 c2 c3 c4 c5
+
+  # A project that blocks snapshots gets no snapshot on startup either.
+  lxc project create snap-block -c features.images=false -c restricted=true -c restricted.devices.nic=allow -c restricted.snapshots=block
+  lxc profile show default | lxc profile edit default --project snap-block
+  lxc launch testimage c1 --project snap-block -c snapshots.schedule='@startup'
+  [ "$(lxc list --project snap-block --columns sS --format csv)" = "RUNNING,0" ]
+  lxc delete -f c1 --project snap-block
+  lxc project delete snap-block
 }
 
 test_snap_volume_db_recovery() {

@@ -52,6 +52,31 @@ test_devlxd() {
     grep -xE 'instance-id: [^ ]{36}' <<< "${meta_data}" || grep -F 'instance-id:' <<< "${meta_data}"
     grep -xF "local-hostname: ${instName}" <<< "${meta_data}"
 
+    # Check devlxd instance name validation works on containers.
+    if [ "${instType}" = "container" ]; then
+        local peerName="${instName}-peer"
+        lxc launch "${IMAGE}" "${peerName}" -s "${poolName}"
+
+        # First check the first discovery method (where curl process isn't under the lxc monitor process tree).
+        # Explanation of command:
+        # Running `bash -c "exec -a '[lxc monitor]' sleep 100"` results in a process name of "[lxc monitor] 100".
+        # LXD looks for the project name and instance name at the end of the process name in the format " <project_name>_<instance_name>".
+        # So use the curl `--proxy` option to allow adding " <project_name>_<instance_name>" to the end of the process name.
+        # This works because `--proxy` is not used in combination with `--unix-socket`.
+        lxc exec "${instName}" -- bash -c "exec -a '[lxc monitor]' curl --silent --show-error --unix-socket /dev/lxd/sock http://custom.socket/1.0/meta-data --proxy ' default_${peerName}'" | grep -F "local-hostname: ${instName}"
+        lxc exec "${instName}" -- bash -c "exec -a '[lxc monitor]' curl --silent --show-error --unix-socket /dev/lxd/sock http://custom.socket/1.0/meta-data --proxy ' default_missing'" | grep -F "local-hostname: ${instName}"
+        lxc exec "${instName}" -- bash -c "exec -a '[lxc monitor]' curl --silent --show-error --unix-socket /dev/lxd/sock http://custom.socket/1.0/meta-data --proxy ' missing_missing'" | grep -F "local-hostname: ${instName}"
+
+        # Next check the second discovery method (where the curl process is under the lxc monitor process tree).
+        # systemd-run requires D-Bus, so wait until instance is fully booted before proceeding.
+        waitInstanceBooted "${instName}"
+        lxc exec "${instName}" -- systemd-run --pipe --wait --quiet bash -c "exec -a '[lxc monitor]' curl --silent --show-error --unix-socket /dev/lxd/sock http://custom.socket/1.0/meta-data --proxy ' default_${peerName}'" | grep -F "local-hostname: ${instName}"
+        lxc exec "${instName}" -- systemd-run --pipe --wait --quiet bash -c "exec -a '[lxc monitor]' curl --silent --show-error --unix-socket /dev/lxd/sock http://custom.socket/1.0/meta-data --proxy ' default_missing'" | grep -F "local-hostname: ${instName}"
+        lxc exec "${instName}" -- systemd-run --pipe --wait --quiet bash -c "exec -a '[lxc monitor]' curl --silent --show-error --unix-socket /dev/lxd/sock http://custom.socket/1.0/meta-data --proxy ' missing_missing'" | grep -F "local-hostname: ${instName}"
+
+        lxc delete -f "${peerName}"
+    fi
+
     # Restart the instance
     if [ "${instType}" = "vm" ]; then
         # Run sync before forcefully restarting the VM otherwise the filesystem will be corrupted.

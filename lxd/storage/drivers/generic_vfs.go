@@ -165,7 +165,7 @@ func genericVFSMigrateVolume(d Driver, s *state.State, vol VolumeCopy, conn io.R
 		}
 
 		rsyncArgs = []string{"--exclude", genericVolumeDiskFile}
-	} else if vol.contentType == ContentTypeBlock {
+	} else if IsContentBlock(vol.contentType) {
 		if volSrcArgs.MigrationType.FSType != migration.MigrationFSType_BLOCK_AND_RSYNC {
 			return ErrNotSupported
 		}
@@ -210,7 +210,7 @@ func genericVFSMigrateVolume(d Driver, s *state.State, vol VolumeCopy, conn io.R
 			return fmt.Errorf("Error getting VM block volume disk path: %w", err)
 		}
 
-		from, err := os.Open(path)
+		from, err := openVolumeDiskFile(vol, path, os.O_RDONLY)
 		if err != nil {
 			return fmt.Errorf("Error opening file for reading %q: %w", path, err)
 		}
@@ -259,14 +259,14 @@ func genericVFSMigrateVolume(d Driver, s *state.State, vol VolumeCopy, conn io.R
 
 		// Send snapshot to target (ensure local snapshot volume is mounted if needed).
 		err := snapVol.MountTask(func(mountPath string, op *operations.Operation) error {
-			if vol.contentType != ContentTypeBlock || vol.volType != VolumeTypeCustom {
+			if !IsContentBlock(vol.contentType) || vol.volType != VolumeTypeCustom {
 				err := sendFSVol(snapVol, conn, mountPath)
 				if err != nil {
 					return err
 				}
 			}
 
-			if vol.IsVMBlock() || (vol.contentType == ContentTypeBlock && vol.volType == VolumeTypeCustom) {
+			if vol.IsVMBlock() || (IsContentBlock(vol.contentType) && vol.volType == VolumeTypeCustom) {
 				err := sendBlockVol(snapVol, conn)
 				if err != nil {
 					return err
@@ -476,7 +476,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 				return fmt.Errorf("Snapshot %q missing in volume's list", snapName)
 			}
 
-			if snapVol.contentType != ContentTypeBlock || snapVol.volType != VolumeTypeCustom { // Receive the filesystem snapshot first (as it is sent first).
+			if !IsContentBlock(snapVol.contentType) || snapVol.volType != VolumeTypeCustom { // Receive the filesystem snapshot first (as it is sent first).
 				err = recvFSVol(snapVol.name, conn, mountPath)
 				if err != nil {
 					return err
@@ -484,7 +484,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 			}
 
 			// Receive the block snapshot next (if needed).
-			if vol.IsVMBlock() || (vol.contentType == ContentTypeBlock && vol.volType == VolumeTypeCustom) {
+			if vol.IsVMBlock() || (IsContentBlock(vol.contentType) && vol.volType == VolumeTypeCustom) {
 				err = recvBlockVol(snapVol.name, conn, pathBlock, diskIsImageFile)
 				if err != nil {
 					return err
@@ -576,6 +576,35 @@ func genericVFSGetVolumeDiskPath(vol Volume) (string, error) {
 	}
 
 	return filepath.Join(vol.MountPath(), genericVolumeDiskFile), nil
+}
+
+// openVolumeDiskFile opens the block disk file at path of vol with the given flags.
+// A disk file inside the volume's mount path is volume content, which may have been replaced with a
+// symlink or a FIFO, so it is opened without following symlinks or blocking and must be a regular file.
+// Any other path is a driver-provided device (e.g. /dev/vg/lv) and is opened as is.
+func openVolumeDiskFile(vol Volume, path string, flag int) (*os.File, error) {
+	mountPath := filepath.Clean(vol.MountPath())
+	if filepath.Dir(filepath.Clean(path)) != mountPath {
+		return os.OpenFile(path, flag, 0)
+	}
+
+	f, err := os.OpenFile(path, flag|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	fileInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+
+	if !fileInfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("Volume disk file %q is not a regular file", path)
+	}
+
+	return f, nil
 }
 
 // genericVFSBackupVolume is a generic BackupVolume implementation for VFS-only drivers.
@@ -1019,16 +1048,13 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 	// This must be called while the volume is mounted, as some drivers (e.g. ZFS) only expose the
 	// volume's disk device while it is active.
 	unpackVolume := func(r io.ReadSeeker, tarArgs []string, unpacker []string, srcPrefix string, mountPath string) error {
-		var diskIsImageFile, allowUntrustedContent bool
+		var diskIsImageFile bool
 		if vol.contentType == ContentTypeBlock {
 			var err error
 			diskIsImageFile, err = volumeDiskIsImageFile(d, vol.Volume)
 			if err != nil {
 				return fmt.Errorf("Failed checking disk format: %w", err)
 			}
-
-			// Trust content if it is a custom volume that is never mounted.
-			allowUntrustedContent = vol.IsCustomBlock() && !diskIsImageFile
 		}
 
 		err := extractVolume(r, tarArgs, unpacker, srcPrefix, mountPath, diskIsImageFile)
@@ -1036,12 +1062,8 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 			return err
 		}
 
-		if allowUntrustedContent {
-			return nil
-		}
-
 		// Perform security scan on unpacked content.
-		return filesystem.SecurityScan(mountPath, vol.Type() != VolumeTypeCustom)
+		return securityScanVolume(d, vol.Volume, mountPath)
 	}
 
 	revert := revert.New()
@@ -1192,6 +1214,125 @@ func volumeDiskIsImageFile(d Driver, vol Volume) (bool, error) {
 	}
 
 	return filepath.Dir(diskPath) == vol.MountPath(), nil
+}
+
+// securityScanVolume runs [filesystem.SecurityScan] on the untrusted content of vol mounted at mountPath.
+// For instance volumes and custom block volumes the metadata files (including the disk image file) are also
+// checked for regularity, and for instance volumes the metadata area is checked with
+// [filesystem.CheckInstanceMetadata] without removing anything, so that the content is never modified.
+// Custom block volumes whose disk is not an image file in the mount path are skipped, as their content is
+// never mounted on the host.
+func securityScanVolume(d Driver, vol Volume, mountPath string) error {
+	if vol.IsCustomBlock() {
+		diskIsImageFile, err := volumeDiskIsImageFile(d, vol)
+		if err != nil {
+			return fmt.Errorf("Failed checking disk format: %w", err)
+		}
+
+		if !diskIsImageFile {
+			return nil
+		}
+	}
+
+	err := filesystem.SecurityScan(mountPath, vol.volType != VolumeTypeCustom || vol.IsCustomBlock())
+	if err != nil {
+		return err
+	}
+
+	if !vol.volType.IsInstance() {
+		return nil
+	}
+
+	disallowed, err := filesystem.CheckInstanceMetadata(mountPath, vol.volType == VolumeTypeVM, false)
+	if err != nil {
+		return fmt.Errorf("Failed checking instance metadata: %w", err)
+	}
+
+	if len(disallowed) > 0 {
+		return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
+	}
+
+	return nil
+}
+
+// cleanFailedRefreshVolume handles untrusted content that may have been received into the existing filesystem
+// volume vol before a refresh failed, as the volume is kept on failure. If rollback is not nil, it is called to
+// return the volume to the snapshot that the refresh started from. Otherwise, or if that fails, device nodes and
+// disallowed entries in the metadata area of instance volumes are removed. If they cannot all be removed, the
+// volume is deleted so that its untrusted content cannot be used. Returns recvErr, wrapped with any cleanup error.
+func cleanFailedRefreshVolume(d Driver, vol Volume, recvErr error, rollback func() error, op *operations.Operation) error {
+	removeContent := func() error {
+		return removeUntrustedContent(d, vol, op)
+	}
+
+	deleteVolume := func() error {
+		return d.DeleteVolume(vol, op)
+	}
+
+	return cleanFailedRefresh(d.Logger(), vol.name, recvErr, rollback, removeContent, deleteVolume)
+}
+
+// cleanFailedRefresh runs rollback (if not nil), falling back to removeContent and then to deleteVolume.
+func cleanFailedRefresh(l logger.Logger, volName string, recvErr error, rollback func() error, removeContent func() error, deleteVolume func() error) error {
+	if rollback != nil {
+		err := rollback()
+		if err == nil {
+			return recvErr
+		}
+
+		l.Warn("Failed rolling back received volume, removing untrusted content instead", logger.Ctx{"volName": volName, "err": err})
+	}
+
+	err := removeContent()
+	if err == nil {
+		return recvErr
+	}
+
+	deleteErr := deleteVolume()
+	if deleteErr != nil {
+		return fmt.Errorf("%w (failed removing untrusted content from received volume: %w; failed deleting received volume: %w)", recvErr, err, deleteErr)
+	}
+
+	return fmt.Errorf("%w (deleted received volume as its untrusted content could not be removed: %w)", recvErr, err)
+}
+
+// removeUntrustedContent removes device nodes from the filesystem volume vol, as well as disallowed entries in the
+// metadata area of instance volumes. The volume is mounted for the duration of the removal.
+func removeUntrustedContent(d Driver, vol Volume, op *operations.Operation) error {
+	exists, err := d.HasVolume(vol)
+	if err != nil {
+		return fmt.Errorf("Failed checking if received volume exists: %w", err)
+	}
+
+	if !exists {
+		return nil
+	}
+
+	return vol.MountTask(func(mountPath string, _ *operations.Operation) error {
+		removed, err := filesystem.RemoveDeviceNodes(mountPath)
+		if len(removed) > 0 {
+			d.Logger().Warn("Removed device nodes from received volume", logger.Ctx{"volName": vol.name, "paths": removed})
+		}
+
+		if err != nil {
+			return fmt.Errorf("Failed removing device nodes: %w", err)
+		}
+
+		if !vol.volType.IsInstance() {
+			return nil
+		}
+
+		removed, err = filesystem.CheckInstanceMetadata(mountPath, vol.volType == VolumeTypeVM, true)
+		if len(removed) > 0 {
+			d.Logger().Warn("Removed disallowed instance metadata entries from received volume", logger.Ctx{"volName": vol.name, "paths": removed})
+		}
+
+		if err != nil {
+			return fmt.Errorf("Failed removing disallowed instance metadata entries: %w", err)
+		}
+
+		return nil
+	}, op)
 }
 
 // genericVFSCopyVolume copies a volume and its snapshots using a non-optimized method.

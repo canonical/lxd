@@ -224,6 +224,11 @@ func (c *Cluster) GetNetworkNameAndProjectWithID(networkID int) (string, string,
 
 // CreateNetworkConfig adds a new entry in the networks_config table.
 func (c *ClusterTx) CreateNetworkConfig(networkID, nodeID int64, config map[string]string) error {
+	err := cluster.CheckConfigCount(0, config)
+	if err != nil {
+		return err
+	}
+
 	return networkConfigAdd(c.tx, networkID, nodeID, config)
 }
 
@@ -427,7 +432,17 @@ func (c *ClusterTx) networkNodeState(networkID int64, state NetworkState) error 
 
 // UpdateNetwork updates the network with the given ID.
 func (c *ClusterTx) UpdateNetwork(id int64, description string, config map[string]string) error {
-	err := updateNetworkDescription(c.tx, id, description)
+	oldCount, err := query.Count(context.TODO(), c.tx, "networks_config", "network_id=? AND (node_id=? OR node_id IS NULL)", id, c.nodeID)
+	if err != nil {
+		return err
+	}
+
+	err = cluster.CheckConfigCount(oldCount, config)
+	if err != nil {
+		return err
+	}
+
+	err = updateNetworkDescription(c.tx, id, description)
 	if err != nil {
 		return err
 	}
@@ -789,6 +804,11 @@ func (c *Cluster) getNetworkConfig(ctx context.Context, tx *ClusterTx, networkID
 func (c *Cluster) CreateNetwork(projectName string, name string, description string, netType NetworkType, config map[string]string) (int64, error) {
 	var id int64
 	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		err := cluster.CheckConfigCount(0, config)
+		if err != nil {
+			return err
+		}
+
 		// Insert a new network record with state networkCreated.
 		result, err := tx.tx.Exec("INSERT INTO networks (project_id, name, description, state, type) VALUES ((SELECT id FROM projects WHERE name = ?), ?, ?, ?, ?)",
 			projectName, name, description, networkCreated, netType)

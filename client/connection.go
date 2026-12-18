@@ -294,13 +294,6 @@ func ConnectSimpleStreams(url string, args *ConnectionArgs) (ImageServer, error)
 			cacheExpiry = time.Hour
 		}
 
-		if !shared.PathExists(cachePath) {
-			err := os.Mkdir(cachePath, 0755)
-			if err != nil {
-				return nil, err
-			}
-		}
-
 		ssClient.SetCache(cachePath, cacheExpiry)
 	}
 

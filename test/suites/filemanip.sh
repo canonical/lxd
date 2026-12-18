@@ -293,10 +293,10 @@ test_filemanip() {
   '
 
   # Kill any existing forkfile process so the running-instance test spawns a fresh one.
-  if [ -f "${LXD_DIR}/logs/test_filemanip/forkfile.pid" ]; then
-    kill -TERM "$(cat "${LXD_DIR}/logs/test_filemanip/forkfile.pid")" 2>/dev/null || true
+  if [ -f "${LXD_DIR}/logs/test_filemanip/forkfile.yaml" ]; then
+    kill -TERM "$(sed -n 's/^pid: //p' "${LXD_DIR}/logs/test_filemanip/forkfile.yaml")" 2>/dev/null || true
     for _ in $(seq 50); do
-      [ ! -f "${LXD_DIR}/logs/test_filemanip/forkfile.pid" ] && break
+      [ ! -f "${LXD_DIR}/logs/test_filemanip/forkfile.yaml" ] && break
       sleep 0.1
     done
   fi
@@ -387,6 +387,21 @@ test_filemanip() {
   rm -rf "${TEST_DIR}/dest"
   lxc project switch default
   lxc project delete test
+}
+
+test_filemanip_proc_namespaces() {
+  ensure_import_testimage
+
+  lxc launch testimage c-proc-ns
+
+  # Parts of /proc follow the namespaces of the reader, so they must show the container's view.
+  # The file API cannot read /proc/sys files as their size is 0, so list a directory instead.
+  local api_ifaces
+  api_ifaces="$(lxc query "/1.0/instances/c-proc-ns/files?path=/proc/sys/net/ipv4/conf" | jq --exit-status -r '.[]' | sort)"
+  [ "${api_ifaces}" = "$(lxc exec c-proc-ns -- ls -1 /proc/sys/net/ipv4/conf | sort)" ]
+  [ "${api_ifaces}" != "$(find /proc/sys/net/ipv4/conf -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" ]
+
+  lxc delete c-proc-ns --force
 }
 
 # _forkfile_copy_worker is the per-worker body of test_filemanip_concurrent_copy.

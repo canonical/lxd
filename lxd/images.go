@@ -59,6 +59,10 @@ import (
 	"github.com/canonical/lxd/shared/version"
 )
 
+// imageMaxAliases is the maximum number of aliases a request can apply to an image, as they are created in a
+// single transaction.
+const imageMaxAliases = 100
+
 var imagesCmd = APIEndpoint{
 	Path: "images",
 
@@ -574,6 +578,92 @@ func imgPostURLInfo(s *state.State, r *http.Request, req api.ImagesPost, op *ope
 	return info, nil
 }
 
+// imagePostProperties returns a new map holding the image properties to use for an image upload.
+// The tokenProperties are taken from the image upload token metadata if set, otherwise the
+// imageProperties from the image metadata are used. A copy is always returned as the token
+// metadata is shared with the token operation and the result is modified by the caller.
+func imagePostProperties(tokenProperties any, imageProperties map[string]string) (map[string]string, error) {
+	switch props := tokenProperties.(type) {
+	case nil:
+		return cloneProperties(imageProperties), nil
+	case map[string]string:
+		if props == nil {
+			return cloneProperties(imageProperties), nil
+		}
+
+		return cloneProperties(props), nil
+	case map[string]any:
+		if props == nil {
+			return cloneProperties(imageProperties), nil
+		}
+
+		properties := make(map[string]string, len(props))
+		for k, v := range props {
+			value, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("Invalid type %T for image properties field %q", v, k)
+			}
+
+			properties[k] = value
+		}
+
+		return properties, nil
+	default:
+		return nil, errors.New("Invalid type for field \"properties\"")
+	}
+}
+
+// imagePostExpiry returns the expiry date stored in the image upload token metadata.
+// The value is a time.Time if the token was created by this member, or a string if the
+// token metadata was retrieved from another cluster member.
+func imagePostExpiry(value any) (time.Time, error) {
+	switch expiry := value.(type) {
+	case time.Time:
+		return expiry, nil
+	case string:
+		t, err := time.Parse(time.RFC3339Nano, expiry)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("Invalid expiry format for field \"expires_at\": %w", err)
+		}
+
+		return t, nil
+	default:
+		return time.Time{}, errors.New("Invalid type for field \"expires_at\"")
+	}
+}
+
+// imagePostAliases returns the image aliases stored in the image upload token metadata.
+// The value is a []api.ImageAlias if the token was created by this member, or decoded JSON
+// if the token metadata was retrieved from another cluster member.
+func imagePostAliases(value any) ([]api.ImageAlias, error) {
+	aliases, ok := value.([]api.ImageAlias)
+	if ok {
+		return aliases, nil
+	}
+
+	b, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid image alias metadata: %w", err)
+	}
+
+	err = json.Unmarshal(b, &aliases)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid image alias metadata: %w", err)
+	}
+
+	return aliases, nil
+}
+
+// cloneProperties returns a non-nil copy of the given properties.
+func cloneProperties(props map[string]string) map[string]string {
+	properties := make(map[string]string, len(props))
+	for k, v := range props {
+		properties[k] = v
+	}
+
+	return properties
+}
+
 func getImgPostInfo(s *state.State, r *http.Request, builddir string, project string, post *os.File, metadata map[string]any) (*api.Image, error) {
 	info := api.Image{}
 	var imageMeta *api.ImageMetadata
@@ -707,16 +797,17 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 
 	expiresAt, ok := metadata["expires_at"]
 	if ok {
-		info.ExpiresAt = expiresAt.(time.Time)
+		info.ExpiresAt, err = imagePostExpiry(expiresAt)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		info.ExpiresAt = time.Unix(imageMeta.ExpiryDate, 0)
 	}
 
-	properties, ok := metadata["properties"]
-	if ok {
-		info.Properties = properties.(map[string]string)
-	} else {
-		info.Properties = imageMeta.Properties
+	info.Properties, err = imagePostProperties(metadata["properties"], imageMeta.Properties)
+	if err != nil {
+		return nil, err
 	}
 
 	if len(propHeaders) > 0 {
@@ -793,7 +884,10 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 	} else {
 		public, ok := metadata["public"]
 		if ok {
-			info.Public = public.(bool)
+			info.Public, ok = public.(bool)
+			if !ok {
+				return nil, errors.New("Invalid type for key \"public\"")
+			}
 		}
 
 		// Create the database entry
@@ -1001,13 +1095,19 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return err
 	})
 	if err != nil {
+		cleanup(builddir, post)
 		return response.SmartError(err)
 	}
+
+	// Revert handling.
+	revert := revert.New()
+	defer revert.Fail()
+
+	revert.Add(func() { cleanup(builddir, post) })
 
 	_, err = io.Copy(shared.NewQuotaWriter(post, budget), r.Body)
 	if err != nil {
 		logger.Errorf("Store image POST data to disk: %v", err)
-		cleanup(builddir, post)
 		return response.InternalError(err)
 	}
 
@@ -1024,16 +1124,22 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	err = decoder.Decode(&req)
 	if err != nil {
 		if r.Header.Get("Content-Type") == "application/json" {
-			cleanup(builddir, post)
 			return response.BadRequest(err)
 		}
 
 		imageUpload = true
 	}
 
-	if !imageUpload && req.Source.Mode == "push" {
-		cleanup(builddir, post)
+	// The upload token metadata holds the aliases of the request that created it, so this also limits them.
+	if len(req.Aliases) > imageMaxAliases {
+		return response.BadRequest(fmt.Errorf("Too many aliases (%d), the limit is %d", len(req.Aliases), imageMaxAliases))
+	}
 
+	if !imageUpload && req.Source == nil {
+		return response.BadRequest(errors.New("Image source is required"))
+	}
+
+	if !imageUpload && req.Source.Mode == "push" {
 		metadata := map[string]any{
 			"aliases":    req.Aliases,
 			"expires_at": req.ExpiresAt,
@@ -1045,7 +1151,6 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	if !imageUpload && !shared.StringInSlice(req.Source.Type, []string{"container", "instance", "virtual-machine", "snapshot", "image", "url"}) {
-		cleanup(builddir, post)
 		return response.InternalError(fmt.Errorf("Invalid images JSON"))
 	}
 
@@ -1068,11 +1173,11 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			r.Body = post
 			resp, err := forwardedResponseIfInstanceIsRemote(s, r, projectName, name, instanceType)
 			if err != nil {
-				cleanup(builddir, post)
 				return response.SmartError(err)
 			}
 
 			if resp != nil {
+				revert.Success()
 				cleanup(builddir, nil)
 				return resp
 			}
@@ -1114,7 +1219,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			// Keep secret if available
 			secret, ok := op.Metadata()["secret"]
 			if ok {
-				metadata["secret"] = secret.(string)
+				secretStr, ok := secret.(string)
+				if ok {
+					metadata["secret"] = secretStr
+				}
 			}
 
 			_ = op.UpdateMetadata(metadata)
@@ -1132,7 +1240,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		// Apply any provided alias
 		aliases, ok := imageMetadata["aliases"]
 		if ok {
-			req.Aliases = aliases.([]api.ImageAlias)
+			req.Aliases, err = imagePostAliases(aliases)
+			if err != nil {
+				return err
+			}
 		}
 
 		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -1187,10 +1298,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 	op, err := operations.OperationCreate(s, projectName, operations.OperationClassTask, operationtype.ImageDownload, nil, metadata, run, nil, nil, r)
 	if err != nil {
-		cleanup(builddir, post)
 		return response.InternalError(err)
 	}
 
+	revert.Success()
 	return operations.OperationResponse(op)
 }
 
@@ -1250,7 +1361,12 @@ func getImageMetadata(ctx context.Context, sysOS *sys.OS, fname string) (*api.Im
 				return nil, "unknown", fmt.Errorf("Cannot read non-regular file %q", hdr.Name)
 			}
 
-			err = yaml.NewDecoder(tr).Decode(&result)
+			// The size limit is per file and decoding another metadata.yaml into result merges with the first one.
+			if hasMeta {
+				return nil, "unknown", errors.New("Metadata tarball has more than one metadata.yaml")
+			}
+
+			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&result)
 			if err != nil {
 				return nil, "unknown", err
 			}
