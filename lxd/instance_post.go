@@ -576,6 +576,13 @@ func instancePostMigration(ctx context.Context, s *state.State, inst instance.In
 	localConfig := make(map[string]string)
 	maps.Copy(localConfig, inst.LocalConfig())
 
+	// A move to a cluster member removes the cluster group from the database (see instancePost),
+	// so it must not come back from a copy loaded before. Otherwise the project restriction
+	// check sees it as a new key.
+	if targetMemberInfo != nil && targetGroupName == "" {
+		delete(localConfig, "volatile.cluster.group")
+	}
+
 	// Set user defined configuration entries.
 	maps.Copy(localConfig, req.Config)
 
