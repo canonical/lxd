@@ -1762,6 +1762,43 @@ test_clustering_update_cert() {
 
   rm -rf "${ca_dir}" "${conf_dir}"
 
+  sub_test "Verify an event stream is closed when the CRL reloaded by a certificate update revokes its certificate"
+  # Updating the cluster certificate also reads the CA and the revocation list from disk (GHSA-q3xj-r9qq-p638).
+  cp -R /usr/share/easy-rsa "${TEST_DIR}/stream-pki"
+  (
+    cd "${TEST_DIR}/stream-pki" || exit 1
+
+    cat << EOF > vars
+set_var EASYRSA_ALGO ec
+set_var EASYRSA_BATCH yes
+EOF
+
+    ./easyrsa init-pki
+    echo "lxd" | ./easyrsa build-ca nopass
+    ./easyrsa build-client-full stream nopass
+    ./easyrsa gen-crl
+  )
+
+  # shellcheck disable=2039,3043
+  local pki_dir stream_pid
+  pki_dir="${TEST_DIR}/stream-pki/pki"
+  cp "${pki_dir}/ca.crt" "${LXD_ONE_DIR}/cluster.ca"
+  cp "${pki_dir}/ca.crt" "${LXD_TWO_DIR}/cluster.ca"
+  cp "${pki_dir}/crl.pem" "${LXD_ONE_DIR}/ca.crl"
+  cp "${pki_dir}/crl.pem" "${LXD_TWO_DIR}/ca.crl"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${cert_path}" "${key_path}" -q
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust add "${pki_dir}/issued/stream.crt"
+
+  tls_stream_open 100.64.1.102:8443 "${pki_dir}/issued/stream.crt" "${pki_dir}/private/stream.key" /1.0/events websocket "Sec-WebSocket-Version: 13" "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+  stream_pid="${TLS_STREAM_PID}"
+
+  (cd "${TEST_DIR}/stream-pki" && ./easyrsa --batch revoke stream && ./easyrsa gen-crl)
+  cp "${pki_dir}/crl.pem" "${LXD_ONE_DIR}/ca.crl"
+  cp "${pki_dir}/crl.pem" "${LXD_TWO_DIR}/ca.crl"
+  kill -0 "${stream_pid}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${cert_path}" "${key_path}" -q
+  tls_stream_wait_closed "${stream_pid}"
+
   LXD_DIR="${LXD_TWO_DIR}" lxd shutdown
   LXD_DIR="${LXD_ONE_DIR}" lxd shutdown
   sleep 0.5
@@ -3548,6 +3585,102 @@ test_clustering_remove_members() {
   kill_lxd "${LXD_FIVE_DIR}"
   kill_lxd "${LXD_SIX_DIR}"
   kill_lxd "${LXD_SEVEN_DIR}"
+}
+
+test_clustering_force_removal() {
+  # shellcheck disable=2039,3043
+  local LXD_DIR
+
+  echo "Create cluster with 3 members."
+  setup_clustering_bridge
+  prefix="lxd$$"
+  bridge="${prefix}"
+
+  setup_clustering_netns 1
+  LXD_ONE_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)
+  chmod +x "${LXD_ONE_DIR}"
+  ns1="${prefix}1"
+  spawn_lxd_and_bootstrap_cluster "${ns1}" "${bridge}" "${LXD_ONE_DIR}"
+
+  # Add a newline at the end of each line. YAML has weird rules.
+  cert=$(sed ':a;N;$!ba;s/\n/\n\n/g' "${LXD_ONE_DIR}/cluster.crt")
+
+  # Spawn a second node
+  setup_clustering_netns 2
+  LXD_TWO_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)
+  chmod +x "${LXD_TWO_DIR}"
+  ns2="${prefix}2"
+  spawn_lxd_and_join_cluster "${ns2}" "${bridge}" "${cert}" 2 1 "${LXD_TWO_DIR}"
+
+  # Spawn a third node.
+  setup_clustering_netns 3
+  LXD_THREE_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)
+  chmod +x "${LXD_THREE_DIR}"
+  ns3="${prefix}3"
+  spawn_lxd_and_join_cluster "${ns3}" "${bridge}" "${cert}" 3 1 "${LXD_THREE_DIR}"
+
+  # Spawn an instance on the second node.
+  LXD_DIR="${LXD_TWO_DIR}" ensure_import_testimage
+  LXD_DIR="${LXD_ONE_DIR}" lxc init testimage foo --target node2
+
+  # Open event and SFTP streams before the third member is removed (GHSA-q3xj-r9qq-p638).
+  # shellcheck disable=2039,3043
+  local client_crt client_key forwarded_sftp_pid forwarded_events_pid client_sftp_pid client_events_pid ws_headers
+  client_crt="${LXD_CONF}/stream-client.crt"
+  client_key="${LXD_CONF}/stream-client.key"
+  gen_cert_and_key "${client_key}" "${client_crt}" "stream-client.local"
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust add "${client_crt}"
+
+  ws_headers=("Sec-WebSocket-Version: 13" "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==")
+
+  # An SFTP session that the third member forwards to the instance on the second member.
+  tls_stream_open 100.64.1.103:8443 "${client_crt}" "${client_key}" /1.0/instances/foo/sftp sftp
+  forwarded_sftp_pid="${TLS_STREAM_PID}"
+
+  # An event stream that the third member opens on the first member on behalf of a Unix socket caller.
+  tls_stream_open 100.64.1.101:8443 "${LXD_THREE_DIR}/server.crt" "${LXD_THREE_DIR}/server.key" /1.0/events websocket "${ws_headers[@]}" "X-LXD-forwarded-address: 100.64.1.103:8443" "X-LXD-forwarded-protocol: unix" "X-LXD-forwarded-username: root"
+  forwarded_events_pid="${TLS_STREAM_PID}"
+
+  # An SFTP session that the first member forwards to the instance on the second member.
+  tls_stream_open 100.64.1.101:8443 "${client_crt}" "${client_key}" /1.0/instances/foo/sftp sftp
+  client_sftp_pid="${TLS_STREAM_PID}"
+
+  # Force remove the third node.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster remove node3 --force --yes
+
+  sub_test "Verify streams authenticated with the certificate of a removed member are closed"
+  # The first member refreshes its trust store when it removes the member, the second member on its next heartbeat.
+  tls_stream_wait_closed "${forwarded_events_pid}"
+  tls_stream_wait_closed "${forwarded_sftp_pid}" 60
+  kill -0 "${client_sftp_pid}"
+
+  sub_test "Verify streams of a TLS client are closed when its certificate is removed from the trust store"
+  tls_stream_open 100.64.1.101:8443 "${client_crt}" "${client_key}" /1.0/events websocket "${ws_headers[@]}"
+  client_events_pid="${TLS_STREAM_PID}"
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust remove "$(cert_fingerprint "${client_crt}")"
+  tls_stream_wait_closed "${client_events_pid}"
+  tls_stream_wait_closed "${client_sftp_pid}"
+
+  # Clean up.
+  rm "${client_crt}" "${client_key}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc delete foo
+  LXD_DIR="${LXD_ONE_DIR}" lxc image delete testimage
+
+  LXD_DIR="${LXD_ONE_DIR}" lxd shutdown
+  LXD_DIR="${LXD_TWO_DIR}" lxd shutdown
+  LXD_DIR="${LXD_THREE_DIR}" lxd shutdown
+  sleep 0.5
+  rm -f "${LXD_ONE_DIR}/unix.socket"
+  rm -f "${LXD_TWO_DIR}/unix.socket"
+  rm -f "${LXD_THREE_DIR}/unix.socket"
+
+  teardown_clustering_netns
+  teardown_clustering_bridge
+
+  kill_lxd "${LXD_ONE_DIR}"
+  kill_lxd "${LXD_TWO_DIR}"
+  kill_lxd "${LXD_THREE_DIR}"
 }
 
 test_clustering_autotarget() {
