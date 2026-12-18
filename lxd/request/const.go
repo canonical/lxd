@@ -35,6 +35,10 @@ const (
 	// CtxSecurityEventBase carries the per-request OWASP audit fields used to
 	// populate security events emitted while handling a request.
 	CtxSecurityEventBase CtxKey = "security_event_base"
+
+	// CtxAuthConnUnregister is the function that stops closing the connection of the request when its TLS certificate
+	// no longer authenticates the caller.
+	CtxAuthConnUnregister CtxKey = "auth_conn_unregister"
 )
 
 // Headers.

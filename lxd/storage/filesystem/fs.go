@@ -74,6 +74,29 @@ func FSTypeToName(fsType int32) (string, error) {
 	return fmt.Sprintf("0x%x", fsType), nil
 }
 
+// unescapeMountinfoPath decodes the octal escapes, such as "\040" for a space, that the kernel uses for paths in mountinfo.
+func unescapeMountinfoPath(path string) string {
+	if !strings.Contains(path, `\`) {
+		return path
+	}
+
+	var b strings.Builder
+	for i := 0; i < len(path); i++ {
+		if path[i] == '\\' && i+3 < len(path) {
+			value, err := strconv.ParseUint(path[i+1:i+4], 8, 8)
+			if err == nil {
+				b.WriteByte(byte(value))
+				i += 3
+				continue
+			}
+		}
+
+		b.WriteByte(path[i])
+	}
+
+	return b.String()
+}
+
 func hasMountEntry(name string) int {
 	// In case someone uses symlinks we need to look for the actual
 	// mountpoint.
@@ -92,18 +115,32 @@ func hasMountEntry(name string) int {
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
-		tokens := strings.Fields(line)
+
+		// Fields are separated by single ASCII spaces, and other whitespace in a path is not escaped.
+		tokens := strings.Split(line, " ")
 		if len(tokens) < 5 {
 			return -1
 		}
 
-		cleanPath := filepath.Clean(tokens[4])
+		cleanPath := filepath.Clean(unescapeMountinfoPath(tokens[4]))
 		if cleanPath == actualPath {
 			return 1
 		}
 	}
 
 	return 0
+}
+
+// SetMountNoSuidNoDev makes the mount at path, and every mount below it, ignore setuid bits and device nodes.
+func SetMountNoSuidNoDev(path string) error {
+	attr := unix.MountAttr{Attr_set: unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV}
+
+	err := unix.MountSetattr(unix.AT_FDCWD, path, unix.AT_RECURSIVE|unix.AT_SYMLINK_NOFOLLOW, &attr)
+	if err != nil {
+		return fmt.Errorf("Failed setting nosuid and nodev on mount %q: %w", path, err)
+	}
+
+	return nil
 }
 
 // IsMountPoint returns true if path is a mount point.
@@ -358,4 +395,17 @@ func StatDeviceID(path string) (string, error) {
 	}
 
 	return fmt.Sprintf("%d:%d", unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev))), nil
+}
+
+// RemoveLXCConfigFile removes any "config" entry from the root of a container volume.
+// The container volume root is exposed to liblxc as "<lxcpath>/<name>", and liblxc automatically loads
+// "<lxcpath>/<name>/config" as the container configuration. As the volume content may come from untrusted
+// sources (images, backups), such a file must never be kept. The entry is removed without following symlinks.
+func RemoveLXCConfigFile(volMountPath string) error {
+	err := os.RemoveAll(filepath.Join(volMountPath, "config"))
+	if err != nil {
+		return fmt.Errorf("Failed removing LXC config file from volume %q: %w", volMountPath, err)
+	}
+
+	return nil
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/migration"
+	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/seccomp"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/sys"
@@ -738,6 +739,10 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 		// Unset expiry date since instances don't expire.
 		args.ExpiryDate = time.Time{}
 
+		// LXD sets "volatile.attached_volumes" on instance snapshots only. An instance update keeps the key at
+		// its current value, so one stored here from the request, a snapshot or a backup could not be removed.
+		delete(args.Config, "volatile.attached_volumes")
+
 		// Generate a cloud-init instance-id if not provided.
 		//
 		// This is generated here rather than in startCommon as only new
@@ -840,6 +845,12 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 				return fmt.Errorf("Get instance %q in project %q", instanceName, args.Project)
 			}
 
+			// Snapshots copy the instance, so they are checked against what the instance stores.
+			err = cluster.CheckLimits(ctx, tx.Tx(), "instances", "instance", int64(instance.ID), args.Config, devices)
+			if err != nil {
+				return err
+			}
+
 			snapshot := cluster.InstanceSnapshot{
 				Project:      args.Project,
 				Instance:     instanceName,
@@ -886,6 +897,11 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 			return nil
 		}
 
+		err = cluster.CheckLimits(ctx, tx.Tx(), "instances", "instance", -1, args.Config, devices)
+		if err != nil {
+			return err
+		}
+
 		// Create the instance entry.
 		dbInst = cluster.Instance{
 			Project:      args.Project,
@@ -923,6 +939,13 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 		}
 
 		err = cluster.UpdateInstanceProfiles(ctx, tx.Tx(), int(instanceID), dbInst.Project, profileNames)
+		if err != nil {
+			return err
+		}
+
+		// Check the project restrictions and limits again now that the instance is recorded with its profiles,
+		// as the project or the profiles may have changed since the request was checked.
+		err = limits.CheckProject(ctx, s.GlobalConfig, tx, args.Project)
 		if err != nil {
 			return err
 		}
@@ -977,8 +1000,8 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 
 	revert.Add(cleanup)
 
-	// Wipe any existing log for this instance name.
-	if clearLogDir {
+	// Wipe any existing log for this instance name. A snapshot's path is inside its parent's.
+	if clearLogDir && !inst.IsSnapshot() {
 		_ = os.RemoveAll(inst.LogPath())
 	}
 

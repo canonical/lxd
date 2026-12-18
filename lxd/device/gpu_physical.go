@@ -234,7 +234,7 @@ func (d *gpuPhysical) startContainer() (*deviceConfig.RunConfig, error) {
 		}
 
 		for _, dev := range nvidiaDevices {
-			prefix := deviceJoinPath("unix", d.name)
+			prefix := unixDeviceFilePrefix("unix", d.name)
 			if UnixDeviceExists(d.inst.DevicesPath(), prefix, dev.path) {
 				continue
 			}

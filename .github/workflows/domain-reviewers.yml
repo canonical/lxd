@@ -1,21 +1,24 @@
 name: Assign domain reviewers
 
 on:
-  # Safe: only checks out .github/domain-owners.json from the base branch.
-  # No PR-supplied code is executed. Write permission is needed to request
-  # reviewers on fork PRs.
+  # dangerous-triggers does not apply: no PR code is checked out or executed. The only
+  # checkout is .github/domain-owners.json from the default branch. Write permission is
+  # needed to request reviewers on fork PRs.
   pull_request_target: # zizmor: ignore[dangerous-triggers]
     types:
       - labeled
       - unlabeled
       - ready_for_review
+  # Called by triage.yml after the labeler has run.
+  workflow_call:
 
 permissions: {}
 
 jobs:
   assign-reviewers:
-    if: ${{ github.repository == 'canonical/lxd' && !github.event.pull_request.draft }}
+    if: ${{ github.repository_owner == 'canonical' && !github.event.pull_request.draft }}
     permissions:
+      contents: read # for private repos
       pull-requests: write
     name: Assign domain reviewers
     runs-on: ubuntu-slim
@@ -37,8 +40,10 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           REPO: ${{ github.repository }}
         run: |
+          # Abort immediately on any error, unset variable, or failed pipeline stage.
           set -euo pipefail
 
+          # Skip the whole job if the domain owners file is missing or empty.
           if ! [ -s ".github/domain-owners.json" ]; then
             echo "::warning::Missing .github/domain-owners.json file."
             exit 0
@@ -52,6 +57,7 @@ jobs:
           # label currently on the PR, excluding the PR author, deduplicated.
           declare -A desired
           for pr_label in "${PR_LABELS[@]}"; do
+            # Look up the owners configured for this label in domain-owners.json.
             while IFS= read -r owner; do
               if [[ -n "${owner}" && "${owner}" != "${PR_AUTHOR}" ]]; then
                 desired["${owner}"]=1
@@ -62,28 +68,30 @@ jobs:
               .github/domain-owners.json)
           done
 
-          # Fetch current requested reviewers on the PR.
+          # Fetch current requested reviewers and existing reviews on the PR.
           mapfile -t CURRENT_REVIEWERS < <(gh pr view "${PR_NUMBER}" --repo "${REPO}" \
             --json reviewRequests --jq '.reviewRequests[].login')
+          mapfile -t REVIEWED < <(gh pr view "${PR_NUMBER}" --repo "${REPO}" \
+            --json reviews --jq '.reviews[].author.login')
 
-          # Determine reviewers to add (desired but not already requested).
-          ADD=()
-          for reviewer in "${!desired[@]}"; do
-            already=false
-            for cur in "${CURRENT_REVIEWERS[@]}"; do
-              if [[ "${cur}" == "${reviewer}" ]]; then
-                already=true
-                break
-              fi
-            done
-            "${already}" || ADD+=("${reviewer}")
-          done
-
-          if [[ ${#ADD[@]} -gt 0 ]]; then
-            REVIEWER_LIST=$(printf '%s,' "${ADD[@]}")
-            echo "Adding reviewers: ${REVIEWER_LIST%,}"
-            gh pr edit "${PR_NUMBER}" --repo "${REPO}" \
-              --add-reviewer "${REVIEWER_LIST%,}"
-          else
-            echo "Reviewer list is already up to date."
+          # If a reviewer has already been requested or has already reviewed
+          # (e.g. assigned manually by the PR author), do not add another one.
+          if [[ ${#CURRENT_REVIEWERS[@]} -gt 0 || ${#REVIEWED[@]} -gt 0 ]]; then
+            echo "A reviewer is already assigned; not requesting another one."
+            exit 0
           fi
+
+          # No candidate reviewers are available for the current labels.
+          if [[ ${#desired[@]} -eq 0 ]]; then
+            echo "No domain reviewers match the current labels."
+            exit 0
+          fi
+
+          # Pick a single reviewer at random from the desired set.
+          mapfile -t CANDIDATES < <(printf '%s\n' "${!desired[@]}")
+          REVIEWER="${CANDIDATES[RANDOM % ${#CANDIDATES[@]}]}"
+
+          # Request a review from the chosen reviewer only.
+          echo "Adding reviewer: ${REVIEWER}"
+          gh pr edit "${PR_NUMBER}" --repo "${REPO}" \
+            --add-reviewer "${REVIEWER}"

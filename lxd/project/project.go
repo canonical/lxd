@@ -70,6 +70,22 @@ func Instance(projectName string, instanceName string) string {
 	return instanceName
 }
 
+// InstanceDevice returns the "<instance>.<device>" name of an instance device, prefixed as Instance does.
+// The result is unique across projects.
+func InstanceDevice(projectName string, instanceName string, deviceName string) string {
+	prefix := Instance(projectName, instanceName)
+
+	// Project and device names can contain dots, so device "bar_c1.eth0" of instance "foo" in the default project
+	// would otherwise get the same name as device "eth0" of instance "c1" in project "foo.bar".
+	// Non-default project names cannot contain underscores, so a "default_" prefix cannot collide.
+	_, after, _ := strings.Cut(deviceName, separator)
+	if projectName == api.ProjectDefaultName && strings.Contains(after, ".") {
+		prefix = projectName + separator + instanceName
+	}
+
+	return prefix + "." + deviceName
+}
+
 // DNS adds ".<project>" as a suffix to instance name when the given project name is not "default".
 func DNS(projectName string, instanceName string) string {
 	if projectName != api.ProjectDefaultName {
@@ -242,8 +258,7 @@ func NetworkProjectFromRecord(p *api.Project) string {
 	return api.ProjectDefaultName
 }
 
-// NetworkAllowed returns whether access is allowed to a particular network based on projectConfig.
-func NetworkAllowed(reqProjectConfig map[string]string, networkName string, isManaged bool) bool {
+func networkAllowed(reqProjectConfig map[string]string, networkName string, isManaged bool, managementRequested bool) bool {
 	// If project is not restricted, then access to network is allowed.
 	if shared.IsFalseOrEmpty(reqProjectConfig["restricted"]) {
 		return true
@@ -264,9 +279,24 @@ func NetworkAllowed(reqProjectConfig map[string]string, networkName string, isMa
 		return true
 	}
 
-	// Check if requested network is in list of allowed networks.
+	if managementRequested {
+		// The network cannot be managed (created, edited, deleted), even if it is in the access list.
+		return false
+	}
+
+	// The network may be referenced for use in nic devices, uplinks, forwards etc. if it is in the access list.
 	allowedRestrictedNetworks := shared.SplitNTrimSpace(reqProjectConfig["restricted.networks.access"], ",", -1, false)
 	return slices.Contains(allowedRestrictedNetworks, networkName)
+}
+
+// NetworkAllowed returns whether access is allowed to a particular network based on projectConfig.
+func NetworkAllowed(reqProjectConfig map[string]string, networkName string, isManaged bool) bool {
+	return networkAllowed(reqProjectConfig, networkName, isManaged, false)
+}
+
+// NetworkManagementAllowed returns whether access is allowed to manage a particular network based on projectConfig.
+func NetworkManagementAllowed(reqProjectConfig map[string]string, networkName string, isManaged bool) bool {
+	return networkAllowed(reqProjectConfig, networkName, isManaged, true)
 }
 
 // RegistryAllowed returns whether access is allowed to a particular image registry based on projectConfig.

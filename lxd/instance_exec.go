@@ -26,6 +26,7 @@ import (
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
@@ -725,7 +726,7 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 
 			// Prepare stdout and stderr recording.
 			stdoutFile := "exec_" + opID + ".stdout"
-			stdout, err = execOutputRoot.OpenFile(stdoutFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+			stdout, err = filesystem.OpenRegularFileInRoot(execOutputRoot, stdoutFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 			if err != nil {
 				return err
 			}
@@ -733,7 +734,7 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 			defer func() { _ = stdout.Close() }()
 
 			stderrFile := "exec_" + opID + ".stderr"
-			stderr, err = execOutputRoot.OpenFile(stderrFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+			stderr, err = filesystem.OpenRegularFileInRoot(execOutputRoot, stderrFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 			if err != nil {
 				return err
 			}

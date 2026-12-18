@@ -223,9 +223,15 @@ test_clustering_move() {
   # The instance must be left untouched on its original member with the override not applied.
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list --format csv --columns L,security.privileged cluster:c3)" = "node1," ]
 
-  echo "c4 can be migrated from local cluster to remote cluster"
+  echo "c4 cannot be migrated from the restricted project with push mode"
   LXD_DIR="${LXD_ONE_DIR}" lxc init --empty c4
-  LXD_DIR="${LXD_ONE_DIR}" lxc move c4 cluster:c5 --target node1 --mode=push
+  # A rejected push can leave its destination pending until it times out, so the denied move uses a distinct
+  # destination name.
+  push_err="$(LXD_DIR="${LXD_ONE_DIR}" lxc move c4 cluster:c5-push --target node1 --mode=push 2>&1 || true)"
+  echo "${push_err}" | grep -qF "Restricted projects are not allowed to use push mode migration"
+
+  echo "c4 can be migrated from local cluster to remote cluster with relay mode"
+  LXD_DIR="${LXD_ONE_DIR}" lxc move c4 cluster:c5 --target node1 --mode=relay
 
   echo "Clean up."
   LXD_DIR="${LXD_ONE_DIR}" lxc remote remove cluster

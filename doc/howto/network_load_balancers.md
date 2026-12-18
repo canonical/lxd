@@ -189,6 +189,9 @@ lxc network load-balancer port add my-ovn-network 192.0.2.178 tcp 80 target_back
 You can specify a single listen port or a set of ports.
 The backend(s) specified must have target port(s) settings compatible with the port's listen port(s) setting.
 
+Every listen port is load balanced to every backend of its port specification.
+A network load balancer is limited to a total of 1048576 such combinations of listen port and backend.
+
 Use the following command to add a port specification for all instances inside a target pool:
 
 ```bash
@@ -200,6 +203,9 @@ Example:
 ```bash
 lxc network load-balancer port add my-ovn-network 192.0.2.178 tcp 443 target_pool=https
 ```
+
+A port specification with a target pool is load balanced to every address of the running pool instances in the network.
+Each of these addresses counts as one combination toward the limit of 1048576.
 
 ### Port properties
 

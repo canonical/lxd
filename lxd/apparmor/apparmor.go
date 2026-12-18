@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared"
@@ -54,6 +55,15 @@ func escapeRulePaths(paths []string) []string {
 	}
 
 	return escaped
+}
+
+// validateRulePath rejects control characters, so a rule never depends on how the parser reads them inside quotes.
+func validateRulePath(path string) error {
+	if strings.ContainsFunc(path, unicode.IsControl) {
+		return fmt.Errorf("Path %q contains control characters", path)
+	}
+
+	return nil
 }
 
 // originToken matches $ORIGIN like the dynamic loader, which ignores it when followed by an identifier character.

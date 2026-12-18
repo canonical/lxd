@@ -250,38 +250,41 @@ func networkACLsGet(d *Daemon, r *http.Request) response.Response {
 	resultMap := []*api.NetworkACL{}
 	urlToNetworkACL := make(map[*api.URL]auth.EntitlementReporter)
 	for projectName, acls := range aclNames {
+		authProjectName := projectName
+		if !allProjects {
+			authProjectName = effectiveProjectName
+		}
+
+		allowedACLNames := make([]string, 0, len(acls))
 		for _, aclName := range acls {
-			authProjectName := projectName
-			if !allProjects {
-				authProjectName = effectiveProjectName
+			if userHasPermission(entity.NetworkACLURL(authProjectName, aclName)) {
+				allowedACLNames = append(allowedACLNames, aclName)
 			}
+		}
 
-			if !userHasPermission(entity.NetworkACLURL(authProjectName, aclName)) {
-				continue
-			}
-
-			if recursion == 0 {
+		if recursion == 0 {
+			for _, aclName := range allowedACLNames {
 				resultString = append(resultString, api.NewURL().Path(version.APIVersion, "network-acls", aclName).String())
-			} else {
-				var netACL acl.NetworkACL
-				if !allProjects {
-					netACL, err = acl.LoadByName(r.Context(), s, effectiveProjectName, aclName)
-				} else {
-					netACL, err = acl.LoadByName(r.Context(), s, projectName, aclName)
-				}
-
-				if err != nil {
-					return response.SmartError(err)
-				}
-
-				netACLInfo := netACL.Info()
-				netACLInfo.UsedBy, _ = netACL.UsedBy() // Ignore errors in UsedBy, will return nil.
-				netACLInfo.UsedBy = project.FilterUsedBy(r.Context(), s.Authorizer, netACLInfo.UsedBy)
-				netACLInfo.Project = projectName
-
-				resultMap = append(resultMap, netACLInfo)
-				urlToNetworkACL[entity.NetworkACLURL(authProjectName, aclName)] = netACLInfo
 			}
+
+			continue
+		}
+
+		// Find the users of all listed ACLs of the project in one pass, as each pass reads every network, profile and instance.
+		usedBy, _ := acl.UsedByNames(r.Context(), s, authProjectName, allowedACLNames...) // Ignore errors in UsedBy, will return nil.
+
+		for _, aclName := range allowedACLNames {
+			netACL, err := acl.LoadByName(r.Context(), s, authProjectName, aclName)
+			if err != nil {
+				return response.SmartError(err)
+			}
+
+			netACLInfo := netACL.Info()
+			netACLInfo.UsedBy = project.FilterUsedBy(r.Context(), s.Authorizer, usedBy[aclName])
+			netACLInfo.Project = projectName
+
+			resultMap = append(resultMap, netACLInfo)
+			urlToNetworkACL[entity.NetworkACLURL(authProjectName, aclName)] = netACLInfo
 		}
 	}
 

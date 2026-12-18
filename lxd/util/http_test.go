@@ -1,11 +1,181 @@
 package util
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/canonical/lxd/shared"
 )
+
+func TestCheckCASignatureCRL(t *testing.T) {
+	now := time.Now()
+
+	newCA := func(name string) (*x509.Certificate, ed25519.PrivateKey) {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+
+		template := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: name},
+			NotBefore:             now.Add(-24 * time.Hour),
+			NotAfter:              now.Add(24 * time.Hour),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		}
+
+		der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+		require.NoError(t, err)
+
+		cert, err := x509.ParseCertificate(der)
+		require.NoError(t, err)
+
+		return cert, key
+	}
+
+	ca, caKey := newCA("Test CA")
+	otherCA, otherCAKey := newCA("Other CA")
+
+	clientPublicKey, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	clientTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "Test client"},
+		NotBefore:    now.Add(-24 * time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+
+	clientDER, err := x509.CreateCertificate(rand.Reader, clientTemplate, ca, clientPublicKey, caKey)
+	require.NoError(t, err)
+
+	client, err := x509.ParseCertificate(clientDER)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name          string
+		thisUpdate    time.Time
+		nextUpdate    time.Time // Zero means the CRL has no next update.
+		listed        bool      // Whether the CRL lists the client certificate.
+		otherIssuer   bool      // Whether the CRL is signed by another CA.
+		expectTrusted bool
+		expectRevoked bool
+	}{
+		{
+			name:          "Current CRL not listing the certificate",
+			thisUpdate:    now.Add(-time.Hour),
+			nextUpdate:    now.Add(time.Hour),
+			expectTrusted: true,
+		},
+		{
+			name:          "Current CRL listing the certificate",
+			thisUpdate:    now.Add(-time.Hour),
+			nextUpdate:    now.Add(time.Hour),
+			listed:        true,
+			expectRevoked: true,
+		},
+		{
+			name:       "Expired CRL not listing the certificate",
+			thisUpdate: now.Add(-2 * time.Hour),
+			nextUpdate: now.Add(-time.Hour),
+		},
+		{
+			name:          "Expired CRL listing the certificate",
+			thisUpdate:    now.Add(-2 * time.Hour),
+			nextUpdate:    now.Add(-time.Hour),
+			listed:        true,
+			expectRevoked: true,
+		},
+		{
+			name:       "CRL expired a second ago",
+			thisUpdate: now.Add(-time.Hour),
+			nextUpdate: now.Add(-time.Second),
+		},
+		{
+			name:       "CRL not yet valid",
+			thisUpdate: now.Add(time.Hour),
+			nextUpdate: now.Add(2 * time.Hour),
+		},
+		{
+			name:          "CRL issued just ahead of the local clock",
+			thisUpdate:    now.Add(30 * time.Second),
+			nextUpdate:    now.Add(time.Hour),
+			expectTrusted: true,
+		},
+		{
+			name:        "Current CRL signed by another CA",
+			thisUpdate:  now.Add(-time.Hour),
+			nextUpdate:  now.Add(time.Hour),
+			otherIssuer: true,
+		},
+		{
+			name:          "CRL without next update not listing the certificate",
+			thisUpdate:    now.Add(-time.Hour),
+			expectTrusted: true,
+		},
+		{
+			name:          "CRL without next update listing the certificate",
+			thisUpdate:    now.Add(-time.Hour),
+			listed:        true,
+			expectRevoked: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			crlTemplate := &x509.RevocationList{
+				Number:     big.NewInt(1),
+				ThisUpdate: tt.thisUpdate,
+				NextUpdate: tt.nextUpdate,
+			}
+
+			if tt.nextUpdate.IsZero() {
+				// CreateRevocationList always encodes a next update, so it is cleared after parsing.
+				crlTemplate.NextUpdate = tt.thisUpdate
+			}
+
+			if tt.listed {
+				crlTemplate.RevokedCertificateEntries = []x509.RevocationListEntry{
+					{SerialNumber: client.SerialNumber, RevocationTime: tt.thisUpdate},
+				}
+			}
+
+			issuer, issuerKey := ca, caKey
+			if tt.otherIssuer {
+				issuer, issuerKey = otherCA, otherCAKey
+			}
+
+			crlDER, err := x509.CreateRevocationList(rand.Reader, crlTemplate, issuer, issuerKey)
+			require.NoError(t, err)
+
+			crl, err := x509.ParseRevocationList(crlDER)
+			require.NoError(t, err)
+
+			if tt.nextUpdate.IsZero() {
+				crl.NextUpdate = time.Time{}
+			}
+
+			trusted, revoked, fingerprint := CheckCASignature(*client, shared.NewCertInfo(tls.Certificate{}, ca, crl))
+			assert.Equal(t, tt.expectTrusted, trusted)
+			assert.Equal(t, tt.expectRevoked, revoked)
+			assert.Equal(t, tt.expectTrusted, fingerprint != "")
+		})
+	}
+}
 
 func TestIsRecursionRequest(t *testing.T) {
 	tests := []struct {

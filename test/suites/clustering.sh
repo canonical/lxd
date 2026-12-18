@@ -209,6 +209,17 @@ test_clustering_membership() {
   # The node isn't clustered anymore.
   ! LXD_DIR="${LXD_FOUR_DIR}" lxc cluster list || false
 
+  sub_test "Renaming a cluster member renames its server certificate trust store entry"
+  # A renamed member's server certificate trust store entry (keyed by member name) must be renamed too. Otherwise the
+  # entry is stranded under the old name and stays trusted after the member is removed (GHSA-q3xj-r9qq-p638).
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5'")" = 1 ]
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5 node5renamed
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5'")" = 0 ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5renamed'")" = 1 ]
+  # Rename back so the rest of the test is unaffected.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5renamed node5
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv "SELECT COUNT(*) FROM identities WHERE type = 3 and name = 'node5'")" = 1 ]
+
   # Generate a join token for the sixth node.
   LXD_DIR="${LXD_ONE_DIR}" lxc cluster list
   token="$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster add --quiet node6)"
@@ -684,6 +695,136 @@ test_clustering_storage() {
     LXD_DIR="${LXD_ONE_DIR}" lxc config unset storage.project.foo.backups_volume
     LXD_DIR="${LXD_TWO_DIR}" lxc config unset storage.project.foo.backups_volume
 
+    # Check volumes attached to an instance cannot be used for daemon storage on the instance's member only.
+    LXD_DIR="${LXD_ONE_DIR}" lxc init --empty c1 --target node1 -s pool1
+    LXD_DIR="${LXD_ONE_DIR}" lxc config device add c1 vol1 disk pool=pool1 source=vol1 path=/mnt
+    ! output=$(LXD_DIR="${LXD_ONE_DIR}" lxc config set storage.project.foo.images_volume=pool1/vol1 2>&1) || false
+    [[ "${output}" == *'Storage volume "pool1/vol1" is attached to instance "c1" in project "default"' ]]
+    ! output=$(LXD_DIR="${LXD_ONE_DIR}" lxc config set storage.backups_volume=pool1/vol1 2>&1) || false
+    [[ "${output}" == *'Storage volume "pool1/vol1" is attached to instance "c1" in project "default"' ]]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc config get storage.project.foo.images_volume || echo fail)" = "" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc config get storage.backups_volume || echo fail)" = "" ]
+    LXD_DIR="${LXD_TWO_DIR}" lxc config set storage.project.foo.images_volume=pool1/vol1
+    LXD_DIR="${LXD_TWO_DIR}" lxc config unset storage.project.foo.images_volume
+    LXD_DIR="${LXD_ONE_DIR}" lxc delete c1
+
+    # Check volumes attached to a profile cannot be used for daemon storage on any member.
+    LXD_DIR="${LXD_ONE_DIR}" lxc profile create daemon-storage
+    LXD_DIR="${LXD_ONE_DIR}" lxc profile device add daemon-storage vol1 disk pool=pool1 source=vol1 path=/mnt
+    for lxd_dir in "${LXD_ONE_DIR}" "${LXD_TWO_DIR}"; do
+      ! output=$(LXD_DIR="${lxd_dir}" lxc config set storage.project.foo.backups_volume=pool1/vol1 2>&1) || false
+      [[ "${output}" == *'Storage volume "pool1/vol1" is attached to profile "daemon-storage" in project "default"' ]]
+      [ "$(LXD_DIR="${lxd_dir}" lxc config get storage.project.foo.backups_volume || echo fail)" = "" ]
+    done
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc profile delete daemon-storage
+
+    # Check project-specific daemon storage volumes are only in use on the member they are configured on.
+    LXD_DIR="${LXD_ONE_DIR}" lxc config set storage.project.foo.images_volume=pool1/vol1
+    [ "$(LXD_DIR="${LXD_TWO_DIR}" lxc config get "storage.project.foo.images_volume" || echo fail)" = "" ]
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 vol1-src --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 vol1-src --target=node2
+    for lxd_dir in "${LXD_ONE_DIR}" "${LXD_TWO_DIR}"; do
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume delete pool1 vol1 --target=node1 2>&1) || false
+      [[ "${output}" == *"Error: The storage volume is still in use" ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume rename pool1 vol1 vol1-renamed --target=node1 2>&1) || false
+      [[ "${output}" == *"Error: Volume is used by LXD itself and cannot be renamed" ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume snapshot pool1 vol1 --target=node1 2>&1) || false
+      [[ "${output}" == *"Error: Volume is in use by daemon and does not have backups or snapshots" ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume export pool1 vol1 "${TEST_DIR}/vol1.tar.gz" --target=node1 2>&1) || false
+      [[ "${output}" == *"Volume is in use by daemon and does not have backups or snapshots"* ]]
+      [ ! -e "${TEST_DIR}/vol1.tar.gz" ]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume copy pool1/vol1 pool1/vol1-copy --target=node1 --destination-target=node1 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume copy pool1/vol1 pool1/vol1-copy --target=node1 --destination-target=node2 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume move pool1/vol1 pool1/vol1-copy --target=node1 --destination-target=node1 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume move pool1/vol1 pool1/vol1-copy --target=node1 --destination-target=node2 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! LXD_DIR="${LXD_ONE_DIR}" lxc storage volume show pool1 vol1-copy --target=node1 || false
+      ! LXD_DIR="${LXD_ONE_DIR}" lxc storage volume show pool1 vol1-copy --target=node2 || false
+
+      # The volume cannot be the target of a refresh from either member.
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume copy pool1/vol1-src pool1/vol1 --target=node1 --destination-target=node1 --refresh 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume copy pool1/vol1-src pool1/vol1 --target=node2 --destination-target=node1 --refresh 2>&1) || false
+      [[ "${output}" == *"Volume is in use"* ]]
+
+      # Only the size, description, and user.* keys can be changed, via either PUT or PATCH.
+      ! output=$(LXD_DIR="${lxd_dir}" lxc storage volume set pool1 vol1 security.shared=true --target=node1 2>&1) || false
+      [[ "${output}" == *"Error: Volume is used by LXD itself and only its size, description, and user keys can be changed" ]]
+      ! output=$(LXD_DIR="${lxd_dir}" lxc query -X PATCH "/1.0/storage-pools/pool1/volumes/custom/vol1?target=node1" -d '{"config":{"security.shared":"true"}}' 2>&1) || false
+      [[ "${output}" == *"Error: Volume is used by LXD itself and only its size, description, and user keys can be changed" ]]
+      [ "$(LXD_DIR="${lxd_dir}" lxc storage volume get pool1 vol1 security.shared --target=node1 || echo fail)" = "" ]
+      LXD_DIR="${lxd_dir}" lxc query -X PATCH "/1.0/storage-pools/pool1/volumes/custom/vol1?target=node1" -d '{"description":"Daemon storage"}'
+      [ "$(LXD_DIR="${lxd_dir}" lxc storage volume get pool1 vol1 --property description --target=node1)" = "Daemon storage" ]
+      LXD_DIR="${lxd_dir}" lxc storage volume set pool1 vol1 --property description="" --target=node1
+      LXD_DIR="${lxd_dir}" lxc storage volume set pool1 vol1 size=1GiB --target=node1
+      LXD_DIR="${lxd_dir}" lxc storage volume set pool1 vol1 user.foo=bar --target=node1
+      [ "$(LXD_DIR="${lxd_dir}" lxc storage volume get pool1 vol1 user.foo --target=node1)" = "bar" ]
+      LXD_DIR="${lxd_dir}" lxc storage volume unset pool1 vol1 user.foo --target=node1
+      [ "$(LXD_DIR="${lxd_dir}" lxc storage volume get pool1 vol1 size --target=node1)" = "1GiB" ]
+      LXD_DIR="${lxd_dir}" lxc storage volume unset pool1 vol1 size --target=node1
+    done
+
+    # The volume with the same name on node2 is not used by node2 so is unaffected.
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume snapshot pool1 vol1 snapUnused --target=node2
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1/snapUnused --target=node2
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume export pool1 vol1 "${TEST_DIR}/vol1.tar.gz" --target=node2
+    rm "${TEST_DIR}/vol1.tar.gz"
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume copy pool1/vol1 pool1/vol1-copy --target=node2 --destination-target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1-copy --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume copy pool1/vol1-src pool1/vol1 --target=node1 --destination-target=node2 --refresh
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume set pool1 vol1 user.foo=bar --target=node2
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 vol1 user.foo --target=node2)" = "bar" ]
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume unset pool1 vol1 user.foo --target=node2
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1-src --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1-src --target=node2
+
+    sub_test "Verify daemon storage volumes require can_edit on server"
+    local dv_conf dv_token
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group create daemon-volumes
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add daemon-volumes project default can_view
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add daemon-volumes project default storage_volume_manager
+    dv_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc auth identity create tls/daemon-volumes-user --quiet --group daemon-volumes)"
+    dv_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+    LXD_CONF="${dv_conf}" gen_cert_and_key "client"
+
+    # Connect to node2 so that requests for the daemon volume on node1 are forwarded.
+    LXD_TWO_ADDR="$(LXD_DIR="${LXD_TWO_DIR}" lxc config get core.https_address)"
+    LXD_CONF="${dv_conf}" lxc remote add dv "https://${LXD_TWO_ADDR}" --token "${dv_token}"
+
+    # The volume with the same name on node2 is not used by node2, so volume level permissions are sufficient.
+    LXD_CONF="${dv_conf}" lxc_remote storage volume set dv:pool1 vol1 user.fine=grained --target=node2
+    LXD_CONF="${dv_conf}" lxc_remote storage volume unset dv:pool1 vol1 user.fine --target=node2
+
+    # Volume level permissions are sufficient to view the daemon volume on node1, but not to modify it.
+    LXD_CONF="${dv_conf}" lxc_remote storage volume show dv:pool1 vol1 --target=node1
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume set dv:pool1 vol1 user.fine=grained --target=node1 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume snapshot dv:pool1 vol1 --target=node1 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume export dv:pool1 vol1 "${TEST_DIR}/vol1.tar.gz" --target=node1 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    [ ! -e "${TEST_DIR}/vol1.tar.gz" ]
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume delete dv:pool1 vol1 --target=node1 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 vol1 user.fine --target=node1 || echo fail)" = "" ]
+
+    # With can_edit on server, the same restrictions apply as for an admin.
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add daemon-volumes server can_edit
+    LXD_CONF="${dv_conf}" lxc_remote storage volume set dv:pool1 vol1 user.fine=grained --target=node1
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 vol1 user.fine --target=node1)" = "grained" ]
+    LXD_CONF="${dv_conf}" lxc_remote storage volume unset dv:pool1 vol1 user.fine --target=node1
+    ! output="$(LXD_CONF="${dv_conf}" lxc_remote storage volume set dv:pool1 vol1 security.shared=true --target=node1 2>&1)" || false
+    [[ "${output}" == *"Error: Volume is used by LXD itself and only its size, description, and user keys can be changed" ]]
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth identity delete tls/daemon-volumes-user
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group delete daemon-volumes
+    rm -rf "${dv_conf}"
+    LXD_DIR="${LXD_ONE_DIR}" lxc config unset storage.project.foo.images_volume
+
     # Check copying storage volumes works on projects.
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume copy pool1/vol1 pool1/vol1 --target=node1 --destination-target=node2 --target-project foo
     ! LXD_DIR="${LXD_ONE_DIR}" lxc project delete foo || false
@@ -712,6 +853,89 @@ test_clustering_storage() {
     LXD_DIR="${LXD_TWO_DIR}" lxc storage volume show pool1 vol2 | grep -wF node2
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume rename pool1 vol2 vol3 --target=node2
     LXD_DIR="${LXD_TWO_DIR}" lxc storage volume show pool1 vol3 | grep -wF node2
+
+    sub_test "Verify cross-member volume move cannot move a same-named volume in another project"
+    LXD_DIR="${LXD_ONE_DIR}" lxc project create proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc project create proj-b
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 samevol user.owner=proj-a --target=node1 --project proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 samevol user.owner=proj-b --target=node1 --project proj-b
+    echo proj-a > "${LXD_ONE_SOURCE}/custom/proj-a_samevol/owner"
+    echo proj-b > "${LXD_ONE_SOURCE}/custom/proj-b_samevol/owner"
+
+    # Request a move of proj-a's volume to node2, but set the project in the request body to proj-b.
+    LXD_DIR="${LXD_ONE_DIR}" lxc query --wait --request POST "/1.0/storage-pools/pool1/volumes/custom/samevol?project=proj-a&target=node2" \
+      --data '{"name": "samevol", "pool": "pool1", "migration": true, "project": "proj-b", "source": {"location": "node1"}}'
+
+    # proj-b's volume must be untouched and still on node1.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-b --format csv --columns nL)" = "samevol,node1" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 samevol user.owner --target=node1 --project proj-b)" = "proj-b" ]
+    [ "$(< "${LXD_ONE_SOURCE}/custom/proj-b_samevol/owner")" = "proj-b" ]
+    ! stat "${LXD_TWO_SOURCE}/custom/proj-b_samevol" || false
+
+    # Only proj-a's volume is moved, and it remains in proj-a.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-a --format csv --columns nL)" = "samevol,node2" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 samevol user.owner --target=node2 --project proj-a)" = "proj-a" ]
+    [ "$(< "${LXD_TWO_SOURCE}/custom/proj-a_samevol/owner")" = "proj-a" ]
+    ! stat "${LXD_ONE_SOURCE}/custom/proj-a_samevol" || false
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 samevol --target=node2 --project proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 samevol --target=node1 --project proj-b
+
+    sub_test "Verify volume move between cluster members and projects at the same time"
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 movevol user.owner=proj-a --target=node1 --project proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 movevol user.owner=proj-b --target=node1 --project proj-b
+    echo proj-a > "${LXD_ONE_SOURCE}/custom/proj-a_movevol/owner"
+    echo proj-b > "${LXD_ONE_SOURCE}/custom/proj-b_movevol/owner"
+
+    # Move proj-a's volume from node1 to node2 and into proj-b, which already has a same-named volume on node1.
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume move pool1/movevol pool1/movevol --project proj-a --target=node1 --destination-target=node2 --target-project proj-b
+
+    # The volume is gone from proj-a on both members.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-a --format csv --columns nL || echo fail)" = "" ]
+    ! stat "${LXD_ONE_SOURCE}/custom/proj-a_movevol" || false
+    ! stat "${LXD_TWO_SOURCE}/custom/proj-a_movevol" || false
+
+    # The moved volume is in proj-b on node2, with its config and data preserved.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-b --format csv --columns nL | sort)" = "movevol,node1
+movevol,node2" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 movevol user.owner --target=node2 --project proj-b)" = "proj-a" ]
+    [ "$(< "${LXD_TWO_SOURCE}/custom/proj-b_movevol/owner")" = "proj-a" ]
+
+    # proj-b's existing volume on node1 is untouched.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 movevol user.owner --target=node1 --project proj-b)" = "proj-b" ]
+    [ "$(< "${LXD_ONE_SOURCE}/custom/proj-b_movevol/owner")" = "proj-b" ]
+
+    sub_test "Verify cross-member volume move requires can_edit on the volume being moved"
+    local mv_conf mv_token mv_req
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 authvol --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 authvol --target=node2
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group create volume-movers
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add volume-movers project default can_view
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add volume-movers storage_volume authvol can_view project=default pool=pool1 type=custom location=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add volume-movers storage_volume authvol can_edit project=default pool=pool1 type=custom location=node2
+    mv_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc auth identity create tls/volume-mover --quiet --group volume-movers)"
+    mv_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+    LXD_CONF="${mv_conf}" gen_cert_and_key "client"
+    LXD_CONF="${mv_conf}" lxc remote add mv "https://$(LXD_DIR="${LXD_ONE_DIR}" lxc config get core.https_address)" --token "${mv_token}"
+
+    # The target query parameter is the destination member, so the request names the volume of the same name on
+    # node2, which the identity can edit, while it moves the volume on node1.
+    mv_req='{"name": "authvol-moved", "migration": true, "source": {"location": "node1"}}'
+    ! output="$(LXD_CONF="${mv_conf}" lxc_remote query --wait --request POST "mv:/1.0/storage-pools/pool1/volumes/custom/authvol?target=node2" --data "${mv_req}" 2>&1)" || false
+    [[ "${output}" == *"Forbidden" ]]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --format csv --columns nL | grep -F authvol | sort)" = "authvol,node1
+authvol,node2" ]
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth identity delete tls/volume-mover
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group delete volume-movers
+    rm -rf "${mv_conf}"
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 authvol --target=node1
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 authvol --target=node2
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 movevol --target=node1 --project proj-b
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 movevol --target=node2 --project proj-b
+    LXD_DIR="${LXD_ONE_DIR}" lxc project delete proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc project delete proj-b
 
     # Delete pool and check cleaned up.
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1 --target=node1
@@ -1676,6 +1900,11 @@ EOF
   LXD_DIR="${LXD_TWO_DIR}" lxc exec c1 -- test -e /mnt/hello
   LXD_DIR="${LXD_TWO_DIR}" lxc exec c2 -- test -e /mnt/hello
 
+  # Check a profile PATCH is applied on every member.
+  LXD_DIR="${LXD_TWO_DIR}" lxc query --wait -X PATCH /1.0/profiles/web -d "{\"devices\": {\"web2\": {\"type\": \"disk\", \"source\": \"${source}\", \"path\": \"/mnt2\"}}}"
+  LXD_DIR="${LXD_TWO_DIR}" lxc exec c1 -- test -e /mnt2/hello
+  LXD_DIR="${LXD_TWO_DIR}" lxc exec c2 -- test -e /mnt2/hello
+
   LXD_DIR="${LXD_TWO_DIR}" lxc stop c1 --force
   LXD_DIR="${LXD_ONE_DIR}" lxc stop c2 --force
 
@@ -1738,6 +1967,41 @@ test_clustering_update_cert() {
 
   LXD_DIR="${LXD_ONE_DIR}" lxc info --target node2 | grep -F "server_name: node2"
   LXD_DIR="${LXD_TWO_DIR}" lxc info --target node1 | grep -F "server_name: node1"
+
+  sub_test "Verify an event stream is closed when the CRL reloaded by a certificate update revokes its certificate"
+  # Updating the cluster certificate also reads the CA and the revocation list from disk (GHSA-q3xj-r9qq-p638).
+  cp -R /usr/share/easy-rsa "${TEST_DIR}/stream-pki"
+  (
+    cd "${TEST_DIR}/stream-pki" || exit 1
+
+    cat << EOF > vars
+set_var EASYRSA_ALGO ec
+set_var EASYRSA_BATCH yes
+EOF
+
+    ./easyrsa init-pki
+    echo "lxd" | ./easyrsa build-ca nopass
+    ./easyrsa build-client-full stream nopass
+    ./easyrsa gen-crl
+  )
+
+  local pki_dir="${TEST_DIR}/stream-pki/pki"
+  cp "${pki_dir}/ca.crt" "${LXD_ONE_DIR}/cluster.ca"
+  cp "${pki_dir}/ca.crt" "${LXD_TWO_DIR}/cluster.ca"
+  cp "${pki_dir}/crl.pem" "${LXD_ONE_DIR}/ca.crl"
+  cp "${pki_dir}/crl.pem" "${LXD_TWO_DIR}/ca.crl"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${cert_path}" "${key_path}" -q
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust add "${pki_dir}/issued/stream.crt"
+
+  tls_stream_open 100.64.1.102:8443 "${pki_dir}/issued/stream.crt" "${pki_dir}/private/stream.key" /1.0/events websocket "Sec-WebSocket-Version: 13" "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+  local stream_pid="${TLS_STREAM_PID}"
+
+  (cd "${TEST_DIR}/stream-pki" && ./easyrsa --batch revoke stream && ./easyrsa gen-crl)
+  cp "${pki_dir}/crl.pem" "${LXD_ONE_DIR}/ca.crl"
+  cp "${pki_dir}/crl.pem" "${LXD_TWO_DIR}/ca.crl"
+  kill -0 "${stream_pid}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${cert_path}" "${key_path}" -q
+  tls_stream_wait_closed "${stream_pid}"
 
   rm "${cert_path}" "${key_path}"
 
@@ -1883,6 +2147,51 @@ test_clustering_update_cert_token() {
   lxc cluster list cluster:
   lxc remote remove cluster
 
+  sub_test "Token fingerprint is enforced for a cluster certificate signed by a CA the client trusts"
+  local ca_dir conf_dir name
+  ca_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  conf_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+
+  # Create a CA and two cluster certificates signed by it. The members verify each other against the first DNS name.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 -nodes -days 1 -subj "/CN=test-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "${ca_dir}/ca.key" -out "${ca_dir}/ca.crt"
+  printf 'subjectAltName=DNS:lxd-cluster.test,IP:100.64.1.101,IP:100.64.1.102\nextendedKeyUsage=serverAuth,clientAuth\n' > "${ca_dir}/ext.cnf"
+  for name in old new; do
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -subj "/CN=lxd-cluster.test" \
+      -keyout "${ca_dir}/${name}.key" -out "${ca_dir}/${name}.csr"
+    openssl x509 -req -in "${ca_dir}/${name}.csr" -CA "${ca_dir}/ca.crt" -CAkey "${ca_dir}/ca.key" -CAcreateserial \
+      -days 1 -sha384 -extfile "${ca_dir}/ext.cnf" -out "${ca_dir}/${name}.crt"
+  done
+
+  # The client trusts the CA, so it verifies the cluster certificate without storing it.
+  cp "${ca_dir}/ca.crt" "${conf_dir}/client.ca"
+  LXD_CONF="${conf_dir}" gen_cert_and_key client
+
+  # The first client run prints a hint that must not end up in the output compared below.
+  LXD_CONF="${conf_dir}" lxc remote list
+
+  # Get a token embedding the fingerprint of the first certificate, then move the cluster to the second one.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${ca_dir}/old.crt" "${ca_dir}/old.key" -q
+  token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name ca-pinned --quiet)"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${ca_dir}/new.crt" "${ca_dir}/new.key" -q
+
+  # The certificate verifies but is not the one the token was issued for, so the token must not be sent.
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_CONF="${conf_dir}" lxc remote add cluster "${token}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_CONF="${conf_dir}" lxc remote add cluster --token "${token}" "${url}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
+
+  # A token is single use, so it still being listed shows that it never reached the cluster.
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust list-tokens -f json | jq --exit-status '[.[] | select(.ClientName == "ca-pinned")] | length == 1'
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust revoke-token ca-pinned
+
+  # A token issued for the current certificate works, and no server certificate is stored as the CA is trusted.
+  token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name ca-pinned --quiet)"
+  LXD_CONF="${conf_dir}" lxc remote add cluster "${token}"
+  LXD_CONF="${conf_dir}" lxc cluster list cluster:
+  [ ! -e "${conf_dir}/servercerts/cluster.crt" ]
+  LXD_CONF="${conf_dir}" lxc remote remove cluster
+
+  rm -rf "${ca_dir}" "${conf_dir}"
   rm "${cert_path}" "${key_path}"
 
   LXD_DIR="${LXD_TWO_DIR}" lxd shutdown
@@ -2661,15 +2970,24 @@ test_clustering_ha() {
   LXD_ONE_PORT="$(echo "${LXD_ONE_ADDR}" | cut -d: -f2)"
 
   echo "Configure HAproxy"
+  FRONTEND_ADDR="127.1.2.3"
   HOSTNAME="$(hostname)"
   PROXY_PROTOCOL="true"
   CONN_RATE="20"
   setup_haproxy
-  configure_haproxy "${HOSTNAME}" "${PROXY_PROTOCOL}" "${CONN_RATE}" "${LXD_ONE_ADDR}" "${LXD_TWO_ADDR}" > /etc/haproxy/haproxy.cfg
+  configure_haproxy "${FRONTEND_ADDR}" "${HOSTNAME}" "${PROXY_PROTOCOL}" "${CONN_RATE}" "${LXD_ONE_ADDR}" "${LXD_TWO_ADDR}" > /etc/haproxy/haproxy.cfg
   start_haproxy
 
-  # Add a host entry for the HAproxy frontend address
-  echo "127.1.2.3 ${HOSTNAME}" >> /etc/hosts
+  # Prepend a host entry for the HAProxy frontend address so existing hostname entries do not shadow it.
+  sed -i "1i ${FRONTEND_ADDR} ${HOSTNAME}" /etc/hosts
+
+  # A connection refusal would also pass the PROXY protocol rejection check below.
+  if ! waitTCPPort "${HOSTNAME}" 443 open 50; then
+    echo "Timed out connecting to the HAProxy frontend at ${HOSTNAME}:443" >&2
+    ss -lntp 'sport = :443'
+    journalctl --boot --unit=haproxy.service --lines=30 --no-pager
+    return 1
+  fi
 
   echo "Get a remote add token"
   token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name foo --quiet)"
@@ -2691,7 +3009,7 @@ test_clustering_ha() {
 
   echo "Test the HTTP listener for ACME support"
   # Wrong vhost
-  [ "$(curl -s -o /dev/null -w "%{http_code}" "http://localhost/.well-known/acme-challenge/")" = "403" ]
+  [ "$(curl -s -o /dev/null -w "%{http_code}" --resolve "localhost:80:${FRONTEND_ADDR}" "http://localhost/.well-known/acme-challenge/")" = "403" ]
   # Wrong path
   [ "$(curl -s -o /dev/null -w "%{http_code}" "http://${HOSTNAME}/.well-known/foo-bar")" = "403" ]
   # Valid path
@@ -3908,6 +4226,93 @@ test_clustering_evacuation_restore_operations() {
   LXD_DIR="${LXD_ONE_DIR}" lxc network delete "${bridge}"
 
   # Ensure cleanup of the cluster's data pool to not leave any traces behind when we are using a different driver besides dir.
+  printf 'config: {}\ndevices: {}' | LXD_DIR="${LXD_ONE_DIR}" lxc profile edit default
+  LXD_DIR="${LXD_ONE_DIR}" lxc storage delete data
+
+  shutdown_lxd "${LXD_ONE_DIR}"
+  shutdown_lxd "${LXD_TWO_DIR}"
+
+  rm -f "${LXD_ONE_DIR}/unix.socket"
+  rm -f "${LXD_TWO_DIR}/unix.socket"
+
+  teardown_clustering_netns
+  teardown_clustering_bridge
+
+  kill_lxd "${LXD_ONE_DIR}"
+  kill_lxd "${LXD_TWO_DIR}"
+}
+
+test_clustering_evacuation_restore_retry() {
+  echo "Create cluster with 2 nodes"
+
+  # The dir driver stores the instance volumes under a path the test can block.
+  spawn_lxd_and_bootstrap_cluster dir
+
+  local cert
+  cert="$(cert_to_yaml "${LXD_ONE_DIR}/cluster.crt")"
+
+  spawn_lxd_and_join_cluster "${cert}" 2 1 "${LXD_ONE_DIR}" dir
+
+  LXD_DIR="${LXD_ONE_DIR}" ensure_import_testimage
+
+  echo "Create 2 containers on node1, a running container that stays on node1 and evacuate it"
+  for c in c1 c2; do LXD_DIR="${LXD_ONE_DIR}" lxc init testimage "${c}" --target node1; done
+
+  # Removing the disk source makes c3 fail to start on restore.
+  local source="${TEST_DIR}/c3-source"
+  mkdir "${source}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc init testimage c3 --target node1 -c cluster.evacuate=stop
+  LXD_DIR="${LXD_ONE_DIR}" lxc config device add c3 data disk source="${source}" path=/mnt
+  LXD_DIR="${LXD_ONE_DIR}" lxc start c3
+
+  # In a 2-node cluster node1 is the only raft voter, so bypass the pre-evacuation quorum guard.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster evacuate node1 --yes --force
+  for c in c1 c2; do
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L "${c}")" = "node2" ]
+  done
+
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "STOPPED" ]
+
+  sub_test "Restore brings the member back when an instance cannot be restored"
+  local blocker="${LXD_ONE_DIR}/storage-pools/data/containers/c1"
+  [ ! -e "${blocker}" ]
+  touch "${blocker}"
+  rmdir "${source}"
+
+  if LXD_DIR="${LXD_ONE_DIR}" lxc cluster restore node1 --force; then
+    echo "ERROR: Restore succeeded although c1 cannot be moved back" >&2
+    exit 1
+  fi
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster show node1 | grep -xF "status: Online"
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L c1)" = "node2" ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L c2)" = "node1" ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "STOPPED" ]
+
+  sub_test "Restoring again moves back the remaining instances"
+  rm "${blocker}"
+  if LXD_DIR="${LXD_ONE_DIR}" lxc cluster restore node1 --force; then
+    echo "ERROR: Restore succeeded although c3 cannot be started" >&2
+    exit 1
+  fi
+
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L c1)" = "node1" ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc config get c1 volatile.evacuate.origin || echo fail)" = "" ]
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "STOPPED" ]
+
+  sub_test "Restoring again starts the remaining local instances"
+  mkdir "${source}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster restore node1 --force
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "RUNNING" ]
+
+  sub_test "Restoring a member with no instances left to restore fails"
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_DIR="${LXD_ONE_DIR}" lxc cluster restore node1 --force 2>&1)" = 'Error: Cluster member is already restored' ]
+
+  echo "Clean up"
+  LXD_DIR="${LXD_ONE_DIR}" lxc delete c1 c2 c3 --force
+  rmdir "${source}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc network delete "${bridge}"
+
   printf 'config: {}\ndevices: {}' | LXD_DIR="${LXD_ONE_DIR}" lxc profile edit default
   LXD_DIR="${LXD_ONE_DIR}" lxc storage delete data
 
@@ -5337,8 +5742,43 @@ test_clustering_force_removal() {
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv 'SELECT COUNT(*) FROM instances WHERE name = "foo"')" = 2 ]
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxd sql global --format csv 'SELECT COUNT(*) FROM storage_volumes WHERE name = "foo"')" = 4 ]
 
+  # Open event and SFTP streams before the third member is removed (GHSA-q3xj-r9qq-p638).
+  gen_cert_and_key stream-client
+  # shellcheck disable=SC2153
+  local client_crt="${LXD_CONF}/stream-client.crt"
+  local client_key="${LXD_CONF}/stream-client.key"
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust add "${client_crt}"
+
+  local ws_headers=("Sec-WebSocket-Version: 13" "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==")
+
+  # An SFTP session that the third member forwards to the instance on the second member.
+  tls_stream_open 100.64.1.103:8443 "${client_crt}" "${client_key}" "/1.0/instances/foo/sftp?project=foo" sftp
+  local forwarded_sftp_pid="${TLS_STREAM_PID}"
+
+  # An event stream that the third member opens on the first member on behalf of a Unix socket caller.
+  tls_stream_open 100.64.1.101:8443 "${LXD_THREE_DIR}/server.crt" "${LXD_THREE_DIR}/server.key" /1.0/events websocket "${ws_headers[@]}" "X-LXD-forwarded-address: 100.64.1.103:8443" "X-LXD-forwarded-protocol: unix" "X-LXD-forwarded-username: root"
+  local forwarded_events_pid="${TLS_STREAM_PID}"
+
+  # An SFTP session that the first member forwards to the instance on the second member.
+  tls_stream_open 100.64.1.101:8443 "${client_crt}" "${client_key}" "/1.0/instances/foo/sftp?project=foo" sftp
+  local client_sftp_pid="${TLS_STREAM_PID}"
+
   # Force remove the third node.
   LXD_DIR="${LXD_ONE_DIR}" lxc cluster remove node3 --force --yes
+
+  sub_test "Verify streams authenticated with the certificate of a removed member are closed"
+  # The first member refreshes its trust store when it removes the member, the second member on its next heartbeat.
+  tls_stream_wait_closed "${forwarded_events_pid}"
+  tls_stream_wait_closed "${forwarded_sftp_pid}" 60
+  kill -0 "${client_sftp_pid}"
+
+  sub_test "Verify streams of a TLS client are closed when its certificate is removed from the trust store"
+  tls_stream_open 100.64.1.101:8443 "${client_crt}" "${client_key}" /1.0/events websocket "${ws_headers[@]}"
+  local client_events_pid="${TLS_STREAM_PID}"
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust remove "$(cert_fingerprint "${client_crt}")"
+  tls_stream_wait_closed "${client_events_pid}"
+  tls_stream_wait_closed "${client_sftp_pid}"
 
   # Check the instance on the removed node is gone.
   ! LXD_DIR="${LXD_ONE_DIR}" lxc config show foo || false
@@ -5663,6 +6103,21 @@ test_clustering_link_auth() {
   # Verify volatile.addresses was not changed.
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster link get lxd_two volatile.addresses)" != "99.99.99.99:8443" ]
 
+  sub_test "Check cluster link deletion requires server can_edit while core.trust_ca_certificates is enabled"
+
+  # Deleting the cluster link deletes its identity. With core.trust_ca_certificates enabled, a CA-signed certificate
+  # that is not in the trust store authenticates as an unrestricted PKI client, so only a client that can edit the
+  # server configuration may delete it, even if the remote cluster can delete cluster links (GHSA-q3xj-r9qq-p638).
+  lxd_two_fingerprint="$(cert_fingerprint "${LXD_TWO_DIR}/cluster.crt")"
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group create link-deleters
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add link-deleters server can_delete_cluster_links
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth identity group add "tls/${lxd_two_fingerprint}" link-deleters
+  LXD_DIR="${LXD_ONE_DIR}" lxc config set core.trust_ca_certificates true
+  LXD_CONF="${LXD_TWO_DIR}" CERTNAME="cluster" CACERT="${LXD_ONE_DIR}/cluster.crt" trusted_curl -X DELETE "https://${LXD_ONE_ADDR}/1.0/cluster/links/lxd_two" | jq --exit-status '.error_code == 403'
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth identity list --format csv | grep -F "${lxd_two_fingerprint}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc config unset core.trust_ca_certificates
+  LXD_DIR="${LXD_ONE_DIR}" lxc auth group delete link-deleters
+
   sub_test "Check cluster link deletion and trust removal"
 
   # Delete cluster link on LXD_ONE
@@ -5970,16 +6425,27 @@ test_clustering_replicator_basic() {
   LXD_DIR="${LXD_TWO_DIR}" lxc list --project replicator-project -f csv -c ns | grep -xF 'c2,STOPPED'
   LXD_DIR="${LXD_TWO_DIR}" lxc list --project replicator-project -f csv -c ns | grep -xF 'c3,STOPPED'
 
-  sub_test "Verify replicator succeeds when standby project has restricted=true"
+  sub_test "Verify replicator fails when standby project has restricted=true and blocks snapshots"
+
+  # restricted=true sets restricted.snapshots to block by default, and each run sends the snapshot it takes
+  # for replication.
+  LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project restricted=true
+  LXD_DIR="${LXD_TWO_DIR}" lxc delete c1 c2 c3 --project replicator-project
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --project replicator-project 2>&1)" = 'Error: One or more child operations failed' ]
+  bulk_op="$(LXD_DIR="${LXD_ONE_DIR}" lxc query -X GET '/1.0/operations?project=replicator-project&recursion=2' | jq --exit-status '[.. | objects | select(.description == "Running replicator")] | max_by(.created_at)')"
+  jq --exit-status '.status == "Failure" and ([.children[] | select(.description == "Replicating instance")] | length == 3 and all(.[]; .err | contains("Project \"replicator-project\" does not allow for snapshot creation")))' <<< "${bulk_op}"
+  [ "$(LXD_DIR="${LXD_TWO_DIR}" lxc list --project replicator-project -f csv -c n || echo fail)" = "" ]
+
+  sub_test "Verify replicator succeeds when standby project has restricted=true and allows snapshots"
 
   # restricted=true blocks pull-mode migrations (the standby would be initiating a
   # connection back to the source, which restricted projects disallow).
-  LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project restricted=true
-  LXD_DIR="${LXD_TWO_DIR}" lxc delete c1 c2 c3 --project replicator-project
+  LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project restricted.snapshots=allow
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --project replicator-project
   bulk_op="$(LXD_DIR="${LXD_ONE_DIR}" lxc query -X GET '/1.0/operations?project=replicator-project&recursion=2' | jq --exit-status '[.. | objects | select(.description == "Running replicator")] | max_by(.created_at)')"
   jq --exit-status '([., (.children? // [])[]] | length) == 8 and .status == "Success" and .child_count == 7 and (all(.children[]; .status == "Success"))' <<< "${bulk_op}"
   LXD_DIR="${LXD_TWO_DIR}" lxc project unset replicator-project restricted
+  LXD_DIR="${LXD_TWO_DIR}" lxc project unset replicator-project restricted.snapshots
 
   sub_test "Verify concurrent replicator runs are rejected"
 
@@ -6253,6 +6719,10 @@ test_clustering_replicator_dr() {
   # c1 is running and must be stopped: the server rejects --restore if any local instance
   # is running to prevent partial restores. c2 is empty and already stopped.
   LXD_DIR="${LXD_ONE_DIR}" lxc stop c1 --force --project replicator-project
+
+  # The current leader pushes from a restricted project. Only a push that targets the configured cluster link
+  # is allowed, so the restore must still succeed.
+  LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project restricted=true
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --restore --project replicator-project
   bulk_op="$(LXD_DIR="${LXD_ONE_DIR}" lxc query -X GET '/1.0/operations?project=replicator-project&recursion=2' | jq --exit-status '[.. | objects | select(.description == "Running replicator")] | max_by(.created_at)')"
   jq --exit-status '([., (.children? // [])[]] | length) == 5 and .status == "Success" and .child_count == 4 and (all(.children[]; .status == "Success"))' <<< "${bulk_op}"
@@ -6275,6 +6745,9 @@ test_clustering_replicator_dr() {
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --restore --project replicator-project
 
   sub_test "Resume: demote LXD_TWO, promote LXD_ONE, verify replication resumes"
+
+  # The restricted leader project was only needed for the restore pushes above.
+  LXD_DIR="${LXD_TWO_DIR}" lxc project unset replicator-project restricted
 
   # Stop instances on LXD_TWO before demoting.
   for i in c1 c2 c3; do
@@ -6461,7 +6934,7 @@ test_clustering_replicator_metrics() {
   LXD_DIR="${LXD_ONE_DIR}" lxc profile device add default root disk path="/" pool="${pool_one}" --project replicator-project
   LXD_DIR="${LXD_TWO_DIR}" lxc profile device add default root disk path="/" pool="${pool_two}" --project replicator-project
 
-  local metrics success_ts snapshot_ts previous_success_ts monfile mon_pid
+  local metrics success_ts snapshot_ts previous_success_ts monfile
 
   sub_test "Verify a replicator that has never run reports as pending"
 
@@ -6495,10 +6968,7 @@ test_clustering_replicator_metrics() {
   LXD_DIR="${LXD_ONE_DIR}" lxc launch testimage c1 --project replicator-project -d "${SMALL_ROOT_DISK}"
 
   monfile="${TEST_DIR}/replicator-events.jsonl"
-  rm -f "${monfile}"
-  LXD_DIR="${LXD_ONE_DIR}" stdbuf -oL lxc monitor --all-projects --type=lifecycle --format=json > "${monfile}" &
-  mon_pid=$!
-  sleep 0.5
+  LXD_DIR="${LXD_ONE_DIR}" lxc_monitor_start "${monfile}" --all-projects --type=lifecycle --format=json
 
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run metrics-replicator --project replicator-project
 
@@ -6506,8 +6976,6 @@ test_clustering_replicator_metrics() {
   # outcome of the run, including the recovery point it achieved.
   replicator_wait_event "${monfile}" \
     'map(select(.metadata.action == "replicator-run" and .metadata.context.status == "Completed" and .metadata.context.instances_total == 1 and .metadata.context.instances_failed == 0 and .metadata.context.effective_rpo_seconds >= 0)) | length == 1'
-
-  kill_go_proc "${mon_pid}"
 
   metrics="$(LXD_DIR="${LXD_ONE_DIR}" lxc query /1.0/metrics)"
   replicator_assert_run_status "${metrics}" replicator-project metrics-replicator Completed
@@ -6529,11 +6997,6 @@ test_clustering_replicator_metrics() {
   LXD_DIR="${LXD_TWO_DIR}" lxc delete c1 --project replicator-project
   LXD_DIR="${LXD_TWO_DIR}" lxc project set replicator-project limits.instances=0
 
-  rm -f "${monfile}"
-  LXD_DIR="${LXD_ONE_DIR}" stdbuf -oL lxc monitor --all-projects --type=lifecycle --format=json > "${monfile}" &
-  mon_pid=$!
-  sleep 0.5
-
   if LXD_DIR="${LXD_ONE_DIR}" lxc replicator run metrics-replicator --project replicator-project; then
     echo "ERROR: replicator run unexpectedly succeeded with a failing instance" >&2
     exit 1
@@ -6542,7 +7005,7 @@ test_clustering_replicator_metrics() {
   replicator_wait_event "${monfile}" \
     'map(select(.metadata.action == "replicator-run" and .metadata.context.status == "Failed" and .metadata.context.instances_total == 1 and .metadata.context.instances_failed == 1)) | length == 1'
 
-  kill_go_proc "${mon_pid}"
+  kill_go_proc "${LXC_MONITOR_PID}"
 
   metrics="$(LXD_DIR="${LXD_ONE_DIR}" lxc query /1.0/metrics)"
   replicator_assert_run_status "${metrics}" replicator-project metrics-replicator Failed
@@ -6578,7 +7041,14 @@ test_clustering_replicator_metrics() {
   # cluster is unreachable) must still be recorded. Otherwise the replicator would keep
   # reporting the status of its last successful run while every new run silently fails.
   LXD_DIR="${LXD_ONE_DIR}" lxc warning delete --all
-  shutdown_lxd "${LXD_TWO_DIR}"
+
+  # Clean up the target while it is online, then tear it down so the next run cannot
+  # connect. This avoids respawning the target daemon just for cleanup.
+  # Delete c1 explicitly on each cluster because removing its snapshots on Ceph can
+  # exceed kill_lxd's 10-second wait and leave the pool in use during teardown.
+  LXD_DIR="${LXD_TWO_DIR}" lxc delete c1 --project replicator-project
+  LXD_DIR="${LXD_TWO_DIR}" lxc profile device remove default root --project replicator-project
+  kill_lxd "${LXD_TWO_DIR}"
 
   if LXD_DIR="${LXD_ONE_DIR}" lxc replicator run metrics-replicator --project replicator-project; then
     echo "ERROR: replicator run unexpectedly succeeded with the target cluster down" >&2
@@ -6591,13 +7061,10 @@ test_clustering_replicator_metrics() {
   LXD_DIR="${LXD_ONE_DIR}" lxc query "/1.0/warnings?recursion=1&project=replicator-project" \
     | jq --exit-status 'map(select(.type == "Replicator run failed" and .status != "resolved")) | length == 1'
 
-  respawn_lxd "${LXD_TWO_DIR}" true
-
   # Cleanup
   rm -f "${monfile}"
-  LXD_DIR="${LXD_TWO_DIR}" lxc profile device remove default root --project replicator-project
+  LXD_DIR="${LXD_ONE_DIR}" lxc delete c1 --force --project replicator-project
   LXD_DIR="${LXD_ONE_DIR}" lxc profile device remove default root --project replicator-project
-  kill_lxd "${LXD_TWO_DIR}"
   kill_lxd "${LXD_ONE_DIR}"
 }
 
@@ -6664,6 +7131,11 @@ test_clustering_replicator_multi_member() {
   # Verify instances are on the expected members.
   LXD_DIR="${LXD_ONE_DIR}" lxc list --project replicator-project -f csv -c nL | grep -xF 'c1,node1'
   LXD_DIR="${LXD_ONE_DIR}" lxc list --project replicator-project -f csv -c nL | grep -xF 'c2,node2'
+
+  # The source project is restricted. The leader tells node2 to push c2, so node2 allows the push only because the
+  # target is a configured cluster link. The replicator snapshots an instance on another member through the API, so
+  # the project must allow snapshots.
+  LXD_DIR="${LXD_ONE_DIR}" lxc project set replicator-project restricted=true restricted.snapshots=allow
 
   # Run replicator.
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --project replicator-project
@@ -6734,6 +7206,9 @@ test_clustering_replicator_multi_member() {
 
   # Stop all instances on the source cluster before restore.
   LXD_DIR="${LXD_ONE_DIR}" lxc stop c1 --force --project replicator-project 2>/dev/null || true
+
+  # The current leader pushes the restore from a restricted project, so the cluster link check must allow it.
+  LXD_DIR="${LXD_THREE_DIR}" lxc project set replicator-project restricted=true restricted.snapshots=allow
 
   # Run restore: pulls instances from the target (LXD_THREE) back to source (LXD_ONE).
   LXD_DIR="${LXD_ONE_DIR}" lxc replicator run my-replicator --restore --project replicator-project

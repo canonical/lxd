@@ -104,6 +104,14 @@ func autoRenewCertificate(ctx context.Context, d *Daemon, force bool) error {
 			return err
 		}
 
+		// Preserve the CA and CRL from the current network certificate. KeyPairFromRaw only carries the keypair,
+		// so without this the renewed certificate would drop CA signature verification and certificate revocation
+		// checking until the next daemon restart.
+		existing := s.Endpoints.NetworkCert()
+		if existing != nil {
+			cert = shared.NewCertInfo(cert.KeyPair(), existing.CA(), existing.CRL())
+		}
+
 		s.Endpoints.NetworkUpdateCert(cert)
 
 		err = util.WriteCert(s.OS.VarDir, "server", newCert.Certificate, newCert.PrivateKey, nil)

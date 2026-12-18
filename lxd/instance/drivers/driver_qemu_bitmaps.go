@@ -26,6 +26,7 @@ import (
 	"github.com/canonical/lxd/lxd/project"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/warnings"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -75,17 +76,11 @@ const qemuMetadataImageSuffix = ".qcow2"
 // qemuOverlaySuffix is the file name suffix of the overlay of a volume, which is stored next to its metadata image.
 const qemuOverlaySuffix = ".overlay.qcow2"
 
-// openBitmapsDir opens the bitmaps directory as a root beneath the instance path, which rejects a
-// symlink on the config volume that resolves outside the directory. The caller closes the root.
-func (d *qemu) openBitmapsDir() (*os.Root, error) {
-	return d.openSubPath(qemuBitmapsDir)
-}
-
 // withBitmapsDir runs task with the bitmaps directory opened as a root.
 // The config volume must be mounted.
 // When the directory does not exist, it returns nil without running task, as there is no file for task to act on.
 func (d *qemu) withBitmapsDir(task func(root *os.Root) error) error {
-	root, err := d.openBitmapsDir()
+	root, err := d.OpenBitmaps()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -217,14 +212,14 @@ func (d *qemu) writeSnapshotBitmapFile(file *snapshotBitmapFile) error {
 		return err
 	}
 
-	root, err := d.openBitmapsDir()
+	root, err := d.OpenBitmaps()
 	if err != nil {
 		return err
 	}
 
 	defer func() { _ = root.Close() }()
 
-	return root.WriteFile(fileName, data, 0600)
+	return filesystem.WriteRegularFileInRoot(root, fileName, data, 0600)
 }
 
 // readSnapshotBitmapFile returns the snapshot bitmap file of the bitmaps directory that records
@@ -242,7 +237,7 @@ func (d *qemu) readSnapshotBitmapFile(snapshotUUID string) (*snapshotBitmapFile,
 
 	var found *snapshotBitmapFile
 	err = d.withBitmapsDir(func(root *os.Root) error {
-		data, err := root.ReadFile(fileName)
+		data, err := filesystem.ReadRegularFileInRoot(root, fileName)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil
@@ -375,7 +370,7 @@ func (d *qemu) qcow2BlockDev(monitor *qmp.Monitor, nodeName string, fdSetName st
 		flags = unix.O_RDONLY
 	}
 
-	file, err := root.OpenFile(name, flags, 0)
+	file, err := filesystem.OpenRegularFileInRoot(root, name, flags, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed opening image %q: %w", filepath.Join(root.Name(), name), err)
 	}
@@ -393,7 +388,7 @@ func (d *qemu) qcow2BlockDev(monitor *qmp.Monitor, nodeName string, fdSetName st
 	// The reopen fails without it after the persistent bitmaps of the node were already marked
 	// read-only, and QEMU then rejects every write to the node.
 	if !readOnly {
-		roFile, err := root.OpenFile(name, unix.O_RDONLY, 0)
+		roFile, err := filesystem.OpenRegularFileInRoot(root, name, unix.O_RDONLY, 0)
 		if err != nil {
 			_ = monitor.RemoveFDFromFDSet(fdSetName)
 			return nil, nil, fmt.Errorf("Failed opening image %q: %w", file.Name(), err)
@@ -733,9 +728,9 @@ func (d *qemu) addMetadataDiskNode(monitor *qmp.Monitor, disk bitmapDisk, create
 	var root *os.Root
 	var err error
 	if create {
-		root, err = d.openOrCreateSubPath(qemuBitmapsDir, 0700)
+		root, err = d.OpenOrCreateBitmaps()
 	} else {
-		root, err = d.openBitmapsDir()
+		root, err = d.OpenBitmaps()
 	}
 
 	if err != nil {
@@ -2282,7 +2277,7 @@ func (d *qemu) CreateSnapshotBitmaps(snapshotUUID string, deviceNames []string, 
 		return nil, err
 	}
 
-	root, err := d.openBitmapsDir()
+	root, err := d.OpenBitmaps()
 	if err != nil {
 		return nil, err
 	}

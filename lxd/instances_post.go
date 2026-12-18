@@ -372,15 +372,12 @@ func prepareInstanceMigrationSink(ctx context.Context, s *state.State, projectNa
 	if req.Source.Refresh || (clusterMoveSourceName != "" && clusterMoveSourceName == req.Name) {
 		inst, err = instance.LoadByProjectAndName(s, projectName, req.Name)
 		if err != nil {
-			if !response.IsNotFoundError(err) {
-				return nil, err
-			}
-
-			if clusterMoveSourceName != "" {
+			if response.IsNotFoundError(err) && clusterMoveSourceName != "" {
 				return nil, errors.New("Cluster move does not allow renaming")
 			}
 
-			req.Source.Refresh = false
+			// The caller only asks for a refresh of an existing instance.
+			return nil, err
 		}
 	}
 
@@ -564,6 +561,27 @@ func prepareInstanceMigrationSink(ctx context.Context, s *state.State, projectNa
 		// now. A volume that is still missing was not exclusive on the source and has to exist on the target
 		// beforehand.
 		if len(deferredDevices) > 0 {
+			// Reload the instance, as its devices may have changed while the lock was released. The reloaded
+			// instance also carries the volatile keys the transfer set, such as volatile.last_state.idmap.
+			var reloadedInst instance.Instance
+			reloadedInst, err = instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
+			if err != nil {
+				discardReceived()
+
+				return fmt.Errorf("Failed loading instance: %w", err)
+			}
+
+			// Another instance created under the same name while the lock was released must not get the devices.
+			// The instance this migration created is gone then, so only the received volumes are discarded.
+			if reloadedInst.ID() != inst.ID() {
+				created = false
+				discardReceived()
+
+				return api.StatusErrorf(http.StatusConflict, "Instance %q in project %q was replaced during the migration", inst.Name(), inst.Project().Name)
+			}
+
+			inst = reloadedInst
+
 			devices := inst.LocalDevices().Clone()
 
 			for _, devName := range deferredDevices {
@@ -576,8 +594,6 @@ func prepareInstanceMigrationSink(ctx context.Context, s *state.State, projectNa
 				}
 			}
 
-			// Use the live instance values because the transfer sets volatile keys such as
-			// volatile.last_state.idmap.
 			updateArgs := db.InstanceArgs{
 				Architecture: inst.Architecture(),
 				Config:       inst.LocalConfig(),
@@ -1058,7 +1074,14 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	revert.Add(func() { _ = backupFile.Close() })
 
 	// Stream uploaded backup data into temporary file.
-	_, err = io.Copy(backupFile, data)
+	uploadRes, err := reserveUploadSpace(r.Context(), s, projectName, pool)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	revert.Add(uploadRes.Release)
+
+	written, err := io.Copy(shared.NewQuotaWriter(backupFile, uploadRes.Budget()), data)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -1086,8 +1109,14 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 		defer func() { _ = os.Remove(tarFile.Name()) }()
 
-		// Decompress to tarFile temporary file.
-		err = archive.ExtractWithFds(s, decomArgs[0], decomArgs[1:], nil, nil, tarFile)
+		// Decompress to tarFile temporary file, bounded by the remaining upload budget while
+		// backupFile is still on disk.
+		decomBudget := uploadRes.Budget()
+		if decomBudget >= 0 {
+			decomBudget = max(decomBudget-written, 0)
+		}
+
+		err = archive.DecompressFile(s, decomArgs[0], decomArgs[1:], backupFile.Name(), tarFile, decomBudget)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -1098,6 +1127,13 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 		// Replace the backup file handle with the handle to the tar file.
 		backupFile = tarFile
+
+		tarInfo, statErr := tarFile.Stat()
+		if statErr == nil {
+			uploadRes.Shrink(tarInfo.Size())
+		}
+	} else {
+		uploadRes.Shrink(written)
 	}
 
 	// Parse the backup information.
@@ -1107,7 +1143,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	logger.Debug("Reading backup file info")
-	bInfo, err := backup.GetInfo(s, backupFile, backupFile.Name())
+	bInfo, err := backup.GetInfo(s, backupFile)
 	if err != nil {
 		return response.BadRequest(err)
 	}
@@ -1127,6 +1163,15 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 	if bInfo.Config.Instance.ExpandedDevices == nil {
 		bInfo.Config.Instance.ExpandedDevices = make(map[string]map[string]string, 0)
+	}
+
+	// An all-exclusive delete or restore of an instance snapshot acts on the custom volume snapshots its
+	// "volatile.attached_volumes" names. The backup config is written by the caller, so the key is not imported.
+	delete(bInfo.Config.Instance.Config, "volatile.attached_volumes")
+	for _, snapshot := range bInfo.Config.Snapshots {
+		if snapshot != nil {
+			delete(snapshot.Config, "volatile.attached_volumes")
+		}
 	}
 
 	// Apply device overrides.
@@ -1151,8 +1196,11 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	// Override instance name.
+	// The instance name in the backup config must also be updated as it is used to identify the root
+	// volume in the backup config.
 	if instanceName != "" {
 		bInfo.Name = instanceName
+		bInfo.Config.Instance.Name = instanceName
 		rootVol.Name = instanceName
 	}
 
@@ -1283,6 +1331,12 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		return response.InternalError(err)
 	}
 
+	// Check that the instance name is not already in use before touching storage.
+	err = checkInstanceNameAvailable(r.Context(), s, bInfo.Project, bInfo.Name)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Ensure the backup's config included in the index reflects the current state.
 	// It is used later to create the actual backup's config.
 	err = backup.UpdateInstanceConfigInPlace(s.DB.Cluster, bInfo)
@@ -1294,6 +1348,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	runRevert := revert.Clone()
 
 	run := func(ctx context.Context, op *operations.Operation) error {
+		defer uploadRes.Release()
 		defer func() { _ = backupFile.Close() }()
 		defer runRevert.Fail()
 
@@ -1305,6 +1360,20 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		// Check if the backup is optimized that the source pool driver matches the target pool driver.
 		if *bInfo.OptimizedStorage && pool.Driver().Info().Name != bInfo.Backend {
 			return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, pool.Driver().Info().Name)
+		}
+
+		// The volume is unpacked before the instance is created in the database, so serialize imports
+		// under the same name until the instance exists, and check the name again once holding the lock.
+		unlock, err := instanceOperationLock(ctx, bInfo.Project, bInfo.Name)
+		if err != nil {
+			return err
+		}
+
+		defer unlock()
+
+		err = checkInstanceNameAvailable(ctx, s, bInfo.Project, bInfo.Name)
+		if err != nil {
+			return err
 		}
 
 		// Dump tarball to storage. Because the backup file is unpacked and restored onto the storage
@@ -1374,6 +1443,20 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	return response.OperationResponse(op)
 }
 
+// checkInstanceNameAvailable returns a conflict error if an instance with the given name exists in the project.
+func checkInstanceNameAvailable(ctx context.Context, s *state.State, projectName string, instanceName string) error {
+	return s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		existingID, err := tx.GetInstanceID(ctx, projectName, instanceName)
+		if err != nil && !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return fmt.Errorf("Failed checking for existing instance: %w", err)
+		} else if existingID > 0 {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q already exists", instanceName)
+		}
+
+		return nil
+	})
+}
+
 // instanceProfilesFromNames loads the named profiles from the database and returns them as API
 // structs in the same order as the input names. It is intended to be called inside a cluster
 // transaction.
@@ -1382,15 +1465,17 @@ func instanceProfilesFromNames(ctx context.Context, tx *db.ClusterTx, projectNam
 		return []api.Profile{}, nil
 	}
 
-	profileFilters := make([]dbCluster.ProfileFilter, 0, len(names))
+	seen := make(map[string]bool, len(names))
 	for _, name := range names {
-		profileFilters = append(profileFilters, dbCluster.ProfileFilter{
-			Project: &projectName,
-			Name:    &name,
-		})
+		if seen[name] {
+			return nil, api.StatusErrorf(http.StatusBadRequest, "Duplicate profile found in request")
+		}
+
+		seen[name] = true
 	}
 
-	dbProfiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), profileFilters...)
+	// Load all profiles of the project rather than building a query from the client provided list.
+	dbProfiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), dbCluster.ProfileFilter{Project: &projectName})
 	if err != nil {
 		return nil, err
 	}
@@ -1584,9 +1669,10 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		return createFromBackup(s, r, targetProjectName, r.Body, r.Header.Get("X-LXD-pool"), r.Header.Get("X-LXD-name"), deviceMap)
 	}
 
-	// Parse the request
+	// Parse the request. The router exempts octet-stream uploads from the body size limit, so bound
+	// the JSON decode here to limit a parameterized octet-stream body that reaches this decoder.
 	req := api.InstancesPost{}
-	err = json.NewDecoder(r.Body).Decode(&req)
+	err = json.NewDecoder(shared.MaxBytesReader(r.Body, requestSizeLimit)).Decode(&req)
 	if err != nil {
 		return response.BadRequest(err)
 	}
@@ -1630,6 +1716,31 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		if err != nil {
 			return response.SmartError(err)
 		}
+	}
+
+	// A refresh onto a missing instance is a plain create, which is decided once here.
+	var refreshTarget *dbCluster.Instance
+	if req.Source.Refresh {
+		refreshTarget, err = instancesPostLoadRefreshTarget(r.Context(), s, targetProjectName, req.Name)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		req.Source.Refresh = refreshTarget != nil
+	}
+
+	// A refresh overwrites an existing instance, so require permission to edit it.
+	// Cluster notifications were already authorized by the forwarding member.
+	if req.Source.Refresh && !clusterNotification {
+		err = instancesPostCheckRefreshTarget(r.Context(), s, targetProjectName, &req)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
+	// The source instance can be set for a migration only during cluster move.
+	if req.Source.Type == api.SourceTypeMigration && req.Source.Source != "" && !clusterNotification {
+		return response.BadRequest(errors.New("Cannot specify a source instance for a migration"))
 	}
 
 	if req.InstanceType != "" {
@@ -1810,17 +1921,10 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 				// populate the targetMemberInfo based on the target instance's location.
 				// This ensures the instance isn't moved across the cluster after refresh and
 				// we don't try to identify a different eligible cluster member.
-				if req.Source.Refresh {
-					targetInst, err := instance.LoadInstanceDatabaseObject(ctx, tx, targetProjectName, req.Name)
-					if err != nil {
-						if !response.IsNotFoundError(err) {
-							return fmt.Errorf("Failed loading target instance %q: %w", req.Name, err)
-						}
-					} else {
-						targetMemberInfo = clusterMemberByName(allMembers, targetInst.Node)
-						if targetMemberInfo == nil {
-							return fmt.Errorf("Failed finding target cluster member %q", targetInst.Node)
-						}
+				if refreshTarget != nil {
+					targetMemberInfo = clusterMemberByName(allMembers, refreshTarget.Node)
+					if targetMemberInfo == nil {
+						return fmt.Errorf("Failed finding target cluster member %q", refreshTarget.Node)
 					}
 				}
 
@@ -1885,17 +1989,10 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		case api.SourceTypeMigration:
 			// When performing a migration with refresh, route the request to the cluster member
 			// that owns the existing instance rather than triggering new placement logic.
-			if s.ServerClustered && !clusterNotification && req.Source.Refresh && targetMemberInfo == nil {
-				targetInst, err := instance.LoadInstanceDatabaseObject(ctx, tx, targetProjectName, req.Name)
-				if err != nil {
-					if !response.IsNotFoundError(err) {
-						return fmt.Errorf("Failed loading target instance %q: %w", req.Name, err)
-					}
-				} else {
-					targetMemberInfo = clusterMemberByName(allMembers, targetInst.Node)
-					if targetMemberInfo == nil {
-						return fmt.Errorf("Failed finding target cluster member %q", targetInst.Node)
-					}
+			if s.ServerClustered && !clusterNotification && refreshTarget != nil && targetMemberInfo == nil {
+				targetMemberInfo = clusterMemberByName(allMembers, refreshTarget.Node)
+				if targetMemberInfo == nil {
+					return fmt.Errorf("Failed finding target cluster member %q", refreshTarget.Node)
 				}
 			}
 		}
@@ -2123,6 +2220,45 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	default:
 		return response.BadRequest(fmt.Errorf("Unknown source type %s", req.Source.Type))
 	}
+}
+
+// instancesPostLoadRefreshTarget loads the database record of the instance that a refresh would overwrite.
+// It returns nil if there is no such instance.
+func instancesPostLoadRefreshTarget(ctx context.Context, s *state.State, projectName string, instanceName string) (*dbCluster.Instance, error) {
+	var target *dbCluster.Instance
+
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		target, err = dbCluster.GetInstance(ctx, tx.Tx(), projectName, instanceName)
+		if err != nil && !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return fmt.Errorf("Failed loading refresh target instance: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return target, nil
+}
+
+// instancesPostCheckRefreshTarget checks that the caller can edit the refresh target, and start it if requested.
+func instancesPostCheckRefreshTarget(ctx context.Context, s *state.State, projectName string, req *api.InstancesPost) error {
+	targetURL := entity.InstanceURL(projectName, req.Name)
+
+	err := s.Authorizer.CheckPermission(ctx, targetURL, auth.EntitlementCanEdit)
+	if err != nil {
+		return err
+	}
+
+	// A live migration starts the target as well.
+	if !req.Start && !req.Source.Live {
+		return nil
+	}
+
+	return s.Authorizer.CheckPermission(ctx, targetURL, auth.EntitlementCanUpdateState)
 }
 
 // instancesPostSelectClusterMember determines which cluster member to use for placing an instance during creation or migration.

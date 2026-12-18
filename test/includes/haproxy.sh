@@ -9,7 +9,12 @@ setup_haproxy() {
 start_haproxy() {
   # Check configuration and restart service.
   haproxy -q -c -f /etc/haproxy/haproxy.cfg
-  systemctl restart haproxy.service
+  systemctl reset-failed haproxy.service || true
+  if ! systemctl restart haproxy.service; then
+    ss -lntp 'sport = :80 or sport = :443 or sport = :8443'
+    journalctl --boot --unit=haproxy.service --lines=30 --no-pager
+    return 1
+  fi
 }
 
 stop_haproxy() {
@@ -17,6 +22,8 @@ stop_haproxy() {
 }
 
 configure_haproxy() {
+  local listen_addr="${1}"
+  shift
   local fqdn="${1}"
   shift
   local proxy="${1}"
@@ -42,6 +49,8 @@ configure_haproxy() {
 
   # Extract the HAProxy configuration from the documentation
   sed -n '/^# HAProxy$/,/^# EOF$/ p' "${MAIN_DIR}/../doc/authentication.md" | \
+    # Bind frontends to the requested address instead of wildcard *
+    sed 's/^\(\s*bind \)\*:/\1'"${listen_addr}"':/' | \
     # Replace the FQDN and remove the cluster members section
     sed 's/\blxd\.example\.com\b/'"${fqdn}"'/; /^\s*# LXD cluster members\b/d; /^\s*server lxd-/d' | \
     # Update the connection rate limit

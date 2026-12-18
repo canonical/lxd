@@ -24,10 +24,13 @@ import (
 const nftablesNamespace = "lxd"
 const nftablesContentTemplate = "nftablesContent"
 
-// nftablesChainSeparator The "." character is specifically chosen here so as to prevent the ability for collisions
-// between project prefix (which is empty if project is default) and device name combinations that both are allowed
-// to contain underscores (where as instance name is not).
+// nftablesChainSeparator The "." character is specifically chosen here as instance names cannot contain it.
+// Collisions between project prefix (which is empty if project is default) and device name combinations, that both
+// are allowed to contain it, are prevented by project.InstanceDevice.
 const nftablesChainSeparator = "."
+
+// nftablesNetACLChains are the network ACL chains, in the order they can be removed in.
+var nftablesNetACLChains = []string{"aclin", "aclout", "aclfwd", "acl"}
 
 // Nftables is an implementation of LXD firewall using nftables.
 type Nftables struct {
@@ -179,7 +182,22 @@ func (d Nftables) networkSetupForwardingPolicy(networkName string, ip4Allow *boo
 		tplFields["ip6Action"] = ip6Action
 	}
 
-	err := d.applyNftConfig(nftablesNetForwardingPolicy, tplFields)
+	// Replace any existing forwarding policy chains in the same transaction that adds the new one, so that
+	// there is no window in which the network has no forwarding policy.
+	existingChains, err := d.findChains([]string{"inet", "ip", "ip6"}, networkName, "fwd")
+	if err != nil {
+		return err
+	}
+
+	preamble := make([]string, 0, len(existingChains)*2)
+	for _, chain := range existingChains {
+		preamble = append(preamble, "flush chain "+chain.Family+" "+nftablesNamespace+" "+chain.Name)
+		preamble = append(preamble, "delete chain "+chain.Family+" "+nftablesNamespace+" "+chain.Name)
+	}
+
+	tplFields["preamble"] = preamble
+
+	err = d.applyNftConfigRaw(nftablesNetForwardingPolicy, tplFields)
 	if err != nil {
 		return fmt.Errorf("Failed adding forwarding policy rules for network %q (%s): %w", networkName, tplFields["family"], err)
 	}
@@ -269,6 +287,11 @@ func (d Nftables) NetworkSetup(networkName string, ip4Address net.IP, ip6Address
 		if err != nil {
 			return err
 		}
+	} else {
+		err := d.removeChains([]string{"inet", "ip", "ip6"}, networkName, nftablesNetACLChains...)
+		if err != nil {
+			return fmt.Errorf("Failed removing ACL chains for network %q: %w", networkName, err)
+		}
 	}
 
 	if opts.SNATV4 != nil || opts.SNATV6 != nil {
@@ -306,19 +329,30 @@ func (d Nftables) NetworkSetup(networkName string, ip4Address net.IP, ip6Address
 		if err != nil {
 			return err
 		}
+	} else {
+		err := d.removeChains([]string{"inet", "ip", "ip6"}, networkName, "fwd")
+		if err != nil {
+			return fmt.Errorf("Failed removing forwarding policy chain for network %q: %w", networkName, err)
+		}
 	}
 
 	return nil
 }
 
 // NetworkClear removes the LXD network related chains.
-// The delete and ipeVersions arguments have no effect for nftables driver.
-func (d Nftables) NetworkClear(networkName string, _ bool, _ []uint) error {
+// Unless remove is true, the forwarding policy and ACL chains are kept so that traffic is not left unfiltered
+// while the network is set up again. NetworkSetup then replaces or removes them.
+// The ipVersions argument has no effect for nftables driver.
+func (d Nftables) NetworkClear(networkName string, remove bool, _ []uint) error {
 	removeChains := []string{
-		"fwd", "pstrt", "in", "out", // Chains used for network operation rules.
-		"aclin", "aclout", "aclfwd", "acl", // Chains used by ACL rules.
+		"pstrt", "in", "out", // Chains used for network operation rules.
 		"fwdprert", "fwdout", "fwdpstrt", // Chains used by Address Forward rules.
 		"egress", // Chains added for limits.priority option
+	}
+
+	if remove {
+		removeChains = append(removeChains, "fwd") // Chain used for the forwarding policy.
+		removeChains = append(removeChains, nftablesNetACLChains...)
 	}
 
 	// Remove chains created by network rules.
@@ -333,7 +367,7 @@ func (d Nftables) NetworkClear(networkName string, _ bool, _ []uint) error {
 
 // instanceDeviceLabel returns the unique label used for instance device chains.
 func (d Nftables) instanceDeviceLabel(projectName, instanceName, deviceName string) string {
-	return project.Instance(projectName, instanceName) + nftablesChainSeparator + deviceName
+	return project.InstanceDevice(projectName, instanceName, deviceName)
 }
 
 // InstanceSetupBridgeFilter sets up the filter rules to apply bridged device IP filtering.
@@ -356,8 +390,9 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 		"hwAddrHex":      "0x" + hex.EncodeToString(mac),
 	}
 
-	// Filter unwanted ethernet frames when using IP filtering.
-	if len(IPv4Nets)+len(IPv6Nets) > 0 {
+	// Filter unwanted ethernet frames when using IP filtering, including when a family is blocked entirely.
+	// Otherwise VLAN tagged frames carry IP traffic past the per-family rules.
+	if IPv4Nets != nil || IPv6Nets != nil {
 		tplFields["filterUnwantedFrames"] = true
 	}
 
@@ -372,6 +407,15 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 
 	if IPv6Nets != nil && len(IPv6Nets) == 0 {
 		tplFields["ipv6FilterAll"] = true
+	}
+
+	if len(IPv6Nets) > 0 {
+		linkLocal, err := linkLocalEUI64(hwAddr)
+		if err != nil {
+			return err
+		}
+
+		tplFields["ipv6LinkLocal"] = linkLocal.String()
 	}
 
 	ipv6Nets := make([]map[string]string, 0, len(IPv6Nets))
@@ -397,6 +441,18 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 		return fmt.Errorf("Failed adding bridge filter rules for instance device %q (%s): %w", deviceLabel, tplFields["family"], err)
 	}
 
+	ingressFields := map[string]any{
+		"namespace": nftablesNamespace,
+		"chainName": "ingress" + nftablesChainSeparator + deviceLabel,
+		"hostName":  hostName,
+		"hwAddr":    hwAddr,
+	}
+
+	err = d.applyNftConfigRaw(nftablesInstanceBridgeFilterIngress, ingressFields)
+	if err != nil {
+		return fmt.Errorf("Failed adding ingress filter rules for instance device %q (netdev): %w", deviceLabel, err)
+	}
+
 	return nil
 }
 
@@ -405,9 +461,14 @@ func (d Nftables) InstanceClearBridgeFilter(projectName string, instanceName str
 	deviceLabel := d.instanceDeviceLabel(projectName, instanceName, deviceName)
 
 	// Remove chains created by bridge filter rules.
-	err := d.removeChains([]string{"bridge"}, deviceLabel, "in", "fwd")
+	err := d.removeChains([]string{"bridge"}, deviceLabel, "prert", "in", "fwd")
 	if err != nil {
 		return fmt.Errorf("Failed clearing bridge filter rules for instance device %q: %w", deviceLabel, err)
+	}
+
+	err = d.removeChains([]string{"netdev"}, deviceLabel, "ingress")
+	if err != nil {
+		return fmt.Errorf("Failed clearing ingress filter rules for instance device %q: %w", deviceLabel, err)
 	}
 
 	return nil
@@ -540,12 +601,29 @@ func (d Nftables) applyNftConfig(tpl *template.Template, tplFields map[string]an
 	return nil
 }
 
-// removeChains removes the specified chains from the specified families.
-// If not empty, chain suffix is appended to each chain name, separated with "_".
-func (d Nftables) removeChains(families []string, chainSuffix string, chains ...string) error {
+// applyNftConfigRaw applies a standalone nftables config template that is not wrapped in a table block.
+func (d Nftables) applyNftConfigRaw(tpl *template.Template, tplFields map[string]any) error {
+	config := &strings.Builder{}
+	err := tpl.Execute(config, tplFields)
+	if err != nil {
+		return fmt.Errorf("Failed running %q template: %w", tpl.Name(), err)
+	}
+
+	err = shared.RunCommandWithFds(context.TODO(), strings.NewReader(config.String()), nil, "nft", "-f", "-")
+	if err != nil {
+		return fmt.Errorf("Failed apply nftables config: %w", err)
+	}
+
+	return nil
+}
+
+// findChains returns the specified chains that exist in the specified families.
+// If not empty, chain suffix is appended to each chain name, separated with nftablesChainSeparator.
+// The chains are returned in the order specified.
+func (d Nftables) findChains(families []string, chainSuffix string, chains ...string) ([]nftGenericItem, error) {
 	ruleset, err := d.nftParseRuleset()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	fullChains := chains
@@ -556,23 +634,30 @@ func (d Nftables) removeChains(families []string, chainSuffix string, chains ...
 		}
 	}
 
-	// Search ruleset for chains we are looking for.
-	foundChains := make(map[string]nftGenericItem)
-	for _, family := range families {
-		for _, item := range ruleset {
-			if item.itemType == "chain" && item.Family == family && item.Table == nftablesNamespace && slices.Contains(fullChains, item.Name) {
-				foundChains[item.Name] = item
+	foundChains := []nftGenericItem{}
+	for _, fullChain := range fullChains {
+		for _, family := range families {
+			for _, item := range ruleset {
+				if item.itemType == "chain" && item.Family == family && item.Table == nftablesNamespace && item.Name == fullChain {
+					foundChains = append(foundChains, item)
+				}
 			}
 		}
 	}
 
-	// Delete the chains in the order specified in chains slice (to avoid dependency issues).
-	for _, fullChain := range fullChains {
-		item, found := foundChains[fullChain]
-		if !found {
-			continue
-		}
+	return foundChains, nil
+}
 
+// removeChains removes the specified chains from the specified families.
+// If not empty, chain suffix is appended to each chain name, separated with nftablesChainSeparator.
+func (d Nftables) removeChains(families []string, chainSuffix string, chains ...string) error {
+	foundChains, err := d.findChains(families, chainSuffix, chains...)
+	if err != nil {
+		return err
+	}
+
+	// Delete the chains in the order specified in chains slice (to avoid dependency issues).
+	for _, item := range foundChains {
 		_, err = shared.RunCommand(context.TODO(), "nft", "flush", "chain", item.Family, nftablesNamespace, item.Name, ";", "delete", "chain", item.Family, nftablesNamespace, item.Name)
 		if err != nil {
 			return fmt.Errorf("Failed deleting nftables chain %q (%s): %w", item.Name, item.Family, err)

@@ -241,6 +241,12 @@ test_config_profiles() {
 
   _mount_order
 
+  _config_injection_validation
+
+  _profile_update_keeps_instance_config
+
+  _custom_volume_rename_updates_users
+
   lxc delete foo
 
   rm -rf "${TEST_DIR}/mnt1"
@@ -257,6 +263,66 @@ test_config_profiles() {
   LXD_DEVMONITOR_DIR="${OLD_LXD_DEVMONITOR_DIR}"
 }
 
+
+_config_injection_validation() {
+  sub_test "Verify seccomp syscall lists and volatile hwaddr keys reject injected content"
+  for key in security.syscalls.allow security.syscalls.deny; do
+    ! lxc config set foo "${key}" $'read\n[all]\nmount notify' || false
+    ! lxc config set foo "${key}" "[all]" || false
+    ! lxc config set foo "${key}" "mknod notify" || false
+    ! lxc config set foo "${key}" "allowlist" || false
+    lxc config set foo "${key}" $'keyctl errno 38\nadd_key'
+    lxc config unset foo "${key}"
+  done
+
+  ! lxc config set foo volatile.eth0.hwaddr $'00:16:3e:00:00:01\nfoo,bar' || false
+  ! lxc config set foo volatile.eth0.hwaddr "00:16:3e:00:00:01,set:foo" || false
+  lxc config set foo volatile.eth0.hwaddr 00:16:3e:00:00:01
+  lxc config unset foo volatile.eth0.hwaddr
+}
+
+_profile_update_keeps_instance_config() {
+  sub_test "Verify updating a profile keeps the instance's own config, devices and description"
+  lxc profile create keepprof
+  lxc profile add foo keepprof
+  lxc config set foo user.keep=1
+  lxc config device add foo keepdev unix-char path=/dev/keepdev source=/dev/null
+
+  lxc profile set keepprof user.profile=1
+  [ "$(lxc config get foo user.keep)" = "1" ]
+  lxc config device get foo keepdev path | grep -xF /dev/keepdev
+  [ "$(lxc config get foo user.profile --expanded)" = "1" ]
+
+  lxc profile rename keepprof keepprof2
+  lxc config device remove foo keepdev
+  lxc config unset foo user.keep
+  lxc profile remove foo keepprof2
+  lxc profile delete keepprof2
+}
+
+_custom_volume_rename_updates_users() {
+  local pool
+  pool="lxdtest-$(basename "${LXD_DIR}")"
+
+  sub_test "Verify renaming a custom volume updates instance and profile devices"
+  lxc storage volume create "${pool}" renamevol1
+  lxc config device add foo renamedev disk pool="${pool}" source=renamevol1 path=/mnt/renamevol
+  lxc config set foo user.keep=1
+  lxc profile create renameprof
+  lxc profile device add renameprof renamedev disk pool="${pool}" source=renamevol1 path=/mnt/renamevol2
+  lxc profile add foo renameprof
+
+  lxc storage volume rename "${pool}" renamevol1 renamevol2
+  [ "$(lxc config device get foo renamedev source)" = "renamevol2" ]
+  [ "$(lxc profile device get renameprof renamedev source)" = "renamevol2" ]
+  [ "$(lxc config get foo user.keep)" = "1" ]
+
+  lxc profile remove foo renameprof
+  lxc profile delete renameprof
+  lxc config device remove foo renamedev
+  lxc config unset foo user.keep
+  lxc storage volume delete "${pool}" renamevol2
+}
 
 test_config_edit() {
     local unbuffer=""

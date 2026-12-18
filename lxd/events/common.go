@@ -2,12 +2,20 @@ package events
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
 	"github.com/canonical/lxd/shared/logger"
 )
+
+// eventQueueSize is how many events may be pending delivery to a listener before it gets dropped.
+const eventQueueSize = 1000
+
+// eventQueueMaxBytes is how much event data may be pending delivery to a listener before it gets dropped.
+const eventQueueMaxBytes = 64 * 1024 * 1024
 
 // EventHandler called when the connection receives an event from the client.
 type EventHandler func(event api.Event)
@@ -28,6 +36,8 @@ type listenerCommon struct {
 	id           string
 	lock         sync.Mutex
 	recvFunc     EventHandler
+	pendingCount atomic.Int64
+	pendingBytes atomic.Int64
 }
 
 func (e *listenerCommon) start() {
@@ -35,6 +45,30 @@ func (e *listenerCommon) start() {
 
 	e.Reader(e.done, e.recvFunc)
 	e.Close()
+}
+
+// enqueue accounts for an event about to be delivered, failing if the listener is too far behind.
+func (e *listenerCommon) enqueue(event api.Event) error {
+	size := int64(len(event.Metadata))
+	count := e.pendingCount.Add(1)
+	pending := e.pendingBytes.Add(size)
+
+	// The internal listener is read by the daemon itself and does not reconnect.
+	_, internal := e.EventListenerConnection.(*simpleListenerConnection)
+
+	// A listener with nothing else pending always gets the event, whatever its size.
+	if !internal && (count > eventQueueSize || (pending > eventQueueMaxBytes && pending > size)) {
+		e.dequeue(event)
+		return errors.New("Event queue is full")
+	}
+
+	return nil
+}
+
+// dequeue releases the accounting of an event taken by enqueue.
+func (e *listenerCommon) dequeue(event api.Event) {
+	e.pendingCount.Add(-1)
+	e.pendingBytes.Add(-int64(len(event.Metadata)))
 }
 
 // IsClosed returns true if the listener is closed.

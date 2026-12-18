@@ -2,10 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
@@ -16,10 +22,12 @@ import (
 	"github.com/canonical/lxd/lxd/db"
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
+	"github.com/canonical/lxd/lxd/network/acl"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
 	"github.com/canonical/lxd/shared/entity"
+	"github.com/canonical/lxd/shared/revert"
 )
 
 func Test_patchSplitIdentityCertificateEntityTypes(t *testing.T) {
@@ -154,7 +162,7 @@ func Test_patchOIDCGroupsClaimScope(t *testing.T) {
 			conf, err := clusterConfig.Load(ctx, tx)
 			require.NoError(t, err)
 
-			_, _, _, scopes, _, groupsClaim, _ := conf.OIDCServer()
+			_, _, _, scopes, _, groupsClaim, _, _ := conf.OIDCServer()
 			// Expect the groups claim to still be set.
 			assert.Equal(t, "groups", groupsClaim)
 
@@ -198,7 +206,7 @@ func Test_patchOIDCGroupsClaimScope(t *testing.T) {
 			conf, err := clusterConfig.Load(ctx, tx)
 			require.NoError(t, err)
 
-			_, _, _, scopes, _, groupsClaim, _ := conf.OIDCServer()
+			_, _, _, scopes, _, groupsClaim, _, _ := conf.OIDCServer()
 			// Expect the groups claim to still be set.
 			assert.Equal(t, "groups", groupsClaim)
 
@@ -250,4 +258,274 @@ func Test_patchClusteringEventHubRoleToControlPlane(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+}
+
+func Test_patchOIDCEntraIDSubjectAndClearSessionTokens(t *testing.T) {
+	tenantID := uuid.NewString()
+	entraIssuer := "https://login.microsoftonline.com/" + tenantID + "/v2.0"
+
+	secret := make([]byte, 32)
+	_, err := rand.Read(secret)
+	require.NoError(t, err)
+
+	newIDToken := func(claims jwt.MapClaims) string {
+		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(secret)
+		require.NoError(t, err)
+		return token
+	}
+
+	type identity struct {
+		email    string
+		subject  string
+		idTokens []string
+	}
+
+	identities := []identity{
+		{
+			// The newest session contains tid and oid, the older one does not.
+			email:   "jane.doe@example.com",
+			subject: "jane-sub",
+			idTokens: []string{
+				newIDToken(jwt.MapClaims{"sub": "jane-sub", "tid": tenantID, "oid": "jane-oid"}),
+				newIDToken(jwt.MapClaims{"sub": "jane-sub"}),
+			},
+		},
+		{
+			// The newest session does not contain tid and oid, the older one does.
+			email:   "john.doe@example.com",
+			subject: "john-sub",
+			idTokens: []string{
+				newIDToken(jwt.MapClaims{"sub": "john-sub", "tid": tenantID}),
+				newIDToken(jwt.MapClaims{"sub": "john-sub", "tid": tenantID, "oid": "john-oid"}),
+			},
+		},
+		{
+			// No sessions contain both tid and oid.
+			email:   "joe.bloggs@example.com",
+			subject: "joe-sub",
+			idTokens: []string{
+				newIDToken(jwt.MapClaims{"sub": "joe-sub", "oid": "joe-oid"}),
+			},
+		},
+		{
+			// Sessions with invalid or empty ID tokens are ignored.
+			email:    "fred.bloggs@example.com",
+			subject:  "fred-sub",
+			idTokens: []string{"not-a-jwt", ""},
+		},
+		{
+			// No sessions.
+			email:   "alice@example.com",
+			subject: "alice-sub",
+		},
+	}
+
+	entraSubjects := map[string]string{
+		"jane.doe@example.com":    tenantID + "/jane-oid",
+		"john.doe@example.com":    tenantID + "/john-oid",
+		"joe.bloggs@example.com":  "joe-sub",
+		"fred.bloggs@example.com": "fred-sub",
+		"alice@example.com":       "alice-sub",
+	}
+
+	unchangedSubjects := make(map[string]string, len(identities))
+	for _, i := range identities {
+		unchangedSubjects[i.email] = i.subject
+	}
+
+	tests := []struct {
+		name             string
+		issuer           string
+		expectedSubjects map[string]string
+	}{
+		{
+			name:             "Entra ID issuer",
+			issuer:           entraIssuer,
+			expectedSubjects: entraSubjects,
+		},
+		{
+			name:             "Non Entra ID issuer",
+			issuer:           "https://auth.example.com",
+			expectedSubjects: unchangedSubjects,
+		},
+		{
+			name:             "No issuer",
+			expectedSubjects: unchangedSubjects,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster, cleanup := db.NewTestCluster(t)
+			defer cleanup()
+			ctx := cancel.New()
+
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				if tt.issuer != "" {
+					_, err := tx.Tx().ExecContext(ctx, `INSERT INTO config (key, value) VALUES ('oidc.issuer', ?)`, tt.issuer)
+					require.NoError(t, err)
+				}
+
+				for _, i := range identities {
+					metadata, err := json.Marshal(dbCluster.OIDCMetadata{Subject: i.subject, IdentityProviderGroups: []string{"group"}})
+					require.NoError(t, err)
+
+					identityID, err := query.Create(ctx, tx.Tx(), dbCluster.IdentitiesRow{
+						AuthMethod: api.AuthenticationMethodOIDC,
+						Type:       api.IdentityTypeOIDCClient,
+						Identifier: i.email,
+						Name:       i.email,
+						Metadata:   string(metadata),
+					})
+					require.NoError(t, err)
+
+					// Sessions are listed newest first.
+					for j, idToken := range i.idTokens {
+						expiry := time.Now().Add(time.Duration(len(i.idTokens)-j) * time.Hour)
+						_, err = tx.Tx().ExecContext(ctx, `
+INSERT INTO oidc_sessions (uuid, identity_id, id_token, access_token, refresh_token, ip, user_agent, expiry_date)
+VALUES (?, ?, ?, 'access', 'refresh', '127.0.0.1', 'test', ?)`, uuid.NewString(), identityID, idToken, expiry)
+						require.NoError(t, err)
+					}
+				}
+
+				return nil
+			})
+			require.NoError(t, err)
+
+			daemon := &Daemon{db: &db.DB{Cluster: cluster}, shutdownCtx: ctx}
+
+			// Run the patch twice to check that it is idempotent (e.g. when run on multiple cluster members).
+			for range 2 {
+				err = patchOIDCEntraIDSubjectAndClearSessionTokens("", daemon)
+				require.NoError(t, err)
+			}
+
+			err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				for email, expectedSubject := range tt.expectedSubjects {
+					row, err := dbCluster.GetIdentityByAuthenticationMethodAndIdentifier(ctx, tx.Tx(), api.AuthenticationMethodOIDC, email)
+					require.NoError(t, err)
+
+					metadata, err := row.OIDCMetadata()
+					require.NoError(t, err)
+					assert.Equal(t, expectedSubject, metadata.Subject, email)
+					assert.Equal(t, []string{"group"}, metadata.IdentityProviderGroups, email)
+				}
+
+				tokens, err := query.SelectStrings(ctx, tx.Tx(), `SELECT id_token || access_token || refresh_token FROM oidc_sessions`)
+				require.NoError(t, err)
+				assert.Len(t, tokens, 7)
+				for _, token := range tokens {
+					assert.Empty(t, token)
+				}
+
+				return nil
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func Test_runNetworkOVNACLMigration(t *testing.T) {
+	targets := []ovnACLMigrationTarget{
+		{
+			projectName: "default",
+			aclName:     "acl-a",
+			aclID:       1,
+			aclOVNNets: map[string]acl.NetworkACLUsage{
+				"ovn1": {ID: 10, Name: "ovn1", Type: "ovn"},
+			},
+		},
+		{
+			projectName: "default",
+			aclName:     "acl-b",
+			aclID:       2,
+			aclOVNNets: map[string]acl.NetworkACLUsage{
+				"ovn1": {ID: 10, Name: "ovn1", Type: "ovn"},
+			},
+		},
+	}
+
+	legacyNetworks := map[int64]string{
+		10: "ovn1",
+	}
+
+	t.Run("syncs all memberships before moving defaults and removing legacy rules", func(t *testing.T) {
+		var steps []string
+		reverted := false
+
+		reverter := revert.New()
+		defer reverter.Fail()
+
+		err := runNetworkOVNACLMigration(reverter, targets, legacyNetworks, ovnACLMigrationOps{
+			ensureACL: func(target ovnACLMigrationTarget, transitional bool) (revert.Hook, error) {
+				mode := "final"
+				if transitional {
+					mode = "transitional"
+				}
+
+				steps = append(steps, fmt.Sprintf("ensure:%s:%s", mode, target.aclName))
+				return func() { reverted = true }, nil
+			},
+			syncACLNetworkMembers: func(target ovnACLMigrationTarget, aclNet acl.NetworkACLUsage) error {
+				steps = append(steps, fmt.Sprintf("sync:%s:%s", target.aclName, aclNet.Name))
+				return nil
+			},
+			upgradeNICDefaultRules: func(netID int64, netName string) error {
+				steps = append(steps, "upgrade-defaults:"+netName)
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		require.False(t, reverted)
+		require.Equal(t, []string{
+			"ensure:transitional:acl-a",
+			"ensure:transitional:acl-b",
+			"sync:acl-a:ovn1",
+			"sync:acl-b:ovn1",
+			"upgrade-defaults:ovn1",
+			"ensure:final:acl-a",
+			"ensure:final:acl-b",
+		}, steps)
+	})
+
+	t.Run("retries next startup and preserves completed updates when membership sync fails", func(t *testing.T) {
+		var steps []string
+		reverted := false
+
+		reverter := revert.New()
+		defer reverter.Fail()
+
+		err := runNetworkOVNACLMigration(reverter, targets, legacyNetworks, ovnACLMigrationOps{
+			ensureACL: func(target ovnACLMigrationTarget, transitional bool) (revert.Hook, error) {
+				mode := "final"
+				if transitional {
+					mode = "transitional"
+				}
+
+				steps = append(steps, fmt.Sprintf("ensure:%s:%s", mode, target.aclName))
+				return func() { reverted = true }, nil
+			},
+			syncACLNetworkMembers: func(target ovnACLMigrationTarget, aclNet acl.NetworkACLUsage) error {
+				steps = append(steps, fmt.Sprintf("sync:%s:%s", target.aclName, aclNet.Name))
+				if target.aclName == "acl-b" {
+					return errors.New("transient OVN error")
+				}
+
+				return nil
+			},
+			upgradeNICDefaultRules: func(netID int64, netName string) error {
+				steps = append(steps, "upgrade-defaults:"+netName)
+				return nil
+			},
+		})
+		require.ErrorIs(t, err, errRetryNextTime)
+		require.False(t, reverted, "completed transitional updates must be preserved on retry")
+		require.Equal(t, []string{
+			"ensure:transitional:acl-a",
+			"ensure:transitional:acl-b",
+			"sync:acl-a:ovn1",
+			"sync:acl-b:ovn1",
+		}, steps)
+	})
 }

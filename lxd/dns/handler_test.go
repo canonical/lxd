@@ -1,8 +1,11 @@
 package dns
 
 import (
+	"fmt"
 	"net"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
@@ -16,11 +19,17 @@ type mockResponseWriter struct {
 	remoteAddr net.Addr
 	tsigStatus error
 	written    *dns.Msg
+	messages   []*dns.Msg
 }
 
-func (m *mockResponseWriter) LocalAddr() net.Addr         { return m.remoteAddr }
-func (m *mockResponseWriter) RemoteAddr() net.Addr        { return m.remoteAddr }
-func (m *mockResponseWriter) WriteMsg(msg *dns.Msg) error { m.written = msg; return nil }
+func (m *mockResponseWriter) LocalAddr() net.Addr  { return m.remoteAddr }
+func (m *mockResponseWriter) RemoteAddr() net.Addr { return m.remoteAddr }
+func (m *mockResponseWriter) WriteMsg(msg *dns.Msg) error {
+	m.written = msg
+	m.messages = append(m.messages, msg)
+	return nil
+}
+
 func (m *mockResponseWriter) Write(b []byte) (int, error) { return len(b), nil }
 func (m *mockResponseWriter) Close() error                { return nil }
 func (m *mockResponseWriter) TsigStatus() error           { return m.tsigStatus }
@@ -36,7 +45,7 @@ func newMockWriter(addr string, tsigStatus error) *mockResponseWriter {
 	}
 }
 
-func TestWriteRcode(t *testing.T) {
+func TestRcodeReply(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -53,14 +62,13 @@ func TestWriteRcode(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			w := newMockWriter("127.0.0.1:12345", nil)
 			r := new(dns.Msg)
 			r.SetQuestion("example.net.", dns.TypeAXFR)
 
-			writeRcode(w, r, tt.rcode)
+			m := rcodeReply(r, tt.rcode)
 
-			require.NotNil(t, w.written, "Expected a response message to be written.")
-			assert.Equal(t, tt.rcode, w.written.Rcode)
+			require.NotNil(t, m, "Expected a response message.")
+			assert.Equal(t, tt.rcode, m.Rcode)
 		})
 	}
 }
@@ -105,6 +113,55 @@ func TestServeDNS_NoZoneRetriever(t *testing.T) {
 
 	require.NotNil(t, w.written)
 	assert.Equal(t, dns.RcodeServerFailure, w.written.Rcode)
+}
+
+// blockingResponseWriter is a mockResponseWriter whose WriteMsg waits until unblock is closed.
+type blockingResponseWriter struct {
+	mockResponseWriter
+	writing chan struct{}
+	unblock chan struct{}
+}
+
+func (m *blockingResponseWriter) WriteMsg(msg *dns.Msg) error {
+	close(m.writing)
+	<-m.unblock
+	return m.mockResponseWriter.WriteMsg(msg)
+}
+
+func TestServeDNS_BlockedWriteDoesNotBlockOtherQueries(t *testing.T) {
+	t.Parallel()
+
+	h := &dnsHandler{server: &Server{}}
+
+	r := new(dns.Msg)
+	r.SetQuestion("example.net.", dns.TypeSOA)
+
+	blocked := &blockingResponseWriter{
+		mockResponseWriter: *newMockWriter("127.0.0.1:12345", nil),
+		writing:            make(chan struct{}),
+		unblock:            make(chan struct{}),
+	}
+
+	defer close(blocked.unblock)
+
+	go h.ServeDNS(blocked, r)
+	<-blocked.writing
+
+	done := make(chan struct{})
+	w := newMockWriter("127.0.0.2:12345", nil)
+
+	go func() {
+		h.ServeDNS(w, r)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Query blocked by a client that does not read its answer")
+	}
+
+	require.NotNil(t, w.written)
 }
 
 func TestServeDNS_MultipleQuestions(t *testing.T) {
@@ -201,6 +258,60 @@ func TestServeDNS_SOA_IPPeer(t *testing.T) {
 	assert.True(t, w.written.Authoritative)
 	require.NotEmpty(t, w.written.Answer)
 	assert.Equal(t, dns.TypeSOA, w.written.Answer[0].Header().Rrtype)
+}
+
+func TestServeDNS_AXFRLargeZone(t *testing.T) {
+	t.Parallel()
+
+	var content strings.Builder
+	content.WriteString("example.net.\t300\tIN\tSOA\tns1.example.net. admin.example.net. 1 3600 900 604800 300\n")
+	for i := range 5000 {
+		fmt.Fprintf(&content, "host%d.example.net.\t300\tIN\tTXT\t\"%s\"\n", i, strings.Repeat("x", 32))
+	}
+
+	content.WriteString("example.net.\t300\tIN\tSOA\tns1.example.net. admin.example.net. 1 3600 900 604800 300\n")
+
+	zone := &Zone{
+		Info: api.NetworkZone{
+			Name:   "example.net",
+			Config: map[string]string{"peers.test.address": "127.0.0.1"},
+		},
+		Content: content.String(),
+	}
+
+	s := &Server{zoneRetriever: func(name string, full bool) (*Zone, error) {
+		return zone, nil
+	}}
+	h := &dnsHandler{server: s}
+
+	r := new(dns.Msg)
+	r.SetQuestion("example.net.", dns.TypeAXFR)
+
+	w := newMockWriter("127.0.0.1:12345", nil)
+	h.ServeDNS(w, r)
+
+	require.Greater(t, len(w.messages), 1, "Expected the transfer to span several messages")
+
+	records := 0
+	for _, m := range w.messages {
+		packed, err := m.Pack()
+		require.NoError(t, err)
+		assert.LessOrEqual(t, len(packed), dns.MaxMsgSize)
+		records += len(m.Answer)
+	}
+
+	assert.Equal(t, 5002, records)
+
+	// UDP cannot carry several messages, so the client is told to retry over TCP.
+	udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:12345")
+	require.NoError(t, err)
+
+	w = &mockResponseWriter{remoteAddr: udpAddr}
+	h.ServeDNS(w, r)
+
+	require.Len(t, w.messages, 1)
+	assert.True(t, w.messages[0].Truncated)
+	assert.Empty(t, w.messages[0].Answer)
 }
 
 // TestIsAllowed exercises isAllowed for all combinations of address/key/TSIG.

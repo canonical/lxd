@@ -8,7 +8,7 @@ import (
 
 	"github.com/canonical/lxd/lxd/backup/config"
 	"github.com/canonical/lxd/lxd/state"
-	"github.com/canonical/lxd/lxd/util"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -40,7 +40,7 @@ type Info struct {
 }
 
 // GetInfo extracts backup information from a given ReadSeeker.
-func GetInfo(s *state.State, r io.ReadSeeker, outputPath string) (*Info, error) {
+func GetInfo(s *state.State, r io.ReadSeeker) (*Info, error) {
 	result := Info{}
 	hasIndexFile := false
 
@@ -49,7 +49,7 @@ func GetInfo(s *state.State, r io.ReadSeeker, outputPath string) (*Info, error) 
 	optimizedHeaderFalse := false
 
 	// Extract.
-	tr, cancelFunc, err := TarReader(s, r, outputPath)
+	tr, cancelFunc, err := TarReader(s, r)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +67,12 @@ func GetInfo(s *state.State, r io.ReadSeeker, outputPath string) (*Info, error) 
 		}
 
 		if hdr.Name == backupIndexPath {
-			err = yaml.NewDecoder(util.MaxBytesReader(tr, util.MaxYAMLFileBytes)).Decode(&result)
+			// The size limit is per file and decoding another index into result merges with the first one.
+			if hasIndexFile {
+				return nil, fmt.Errorf("Backup has more than one %q", backupIndexPath)
+			}
+
+			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&result)
 			if err != nil {
 				return nil, err
 			}

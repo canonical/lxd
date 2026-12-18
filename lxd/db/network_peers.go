@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 )
@@ -21,6 +22,11 @@ func (c *ClusterTx) CreateNetworkPeer(ctx context.Context, networkID int64, info
 	var err error
 	var localPeerID int64
 	var targetPeerNetworkID = int64(-1) // -1 means no mutual peering exists.
+
+	err = cluster.CheckLimits(ctx, c.tx, "networks_peers", "network_peer", -1, info.Config, nil)
+	if err != nil {
+		return -1, false, err
+	}
 
 	// Insert a new Network pending peer record.
 	result, err := c.tx.ExecContext(ctx, `
@@ -111,6 +117,28 @@ func (c *ClusterTx) CreateNetworkPeer(ctx context.Context, networkID int64, info
 	}
 
 	return localPeerID, targetPeerNetworkID > -1, nil
+}
+
+// RestorePendingNetworkPeer reverts the peer of the target network linked to the network with ID networkID by
+// CreateNetworkPeer back to a pending peer joining the network by its project and name.
+func (c *ClusterTx) RestorePendingNetworkPeer(ctx context.Context, networkID int64, projectName string, networkName string, targetProject string, targetNetwork string) error {
+	_, err := c.tx.ExecContext(ctx, `
+		UPDATE networks_peers SET
+			target_network_id = NULL,
+			target_network_project = ?,
+			target_network_name = ?
+		WHERE networks_peers.target_network_id = ?
+		AND networks_peers.network_id = (
+			SELECT networks.id FROM networks
+			JOIN projects ON projects.id = networks.project_id
+			WHERE projects.name = ? AND networks.name = ?
+		)
+		`, projectName, networkName, networkID, targetProject, targetNetwork)
+	if err != nil {
+		return fmt.Errorf("Failed restoring pending peering: %w", err)
+	}
+
+	return nil
 }
 
 // networkPeerConfigAdd inserts Network peer config keys.
@@ -351,6 +379,11 @@ func (c *ClusterTx) GetNetworkPeerNames(ctx context.Context, networkID int64) (m
 
 // UpdateNetworkPeer updates an existing Network Peer.
 func (c *ClusterTx) UpdateNetworkPeer(ctx context.Context, networkID int64, peerID int64, info api.NetworkPeerPut) error {
+	err := cluster.CheckLimits(ctx, c.tx, "networks_peers", "network_peer", peerID, info.Config, nil)
+	if err != nil {
+		return err
+	}
+
 	// Update existing Network peer record.
 	res, err := c.tx.ExecContext(ctx, `
 		UPDATE networks_peers

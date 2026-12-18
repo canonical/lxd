@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
@@ -22,6 +25,9 @@ import (
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/version"
 )
+
+// instanceDirMaxEntries is the maximum number of entries listed from a directory of an instance volume.
+const instanceDirMaxEntries = 50000
 
 var instanceLogCmd = APIEndpoint{
 	Path:            "instances/{name}/logs/{file}",
@@ -304,25 +310,14 @@ func instanceExecOutputsGet(d *Daemon, r *http.Request) response.Response {
 	defer func() { _ = execOutputRoot.Close() }()
 
 	// Read exec record-output files
-	execOutputDir, err := execOutputRoot.Open(".")
+	fileNames, err := instanceDirNames(execOutputRoot, func(f fs.DirEntry) bool { return validExecOutputFileName(f.Name()) })
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer func() { _ = execOutputDir.Close() }()
-
-	dents, err := execOutputDir.ReadDir(-1)
-	if err != nil {
-		return response.SmartError(err)
-	}
-
-	result := []string{}
-	for _, f := range dents {
-		if !validExecOutputFileName(f.Name()) {
-			continue
-		}
-
-		result = append(result, api.NewURL().Path(version.APIVersion, "instances", name, "logs", "exec-output", f.Name()).String())
+	result := make([]string, 0, len(fileNames))
+	for _, fileName := range fileNames {
+		result = append(result, api.NewURL().Path(version.APIVersion, "instances", name, "logs", "exec-output", fileName).String())
 	}
 
 	return response.SyncResponse(true, result)
@@ -393,8 +388,6 @@ func instanceExecOutputGet(d *Daemon, r *http.Request) response.Response {
 			logger.Warn("Failed unmounting instance", logger.Ctx{"project": projectName, "instance": name, "err": err})
 		}
 	})
-	cleanup := revert.Clone()
-	revert.Success()
 
 	execOutputRoot, err := inst.OpenExecOutput()
 	if err != nil {
@@ -403,10 +396,32 @@ func instanceExecOutputGet(d *Daemon, r *http.Request) response.Response {
 
 	defer func() { _ = execOutputRoot.Close() }()
 
+	// Open the file through the confined root so symlinks cannot escape the exec-output directory.
+	f, err := filesystem.OpenRegularInRoot(execOutputRoot, file)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return response.SmartError(err)
+		}
+
+		return response.BadRequest(err)
+	}
+
+	revert.Add(func() { _ = f.Close() })
+
+	fi, err := f.Stat()
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	cleanup := revert.Clone()
+	revert.Success()
+
 	ent := response.FileResponseEntry{
-		Path:     filepath.Join(execOutputRoot.Name(), file),
-		Filename: file,
-		Cleanup:  cleanup.Fail,
+		File:         f,
+		FileSize:     fi.Size(),
+		FileModified: fi.ModTime(),
+		Filename:     file,
+		Cleanup:      cleanup.Fail,
 	}
 
 	s.Events.SendLifecycle(projectName, lifecycle.InstanceLogRetrieved.Event(file, inst, request.CreateRequestor(r.Context()), nil))
@@ -513,4 +528,43 @@ func validExecOutputFileName(fName string) bool {
 
 	return (strings.HasSuffix(fName, ".stdout") || strings.HasSuffix(fName, ".stderr")) &&
 		strings.HasPrefix(fName, "exec_")
+}
+
+// instanceDirNames returns the sorted names of the matching entries of the directory opened as root, failing past instanceDirMaxEntries.
+func instanceDirNames(root *os.Root, match func(entry fs.DirEntry) bool) ([]string, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = dir.Close() }()
+
+	// Read in batches so that memory use does not follow the size of the directory.
+	names := []string{}
+	for {
+		entries, err := dir.ReadDir(1000)
+		for _, entry := range entries {
+			if !match(entry) {
+				continue
+			}
+
+			if len(names) >= instanceDirMaxEntries {
+				return nil, api.StatusErrorf(http.StatusBadRequest, "Too many entries to list (limit is %d)", instanceDirMaxEntries)
+			}
+
+			names = append(names, entry.Name())
+		}
+
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	slices.Sort(names)
+
+	return names, nil
 }

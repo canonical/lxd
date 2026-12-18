@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -16,7 +15,6 @@ import (
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/operations"
-	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
@@ -147,16 +145,6 @@ func storagePoolVolumeSnapshotsTypePost(d *Daemon, r *http.Request) response.Res
 	err = json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		return response.BadRequest(err)
-	}
-
-	// Check that this isn't a restricted volume
-	used, err := storagePools.VolumeUsedByDaemon(s, details.pool.Name(), details.volumeName)
-	if err != nil {
-		return response.InternalError(err)
-	}
-
-	if used {
-		return response.BadRequest(errors.New("Volumes used by LXD itself cannot have snapshots"))
 	}
 
 	var parentDBVolume *db.StorageVolume
@@ -433,13 +421,6 @@ func storagePoolVolumeSnapshotsTypeGet(d *Daemon, r *http.Request) response.Resp
 			if err != nil {
 				return response.SmartError(err)
 			}
-
-			volumeUsedBy, err := storagePoolVolumeUsedByGet(s, effectiveProjectName, vol)
-			if err != nil {
-				return response.SmartError(err)
-			}
-
-			vol.UsedBy = project.FilterUsedBy(r.Context(), s.Authorizer, volumeUsedBy)
 
 			snap := &api.StorageVolumeSnapshot{}
 			snap.Config = vol.Config

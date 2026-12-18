@@ -1,10 +1,14 @@
 package metrics
 
 import (
+	"maps"
 	"slices"
-	"sort"
-	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
+	"google.golang.org/protobuf/proto"
 )
 
 // NewMetricSet returns a new MetricSet.
@@ -74,19 +78,97 @@ func (m *MetricSet) Merge(metricSet *MetricSet) {
 	}
 }
 
-func (m *MetricSet) String() string {
-	var out strings.Builder
-	metricTypes := make([]MetricType, 0, len(m.set))
+// DropInvalidUTF8Names removes invalid guest controlled label values before JSON encoding can replace them.
+func (m *Metrics) DropInvalidUTF8Names() {
+	maps.DeleteFunc(m.CPU, func(name string, _ CPUMetrics) bool { return !utf8.ValidString(name) })
+	maps.DeleteFunc(m.Disk, func(name string, _ DiskMetrics) bool { return !utf8.ValidString(name) })
+	maps.DeleteFunc(m.Network, func(name string, _ NetworkMetrics) bool { return !utf8.ValidString(name) })
+	maps.DeleteFunc(m.Filesystem, func(device string, fs FilesystemMetrics) bool {
+		return !utf8.ValidString(device) || !utf8.ValidString(fs.Mountpoint) || !utf8.ValidString(fs.FSType)
+	})
+}
 
-	// Sort output by metric type name
-	for metricType := range m.set {
-		metricTypes = append(metricTypes, metricType)
+func newMetricFamily(metricType MetricType, familyType dto.MetricType, samples []Sample, labelNames []string) (*dto.MetricFamily, []string) {
+	name := MetricNames[metricType]
+	family := &dto.MetricFamily{
+		Name:   proto.String(name),
+		Help:   proto.String(strings.TrimPrefix(MetricHeaders[metricType], "# HELP "+name+" ")),
+		Type:   familyType.Enum(),
+		Metric: make([]*dto.Metric, 0, len(samples)),
 	}
 
-	sort.SliceStable(metricTypes, func(i, j int) bool {
-		return int(metricTypes[i]) < int(metricTypes[j])
-	})
+	metrics := make([]dto.Metric, len(samples))
+	var gauges []dto.Gauge
+	var counters []dto.Counter
+	if familyType == dto.MetricType_GAUGE {
+		gauges = make([]dto.Gauge, len(samples))
+	} else {
+		counters = make([]dto.Counter, len(samples))
+	}
 
+	labelCount := 0
+	for _, sample := range samples {
+		labelCount += len(sample.Labels)
+	}
+
+	// DTO label fields are pointers. Store names and values in one stable slice,
+	// then point label pairs and each metric's label slice into preallocated
+	// backing arrays to avoid per-label allocations.
+	labelPairs := make([]dto.LabelPair, labelCount)
+	labelPointers := make([]*dto.LabelPair, labelCount)
+	labelStrings := make([]string, 2*labelCount)
+	labelOffset := 0
+
+	for i := range samples {
+		sample := &samples[i]
+		validLabels := true
+		for _, value := range sample.Labels {
+			if !utf8.ValidString(value) {
+				validLabels = false
+				break
+			}
+		}
+
+		if !validLabels {
+			continue
+		}
+
+		labelNames = labelNames[:0]
+		for name := range sample.Labels {
+			labelNames = append(labelNames, name)
+		}
+
+		slices.Sort(labelNames)
+
+		metric := &metrics[i]
+		metric.Label = labelPointers[labelOffset : labelOffset+len(labelNames)]
+		for _, labelName := range labelNames {
+			labelStrings[2*labelOffset] = labelName
+			labelStrings[2*labelOffset+1] = sample.Labels[labelName]
+			labelPairs[labelOffset].Name = &labelStrings[2*labelOffset]
+			labelPairs[labelOffset].Value = &labelStrings[2*labelOffset+1]
+			labelPointers[labelOffset] = &labelPairs[labelOffset]
+			labelOffset++
+		}
+
+		if familyType == dto.MetricType_GAUGE {
+			gauges[i].Value = &sample.Value
+			metric.Gauge = &gauges[i]
+		} else {
+			counters[i].Value = &sample.Value
+			metric.Counter = &counters[i]
+		}
+
+		family.Metric = append(family.Metric, metric)
+	}
+
+	return family, labelNames[:0]
+}
+
+// String validates samples and serializes them in Prometheus text exposition format.
+func (m *MetricSet) String() string {
+	var out strings.Builder
+	var labelNames []string
 	gaugeMetrics := []MetricType{
 		ProcsTotal,
 		CPUs,
@@ -100,65 +182,35 @@ func (m *MetricSet) String() string {
 		ReplicatorLastSuccessOldestSnapshotTimestamp,
 	}
 
-	for _, metricType := range metricTypes {
+	for _, metricType := range slices.Sorted(maps.Keys(m.set)) {
 		// ProcsTotal is a gauge according to the OpenMetrics spec as its value can decrease.
-		metricTypeNameSuffix := " counter\n"
+		familyType := dto.MetricType_COUNTER
 		if slices.Contains(gaugeMetrics, metricType) || strings.HasSuffix(MetricNames[metricType], "_bytes") {
-			metricTypeNameSuffix = " gauge\n"
+			familyType = dto.MetricType_GAUGE
 		}
 
-		// Add HELP and TYPE messages as specified by OpenMetrics
-		_, err := out.WriteString(MetricHeaders[metricType] + "\n# TYPE " + MetricNames[metricType] + metricTypeNameSuffix)
+		name := MetricNames[metricType]
+		var family *dto.MetricFamily
+		family, labelNames = newMetricFamily(metricType, familyType, m.set[metricType], labelNames)
+		if len(family.Metric) == 0 {
+			// Preserve metadata-only families, which MetricFamilyToText rejects.
+			out.WriteString(MetricHeaders[metricType])
+			out.WriteString("\n# TYPE ")
+			out.WriteString(name)
+			out.WriteByte(' ')
+			out.WriteString(strings.ToLower(familyType.String()))
+			out.WriteByte('\n')
+			continue
+		}
+
+		_, err := expfmt.MetricFamilyToText(&out, family)
 		if err != nil {
 			return ""
 		}
-
-		for _, sample := range m.set[metricType] {
-			firstLabel := true
-			var labels strings.Builder
-			labelNames := make([]string, 0, len(sample.Labels))
-
-			// Add and sort labels if there are any, accumulating the total
-			// label string size to pre-size the builder.
-			labelSize := len(sample.Labels) - 1 // commas between labels
-			for labelName, labelValue := range sample.Labels {
-				labelNames = append(labelNames, labelName)
-				labelSize += len(labelName) + 3 + len(labelValue) // name="value"
-			}
-
-			if labelSize > 0 {
-				labels.Grow(labelSize)
-			}
-
-			sort.Strings(labelNames)
-
-			for _, labelName := range labelNames {
-				if !firstLabel {
-					labels.WriteString(",")
-				}
-
-				labels.WriteString(labelName)
-				labels.WriteString(`="`)
-				labels.WriteString(sample.Labels[labelName])
-				labels.WriteString(`"`)
-				firstLabel = false
-			}
-
-			valueStr := strconv.FormatFloat(sample.Value, 'g', -1, 64)
-
-			if labels.Len() > 0 {
-				_, err = out.WriteString(MetricNames[metricType] + "{" + labels.String() + "} " + valueStr + "\n")
-			} else {
-				_, err = out.WriteString(MetricNames[metricType] + " " + valueStr + "\n")
-			}
-
-			if err != nil {
-				return ""
-			}
-		}
 	}
 
-	_, err := out.WriteString("# EOF\n")
+	// Preserve the terminator emitted by the existing metrics endpoint.
+	_, err := expfmt.FinalizeOpenMetrics(&out)
 	if err != nil {
 		return ""
 	}

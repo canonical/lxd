@@ -37,7 +37,9 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/storage/block"
 	"github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/sys"
+	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -50,36 +52,16 @@ const defaultSnapshotPattern = "snap%d"
 // ConfigDiff returns a diff of the provided configs. Additionally, it returns whether or not
 // only user properties have been changed.
 func ConfigDiff(oldConfig map[string]string, newConfig map[string]string) ([]string, bool) {
-	changedConfig := []string{}
-	userOnly := true
-	for key := range oldConfig {
-		if oldConfig[key] != newConfig[key] {
-			if !strings.HasPrefix(key, "user.") {
-				userOnly = false
-			}
-
-			if !slices.Contains(changedConfig, key) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
-
-	for key := range newConfig {
-		if oldConfig[key] != newConfig[key] {
-			if !strings.HasPrefix(key, "user.") {
-				userOnly = false
-			}
-
-			if !slices.Contains(changedConfig, key) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
+	changedConfig := util.ChangedConfigKeys(oldConfig, newConfig)
 
 	// Skip on no change
 	if len(changedConfig) == 0 {
 		return nil, false
 	}
+
+	userOnly := !slices.ContainsFunc(changedConfig, func(key string) bool {
+		return !strings.HasPrefix(key, "user.")
+	})
 
 	return changedConfig, userOnly
 }
@@ -274,6 +256,23 @@ func VolumeDBCreate(pool Pool, projectName string, volumeName string, volumeDesc
 	}
 
 	err = p.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// Check the project's features again, as they may have changed since the request was checked.
+		if volType == drivers.VolumeTypeCustom {
+			dbProject, err := cluster.GetProject(ctx, tx.Tx(), projectName)
+			if err != nil {
+				return err
+			}
+
+			apiProject, err := dbProject.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			if project.StorageVolumeProjectFromRecord(apiProject, cluster.StoragePoolVolumeTypeCustom) != projectName {
+				return api.StatusErrorf(http.StatusBadRequest, "Project %q does not have features.storage.volumes enabled", projectName)
+			}
+		}
+
 		// Create the database entry for the storage volume.
 		if snapshot {
 			_, err = tx.CreateStorageVolumeSnapshot(ctx, projectName, volumeName, volumeDescription, volDBType, pool.ID(), vol.Config(), creationDate, expiryDate)
@@ -377,6 +376,21 @@ func BucketDBCreate(ctx context.Context, pool Pool, projectName string, bucket *
 	var bucketID int64
 
 	err = p.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		// Check the project's features again, as they may have changed since the request was checked.
+		dbProject, err := cluster.GetProject(ctx, tx.Tx(), projectName)
+		if err != nil {
+			return err
+		}
+
+		apiProject, err := dbProject.ToAPI(ctx, tx.Tx())
+		if err != nil {
+			return err
+		}
+
+		if project.StorageBucketProjectFromRecord(apiProject) != projectName {
+			return api.StatusErrorf(http.StatusBadRequest, "Project %q does not have features.storage.buckets enabled", projectName)
+		}
+
 		// Create the database entry for the storage bucket.
 		bucketID, err = tx.CreateStoragePoolBucket(ctx, p.ID(), projectName, *bucket)
 
@@ -714,21 +728,51 @@ func ImageUnpack(s *state.State, projectName string, imageFile string, vol drive
 			return -1, err
 		}
 
-		// Try unpacking a separate rootfs file if present.
-		err = os.MkdirAll(rootfsPath, 0755)
+		destRoot, err := os.OpenRoot(destPath)
 		if err != nil {
-			return -1, errors.New("Error creating rootfs directory")
+			return -1, fmt.Errorf("Failed opening volume mount path %q: %w", destPath, err)
 		}
 
-		err = archive.UnpackImage(s, imageRootfsFile, rootfsPath, vol.IsBlockBacked(), progressHandler)
+		defer func() { _ = destRoot.Close() }()
+
+		// Create the rootfs directory if missing and reject an existing "rootfs" entry from the
+		// metadata tarball that is not a directory (e.g. a symlink pointing outside the volume).
+		rootfsRoot, err := filesystem.OpenOrCreateDirInRoot(destRoot, "rootfs", 0755)
+		if err != nil {
+			return -1, fmt.Errorf("Failed opening image rootfs directory: %w", err)
+		}
+
+		defer func() { _ = rootfsRoot.Close() }()
+
+		// Strip any other disallowed entries from the metadata area before unpacking rootfs.
+		err = stripImageMetadata(destPath)
+		if err != nil {
+			return -1, err
+		}
+
+		// Try unpacking a separate rootfs file if present.
+		err = archive.UnpackImageRootfs(s, imageRootfsFile, rootfsPath, vol.IsBlockBacked(), progressHandler)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return -1, err
 		}
 
 		// Check that the container image unpack has resulted in a populated rootfs dir.
-		entries, err := os.ReadDir(rootfsPath)
+		rootfsDir, err := rootfsRoot.Open(".")
+		if err != nil {
+			return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
+		}
+
+		defer func() { _ = rootfsDir.Close() }()
+
+		entries, err := rootfsDir.ReadDir(1)
 		if err != nil || len(entries) == 0 {
 			return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
+		}
+
+		// Never keep an image provided LXC config file at the root of the volume as liblxc would load it.
+		err = filesystem.RemoveLXCConfigFile(destPath)
+		if err != nil {
+			return -1, err
 		}
 
 		// Done with this.
@@ -840,6 +884,11 @@ func ImageUnpack(s *state.State, projectName string, imageFile string, vol drive
 			return -1, err
 		}
 
+		err = stripImageMetadata(destPath)
+		if err != nil {
+			return -1, err
+		}
+
 		// Convert the qcow2 format to a raw block device.
 		imgSize, err = convertBlockImage(imageRootfsFile, destBlockFile, progressHandler)
 		if err != nil {
@@ -856,6 +905,11 @@ func ImageUnpack(s *state.State, projectName string, imageFile string, vol drive
 
 		// Unpack the whole image.
 		err = archive.UnpackImage(s, imageFile, tempDir, vol.IsBlockBacked(), progressHandler)
+		if err != nil {
+			return -1, err
+		}
+
+		err = stripImageMetadata(tempDir)
 		if err != nil {
 			return -1, err
 		}
@@ -902,14 +956,34 @@ func qemuImageInfo(sysOS *sys.OS, imagePath string, tracker *ioprogress.Progress
 		return "", -1, fmt.Errorf("qemu-img info: %v", err)
 	}
 
+	return parseQemuImageInfo(out)
+}
+
+// parseQemuImageInfo parses the JSON output of qemu-img info and returns the format and virtual size.
+// Images referring to other files are rejected, as qemu-img would open them as root on the host.
+func parseQemuImageInfo(out string) (format string, bytes int64, err error) {
 	imgInfo := struct {
-		Format      string `json:"format"`
-		VirtualSize int64  `json:"virtual-size"` // Image size after unpacking.
+		Format         string `json:"format"`
+		VirtualSize    int64  `json:"virtual-size"` // Image size after unpacking.
+		BackingFile    string `json:"backing-filename"`
+		FormatSpecific struct {
+			Data struct {
+				DataFile string `json:"data-file"`
+			} `json:"data"`
+		} `json:"format-specific"`
 	}{}
 
 	err = json.Unmarshal([]byte(out), &imgInfo)
 	if err != nil {
 		return "", -1, fmt.Errorf("Failed unmarshalling image info: %v", err)
+	}
+
+	if imgInfo.BackingFile != "" {
+		return "", -1, errors.New("Image with a backing file is not allowed")
+	}
+
+	if imgInfo.FormatSpecific.Data.DataFile != "" {
+		return "", -1, errors.New("Image with an external data file is not allowed")
 	}
 
 	return imgInfo.Format, imgInfo.VirtualSize, nil
@@ -1139,10 +1213,10 @@ func VolumesUsedBy(ctx context.Context, tx *db.ClusterTx, projectName string, vo
 	return usedBy, nil
 }
 
-// CustomVolumeSnapshotsToSync compares the snapshots the source offers for a custom volume with the ones the
-// target already holds, deletes the target snapshots the source no longer has and returns the subset the source
-// still needs to send.
-func CustomVolumeSnapshotsToSync(ctx context.Context, pool Pool, projectName string, volName string, sourceSnapshots []*migration.Snapshot, progressReporter ioprogress.ProgressReporter) ([]*migration.Snapshot, []string, error) {
+// CustomVolumeSnapshotsCompare compares the snapshots the source offers for a custom volume with the ones the
+// target already holds. It returns the subset the source still needs to send, their names, and the names of the
+// target snapshots the source no longer has. Nothing is deleted.
+func CustomVolumeSnapshotsCompare(pool Pool, projectName string, volName string, sourceSnapshots []*migration.Snapshot) (syncSnapshots []*migration.Snapshot, syncSnapshotNames []string, deleteTargetSnapshotNames []string, err error) {
 	sourceComparable := make([]ComparableSnapshot, 0, len(sourceSnapshots))
 	for _, sourceSnap := range sourceSnapshots {
 		sourceComparable = append(sourceComparable, ComparableSnapshot{
@@ -1153,7 +1227,7 @@ func CustomVolumeSnapshotsToSync(ctx context.Context, pool Pool, projectName str
 
 	targetSnapshots, err := VolumeDBSnapshotsGet(pool, projectName, volName, drivers.VolumeTypeCustom)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	targetComparable := make([]ComparableSnapshot, 0, len(targetSnapshots))
@@ -1169,21 +1243,19 @@ func CustomVolumeSnapshotsToSync(ctx context.Context, pool Pool, projectName str
 
 	syncSourceIndexes, deleteTargetIndexes := CompareSnapshots(sourceComparable, targetComparable)
 
+	deleteTargetSnapshotNames = make([]string, 0, len(deleteTargetIndexes))
 	for _, deleteTargetIndex := range deleteTargetIndexes {
-		err := pool.DeleteCustomVolumeSnapshot(ctx, projectName, targetSnapshots[deleteTargetIndex].Name, progressReporter)
-		if err != nil {
-			return nil, nil, err
-		}
+		deleteTargetSnapshotNames = append(deleteTargetSnapshotNames, targetSnapshots[deleteTargetIndex].Name)
 	}
 
-	syncSnapshots := make([]*migration.Snapshot, 0, len(syncSourceIndexes))
-	syncSnapshotNames := make([]string, 0, len(syncSourceIndexes))
+	syncSnapshots = make([]*migration.Snapshot, 0, len(syncSourceIndexes))
+	syncSnapshotNames = make([]string, 0, len(syncSourceIndexes))
 	for _, syncSourceIndex := range syncSourceIndexes {
 		syncSnapshots = append(syncSnapshots, sourceSnapshots[syncSourceIndex])
 		syncSnapshotNames = append(syncSnapshotNames, sourceSnapshots[syncSourceIndex].GetName())
 	}
 
-	return syncSnapshots, syncSnapshotNames, nil
+	return syncSnapshots, syncSnapshotNames, deleteTargetSnapshotNames, nil
 }
 
 // VolumeUsedByInstanceDevices finds instances using a volume (either directly or via their expanded profiles if
@@ -1309,6 +1381,285 @@ func VolumeUsedByDaemon(s *state.State, poolName string, volumeName string) (boo
 	}
 
 	return false, nil
+}
+
+// volumeUsersDevice is a disk device of an instance or a profile, owner is the index of that instance or profile.
+type volumeUsersDevice struct {
+	owner  int
+	name   string
+	config map[string]string
+}
+
+// volumeUsersInstance is an instance loaded by VolumeUsers.
+type volumeUsersInstance struct {
+	inst    db.InstanceArgs
+	project api.Project
+}
+
+// volumeUsersProfile is a profile loaded by VolumeUsers.
+type volumeUsersProfile struct {
+	id      int64
+	profile api.Profile
+	project api.Project
+}
+
+// VolumeUsers finds the users of storage volumes. It loads the instances, profiles and daemon storage settings
+// once, on first use, so that a volume list does not reload them for every volume.
+type VolumeUsers struct {
+	state *state.State
+
+	loaded          bool
+	daemonVolumes   map[string]struct{}
+	instances       []volumeUsersInstance
+	instanceDevices map[string][]volumeUsersDevice
+	profiles        []volumeUsersProfile
+	profileDevices  map[string][]volumeUsersDevice
+}
+
+// NewVolumeUsers returns a VolumeUsers which has yet to load the volume users.
+func NewVolumeUsers(s *state.State) *VolumeUsers {
+	return &VolumeUsers{state: s}
+}
+
+// volumeUsersKey returns the key under which a disk device referring to the named volume of the pool is indexed.
+func volumeUsersKey(poolName string, volumeName string) string {
+	return poolName + "/" + volumeName
+}
+
+// load fills in the daemon storage volumes and the disk devices of all instances and profiles.
+func (u *VolumeUsers) load(ctx context.Context) error {
+	if u.loaded {
+		return nil
+	}
+
+	var nodeConfig *node.Config
+	err := u.state.DB.Node.Transaction(ctx, func(ctx context.Context, tx *db.NodeTx) error {
+		var err error
+		nodeConfig, err = node.ConfigLoad(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	u.daemonVolumes = make(map[string]struct{})
+	for configKey, value := range nodeConfig.Dump() {
+		_, storageType := config.ParseDaemonStorageConfigKey(configKey)
+		if storageType == "" {
+			continue
+		}
+
+		u.daemonVolumes[value] = struct{}{}
+	}
+
+	// indexDevices indexes the disk devices by the volumes they can refer to. Any disk can refer to its source
+	// volume, and an instance root disk also refers to the volume of its instance.
+	indexDevices := func(index map[string][]volumeUsersDevice, owner int, instanceName string, devices map[string]map[string]string) {
+		for devName, dev := range devices {
+			if dev["type"] != cluster.TypeDisk.String() || dev["pool"] == "" {
+				continue
+			}
+
+			device := volumeUsersDevice{owner: owner, name: devName, config: dev}
+
+			if dev["source"] != "" {
+				key := volumeUsersKey(dev["pool"], dev["source"])
+				index[key] = append(index[key], device)
+			}
+
+			if instanceName != "" && instanceName != dev["source"] && filters.IsRootDisk(dev) {
+				key := volumeUsersKey(dev["pool"], instanceName)
+				index[key] = append(index[key], device)
+			}
+		}
+	}
+
+	u.instanceDevices = make(map[string][]volumeUsersDevice)
+	u.profileDevices = make(map[string][]volumeUsersDevice)
+
+	err = u.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		err := tx.InstanceList(ctx, func(inst db.InstanceArgs, p api.Project) error {
+			indexDevices(u.instanceDevices, len(u.instances), inst.Name, inst.Devices.CloneNative())
+			u.instances = append(u.instances, volumeUsersInstance{inst: inst, project: p})
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+
+		projects, err := cluster.GetProjects(ctx, tx.Tx())
+		if err != nil {
+			return fmt.Errorf("Failed loading projects: %w", err)
+		}
+
+		projectMap := make(map[string]*api.Project, len(projects))
+		for _, p := range projects {
+			projectMap[p.Name], err = p.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return fmt.Errorf("Failed loading config for project %q: %w", p.Name, err)
+			}
+		}
+
+		dbProfiles, err := cluster.GetProfiles(ctx, tx.Tx())
+		if err != nil {
+			return fmt.Errorf("Failed loading profiles: %w", err)
+		}
+
+		profileConfigs, err := cluster.GetConfig(ctx, tx.Tx(), "profile")
+		if err != nil {
+			return fmt.Errorf("Failed loading profile configs: %w", err)
+		}
+
+		profileDevices, err := cluster.GetDevices(ctx, tx.Tx(), "profile")
+		if err != nil {
+			return fmt.Errorf("Failed loading profile devices: %w", err)
+		}
+
+		for _, dbProfile := range dbProfiles {
+			apiProfile, err := dbProfile.ToAPI(ctx, tx.Tx(), profileConfigs, profileDevices)
+			if err != nil {
+				return fmt.Errorf("Failed getting API Profile %q: %w", dbProfile.Name, err)
+			}
+
+			p := projectMap[dbProfile.Project]
+			if p == nil {
+				return fmt.Errorf("Failed finding project %q of profile %q", dbProfile.Project, dbProfile.Name)
+			}
+
+			indexDevices(u.profileDevices, len(u.profiles), "", apiProfile.Devices)
+			u.profiles = append(u.profiles, volumeUsersProfile{id: int64(dbProfile.ID), profile: *apiProfile, project: *p})
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	u.loaded = true
+
+	return nil
+}
+
+// candidates returns the indexed devices that can refer to the volume, grouped by owner in ascending order.
+func (u *VolumeUsers) candidates(index map[string][]volumeUsersDevice, vol *api.StorageVolume) ([]int, map[int][]volumeUsersDevice) {
+	parentName, _, _ := api.GetParentAndSnapshotName(vol.Name)
+
+	devices := slices.Clone(index[volumeUsersKey(vol.Pool, vol.Name)])
+	if parentName != vol.Name {
+		devices = append(devices, index[volumeUsersKey(vol.Pool, parentName)]...)
+	}
+
+	byOwner := make(map[int][]volumeUsersDevice)
+	for _, dev := range devices {
+		byOwner[dev.owner] = append(byOwner[dev.owner], dev)
+	}
+
+	return slices.Sorted(maps.Keys(byOwner)), byOwner
+}
+
+// UsedByDaemon indicates whether the volume is used by daemon storage.
+func (u *VolumeUsers) UsedByDaemon(ctx context.Context, poolName string, volumeName string) (bool, error) {
+	err := u.load(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	_, ok := u.daemonVolumes[poolName+"/"+volumeName]
+
+	return ok, nil
+}
+
+// InstancesUsing finds instances whose local devices use the volume and passes them to instanceFunc, like
+// VolumeUsedByInstanceDevices with expandDevices set to false.
+func (u *VolumeUsers) InstancesUsing(ctx context.Context, projectName string, vol *api.StorageVolume, instanceFunc func(inst db.InstanceArgs, project api.Project, usedByDevices []string) error) error {
+	err := u.load(ctx)
+	if err != nil {
+		return err
+	}
+
+	volumeType, err := cluster.StoragePoolVolumeTypeFromName(vol.Type)
+	if err != nil {
+		return err
+	}
+
+	owners, byOwner := u.candidates(u.instanceDevices, vol)
+	for _, owner := range owners {
+		inst := u.instances[owner].inst
+		p := u.instances[owner].project
+
+		if vol.Location != "" && inst.Node != vol.Location {
+			continue
+		}
+
+		if projectName != project.StorageVolumeProjectFromRecord(&p, volumeType) {
+			continue
+		}
+
+		var usedByDevices []string
+		for _, dev := range byOwner[owner] {
+			usesVol, err := volumeIsUsedByDevice(*vol, inst.Type, inst.Name, dev.config)
+			if err != nil {
+				return err
+			}
+
+			if usesVol && !slices.Contains(usedByDevices, dev.name) {
+				usedByDevices = append(usedByDevices, dev.name)
+			}
+		}
+
+		if len(usedByDevices) > 0 {
+			err = instanceFunc(inst, p, usedByDevices)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// ProfilesUsing finds profiles using the volume and passes them to profileFunc, like VolumeUsedByProfileDevices.
+func (u *VolumeUsers) ProfilesUsing(ctx context.Context, projectName string, vol *api.StorageVolume, profileFunc func(profileID int64, profile api.Profile, project api.Project, usedByDevices []string) error) error {
+	err := u.load(ctx)
+	if err != nil {
+		return err
+	}
+
+	volumeType, err := cluster.StoragePoolVolumeTypeFromName(vol.Type)
+	if err != nil {
+		return err
+	}
+
+	owners, byOwner := u.candidates(u.profileDevices, vol)
+	for _, owner := range owners {
+		profile := u.profiles[owner]
+
+		if projectName != project.StorageVolumeProjectFromRecord(&profile.project, volumeType) {
+			continue
+		}
+
+		var usedByDevices []string
+		for _, dev := range byOwner[owner] {
+			usesVol, err := volumeIsUsedByDevice(*vol, instancetype.Any, "", dev.config)
+			if err != nil {
+				return err
+			}
+
+			if usesVol && !slices.Contains(usedByDevices, dev.name) {
+				usedByDevices = append(usedByDevices, dev.name)
+			}
+		}
+
+		if len(usedByDevices) > 0 {
+			err = profileFunc(profile.id, profile.profile, profile.project, usedByDevices)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
 }
 
 // FallbackMigrationType returns the fallback migration transport to use based on volume content type.
@@ -1507,7 +1858,7 @@ func qcow2CreateFile(root *os.Root, name string) (*os.File, error) {
 		return nil, err
 	}
 
-	return root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	return filesystem.OpenRegularFileInRoot(root, name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 }
 
 // Qcow2Create creates an empty qcow2 image of the given virtual size with the given name in root,
@@ -1645,7 +1996,7 @@ func qcow2ImageInfo(image *os.File, imageArgs ...string) (*qcow2Info, error) {
 
 // Qcow2VirtualSize returns the virtual size of the metadata image with the given name in root.
 func Qcow2VirtualSize(root *os.Root, name string) (int64, error) {
-	image, err := root.Open(name)
+	image, err := filesystem.OpenRegularInRoot(root, name)
 	if err != nil {
 		return 0, err
 	}
@@ -1662,7 +2013,7 @@ func Qcow2VirtualSize(root *os.Root, name string) (int64, error) {
 
 // Qcow2Bitmaps returns the bitmaps stored in the metadata image with the given name in root.
 func Qcow2Bitmaps(root *os.Root, name string) ([]Qcow2Bitmap, error) {
-	image, err := root.Open(name)
+	image, err := filesystem.OpenRegularInRoot(root, name)
 	if err != nil {
 		return nil, err
 	}
@@ -1679,7 +2030,7 @@ func Qcow2Bitmaps(root *os.Root, name string) ([]Qcow2Bitmap, error) {
 
 // Qcow2RemoveBitmap removes the named bitmap from the metadata image with the given name in root.
 func Qcow2RemoveBitmap(root *os.Root, name string, bitmapName string) error {
-	image, err := root.OpenFile(name, os.O_RDWR, 0)
+	image, err := filesystem.OpenRegularFileInRoot(root, name, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
@@ -1707,7 +2058,7 @@ func Qcow2Commit(root *os.Root, overlayName string, devicePath string) error {
 		backingDriver = "host_device"
 	}
 
-	overlay, err := root.OpenFile(overlayName, os.O_RDWR, 0)
+	overlay, err := filesystem.OpenRegularFileInRoot(root, overlayName, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}

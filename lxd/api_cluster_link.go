@@ -613,6 +613,29 @@ func clusterLinkDelete(d *Daemon, r *http.Request) response.Response {
 	serverCert := s.ServerCert()
 	notify := newIdentityNotificationFunc(s, r, networkCert, serverCert)
 
+	var hasIdentity bool
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		clusterLink, err := dbCluster.GetClusterLink(ctx, tx.Tx(), name)
+		if err != nil {
+			return err
+		}
+
+		hasIdentity = clusterLink.IdentityID != nil
+		return nil
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	// Deleting the cluster link deletes its identity, which removes the certificate of the remote cluster from the
+	// trust store.
+	if hasIdentity {
+		err = certificateValidateRemoval(r.Context(), s)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// Update DB entry.
 	var identityIdentifier string
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -633,6 +656,11 @@ func clusterLinkDelete(d *Daemon, r *http.Request) response.Response {
 		}
 
 		if clusterLink.IdentityID != nil {
+			// The cluster link was replaced by one with an identity after the check above.
+			if !hasIdentity {
+				return api.StatusErrorf(http.StatusConflict, "Cluster link was modified concurrently, please retry")
+			}
+
 			// For bidirectional links, deleting the identity cascades to delete the cluster link.
 			identity, err := dbCluster.GetIdentityByID(ctx, tx.Tx(), *clusterLink.IdentityID)
 			if err != nil {

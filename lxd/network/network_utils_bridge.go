@@ -42,7 +42,7 @@ func BridgeVLANDefaultPVID(interfaceName string) (string, error) {
 
 // IsNativeBridge returns whether the bridge name specified is a Linux native bridge.
 func IsNativeBridge(bridgeName string) bool {
-	return shared.PathExists(fmt.Sprintf("/sys/class/net/%s/bridge", bridgeName))
+	return InterfaceExists(bridgeName) && shared.PathExists(fmt.Sprintf("/sys/class/net/%s/bridge", bridgeName))
 }
 
 // AttachInterface attaches an interface to a bridge.

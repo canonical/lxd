@@ -1,3 +1,126 @@
+# _nic_bridged_filtering_frame_delivered sends an IPv6 frame from the eth0 interface in the network namespace of
+# senderPid and succeeds if it is received on listenIface in the network namespace of listenerPid (or of the host if
+# empty). The remaining arguments describe the frame: <srcMAC> <dstMAC> <kind> <srcIP> <dstIP> [<target> <tllaMAC>
+# [<decoyTarget>]]. The kind is one of "dhcpv6", "rs", "na" or "na-dstopt". A "na-dstopt" neighbor advertisement
+# follows a Destination Options extension header whose padding holds decoyTarget and srcMAC where the target and
+# TLLA MAC would be found in a neighbor advertisement without extension headers. A srcIP of "eui64" is the
+# link-local address derived from srcMAC.
+_nic_bridged_filtering_frame_delivered() {
+  local senderPid="$1"
+  local listenerPid="$2"
+  local listenIface="$3"
+  shift 3
+  local marker="lxd-test-$$-${RANDOM}"
+  local workDir listenPid rc
+  workDir="$(mktemp -d)"
+
+  cat > "${workDir}/frame.py" <<'EOF'
+import pathlib
+import socket
+import struct
+import sys
+import time
+
+mode, iface, marker = sys.argv[1], sys.argv[2], sys.argv[3].encode()
+
+if mode == "listen":
+    ready_file, received_file = sys.argv[4], sys.argv[5]
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+    sock.bind((iface, 0))
+    sock.settimeout(0.2)
+    pathlib.Path(ready_file).write_text("ready", encoding="utf-8")
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            data = sock.recv(65535)
+        except socket.timeout:
+            continue
+
+        if marker in data:
+            pathlib.Path(received_file).write_text("received", encoding="utf-8")
+            break
+
+    sys.exit(0)
+
+
+def checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+
+    return ~total & 0xFFFF
+
+
+src_mac, dst_mac, kind, src_ip, dst_ip = sys.argv[4:9]
+mac = bytes.fromhex(src_mac.replace(":", ""))
+if src_ip == "eui64":
+    src_ip = socket.inet_ntop(socket.AF_INET6, b"\xfe\x80" + b"\0" * 6 + bytes([mac[0] ^ 2]) + mac[1:3] + b"\xff\xfe" + mac[3:])
+
+src = socket.inet_pton(socket.AF_INET6, src_ip)
+dst = socket.inet_pton(socket.AF_INET6, dst_ip)
+ext = b""
+if kind == "dhcpv6":
+    next_header, csum_offset = 17, 6
+    payload = b"\x01\x00\x00\x01" + marker
+    upper = struct.pack("!HHHH", 546, 547, 8 + len(payload), 0) + payload
+elif kind == "rs":
+    next_header, csum_offset = 58, 2
+    upper = struct.pack("!BBHI", 133, 0, 0, 0) + marker
+elif kind in ("na", "na-dstopt"):
+    next_header, csum_offset = 58, 2
+    target = socket.inet_pton(socket.AF_INET6, sys.argv[9])
+    tlla = bytes.fromhex(sys.argv[10].replace(":", ""))
+    upper = struct.pack("!BBHI", 136, 0, 0, 0x20000000) + target + b"\x02\x01" + tlla + marker
+    if kind == "na-dstopt":
+        # Destination Options header holding a PadN option that spans packet offsets 44 to 71, with the decoy
+        # target at offset 48 and the source MAC at offset 66.
+        decoy = socket.inet_pton(socket.AF_INET6, sys.argv[11])
+        ext = bytes([58, 3, 1, 28]) + b"\0" * 4 + decoy + b"\0" * 2 + mac
+else:
+    sys.exit("Unknown frame kind " + kind)
+
+pseudo = src + dst + struct.pack("!I3xB", len(upper), next_header)
+csum = checksum(pseudo + upper)
+upper = upper[:csum_offset] + struct.pack("!H", csum) + upper[csum_offset + 2:]
+first_header = 60 if ext else next_header
+packet = struct.pack("!IHBB", 6 << 28, len(ext) + len(upper), first_header, 255) + src + dst + ext + upper
+frame = bytes.fromhex(dst_mac.replace(":", "")) + mac + b"\x86\xdd" + packet
+
+sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+sock.bind((iface, 0))
+sock.send(frame)
+EOF
+
+  if [ -n "${listenerPid}" ]; then
+    nsenter -t "${listenerPid}" -n python3 "${workDir}/frame.py" listen "${listenIface}" "${marker}" "${workDir}/ready" "${workDir}/received" &
+  else
+    python3 "${workDir}/frame.py" listen "${listenIface}" "${marker}" "${workDir}/ready" "${workDir}/received" &
+  fi
+
+  listenPid=$!
+  for _ in $(seq 50); do
+    if [ -e "${workDir}/ready" ]; then
+      break
+    fi
+
+    sleep 0.1
+  done
+
+  nsenter -t "${senderPid}" -n python3 "${workDir}/frame.py" send eth0 "${marker}" "$@"
+  wait "${listenPid}"
+
+  rc=1
+  if [ -e "${workDir}/received" ]; then
+    rc=0
+  fi
+
+  rm -rf "${workDir}"
+  return "${rc}"
+}
+
 test_container_devices_nic_bridged_filtering() {
   firewallDriver=$(lxc info | awk -F ":" '/firewall:/{gsub(/ /, "", $0); print $2}')
 
@@ -68,26 +191,40 @@ test_container_devices_nic_bridged_filtering() {
       echo "MAC filter not applied as part of mac_filtering in ebtables"
       false
     fi
+    if ! iptables -w -t raw -S PREROUTING | grep -iF -- "--mac-source ${ctAMAC} -m udp --dport 67 -m u32 ! --u32"; then
+      echo "MAC DHCP chaddr filter not applied as part of mac_filtering in iptables"
+      false
+    fi
   else
     # shellcheck disable=SC2001
     macHex=$(echo "${ctAMAC}" |sed "s/://g")
     macDec=$(printf "%d" 0x"${macHex}")
     macHex=$(printf "0x%x" "${macDec}")
 
+    for table in "prert" "in"
+    do
+      if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
+        echo "MAC filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
+        false
+      fi
+    done
+
     for table in "in" "fwd"
     do
       rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
 
-      if ! echo "${rules}" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
-        echo "MAC filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
-        false
-      fi
       if ! echo "${rules}" | grep -F "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
-      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,528,48 != (${macHex}|${macDec}) drop"; then
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @th,208,48 != (${macHex}|${macDec}) drop"; then
         echo "MAC NDP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
+        false
+      fi
+      # DHCP chaddr anti-spoof: an instance must not release or alter another instance's lease or
+      # DNS name by forging the BOOTP chaddr (GHSA-ch2g-rpx5-6fhp).
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" ether type 0x0800 udp dport 67 @th,288,48 != (${macHex}|${macDec}) drop"; then
+        echo "MAC DHCP chaddr filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
     done
@@ -122,8 +259,12 @@ test_container_devices_nic_bridged_filtering() {
         echo "MAC filter still applied as part of mac_filtering in ebtables"
         false
     fi
+    if iptables -w -t raw -S PREROUTING | grep -iF -- "--mac-source ${ctAMAC} "; then
+        echo "MAC DHCP chaddr filter still applied as part of mac_filtering in iptables"
+        false
+    fi
   else
-    for table in "in" "fwd"; do
+    for table in "prert" "in" "fwd"; do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0"; then
         echo "MAC filter still applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
@@ -165,12 +306,16 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"
+    for table in "prert" "in"
     do
       if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
         echo "MAC filter not applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
+    done
+
+    for table in "in" "fwd"
+    do
       if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
@@ -272,7 +417,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"; do
+    for table in "prert" "in" "fwd"; do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0"; then
         echo "IPv4 filter still applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
@@ -404,23 +549,27 @@ test_container_devices_nic_bridged_filtering() {
     ipv6RoutesExternalHex="0x20010db800030000"
     ipv6RoutesExternalDec="2306139568115744768"
 
-    rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
-
-    for table in "in" "fwd"
+    for table in "prert" "in"
     do
-      if ! echo "${rules}" | grep "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
+      if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
         echo "MAC filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
+    done
+
+    for table in "in" "fwd"
+    do
+      rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
+
       if ! echo "${rules}" | grep "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
-      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,528,48 != (${macHex}|${macDec}) drop"; then
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @th,208,48 != (${macHex}|${macDec}) drop"; then
         echo "MAC NDP filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
-      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,384,128 (${ipv6Hex}|${ipv6Dec}) accept"; then
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 (@th,64,128 (${ipv6Hex}|${ipv6Dec})|icmpv6 taddr 2001:db8:1::2) accept"; then
         echo "IPv6 NDP filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
@@ -428,7 +577,7 @@ test_container_devices_nic_bridged_filtering() {
         echo "IPv6 filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
-      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,384,64 (${ipv6RoutesHex}|${ipv6RoutesDec}) accept"; then
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 (@th,64,64 (${ipv6RoutesHex}|${ipv6RoutesDec})|icmpv6 taddr 2001:db8:2::/64) accept"; then
         echo "IPv6 NDP filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
@@ -436,7 +585,7 @@ test_container_devices_nic_bridged_filtering() {
         echo "IPv6 filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
-      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,384,64 (${ipv6RoutesExternalHex}|${ipv6RoutesExternalDec}) accept"; then
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 (@th,64,64 (${ipv6RoutesExternalHex}|${ipv6RoutesExternalDec})|icmpv6 taddr 2001:db8:3::/64) accept"; then
         echo "IPv6 NDP filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
@@ -457,6 +606,49 @@ test_container_devices_nic_bridged_filtering() {
   if lxc exec "${ctPrefix}A" -- busybox --list | grep udhcpc6 ; then
       lxc exec "${ctPrefix}A" -- udhcpc6 -f -i eth0 -n -q -t5 2>&1 | grep 'IPv6 obtained'
   fi
+
+  sub_test "Check DHCPv6 and router solicitations to the host are only allowed from the instance link-local address"
+  ctAPid="$(lxc query "/1.0/instances/${ctPrefix}A/state" | jq --exit-status '.pid')"
+  _nic_bridged_filtering_frame_delivered "${ctAPid}" "" "${brName}" "${ctAMAC}" 33:33:00:01:00:02 dhcpv6 eui64 ff02::1:2
+  _nic_bridged_filtering_frame_delivered "${ctAPid}" "" "${brName}" "${ctAMAC}" 33:33:00:00:00:02 rs eui64 ff02::2
+  # Link-local address of another instance (MAC 00:16:3e:00:00:99).
+  if _nic_bridged_filtering_frame_delivered "${ctAPid}" "" "${brName}" "${ctAMAC}" 33:33:00:01:00:02 dhcpv6 fe80::216:3eff:fe00:99 ff02::1:2; then
+    echo "DHCPv6 from a spoofed link-local address reached the host"
+    false
+  fi
+
+  if _nic_bridged_filtering_frame_delivered "${ctAPid}" "" "${brName}" "${ctAMAC}" 33:33:00:00:00:02 rs fe80::216:3eff:fe00:99 ff02::2; then
+    echo "Router solicitation from a spoofed link-local address reached the host"
+    false
+  fi
+
+  sub_test "Check neighbor advertisements are only allowed for the instance IPv6 addresses"
+  ctBPid="$(lxc query "/1.0/instances/${ctPrefix}B/state" | jq --exit-status '.pid')"
+  # Each case is checked on the way to the host (bridge) and to the other instance (forwarded to B).
+  for listener in "::${brName}" "${ctBPid}::eth0"; do
+    listenerPid="${listener%%::*}"
+    listenIface="${listener##*::}"
+
+    _nic_bridged_filtering_frame_delivered "${ctAPid}" "${listenerPid}" "${listenIface}" "${ctAMAC}" 33:33:00:00:00:01 na 2001:db8:1::2 ff02::1 2001:db8:1::2 "${ctAMAC}"
+
+    # Target address of B from an allowed source address.
+    if _nic_bridged_filtering_frame_delivered "${ctAPid}" "${listenerPid}" "${listenIface}" "${ctAMAC}" 33:33:00:00:00:01 na 2001:db8:1::2 ff02::1 2001:db8:1::3 "${ctAMAC}"; then
+      echo "Neighbor advertisement for another instance address from an allowed source address was delivered (${listenIface})"
+      false
+    fi
+
+    # Target address of B behind an extension header that puts an allowed target where it would be without it.
+    if _nic_bridged_filtering_frame_delivered "${ctAPid}" "${listenerPid}" "${listenIface}" "${ctAMAC}" 33:33:00:00:00:01 na-dstopt eui64 ff02::1 2001:db8:1::3 "${ctAMAC}" 2001:db8:1::2; then
+      echo "Neighbor advertisement for another instance address behind an extension header was delivered (${listenIface})"
+      false
+    fi
+
+    # Spoofed TLLA MAC behind an extension header that puts the instance MAC where it would be without it.
+    if _nic_bridged_filtering_frame_delivered "${ctAPid}" "${listenerPid}" "${listenIface}" "${ctAMAC}" 33:33:00:00:00:01 na-dstopt 2001:db8:1::2 ff02::1 2001:db8:1::2 00:16:3e:00:00:99 2001:db8:1::2; then
+      echo "Neighbor advertisement with a spoofed MAC behind an extension header was delivered (${listenIface})"
+      false
+    fi
+  done
 
   lxc exec "${ctPrefix}A" -- ip -6 a flush dev eth0
   lxc exec "${ctPrefix}A" -- ip -6 a add 2001:db8:1::2/64 dev eth0
@@ -528,7 +720,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"; do
+    for table in "prert" "in" "fwd"; do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0"; then
         echo "IPv6 filter still applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
@@ -594,16 +786,52 @@ test_container_devices_nic_bridged_filtering() {
     ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A FORWARD -p IPv4 -i ${ctAHost} -j DROP"
     ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A INPUT -p IPv6 -i ${ctAHost} -j DROP"
     ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A FORWARD -p IPv6 -i ${ctAHost} -j DROP"
+    ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A INPUT -i ${ctAHost} -j DROP"
+    ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-A FORWARD -i ${ctAHost} -j DROP"
   else
     for table in "in" "fwd"
     do
       nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether type 0x0806 drop" # ARP
       nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether type 0x0800 drop" # IPv4
       nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether type 0x86dd drop" # IPv6
+      nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether type != { 0x0800, 0x0806, 0x86dd } drop"
     done
   fi
 
   lxc delete -f "${ctPrefix}A"
+
+  sub_test "Check NIC filters are not shared with a same-named NIC in another project"
+  # Device "p_c1.eth0" of instance "${ctPrefix}" in the default project used to get the same firewall label and
+  # DHCP static allocation file as device "eth0" of instance "c1" in project "${ctPrefix}.p".
+  victimProject="${ctPrefix}.p"
+  lxc project create "${victimProject}" -c features.images=false -c features.profiles=false
+  lxc init testimage c1 --project "${victimProject}" -p "${ctPrefix}"
+  lxc config device add c1 eth0 nic --project "${victimProject}" name=eth0 nictype=bridged parent="${brName}" security.mac_filtering=true
+  lxc start c1 --project "${victimProject}"
+  victimHost=$(lxc config get c1 volatile.eth0.host_name --project "${victimProject}")
+  victimMAC=$(lxc config get c1 volatile.eth0.hwaddr --project "${victimProject}")
+  victimStaticFile="${LXD_DIR}/networks/${brName}/dnsmasq.hosts/${victimProject}_c1.eth0"
+  [ -f "${victimStaticFile}" ]
+
+  lxc init testimage "${ctPrefix}" -p "${ctPrefix}"
+  lxc config device add "${ctPrefix}" eth0 none
+  lxc config device add "${ctPrefix}" p_c1.eth0 nic name=eth0 nictype=bridged parent="${brName}" security.mac_filtering=true
+  lxc start "${ctPrefix}"
+  lxc stop -f "${ctPrefix}"
+
+  if [ "$firewallDriver" = "xtables" ]; then
+    ebtables --concurrent -L --Lmac2 --Lx | grep -F -- "-s ! ${victimMAC} -i ${victimHost} -j DROP"
+  else
+    for table in "prert" "in" "fwd"; do
+      nft -nn list chain bridge lxd "${table}.${victimProject}_c1.eth0" | grep -F "iifname \"${victimHost}\""
+    done
+  fi
+
+  lxc delete "${ctPrefix}"
+  [ -f "${victimStaticFile}" ]
+
+  lxc delete -f c1 --project "${victimProject}"
+  lxc project delete "${victimProject}"
 
   # Check filtering works with non-DHCP statically defined IPs and a bridge with no IP address and DHCP disabled.
   lxc network set "${brName}" ipv4.dhcp false
@@ -669,23 +897,27 @@ test_container_devices_nic_bridged_filtering() {
     ipv6Hex="0x20010db8000000000000000000000002"
     ipv6Dec="42540766411282592856903984951653826562"
 
-    rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
-
-    for table in "in" "fwd"
+    for table in "prert" "in"
     do
-      if ! echo "${rules}" | grep "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
+      if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
         echo "MAC filter not applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
+    done
+
+    for table in "in" "fwd"
+    do
+      rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
+
       if ! echo "${rules}" | grep "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
-      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,528,48 != (${macHex}|${macDec}) drop"; then
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @th,208,48 != (${macHex}|${macDec}) drop"; then
         echo "MAC NDP filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
-      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,384,128 (${ipv6Hex}|${ipv6Dec}) accept"; then
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 (@th,64,128 (${ipv6Hex}|${ipv6Dec})|icmpv6 taddr 2001:db8::2) accept"; then
         echo "IPv6 NDP filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
@@ -713,7 +945,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"; do
+    for table in "prert" "in" "fwd"; do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0"; then
         echo "nftables filter still applied after delete (${table}.${ctPrefix}A.eth0)"
         false
@@ -751,21 +983,31 @@ test_container_devices_nic_bridged_filtering() {
     macDec=$(printf "%d" 0x"${macHex}")
     macHex=$(printf "0x%x" "${macDec}")
 
-    rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
-
-    for table in "in" "fwd"
+    for table in "prert" "in"
     do
-      if ! echo "${rules}" | grep "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
+      if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
         echo "MAC filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
+    done
+
+    for table in "in" "fwd"
+    do
+      rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
+
       if ! echo "${rules}" | grep "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
 
-      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,528,48 != (${macHex}|${macDec}) drop"; then
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @th,208,48 != (${macHex}|${macDec}) drop"; then
         echo "MAC NDP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
+        false
+      fi
+      # DHCP chaddr anti-spoof: an instance must not release or alter another instance's lease or
+      # DNS name by forging the BOOTP chaddr (GHSA-ch2g-rpx5-6fhp).
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" ether type 0x0800 udp dport 67 @th,288,48 != (${macHex}|${macDec}) drop"; then
+        echo "MAC DHCP chaddr filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
     done
@@ -779,7 +1021,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"; do
+    for table in "prert" "in" "fwd"; do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0"; then
         echo "MAC filter still applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
@@ -869,12 +1111,40 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"; do
+    for table in "prert" "in" "fwd"; do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0"; then
         echo "Filters still applied as part of IP filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
     done
+  fi
+
+  # IP filtering relies on bridge netfilter hooks, so it must be refused on Open vSwitch bridges.
+  # MAC filtering only enforces the source MAC there, which requires nftables.
+  if command -v ovs-vsctl >/dev/null && ovs-vsctl show >/dev/null 2>&1; then
+    sub_test "Filtering on Open vSwitch bridges"
+    ovs-vsctl add-br ovs-filt0
+    lxc init testimage "${ctPrefix}-ovs" --no-profiles -s "$(lxc profile device get default root pool)"
+    lxc config device add "${ctPrefix}-ovs" eth0 nic nictype=bridged parent=ovs-filt0 security.ipv4_filtering=true ipv4.address=192.0.2.10
+    ! lxc start "${ctPrefix}-ovs" || false
+    lxc config device set "${ctPrefix}-ovs" eth0 security.ipv4_filtering= ipv4.address=
+    lxc config device set "${ctPrefix}-ovs" eth0 security.ipv6_filtering=true ipv6.address=2001:db8::10
+    ! lxc start "${ctPrefix}-ovs" || false
+    lxc config device set "${ctPrefix}-ovs" eth0 security.ipv6_filtering= ipv6.address=
+    lxc config device set "${ctPrefix}-ovs" eth0 security.mac_filtering=true
+    if [ "$firewallDriver" = "nftables" ]; then
+      lxc start "${ctPrefix}-ovs"
+      nft list chain netdev lxd "ingress.${ctPrefix}-ovs.eth0"
+      # A refused update must not remove the MAC filter already in place.
+      ! lxc config device set "${ctPrefix}-ovs" eth0 security.ipv4_filtering=true ipv4.address=192.0.2.10 || false
+      nft list chain netdev lxd "ingress.${ctPrefix}-ovs.eth0"
+    else
+      ! lxc start "${ctPrefix}-ovs" || false
+    fi
+    lxc delete -f "${ctPrefix}-ovs"
+    ovs-vsctl del-br ovs-filt0
+  else
+    echo "==> SKIP: Open vSwitch not available, skipping OVS bridge filtering check"
   fi
 
   # Cleanup.

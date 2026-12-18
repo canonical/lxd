@@ -96,6 +96,12 @@ type VolumeTargetArgs struct {
 	// before any data moves. Only used for instance migration.
 	AttachedCustomVolumes map[string]struct{}
 
+	// BeforeCreateSnapshots is called once with the source's index header, after the header is checked and
+	// before the snapshot volume records are created and the target's snapshots are loaded, so it may delete
+	// snapshots and create the snapshot instance records. Returning an error aborts the receive. Only used for
+	// instance migration.
+	BeforeCreateSnapshots func(srcInfo *Info) error
+
 	// BeforeTransferStart is called once, right before the storage driver receives the first volume, when
 	// nothing has been written to disk yet. Returning an error aborts the receive. Only used for instance
 	// migration.

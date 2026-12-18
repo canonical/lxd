@@ -2,7 +2,6 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"net"
@@ -15,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"k8s.io/utils/inotify"
 
+	"github.com/canonical/lxd/lxd/dnsmasq"
 	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/dnsutil"
@@ -198,20 +198,18 @@ func (h *dnsHandler) getLeaseHostByReverseIPName(reverseName string) (string, er
 
 	defer func() { _ = file.Close() }()
 
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+	for line, err := range dnsmasq.LeaseLines(file) {
+		if err != nil {
+			return "", err
+		}
+
+		fields := strings.Fields(line)
 		if len(fields) >= 5 {
 			address := fields[2]
 			if address == ip {
 				return fields[3], nil
 			}
 		}
-	}
-
-	err = scanner.Err()
-	if err != nil {
-		return "", err
 	}
 
 	return "", nil
@@ -298,20 +296,18 @@ func (h *dnsHandler) getLeaseHostByDNSName(dnsName string) (string, error) {
 
 	defer func() { _ = file.Close() }()
 
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+	for line, err := range dnsmasq.LeaseLines(file) {
+		if err != nil {
+			return "", err
+		}
+
+		fields := strings.Fields(line)
 		if len(fields) >= 5 {
 			hostname := fields[3]
 			if hostname == host {
 				return fields[2], nil
 			}
 		}
-	}
-
-	err = scanner.Err()
-	if err != nil {
-		return "", err
 	}
 
 	return "", nil

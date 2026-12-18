@@ -2,9 +2,11 @@ package drivers
 
 import (
 	"log"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_portRangesFromSlice(t *testing.T) {
@@ -138,10 +140,70 @@ func Test_getOptimisedSNATRanges(t *testing.T) {
 				{100, 2}: {100, 2},
 			},
 		},
+		{
+			name: "Target range longer than listen range",
+			forward: &AddressForward{
+				ListenPorts: []uint64{100, 101, 300},
+				TargetPorts: []uint64{100, 101, 102},
+			},
+			expected: map[[2]uint64][2]uint64{
+				{100, 2}: {100, 2},
+				{300, 1}: {102, 1},
+			},
+		},
+		{
+			name: "Repeated target port",
+			forward: &AddressForward{
+				ListenPorts: []uint64{2, 3, 10, 11},
+				TargetPorts: []uint64{2, 7, 2, 3},
+			},
+			expected: map[[2]uint64][2]uint64{
+				{2, 1}:  {2, 1},
+				{3, 1}:  {7, 1},
+				{10, 1}: {2, 1},
+				{11, 1}: {3, 1},
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		actual := getOptimisedDNATRanges(tt.forward)
 		assert.Equal(t, tt.expected, actual)
 	}
+}
+
+func Test_bridgePreroutingMACFilter(t *testing.T) {
+	var rendered strings.Builder
+	err := nftablesInstanceBridgeFilter.Execute(&rendered, map[string]any{
+		"chainSeparator": nftablesChainSeparator,
+		"deviceLabel":    "c1.eth0",
+		"hostName":       "veth1234",
+		"hwAddr":         "00:16:3e:aa:bb:cc",
+		"hwAddrHex":      "0x00163eaabbcc",
+	})
+	require.NoError(t, err)
+
+	output := rendered.String()
+	_, prertRest, found := strings.Cut(output, "chain prert.c1.eth0 {")
+	require.True(t, found)
+	prertBody, _, found := strings.Cut(prertRest, "}")
+	require.True(t, found)
+	assert.Contains(t, prertBody, "type filter hook prerouting priority -300; policy accept;")
+	assert.Contains(t, prertBody, `iifname "veth1234" ether saddr != 00:16:3e:aa:bb:cc drop`)
+
+	_, fwdRest, found := strings.Cut(output, "chain fwd.c1.eth0 {")
+	require.True(t, found)
+	fwdBody, _, found := strings.Cut(fwdRest, "}")
+	require.True(t, found)
+	assert.NotContains(t, fwdBody, "ether saddr !=")
+
+	xt := Xtables{}
+	rules, err := xt.generateFilterEbtablesRules("veth1234", "00:16:3e:aa:bb:cc", nil, nil)
+	require.NoError(t, err)
+	expectedPrerouting := []string{"ebtables", "-t", "nat", "-A", "PREROUTING", "-s", "!", "00:16:3e:aa:bb:cc", "-i", "veth1234", "-j", "DROP"}
+	assert.Equal(t, expectedPrerouting, rules[0])
+
+	active := append([]string(nil), expectedPrerouting...)
+	assert.True(t, xt.matchEbtablesRule(active, rules[0], true))
+	assert.Equal(t, []string{"ebtables", "-t", "nat", "-D", "PREROUTING", "-s", "!", "00:16:3e:aa:bb:cc", "-i", "veth1234", "-j", "DROP"}, active)
 }

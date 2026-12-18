@@ -787,9 +787,41 @@ func (op *Operation) Connect(r *http.Request, w http.ResponseWriter) (chan error
 	return chanConnect, nil
 }
 
-// Render renders the operation structure.
+// Render renders the operation structure for events and operation queries.
+// Websocket connection secrets are removed from the rendered metadata.
 // Returns URL of operation and operation info.
 func (op *Operation) Render() (string, *api.Operation) {
+	return op.render(false)
+}
+
+// RenderWithSecrets renders the operation structure without redacting secrets.
+// The synchronous response to the request that created the operation uses it to return them to the caller.
+// Otherwise, this is used to return certificate add and cluster join tokens to sufficiently privileged callers when listing operations.
+// Returns URL of operation and operation info.
+func (op *Operation) RenderWithSecrets() (string, *api.Operation) {
+	return op.render(true)
+}
+
+// render renders the operation structure. Websocket connection secrets are kept only when withSecrets is true.
+func (op *Operation) render(withSecrets bool) (string, *api.Operation) {
+	metadata := op.Metadata()
+	if !withSecrets {
+		switch op.class {
+		case operationtype.OperationClassWebsocket:
+			for _, key := range api.WebsocketSecretKeys {
+				delete(metadata, key)
+			}
+
+		case operationtype.OperationClassToken:
+			delete(metadata, "secret")
+		}
+
+		// Image upload/download tokens are copied verbatim into image download tasks.
+		if op.dbOpType == operationtype.ImageDownload {
+			delete(metadata, "secret")
+		}
+	}
+
 	// Setup the resource URLs
 	renderedResources := make(map[string][]string)
 	resources := op.resources
@@ -817,7 +849,7 @@ func (op *Operation) Render() (string, *api.Operation) {
 		Status:      op.Status().String(),
 		StatusCode:  op.Status(),
 		Resources:   renderedResources,
-		Metadata:    op.Metadata(),
+		Metadata:    metadata,
 		MayCancel:   op.isCancellable(),
 		Location:    op.location,
 		Err:         op.Err(),
@@ -843,8 +875,11 @@ func (op *Operation) isCancellable() bool {
 // RenderWithoutProgress renders the operation structure without progress metadata.
 // This is used when operation constructed from the database is returned via API, as database likely contains stale progress metadata.
 // Progress should be consumed from the websocket events, so it doesn't need to be returned in the API response.
-func (op *Operation) RenderWithoutProgress() (string, *api.Operation) {
-	url, retOp := op.Render()
+func (op *Operation) RenderWithoutProgress(canViewOperationSecrets bool) (string, *api.Operation) {
+	// Secrets are only included in the response to allow for listing cluster join and certificate add tokens.
+	includeSecrets := canViewOperationSecrets && slices.Contains([]operationtype.Type{operationtype.ClusterJoinToken, operationtype.CertificateAddToken}, op.dbOpType)
+
+	url, retOp := op.render(includeSecrets)
 
 	for key := range retOp.Metadata {
 		if strings.HasSuffix(key, "progress") {
@@ -856,8 +891,8 @@ func (op *Operation) RenderWithoutProgress() (string, *api.Operation) {
 }
 
 // RenderFullWithoutProgress renders the operation structure, including child operations, without progress metadata.
-func (op *Operation) RenderFullWithoutProgress() (string, *api.OperationFull) {
-	url, baseOp := op.RenderWithoutProgress()
+func (op *Operation) RenderFullWithoutProgress(canViewOperationSecrets bool) (string, *api.OperationFull) {
+	url, baseOp := op.RenderWithoutProgress(canViewOperationSecrets)
 
 	retOp := &api.OperationFull{
 		Operation: *baseOp,
@@ -865,7 +900,7 @@ func (op *Operation) RenderFullWithoutProgress() (string, *api.OperationFull) {
 
 	retOp.Children = make([]api.Operation, 0, len(op.children))
 	for _, childOp := range op.children {
-		_, child := childOp.RenderWithoutProgress()
+		_, child := childOp.RenderWithoutProgress(canViewOperationSecrets)
 		retOp.Children = append(retOp.Children, *child)
 	}
 

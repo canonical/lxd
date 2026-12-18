@@ -263,7 +263,7 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 	rj := shared.Jmap{}
 	err = json.NewDecoder(r.Body).Decode(&rj)
 	if err != nil {
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	expiry, _ := rj.GetString("expires_at")

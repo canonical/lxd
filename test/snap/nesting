@@ -38,7 +38,7 @@ test_nesting_container() {
     local nestedPoolDriverList nestedPoolDriver nestedPoolName nestedInstName nestedSource
     local zfsVersion zfsPerm
 
-    if hasSupportedStorageDriver zfs; then
+    if ensureZFSSupport; then
         poolDriverList+=" zfs"
     else
         echo "Skipping ZFS container nesting test, ZFS storage driver is not supported"
@@ -113,6 +113,9 @@ test_nesting_container() {
                 lxc storage volume create "${poolName}" vol1
                 lxc config device add "${instName}" vol1 disk pool="${poolName}" source=vol1 path=/mnt/vol1
 
+                # Ensure ZFS is usable in the nested container (falling back to zfs.external if needed).
+                lxc exec "${instName}" -- bash -c "$(declare -f hasSupportedStorageDriver install_deps ensureZFSSupport); ensureZFSSupport"
+
                 # Create a ZFS storage pool in the nested container using the attached volume.
                 lxc exec "${instName}" -- lxc storage create "${nestedPoolName}" "${nestedPoolDriver}" source="${poolName}/custom/default_vol1"
             else
@@ -150,7 +153,7 @@ test_nesting_vm() {
     local storageDriver="zfs"
     local instCount
 
-    if ! hasSupportedStorageDriver zfs; then
+    if ! ensureZFSSupport; then
         storageDriver="lvm"
         echo "ZFS storage driver is not supported, falling back to ${storageDriver}"
     fi

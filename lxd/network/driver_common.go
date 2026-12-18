@@ -24,6 +24,7 @@ import (
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/resources"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
@@ -85,6 +86,9 @@ type loadBalancerPortMap struct {
 	targets     []forwardTarget
 	healthCheck *loadBalancerHealthCheck
 }
+
+// loadBalancerMaxTargets is the maximum number of targets (one per listen port and backend) in a load balancer.
+const loadBalancerMaxTargets = 1 << 20
 
 // subnetUsageType indicates the type of use for a subnet.
 type subnetUsageType uint
@@ -197,16 +201,35 @@ func (n *common) validateZoneNames(config map[string]string) error {
 
 	var err error
 	var zoneProjects map[string]string
+	var p *api.Project
 	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		zoneProjects, err = tx.GetNetworkZones(ctx)
 		if err != nil {
 			return fmt.Errorf("Failed loading all network zones: %w", err)
 		}
 
-		return nil
+		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), n.project)
+		if err != nil {
+			return fmt.Errorf("Failed loading project %q: %w", n.project, err)
+		}
+
+		p, err = dbProject.ToAPI(ctx, tx.Tx())
+
+		return err
 	})
 	if err != nil {
 		return err
+	}
+
+	// A restricted project can only use the zones allowed by restricted.networks.zones, as when creating a zone.
+	zoneAllowed := func(zoneName string) bool {
+		if shared.IsFalseOrEmpty(p.Config["restricted"]) {
+			return true
+		}
+
+		return slices.ContainsFunc(shared.SplitNTrimSpace(p.Config["restricted.networks.zones"], ",", -1, true), func(entry string) bool {
+			return zoneName == entry || strings.HasSuffix(zoneName, "."+entry)
+		})
 	}
 
 	for _, keyName := range []string{"dns.zone.forward", "dns.zone.reverse.ipv4", "dns.zone.reverse.ipv6"} {
@@ -224,6 +247,10 @@ func (n *common) validateZoneNames(config map[string]string) error {
 			zoneProjectName, found := zoneProjects[keyZoneName]
 			if !found {
 				return fmt.Errorf("Invalid %q, network zone %q not found", keyName, keyZoneName)
+			}
+
+			if !zoneAllowed(keyZoneName) {
+				return fmt.Errorf("Invalid %q, project %q is not allowed to use network zone %q", keyName, n.project, keyZoneName)
 			}
 
 			_, zoneProjectUsed := zoneProjectsUsed[zoneProjectName]
@@ -579,25 +606,12 @@ func (n *common) configChanged(newNetwork api.NetworkPut) (bool, []string, api.N
 	changedKeys := []string{}
 	dbUpdateNeeded := newNetwork.Description != n.description
 
-	for k, v := range oldNetwork.Config {
-		if v != newNetwork.Config[k] {
-			dbUpdateNeeded = true
+	for _, k := range util.ChangedConfigKeys(oldNetwork.Config, newNetwork.Config) {
+		dbUpdateNeeded = true
 
-			// Add non-user changed key to list of changed keys.
-			if !strings.HasPrefix(k, "user.") && !slices.Contains(changedKeys, k) {
-				changedKeys = append(changedKeys, k)
-			}
-		}
-	}
-
-	for k, v := range newNetwork.Config {
-		if v != oldNetwork.Config[k] {
-			dbUpdateNeeded = true
-
-			// Add non-user changed key to list of changed keys.
-			if !strings.HasPrefix(k, "user.") && !slices.Contains(changedKeys, k) {
-				changedKeys = append(changedKeys, k)
-			}
+		// Add non-user changed key to list of changed keys.
+		if !strings.HasPrefix(k, "user.") {
+			changedKeys = append(changedKeys, k)
 		}
 	}
 
@@ -606,19 +620,23 @@ func (n *common) configChanged(newNetwork api.NetworkPut) (bool, []string, api.N
 
 // rename the network directory, update database record and update internal variables.
 func (n *common) rename(newName string) error {
-	oldNamePath := shared.VarPath("networks", n.name)
-	newNamePath := shared.VarPath("networks", newName)
+	// The networks directory isn't project aware and is only used by networks in the default project.
+	// Don't touch it for other projects, as it may belong to a same-named network in the default project.
+	if n.project == api.ProjectDefaultName {
+		oldNamePath := shared.VarPath("networks", n.name)
+		newNamePath := shared.VarPath("networks", newName)
 
-	// Clear new directory if exists.
-	_ = os.RemoveAll(newNamePath)
+		// Clear new directory if exists.
+		_ = os.RemoveAll(newNamePath)
 
-	// Rename directory to new name.
-	err := os.Rename(oldNamePath, newNamePath)
-	if err != nil && !os.IsNotExist(err) {
-		return err
+		// Rename directory to new name.
+		err := os.Rename(oldNamePath, newNamePath)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 
-	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Rename the database entry.
 		return tx.RenameNetwork(ctx, n.project, n.name, newName)
 	})
@@ -652,8 +670,10 @@ func (n *common) delete() error {
 		return err
 	}
 
-	// Cleanup storage.
-	_ = os.RemoveAll(shared.VarPath("networks", n.name))
+	// Cleanup storage. The networks directory is only used by networks in the default project.
+	if n.project == api.ProjectDefaultName {
+		_ = os.RemoveAll(shared.VarPath("networks", n.name))
+	}
 
 	pn := ProjectNetwork{
 		ProjectName: n.Project(),
@@ -1013,7 +1033,8 @@ func (n *common) bgpGetPeers(config map[string]string) []string {
 }
 
 // projectUplinkIPQuotaAvailable checks if a project has quota available to assign new uplink IPs in a certain network.
-func (n *common) projectUplinkIPQuotaAvailable(ctx context.Context, tx *db.ClusterTx, p *api.Project, uplinkName string) (ipv4QuotaAvailable bool, ipv6QuotaAvailable bool, err error) {
+// The projectNetworks argument accepts the project's networks to count, and is loaded from the database when nil.
+func (n *common) projectUplinkIPQuotaAvailable(ctx context.Context, tx *db.ClusterTx, p *api.Project, uplinkName string, projectNetworks map[int64]api.Network) (ipv4QuotaAvailable bool, ipv6QuotaAvailable bool, err error) {
 	rawIPV4Quota, hasIPV4Quota := p.Config["limits.networks.uplink_ips.ipv4."+uplinkName]
 	rawIPV6Quota, hasIPV6Quota := p.Config["limits.networks.uplink_ips.ipv6."+uplinkName]
 
@@ -1025,7 +1046,7 @@ func (n *common) projectUplinkIPQuotaAvailable(ctx context.Context, tx *db.Clust
 	var ipv6QuotaMet bool
 
 	// If limit-1 is exceeded, than that means we have no quota available.
-	ipv4QuotaMet, ipv6QuotaMet, err = limits.UplinkAddressQuotasExceeded(ctx, tx, p.Name, uplinkName, ipv4AddressLimit-1, ipv6AddressLimit-1, nil)
+	ipv4QuotaMet, ipv6QuotaMet, err = limits.UplinkAddressQuotasExceeded(ctx, tx, p.Name, uplinkName, ipv4AddressLimit-1, ipv6AddressLimit-1, projectNetworks)
 	if err != nil {
 		return false, false, err
 	}
@@ -1190,6 +1211,10 @@ func (n *common) forwardValidate(listenAddress net.IP, forward api.NetworkForwar
 				portFirst, portRange, err := ParsePortRange(pr)
 				if err != nil {
 					return nil, fmt.Errorf("Invalid target port in port specification %d", portSpecID)
+				}
+
+				if portRange > int64(len(portMap.listenPorts)-len(portMap.target.ports)) {
+					return nil, fmt.Errorf("Mismatch of listen port(s) and target port(s) count in port specification %d", portSpecID)
 				}
 
 				for i := range portRange {
@@ -1431,6 +1456,9 @@ func (n *common) loadBalancerValidate(listenAddress net.IP, forward api.NetworkL
 		"udp": make(map[int64]struct{}),
 	}
 
+	// Used to limit what the backend and port specifications expand to.
+	var backendPortCount, targetCount int64
+
 	// Check backends config and store the parsed target by backend name.
 	backendsByName := make(map[string]*forwardTarget, len(forward.Backends))
 	for backendSpecID, backendSpec := range forward.Backends {
@@ -1478,6 +1506,12 @@ func (n *common) loadBalancerValidate(listenAddress net.IP, forward api.NetworkL
 			if err != nil {
 				return nil, fmt.Errorf("Invalid backend port specification %d in backend specification %d: %w", portSpecID, backendSpecID, err)
 			}
+
+			if portRange > loadBalancerMaxTargets-backendPortCount {
+				return nil, fmt.Errorf("Too many target ports in backend specification %d, a load balancer can have at most %d targets", backendSpecID, loadBalancerMaxTargets)
+			}
+
+			backendPortCount += portRange
 
 			for i := range portRange {
 				port := portFirst + i
@@ -1572,6 +1606,12 @@ func (n *common) loadBalancerValidate(listenAddress net.IP, forward api.NetworkL
 			}
 
 			portMap.targets = append(portMap.targets, *backend)
+		}
+
+		// Each listen port gets a target for each of the backends.
+		targetCount += int64(len(portMap.listenPorts)) * int64(len(portMap.targets))
+		if targetCount > loadBalancerMaxTargets {
+			return nil, fmt.Errorf("Too many targets in port specification %d, a load balancer can have at most %d targets", portSpecID, loadBalancerMaxTargets)
 		}
 
 		portMaps = append(portMaps, &portMap)
@@ -1670,36 +1710,39 @@ func (n *common) peerIsUsed(peerName string) (bool, error) {
 	return len(usedBy) > 0, nil
 }
 
+// aclRulesUsePeer returns whether any of the provided ACL rules reference the given network peer.
+func aclRulesUsePeer(networkName string, peerName string, rules []api.NetworkACLRule) bool {
+	for _, rule := range rules {
+		// Peers are named in the source of ingress rules and the destination of egress rules.
+		subjects := append(shared.SplitNTrimSpace(rule.Source, ",", -1, true), shared.SplitNTrimSpace(rule.Destination, ",", -1, true)...)
+		for _, subject := range subjects {
+			subject, found := strings.CutPrefix(subject, "@")
+			if !found {
+				continue
+			}
+
+			ruleNetworkName, peerSubjectName, found := strings.Cut(subject, "/")
+			if !found {
+				continue // Not a valid network/peer name combination.
+			}
+
+			peer := db.NetworkPeer{
+				NetworkName: ruleNetworkName,
+				PeerName:    peerSubjectName,
+			}
+
+			if peer.NetworkName == networkName && peer.PeerName == peerName {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // peerUsedBy returns a list of API endpoints referencing this peer.
 func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
 	usedBy := []string{}
-
-	rulesUsePeer := func(rules []api.NetworkACLRule) bool {
-		for _, rule := range rules {
-			for _, subject := range shared.SplitNTrimSpace(rule.Source, ",", -1, true) {
-				subject, found := strings.CutPrefix(subject, "@")
-				if !found {
-					continue
-				}
-
-				networkName, peerSubjectName, found := strings.Cut(subject, "/")
-				if !found {
-					continue // Not a valid network/peer name combination.
-				}
-
-				peer := db.NetworkPeer{
-					NetworkName: networkName,
-					PeerName:    peerSubjectName,
-				}
-
-				if peer.NetworkName == n.Name() && peer.PeerName == peerName {
-					return true
-				}
-			}
-		}
-
-		return false
-	}
 
 	var aclNames []string
 
@@ -1727,9 +1770,8 @@ func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
 			return nil, err
 		}
 
-		// Ingress rules can specify peer names in their Source subjects.
 		for _, rules := range [][]api.NetworkACLRule{aclInfo.Ingress, aclInfo.Egress} {
-			if rulesUsePeer(rules) {
+			if aclRulesUsePeer(n.Name(), peerName, rules) {
 				usedBy = append(usedBy, api.NewURL().Project(n.Project()).Path(version.APIVersion, "network-acls", aclName).String())
 
 				if firstOnly {

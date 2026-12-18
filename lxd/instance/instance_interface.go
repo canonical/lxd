@@ -247,10 +247,12 @@ type Container interface {
 
 	CurrentIdmap() (*idmap.IdmapSet, error)
 	DiskIdmap() (*idmap.IdmapSet, error)
+	ShmountsPath() string
 	NextIdmap() (*idmap.IdmapSet, error)
 	ConsoleLog(ctx context.Context, opts liblxc.ConsoleLogOptions) (string, error)
-	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
+	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
 	DevptsFd() (*os.File, error)
+	InitPidFd() (*os.File, error)
 	FileSFTPNoLock() (*sftp.Client, error)
 	IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
 	StopForkFile(force bool)
@@ -314,6 +316,9 @@ type MigrateSendArgs struct {
 	// DiskVolumesMode selects which disk volumes travel with the instance. Only all-exclusive sends the
 	// custom volumes attached to the instance alone; any other value sends the root disk only.
 	DiskVolumesMode string
+
+	// InstanceOperation is the instance operation already held by the caller, which also releases it.
+	InstanceOperation *operationlock.InstanceOperation
 }
 
 // MigrateReceiveArgs represent arguments for instance migration receive.

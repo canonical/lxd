@@ -5,7 +5,34 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
+	"strings"
 )
+
+// tarBlockedEnvVars lists environment variables honored by GNU tar that can alter archive
+// selection, option parsing, or backup behavior independent of command-line flags.
+var tarBlockedEnvVars = []string{
+	"POSIXLY_CORRECT",
+	"SIMPLE_BACKUP_SUFFIX",
+	"TAPE",
+	"TAR_OPTIONS",
+	"VERSION_CONTROL",
+}
+
+// CleanTarEnv returns a copy of environ with tar-controlling environment variables removed.
+func CleanTarEnv(environ []string) []string {
+	cleaned := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, _ := strings.Cut(entry, "=")
+		if slices.Contains(tarBlockedEnvVars, key) {
+			continue
+		}
+
+		cleaned = append(cleaned, entry)
+	}
+
+	return cleaned
+}
 
 // DetectCompression detects compression from a file name.
 func DetectCompression(fname string) ([]string, string, []string, error) {

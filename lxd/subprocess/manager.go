@@ -9,7 +9,7 @@ import (
 
 	"go.yaml.in/yaml/v2"
 
-	"github.com/canonical/lxd/lxd/util"
+	"github.com/canonical/lxd/shared"
 )
 
 // NewProcess is a constructor for a process object. Represents a process with argument config.
@@ -52,6 +52,26 @@ func NewProcessWithFds(name string, args []string, stdin io.ReadCloser, stdout i
 	return &proc
 }
 
+// NewProcessFromPID returns a process object for a running process that was not started by this package.
+// It records the boot ID and start time of the process, so that a saved record whose PID was reused by
+// another process is not acted on once imported.
+func NewProcessFromPID(name string, args []string, pid int) *Process {
+	proc := NewProcessWithFds(name, args, nil, nil, nil)
+	proc.PID = pid
+
+	starttime, err := processStartTime(pid)
+	if err == nil {
+		proc.StartTime = starttime
+	}
+
+	bootID, err := currentBootID()
+	if err == nil {
+		proc.BootID = bootID
+	}
+
+	return proc
+}
+
 // ImportProcess imports a saved process into a subprocess object.
 func ImportProcess(path string) (*Process, error) {
 	file, err := os.Open(path)
@@ -62,7 +82,7 @@ func ImportProcess(path string) (*Process, error) {
 	defer func() { _ = file.Close() }()
 
 	proc := Process{}
-	err = yaml.NewDecoder(util.MaxBytesReader(file, util.MaxYAMLFileBytes)).Decode(&proc)
+	err = yaml.NewDecoder(shared.MaxBytesReader(file, shared.MaxYAMLFileBytes)).Decode(&proc)
 	if err != nil {
 		return nil, fmt.Errorf("Cannot parse YAML in PID file %q: %w", path, err)
 	}

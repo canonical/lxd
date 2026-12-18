@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"iter"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,9 +18,9 @@ import (
 	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/shared"
+	"github.com/canonical/lxd/shared/validate"
 )
 
-const staticAllocationDeviceSeparator = "."
 const staticAllocationRemovingSuffix = ".removing"
 
 // DHCPAllocation represents an IP allocation from dnsmasq.
@@ -35,6 +37,15 @@ var ConfigMutex sync.Mutex
 // With --dhcp-hostsdir, dnsmasq uses inotify to automatically detect new and changed files,
 // so no SIGHUP is required after calling this function.
 func UpdateStaticEntry(network string, projectName string, instanceName string, deviceName string, netConfig map[string]string, hwaddr string, ipv4Address string, ipv6Address string) error {
+	// Ensure the value cannot inject additional entries or options in the hosts file.
+	var err error
+	if hwaddr != "" {
+		err = validate.IsNetworkMAC(hwaddr)
+		if err != nil {
+			return fmt.Errorf("Invalid MAC address %q for DHCP static entry: %w", hwaddr, err)
+		}
+	}
+
 	hwaddr = strings.ToLower(hwaddr)
 	line := hwaddr
 
@@ -65,7 +76,7 @@ func UpdateStaticEntry(network string, projectName string, instanceName string, 
 		return nil
 	}
 
-	err := os.WriteFile(filePath, content, 0644)
+	err = os.WriteFile(filePath, content, 0644)
 	if err != nil {
 		return err
 	}
@@ -189,6 +200,30 @@ func DHCPStaticAllocation(network string, deviceStaticFileName string) (mac net.
 	return mac, IPv4, IPv6, nil
 }
 
+// leaseLineMax is the maximum size of a line of a dnsmasq leases file.
+// It is above the size of a lease line whose client ID has 65535 bytes, the largest a DHCPv6 option holds, written as colon separated hex.
+const leaseLineMax = 1024 * 1024
+
+// LeaseLines returns an iterator over the lines of a dnsmasq leases file read from r.
+// Lease lines hold the client supplied DUID, so they can exceed the default bufio.Scanner line limit.
+// The iteration stops after yielding the first read error, including bufio.ErrTooLong for a line longer than leaseLineMax.
+func LeaseLines(r io.Reader) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		scanner := bufio.NewScanner(r)
+		scanner.Buffer(nil, leaseLineMax)
+		for scanner.Scan() {
+			if !yield(scanner.Text(), nil) {
+				return
+			}
+		}
+
+		err := scanner.Err()
+		if err != nil {
+			yield("", err)
+		}
+	}
+}
+
 // DHCPAllAllocations returns a map of IPs currently allocated (statically and dynamically)
 // in dnsmasq for a specific network. The returned map is keyed by a 16 byte array representing
 // the net.IP format. The value of each map item is a DHCPAllocation struct containing at least
@@ -239,9 +274,12 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 
 	defer func() { _ = file.Close() }()
 
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+	for line, err := range LeaseLines(file) {
+		if err != nil {
+			return nil, nil, err
+		}
+
+		fields := strings.Fields(line)
 		if len(fields) == 5 {
 			IP := net.ParseIP(fields[2])
 			if IP == nil {
@@ -266,11 +304,9 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 					IP: ip16,
 				}
 			} else {
-				// MAC only available in IPv4 leases.
-				MAC, err := net.ParseMAC(fields[1])
-				if err != nil {
-					return nil, nil, err
-				}
+				// MAC only available in IPv4 leases. The guest chooses the hardware address it sends, so a value
+				// that is not a MAC leaves it unset rather than failing on every other lease of the network.
+				MAC, _ := net.ParseMAC(fields[1])
 
 				var IPKey [4]byte
 				copy(IPKey[:], ip4)
@@ -288,11 +324,6 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 		}
 	}
 
-	err = scanner.Err()
-	if err != nil {
-		return nil, nil, err
-	}
-
 	return IPv4s, IPv6s, nil
 }
 
@@ -300,7 +331,7 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 func StaticAllocationFileName(projectName string, instanceName string, deviceName string) string {
 	escapedDeviceName := filesystem.PathNameEncode(deviceName)
 
-	return strings.Join([]string{project.Instance(projectName, instanceName), escapedDeviceName}, staticAllocationDeviceSeparator)
+	return project.InstanceDevice(projectName, instanceName, escapedDeviceName)
 }
 
 // CleanupLeftoverRemovingFiles removes any leftover .removing files in the network directory.

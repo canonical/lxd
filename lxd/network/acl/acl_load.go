@@ -14,6 +14,7 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
+	"github.com/canonical/lxd/shared/version"
 )
 
 // LoadByName loads and initialises a Network ACL from the database by project and name.
@@ -167,11 +168,19 @@ func UsedBy(ctx context.Context, s *state.State, aclProjectName string, usageFun
 		return err
 	}
 
+	// Profiles of the same project share the effective network project, so look it up once per project.
+	profileNetworkProjectNames := map[string]string{}
+
 	for _, profile := range profiles {
 		// Get the profiles's effective network project name.
-		profileNetworkProjectName, _, err := project.NetworkProject(s.DB.Cluster, profile.Project)
-		if err != nil {
-			return err
+		profileNetworkProjectName, ok := profileNetworkProjectNames[profile.Project]
+		if !ok {
+			profileNetworkProjectName, _, err = project.NetworkProject(s.DB.Cluster, profile.Project)
+			if err != nil {
+				return err
+			}
+
+			profileNetworkProjectNames[profile.Project] = profileNetworkProjectName
 		}
 
 		// Skip profiles who's effective network project doesn't match this Network ACL's project.
@@ -275,6 +284,49 @@ func UsedBy(ctx context.Context, s *state.State, aclProjectName string, usageFun
 	}
 
 	return nil
+}
+
+// usedByURL returns the API endpoint of a resource that UsedBy reports as using an ACL of the project.
+func usedByURL(aclProjectName string, usageType any) (string, error) {
+	switch u := usageType.(type) {
+	case db.InstanceArgs:
+		return api.NewURL().Path(version.APIVersion, "instances", u.Name).Project(u.Project).String(), nil
+	case *api.Network:
+		return api.NewURL().Path(version.APIVersion, "networks", u.Name).Project(aclProjectName).String(), nil
+	case cluster.Profile:
+		return api.NewURL().Path(version.APIVersion, "profiles", u.Name).Project(u.Project).String(), nil
+	case *api.NetworkACL:
+		return api.NewURL().Path(version.APIVersion, "network-acls", u.Name).Project(aclProjectName).String(), nil
+	default:
+		return "", fmt.Errorf("Unrecognised usage type %T", u)
+	}
+}
+
+// UsedByNames returns the API endpoints referencing each of the named ACLs of the project, keyed by ACL name.
+// It finds the users of all the ACLs in a single pass, rather than one pass per ACL.
+func UsedByNames(ctx context.Context, s *state.State, aclProjectName string, aclNames ...string) (map[string][]string, error) {
+	usedBy := make(map[string][]string, len(aclNames))
+	for _, aclName := range aclNames {
+		usedBy[aclName] = []string{}
+	}
+
+	err := UsedBy(ctx, s, aclProjectName, func(ctx context.Context, tx *db.ClusterTx, matchedACLNames []string, usageType any, _ string, _ map[string]string) error {
+		usageURL, err := usedByURL(aclProjectName, usageType)
+		if err != nil {
+			return err
+		}
+
+		for _, aclName := range matchedACLNames {
+			usedBy[aclName] = append(usedBy[aclName], usageURL)
+		}
+
+		return nil
+	}, aclNames...)
+	if err != nil {
+		return nil, fmt.Errorf("Failed getting ACL usage: %w", err)
+	}
+
+	return usedBy, nil
 }
 
 // isInUseByDevice returns any of the supplied matching ACL names found referenced by the NIC device.

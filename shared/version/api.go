@@ -515,6 +515,8 @@ var APIExtensions = []string{
 	"loki_config_api_check_ready",
 	"server_state",
 	"storage_volume_block_tracking",
+	"oidc_email_verification_claim",
+	"network_ovn_acl_egress_from_lport",
 }
 
 // APIExtensionsCount returns the number of available API extensions.

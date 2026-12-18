@@ -9,23 +9,29 @@ import (
 	"fmt"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/gorilla/securecookie"
+	"github.com/zitadel/oidc/v3/pkg/client"
 	"github.com/zitadel/oidc/v3/pkg/client/rp"
+	"github.com/zitadel/oidc/v3/pkg/client/rs"
 	httphelper "github.com/zitadel/oidc/v3/pkg/http"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
+	"github.com/zitadel/oidc/v3/pkg/op"
 
 	"github.com/canonical/lxd/lxd/auth/bearer"
 	"github.com/canonical/lxd/lxd/auth/encryption"
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
 )
@@ -35,8 +41,8 @@ import (
 // It is important that these methods are only called after the caller has successfully authenticated via session token
 // or via the IdP. This is to enforce that unauthenticated callers cannot DoS the database by sending bogus tokens.
 type SessionHandler interface {
-	StartSession(r *http.Request, res AuthenticationResult, tokens *oidc.Tokens[*oidc.IDTokenClaims], expiryOverride *time.Time) (sessionID *uuid.UUID, expiry *time.Time, err error)
-	GetIdentityBySessionID(ctx context.Context, sessionID uuid.UUID) (res *AuthenticationResult, tokens *oidc.Tokens[*oidc.IDTokenClaims], sessionExpiry *time.Time, err error)
+	StartSession(r *http.Request, res AuthenticationResult, expiryOverride *time.Time) (sessionID *uuid.UUID, expiry *time.Time, err error)
+	GetIdentityBySessionID(ctx context.Context, sessionID uuid.UUID) (res *AuthenticationResult, sessionExpiry *time.Time, err error)
 	DeleteSession(ctx context.Context, sessionID uuid.UUID) error
 }
 
@@ -53,21 +59,45 @@ const (
 	SessionCookieExpiryBuffer = time.Hour * 24 * 7
 )
 
+const (
+	// entraIDIssuerHost is the domain of Entra ID.
+	// We need to have Entra ID specific logic to be able to determine if email addresses have been verified.
+	entraIDIssuerHost = "login.microsoftonline.com"
+
+	// emailVerifiedClaim is the default email verification claim. This is an optional claim in the OIDC spec.
+	emailVerifiedClaim = "email_verified"
+
+	// xmsEdovClaim is the default email verification claim for Entra ID. Entra ID doesn't verify emails itself and
+	// instead works on a delegated trust model. The xms_edov claim essentially verifies that the tenant owns the domain
+	// of the email. Entra ID trusts that the domain administrator manages these emails appropriately. This check
+	// ensures a malicious admin in one tenant cannot spoof the email of a different tenant.
+	xmsEdovClaim = "xms_edov"
+)
+
+type relyingPartyInfo struct {
+	relyingParty           rp.RelyingParty
+	accessTokenVerifier    *op.AccessTokenVerifier
+	discoveryConfiguration *oidc.DiscoveryConfiguration
+}
+
 // Verifier holds all information needed to verify and manage OIDC logins and sessions.
 type Verifier struct {
-	relyingParty rp.RelyingParty
+	relyingPartyInfoMu sync.Mutex
+	relyingPartyInfo   atomic.Pointer[relyingPartyInfo]
 
-	clientID       string
-	clientSecret   string
-	issuer         string
-	scopes         []string
-	audience       string
-	groupsClaim    string
-	deviceClientID string
-	secretsFunc    func(ctx context.Context) (cluster.AuthSecrets, error)
-	httpClientFunc func() (*http.Client, error)
-	clusterUUID    string
-	sessionHandler SessionHandler
+	clientID               string
+	clientSecret           string
+	issuer                 string
+	isEntraID              bool
+	scopes                 []string
+	audience               string
+	groupsClaim            string
+	deviceClientID         string
+	secretsFunc            func(ctx context.Context) (cluster.AuthSecrets, error)
+	httpClientFunc         func() (*http.Client, error)
+	clusterUUID            string
+	emailVerificationClaim string
+	sessionHandler         SessionHandler
 
 	// host is used for setting a valid callback URL when setting the relyingParty.
 	// When creating the relyingParty, the OIDC library performs discovery (e.g. it calls the /well-known/oidc-configuration endpoint).
@@ -169,8 +199,8 @@ func (o *Verifier) Auth(w http.ResponseWriter, r *http.Request) (*Authentication
 // userInfo calls the /userinfo endpoint of the configured issuer with the given access token.
 // Note that this implementation is required because the zitadel library implementation asserts that the endpoint returns
 // a value with a specific subject, which we can't do for opaque tokens.
-func (o *Verifier) userInfo(ctx context.Context, token string) (*oidc.UserInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.relyingParty.UserinfoEndpoint(), nil)
+func (o *Verifier) userInfo(ctx context.Context, relyingParty rp.RelyingParty, token string) (*oidc.UserInfo, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, relyingParty.UserinfoEndpoint(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +208,7 @@ func (o *Verifier) userInfo(ctx context.Context, token string) (*oidc.UserInfo, 
 	// We only expect bearer tokens.
 	req.Header.Set("Authorization", "Bearer "+token)
 	var userinfo oidc.UserInfo
-	err = httphelper.HttpRequest(o.relyingParty.HttpClient(), req, &userinfo)
+	err = httphelper.HttpRequest(relyingParty.HttpClient(), req, &userinfo)
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting user info: %w", err)
 	}
@@ -198,31 +228,122 @@ func (o *Verifier) authenticateBearerToken(r *http.Request, w http.ResponseWrite
 		return nil, api.StatusErrorf(http.StatusBadRequest, "OIDC authentication requires persistent cookie support. Please update your client")
 	}
 
-	err = o.ensureConfig(r.Context(), r.Host)
+	// Function to check claims and start session.
+	checkClaimsAndStartSession := func(claims rp.SubjectGetter, claimMap map[string]any) (*AuthenticationResult, error) {
+		res, err := o.getResultFromClaims(claims, claimMap)
+		if err != nil {
+			return nil, fmt.Errorf("Failed parsing claims: %w", err)
+		}
+
+		exp, err := o.startSession(r, w, *res, nil)
+		if err != nil {
+			return nil, fmt.Errorf("Failed starting a new session: %w", err)
+		}
+
+		if !sessionCookiePresent {
+			o.observeAccessTokenUse(accessToken, res.Email, *exp)
+		}
+
+		return res, nil
+	}
+
+	rpInfo, err := o.getRelyingPartyInfo(r.Context(), r.Host)
 	if err != nil {
 		return nil, fmt.Errorf("Could not verify OIDC configuration: %w", err)
 	}
 
-	userInfo, err := o.userInfo(r.Context(), accessToken)
+	// Attempt to parse the unverified token
+	_, _, err = jwt.NewParser().ParseUnverified(accessToken, jwt.MapClaims{})
+	if err == nil {
+		// If it is a valid JWT, then it must be verifiable.
+		claims, err := op.VerifyAccessToken[*oidc.AccessTokenClaims](r.Context(), accessToken, rpInfo.accessTokenVerifier)
+		if err != nil {
+			return nil, AuthError{Err: fmt.Errorf("Failed verifying access token: %w", err)}
+		}
+
+		// Check audience if required (admin configured, recommended)
+		if o.audience != "" && !slices.Contains(claims.GetAudience(), o.audience) {
+			return nil, AuthError{Err: errors.New("Failed validating access token audience")}
+		}
+
+		res, err := checkClaimsAndStartSession(claims, claims.Claims)
+		if res != nil {
+			return res, nil
+		}
+
+		_, isClaimErr := errors.AsType[insufficientClaimErr](err)
+		if !isClaimErr {
+			return nil, err
+		}
+
+		userInfo, err := o.userInfo(r.Context(), rpInfo.relyingParty, accessToken)
+		if err != nil {
+			return nil, AuthError{Err: fmt.Errorf("Failed calling user info endpoint: %w", err)}
+		}
+
+		return checkClaimsAndStartSession(userInfo, userInfo.Claims)
+	}
+
+	if rpInfo.discoveryConfiguration.IntrospectionEndpoint == "" {
+		// If no introspection endpoint is advertised, and an audience is configured, we have no way to verify it.
+		if o.audience != "" {
+			return nil, errors.New("Failed verifying OIDC audience: The access token is not locally verifiable and the issuer does not offer token introspection")
+		}
+	} else {
+		opts := []rs.Option{
+			rs.WithClient(rpInfo.relyingParty.HttpClient()),
+			rs.WithStaticEndpoints(rpInfo.discoveryConfiguration.TokenEndpoint, rpInfo.discoveryConfiguration.IntrospectionEndpoint),
+		}
+
+		resourceServer, err := rs.NewResourceServerClientCredentials(r.Context(), o.issuer, o.clientID, o.clientSecret, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("Failed initializing resource server: %w", err)
+		}
+
+		resp, err := rs.Introspect[introspectionResponse](r.Context(), resourceServer, accessToken)
+		if err != nil {
+			return nil, fmt.Errorf("Failed performing token introspection: %w", err)
+		}
+
+		if !resp.Active {
+			return nil, AuthError{errors.New("Token is not active")}
+		}
+
+		// Validate audience if set.
+		if o.audience != "" && !slices.Contains(resp.Audience, o.audience) {
+			return nil, AuthError{Err: errors.New("Failed validating access token audience")}
+		}
+
+		res, err := checkClaimsAndStartSession(resp, resp.Claims)
+		if res != nil {
+			return res, nil
+		}
+
+		_, isClaimErr := errors.AsType[insufficientClaimErr](err)
+		if !isClaimErr {
+			return nil, err
+		}
+	}
+
+	// Opaque token and no introspection endpoint, but no audience has been configured.
+	// Fallback to calling /userinfo
+	userInfo, err := o.userInfo(r.Context(), rpInfo.relyingParty, accessToken)
 	if err != nil {
-		return nil, AuthError{Err: fmt.Errorf("Failed calling user info endpoint with given access token: %w", err)}
+		return nil, AuthError{Err: fmt.Errorf("Failed calling user info endpoint: %w", err)}
 	}
 
-	res, err := o.getResultFromClaims(userInfo, userInfo.Claims)
-	if err != nil {
-		return nil, fmt.Errorf("Failed parsing user info response: %w", err)
-	}
+	return checkClaimsAndStartSession(userInfo, userInfo.Claims)
+}
 
-	exp, err := o.startSession(r, w, *res, nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("Failed starting a new session: %w", err)
-	}
+// introspectionResponse wraps [oidc.IntrospectionResponse], implementing [rp.SubjectGetter] so that it can be used in [Verifier.getResultFromClaims].
+// The introspection response is a plain embedding, so the JSON unmarshalling should work without issue.
+type introspectionResponse struct {
+	oidc.IntrospectionResponse
+}
 
-	if !sessionCookiePresent {
-		o.observeAccessTokenUse(accessToken, res.Email, *exp)
-	}
-
-	return res, nil
+// GetSubject implements [rp.SubjectGetter] for [introspectionResponse], so that it can be used in [Verifier.getResultFromClaims].
+func (i introspectionResponse) GetSubject() string {
+	return i.Subject
 }
 
 // verifySession verifies the given session token in-memory, then gets the session details via the [SessionHandler] to
@@ -243,7 +364,7 @@ func (o *Verifier) verifySession(r *http.Request, w http.ResponseWriter, session
 	}
 
 	// Get the session details.
-	res, tokens, expiry, err := o.sessionHandler.GetIdentityBySessionID(r.Context(), *sessionID)
+	res, expiry, err := o.sessionHandler.GetIdentityBySessionID(r.Context(), *sessionID)
 	if err != nil {
 		// Unexpected error.
 		if !api.StatusErrorCheck(err, http.StatusNotFound) {
@@ -262,7 +383,7 @@ func (o *Verifier) verifySession(r *http.Request, w http.ResponseWriter, session
 
 	// If we signed the session with a key derived from an old cluster secret, start a new session and override the expiry.
 	if startNewSession {
-		_, err = o.startSession(r, w, *res, tokens, expiry)
+		_, err = o.startSession(r, w, *res, expiry)
 		if err != nil {
 			return nil, fmt.Errorf("Failed starting a new session: %w", err)
 		}
@@ -290,80 +411,17 @@ func (o *Verifier) handleExpiredSession(r *http.Request, w http.ResponseWriter, 
 		}
 	}()
 
-	_, tokens, _, err := o.sessionHandler.GetIdentityBySessionID(r.Context(), sessionID)
-	if err != nil {
-		if !api.StatusErrorCheck(err, http.StatusNotFound) {
-			return nil, fmt.Errorf("Failed getting session information: %w", err)
-		}
-
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if ok && token != "" {
-			return o.authenticateBearerToken(r, w, token, true)
-		}
-
-		return nil, AuthError{Err: errors.New("Session expired or revoked, please log in again")}
+	// If the client sent a bearer token, try to authenticate with it, it might have a longer lifetime than the LXD session.
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		// Otherwise don't try to refresh tokens for a browser session.
+		// For this we need an ID token, an ID token is proof of an authentication event.
+		// Worst case the user has to log in again after their session expires.
+		// Likely case is that they are still logged in with the IdP in the browser, so there will just be a couple of redirects.
+		return nil, AuthError{errors.New("Session expired")}
 	}
 
-	// If no access token in session, then the session was started by sending a bearer token.
-	// Check if the bearer token is still present and valid (its lifetime may be longer than the session lifetime).
-	// Otherwise, return an auth error so that the oidc headers are sent for them to obtain a new token from the IdP.
-	if tokens.AccessToken == "" {
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if ok && token != "" {
-			return o.authenticateBearerToken(r, w, token, true)
-		}
-
-		return nil, AuthError{Err: errors.New("Session expired, please log in again")}
-	}
-
-	err = o.ensureConfig(r.Context(), r.Host)
-	if err != nil {
-		return nil, fmt.Errorf("Failed verifying OIDC configuration: %w", err)
-	}
-
-	// Reverify access token.
-	userInfo, err := o.userInfo(r.Context(), tokens.AccessToken)
-	if err == nil {
-		res, err := o.getResultFromClaims(userInfo, userInfo.Claims)
-		if err != nil {
-			return nil, err
-		}
-
-		_, err = o.startSession(r, w, *res, tokens, nil)
-		if err != nil {
-			return nil, err
-		}
-
-		return res, nil
-	}
-
-	// If access token verification failed try refreshing the token.
-	if tokens.RefreshToken == "" {
-		return nil, errors.New("Cannot refresh session")
-	}
-
-	refreshedTokens, err := rp.RefreshTokens[*oidc.IDTokenClaims](r.Context(), o.relyingParty, tokens.RefreshToken, "", "")
-	if err != nil {
-		return nil, fmt.Errorf("Failed refreshing ID tokens: %w", err)
-	}
-
-	// Verify the refreshed access token.
-	userInfo, err = o.userInfo(r.Context(), refreshedTokens.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("Failed verifying refreshed access token: %w", err)
-	}
-
-	res, err := o.getResultFromClaims(userInfo, userInfo.Claims)
-	if err != nil {
-		return nil, fmt.Errorf("Failed parsing user info response: %w", err)
-	}
-
-	_, err = o.startSession(r, w, *res, refreshedTokens, nil)
-	if err != nil {
-		return nil, fmt.Errorf("Failed starting a new session: %w", err)
-	}
-
-	return res, err
+	return o.authenticateBearerToken(r, w, token, true)
 }
 
 // verifySessionTokenSignature returns an error if the token signature is invalid or has invalid claims (except for expiry).
@@ -397,6 +455,18 @@ func (o *Verifier) verifySessionTokenSignature(ctx context.Context, sessionToken
 	return sessionID, staleSigningKey, false, nil
 }
 
+type insufficientClaimErr struct {
+	err error
+}
+
+func (c insufficientClaimErr) Error() string {
+	return c.err.Error()
+}
+
+func (c insufficientClaimErr) Unwrap() error {
+	return c.err
+}
+
 // getResultFromClaims gets an AuthenticationResult from the given rp.SubjectGetter and claim map.
 // It returns an error if any required values are not present or are invalid.
 func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]any) (*AuthenticationResult, error) {
@@ -405,9 +475,14 @@ func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]an
 		return nil, err
 	}
 
-	subject := sg.GetSubject()
-	if subject == "" {
-		return nil, errors.New("Token does not contain a subject")
+	subject, err := o.getSubjectFromClaims(sg, claims)
+	if err != nil {
+		return nil, err
+	}
+
+	groups, err := o.getGroupsFromClaims(claims)
+	if err != nil {
+		return nil, err
 	}
 
 	var name string
@@ -424,66 +499,157 @@ func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]an
 		Subject:                subject,
 		Email:                  email,
 		Name:                   name,
-		IdentityProviderGroups: o.getGroupsFromClaims(claims),
+		IdentityProviderGroups: groups,
 	}, nil
+}
+
+// getSubjectFromClaims returns the "sub" claim for most IdPs. For Entra ID it returns the unique tenant and object ID pair.
+func (o *Verifier) getSubjectFromClaims(sg rp.SubjectGetter, claims map[string]any) (string, error) {
+	if o.isEntraID {
+		tenantAny, ok := claims["tid"]
+		if !ok {
+			return "", insufficientClaimErr{err: errors.New("Token does not contain a tenant ID")}
+		}
+
+		tenantID, ok := tenantAny.(string)
+		if !ok {
+			return "", fmt.Errorf("Token claim %q has incorrect type (expected %T, got %T)", "tid", "", tenantAny)
+		}
+
+		objectAny, ok := claims["oid"]
+		if !ok {
+			return "", insufficientClaimErr{err: errors.New("Token does not contain an object ID")}
+		}
+
+		objectID, ok := objectAny.(string)
+		if !ok {
+			return "", fmt.Errorf("Token claim %q has incorrect type (expected %T, got %T)", "oid", "", tenantAny)
+		}
+
+		return tenantID + "/" + objectID, nil
+	}
+
+	subject := sg.GetSubject()
+	if subject == "" {
+		return "", insufficientClaimErr{err: errors.New("Token does not contain a subject")}
+	}
+
+	return subject, nil
 }
 
 // getEmailFromClaims gets a valid email address from the claims or returns an error.
 func (o *Verifier) getEmailFromClaims(claims map[string]any) (string, error) {
+	err := o.checkEmailIsVerified(claims)
+	if err != nil {
+		return "", err
+	}
+
 	emailAny, ok := claims[oidc.ScopeEmail]
 	if !ok {
-		return "", errors.New("Token does not contain an email address")
+		return "", insufficientClaimErr{err: errors.New("Token does not contain an email address")}
 	}
 
 	email, ok := emailAny.(string)
 	if !ok {
-		return "", fmt.Errorf("Token claim %q has incorrect type (expected %T, got %T)", "email", "", emailAny)
+		return "", insufficientClaimErr{err: fmt.Errorf("Token claim %q has incorrect type (expected %T, got %T)", "email", "", emailAny)}
 	}
 
-	_, err := mail.ParseAddress(email)
+	_, err = mail.ParseAddress(email)
 	if err != nil {
-		return "", fmt.Errorf("Token claim %q contains a value %q that is not a valid email address: %w", "email", email, err)
+		return "", insufficientClaimErr{err: fmt.Errorf("Token claim %q contains a value %q that is not a valid email address: %w", "email", email, err)}
 	}
 
 	return email, nil
 }
 
+// checkEmailIsVerified inspects the claims and returns an error if the email is not verified.
+func (o *Verifier) checkEmailIsVerified(claims map[string]any) error {
+	// Skip if "none". An explicit warning is given on the configuration about this, and this is not the default value.
+	// Some IdPs have no concept of email verification. For example, AD FS considers emails to be attributes specified
+	// by the domain administrator, so it doesn't consider them special or verify them in any way.
+	if o.emailVerificationClaim == "none" {
+		return nil
+	}
+
+	if o.emailVerificationClaim == xmsEdovClaim {
+		xmsEdovAny, ok := claims[xmsEdovClaim]
+		if !ok {
+			// If not present, return an insufficient claim error to indicate that the caller can try to read this claim
+			// from another source. For all other cases return a hard error.
+			return insufficientClaimErr{err: fmt.Errorf("The %q claim is required", xmsEdovClaim)}
+		}
+
+		xmsEdov, ok := xmsEdovAny.(bool)
+		if !ok {
+			return fmt.Errorf("The %q claim is not an expected type (expected %T, got %T)", xmsEdovClaim, true, xmsEdovAny)
+		}
+
+		if !xmsEdov {
+			return fmt.Errorf("The %q claim is required", xmsEdovClaim)
+		}
+
+		return nil
+	}
+
+	emailVerifiedAny, ok := claims[o.emailVerificationClaim]
+	if !ok {
+		// Return an insufficient claim error only if the email claim is not present. This allows access token verification
+		// to attempt to retrieve the claim by other means (such as /userinfo). Hard errors are returned if the claim is
+		// present and its value is false or invalid.
+		return insufficientClaimErr{err: fmt.Errorf("The %q claim is required", o.emailVerificationClaim)}
+	}
+
+	switch emailVerified := emailVerifiedAny.(type) {
+	case bool:
+		if emailVerified {
+			return nil
+		}
+
+	case string:
+		if shared.IsTrue(emailVerified) {
+			return nil
+		}
+
+	default:
+		return fmt.Errorf("The %q claim is not an expected type (expected %T or %T, got %T)", o.emailVerificationClaim, true, "", emailVerified)
+	}
+
+	return errors.New("Email must be verified")
+}
+
 // getGroupsFromClaims attempts to get the configured groups claim from the token claims and warns if it is not present
 // or is not a valid type. The custom claims are an unmarshalled JSON object.
-func (o *Verifier) getGroupsFromClaims(customClaims map[string]any) []string {
+func (o *Verifier) getGroupsFromClaims(customClaims map[string]any) ([]string, error) {
 	if o.groupsClaim == "" {
-		return nil
+		return []string{}, nil
 	}
 
 	groupsClaimAny, ok := customClaims[o.groupsClaim]
 	if !ok {
-		logger.Warn("OIDC groups custom claim not found", logger.Ctx{"claim_name": o.groupsClaim})
-		return nil
+		return nil, insufficientClaimErr{err: fmt.Errorf("The %q claim is required", o.groupsClaim)}
 	}
 
 	groupsArr, ok := groupsClaimAny.([]any)
 	if !ok {
-		logger.Warn("Unexpected type for OIDC groups custom claim", logger.Ctx{"claim_name": o.groupsClaim, "claim_value": groupsClaimAny})
-		return nil
+		return nil, fmt.Errorf("Unexpected type for OIDC groups custom claim (expected %T, got %T)", []string{}, groupsClaimAny)
 	}
 
 	groups := make([]string, 0, len(groupsArr))
 	for _, groupNameAny := range groupsArr {
 		groupName, ok := groupNameAny.(string)
 		if !ok {
-			logger.Warn("Unexpected type for OIDC groups custom claim", logger.Ctx{"claim_name": o.groupsClaim, "claim_value": groupsClaimAny})
-			return nil
+			return nil, fmt.Errorf("Unexpected type for OIDC groups custom claim (expected %T, got %T)", []string{}, groupsClaimAny)
 		}
 
 		groups = append(groups, groupName)
 	}
 
-	return groups
+	return groups, nil
 }
 
 // Login is a http.Handler than initiates the login flow for the UI.
 func (o *Verifier) Login(w http.ResponseWriter, r *http.Request) {
-	err := o.ensureConfig(r.Context(), r.Host)
+	rpInfo, err := o.getRelyingPartyInfo(r.Context(), r.Host)
 	if err != nil {
 		_ = response.ErrorResponse(http.StatusInternalServerError, fmt.Errorf("Login failed: %w", err).Error()).Render(w, r)
 		return
@@ -520,7 +686,7 @@ func (o *Verifier) Login(w http.ResponseWriter, r *http.Request) {
 	// must set this on the response now, because the AuthURLHandler below will send a HTTP redirect.
 	http.SetCookie(w, loginIDCookie)
 
-	handler := rp.AuthURLHandler(func() string { return uuid.New().String() }, o.relyingParty, rp.WithURLParam("audience", o.audience))
+	handler := rp.AuthURLHandler(func() string { return uuid.New().String() }, rpInfo.relyingParty)
 	handler(w, r)
 }
 
@@ -566,14 +732,14 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Unix(0, 0),
 	})
 
-	err := o.ensureConfig(r.Context(), r.Host)
+	rpInfo, err := o.getRelyingPartyInfo(r.Context(), r.Host)
 	if err != nil {
 		_ = response.ErrorResponse(http.StatusInternalServerError, fmt.Errorf("OIDC callback failed: %w", err).Error()).Render(w, r)
 		return
 	}
 
 	userInfoFallback := func(accessToken string) (*AuthenticationResult, error) {
-		userInfo, err := o.userInfo(r.Context(), accessToken)
+		userInfo, err := o.userInfo(r.Context(), rpInfo.relyingParty, accessToken)
 		if err != nil {
 			return nil, fmt.Errorf("Failed getting caller identity: %w", err)
 		}
@@ -590,14 +756,20 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 		// In the callback, we already have all user details in the ID token claims, so we can use that to get the authentication result.
 		res, err := o.getResultFromClaims(tokens.IDTokenClaims, tokens.IDTokenClaims.Claims)
 		if err != nil {
-			if tokens.AccessToken == "" {
-				err = fmt.Errorf("Failed getting user details from ID token: %w", err)
+			_, isClaimErr := errors.AsType[insufficientClaimErr](err)
+			if !isClaimErr {
 				return err
+			}
+
+			if tokens.AccessToken == "" || !isClaimErr {
+				return fmt.Errorf("Failed getting user details from ID token: %w", err)
 			}
 
 			// Some providers will not add all required claims to the ID token because they are stored plaintext (base64) in the token body.
 			// If we fail to get the subject and email address (which are the only required fields), fall back to hitting the userinfo endpoint.
 			// We can only do this if the authorization code flow returned an access token.
+			// Note: We do not need to verify the "oidc.audience" for this access token because it is not being used to authenticate to our API.
+			// We are sending it to the IdP so that we can call /userinfo, they will verify it there.
 			var fallBackErr error
 			res, fallBackErr = userInfoFallback(tokens.AccessToken)
 			if fallBackErr != nil {
@@ -605,7 +777,7 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		_, err = o.startSession(r, w, *res, tokens, nil)
+		_, err = o.startSession(r, w, *res, nil)
 		if err != nil {
 			return fmt.Errorf("Failed starting a new session: %w", err)
 		}
@@ -623,7 +795,7 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 		// Send to the UI.
 		// NOTE: Once the UI does the redirection on its own, we may be able to use the referer here instead.
 		http.Redirect(w, r, "/ui/", http.StatusMovedPermanently)
-	}, o.relyingParty)
+	}, rpInfo.relyingParty)
 
 	handler(w, r)
 }
@@ -664,25 +836,24 @@ func (o *Verifier) ExpireConfig() {
 	o.expireConfig = true
 }
 
-// ensureConfig ensures that the relyingParty and accessTokenVerifier fields of the Verifier are non-nil. Additionally,
+// getRelyingPartyInfo ensures that the relyingParty and accessTokenVerifier fields of the Verifier are non-nil. Additionally,
 // if the given host is different from the Verifier host we reset the relyingParty to ensure the callback URL is set
 // correctly.
-func (o *Verifier) ensureConfig(ctx context.Context, host string) error {
-	if o.relyingParty == nil || host != o.host || o.expireConfig {
-		err := o.setRelyingParty(ctx, host)
-		if err != nil {
-			return err
-		}
-
-		o.host = host
-		o.expireConfig = false
+func (o *Verifier) getRelyingPartyInfo(ctx context.Context, host string) (*relyingPartyInfo, error) {
+	rpInfo := o.relyingPartyInfo.Load()
+	if rpInfo != nil && host == o.host && !o.expireConfig {
+		return rpInfo, nil
 	}
 
-	return nil
-}
+	o.relyingPartyInfoMu.Lock()
+	defer o.relyingPartyInfoMu.Unlock()
 
-// setRelyingParty sets the relyingParty on the Verifier. The host argument is used to set a valid callback URL.
-func (o *Verifier) setRelyingParty(ctx context.Context, host string) error {
+	// Try again in case another caller entered this block while we were waiting for the lock.
+	rpInfo = o.relyingPartyInfo.Load()
+	if rpInfo != nil && host == o.host && !o.expireConfig {
+		return rpInfo, nil
+	}
+
 	// The relying party sets cookies for the following values:
 	// - "state": Used to prevent CSRF attacks (https://datatracker.ietf.org/doc/html/rfc6749#section-10.12).
 	// - "pkce": Used to prevent authorization code interception attacks (https://datatracker.ietf.org/doc/html/rfc7636).
@@ -714,7 +885,7 @@ func (o *Verifier) setRelyingParty(ctx context.Context, host string) error {
 
 	httpClient, err := o.httpClientFunc()
 	if err != nil {
-		return fmt.Errorf("Failed getting a HTTP client: %w", err)
+		return nil, fmt.Errorf("Failed getting a HTTP client: %w", err)
 	}
 
 	options := []rp.Option{
@@ -726,22 +897,40 @@ func (o *Verifier) setRelyingParty(ctx context.Context, host string) error {
 
 	relyingParty, err := rp.NewRelyingPartyOIDC(ctx, o.issuer, o.clientID, o.clientSecret, "https://"+host+"/oidc/callback", o.scopes, options...)
 	if err != nil {
-		return fmt.Errorf("Failed getting OIDC relying party: %w", err)
+		return nil, fmt.Errorf("Failed getting OIDC relying party: %w", err)
 	}
 
-	o.relyingParty = relyingParty
-	return nil
+	// A separate discovery must be performed to get the token introspection endpoint, which is not exposed by the
+	// relying party or access token verifier.
+	discoveryConfiguration, err := client.Discover(ctx, o.issuer, relyingParty.HttpClient())
+	if err != nil {
+		return nil, fmt.Errorf("Failed performing OIDC discovery: %w", err)
+	}
+
+	accessTokenVerifier := op.NewAccessTokenVerifier(o.issuer, relyingParty.IDTokenVerifier().KeySet)
+	rpInfo = &relyingPartyInfo{
+		relyingParty:           relyingParty,
+		accessTokenVerifier:    accessTokenVerifier,
+		discoveryConfiguration: discoveryConfiguration,
+	}
+
+	o.relyingPartyInfo.Store(rpInfo)
+
+	o.host = host
+	o.expireConfig = false
+
+	return rpInfo, nil
 }
 
 // startSession starts a new session via the [SessionHandler]. It then issues a token and sets it as a cookie for future
 // authentication.
-func (o *Verifier) startSession(r *http.Request, w http.ResponseWriter, res AuthenticationResult, tokens *oidc.Tokens[*oidc.IDTokenClaims], expiryOverride *time.Time) (*time.Time, error) {
+func (o *Verifier) startSession(r *http.Request, w http.ResponseWriter, res AuthenticationResult, expiryOverride *time.Time) (*time.Time, error) {
 	secrets, err := o.secretsFunc(r.Context())
 	if err != nil {
 		return nil, err
 	}
 
-	sessionID, expiry, err := o.sessionHandler.StartSession(r, res, tokens, expiryOverride)
+	sessionID, expiry, err := o.sessionHandler.StartSession(r, res, expiryOverride)
 	if err != nil {
 		return nil, err
 	}
@@ -847,25 +1036,70 @@ func (o *Verifier) secureCookieFromV7UUID(ctx context.Context, sessionID uuid.UU
 	return securecookie.New(cookieHashKey, cookieBlockKey), nil
 }
 
+// IssuerIsEntraID returns true if the given issuer URL is a Microsoft Entra ID (v2.0) issuer.
+func IssuerIsEntraID(issuer string) (bool, error) {
+	issuerURL, err := url.Parse(issuer)
+	if err != nil {
+		return false, fmt.Errorf("Failed parsing issuer URL %q: %w", issuer, err)
+	}
+
+	// We currently don't require HTTPS because it would prevent us from testing it.
+	// We need to update mini-oidc so that it serves HTTPS and configure the test suite to trust it.
+	if issuerURL.Scheme != "https" {
+		return false, nil
+	}
+
+	if issuerURL.Host != entraIDIssuerHost {
+		return false, nil
+	}
+
+	tenantID, version, ok := strings.Cut(strings.Trim(issuerURL.Path, "/"), "/")
+	if !ok {
+		return false, nil
+	}
+
+	if version != "v2.0" {
+		return false, nil
+	}
+
+	// Tenant IDs are always UUIDs
+	_, err = uuid.Parse(tenantID)
+	return err == nil, nil
+}
+
 // NewVerifier returns a Verifier.
-func NewVerifier(ctx context.Context, issuer string, clientID string, clientSecret string, scopes []string, audience string, groupsClaim string, deviceClientID string, clusterUUID string, networkAddress string, secretsFunc func(ctx context.Context) (cluster.AuthSecrets, error), httpClientFunc func() (*http.Client, error), sessionHandler SessionHandler) (*Verifier, error) {
+func NewVerifier(ctx context.Context, issuer string, clientID string, clientSecret string, scopes []string, audience string, groupsClaim string, deviceClientID string, emailVerificationClaim string, clusterUUID string, networkAddress string, secretsFunc func(ctx context.Context) (cluster.AuthSecrets, error), httpClientFunc func() (*http.Client, error), sessionHandler SessionHandler) (*Verifier, error) {
+	isEntraID, err := IssuerIsEntraID(issuer)
+	if err != nil {
+		return nil, err
+	}
+
+	if emailVerificationClaim == "" {
+		emailVerificationClaim = emailVerifiedClaim
+		if isEntraID {
+			emailVerificationClaim = xmsEdovClaim
+		}
+	}
+
 	verifier := &Verifier{
-		issuer:         issuer,
-		clientID:       clientID,
-		clientSecret:   clientSecret,
-		scopes:         scopes,
-		audience:       audience,
-		groupsClaim:    groupsClaim,
-		deviceClientID: deviceClientID,
-		clusterUUID:    clusterUUID,
-		secretsFunc:    secretsFunc,
-		httpClientFunc: httpClientFunc,
-		sessionHandler: sessionHandler,
-		accessTokens:   make(map[string]time.Time),
+		issuer:                 issuer,
+		isEntraID:              isEntraID,
+		clientID:               clientID,
+		clientSecret:           clientSecret,
+		scopes:                 scopes,
+		audience:               audience,
+		groupsClaim:            groupsClaim,
+		deviceClientID:         deviceClientID,
+		emailVerificationClaim: emailVerificationClaim,
+		clusterUUID:            clusterUUID,
+		secretsFunc:            secretsFunc,
+		httpClientFunc:         httpClientFunc,
+		sessionHandler:         sessionHandler,
+		accessTokens:           make(map[string]time.Time),
 	}
 
 	// Ensure configuration is valid with daemon's network address.
-	err := verifier.ensureConfig(ctx, networkAddress)
+	_, err = verifier.getRelyingPartyInfo(ctx, networkAddress)
 	if err != nil {
 		return nil, fmt.Errorf("Failed ensuring new verifier's configuration: %w", err)
 	}

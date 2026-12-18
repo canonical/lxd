@@ -23,6 +23,7 @@ func pprofCreateServer() *http.Server {
 		IdleTimeout:       30 * time.Second,
 		ReadHeaderTimeout: util.HTTPServerReadTimeout,
 		ReadTimeout:       util.HTTPServerReadTimeout,
+		MaxHeaderBytes:    util.HTTPServerMaxHeaderBytes,
 	}
 
 	return srv

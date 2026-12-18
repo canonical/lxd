@@ -571,12 +571,63 @@ fine_grained: true"
   lxc_remote auth identity group add "oidc:tls/${tls_identity_fingerprint}" tls-identity-editors
   lxc auth group delete tls-identity-editors
 
+  sub_test "Only server can_edit can delete or replace TLS identities while core.trust_ca_certificates is enabled"
+
+  # A CA-signed certificate that is not in the trust store authenticates as an unrestricted PKI client while
+  # core.trust_ca_certificates is enabled, so deleting or replacing a TLS identity grants its holder admin access
+  # (GHSA-q3xj-r9qq-p638).
+  LXD_CONF="${TEST_DIR}" gen_cert_and_key "victim"
+  LXD_CONF="${TEST_DIR}" gen_cert_and_key "victim-new"
+  victim_new_cert="$(jq --exit-status --null-input --arg cert "$(< "${TEST_DIR}/victim-new.crt")" '{tls_certificate: $cert}')"
+  lxc auth identity create tls/victim "${TEST_DIR}/victim.crt"
+  lxc auth identity create tls/victim-pending
+  lxc auth group create identity-managers
+  lxc auth group permission add identity-managers server can_delete_identities
+  lxc auth group permission add identity-managers server can_edit_identities
+  lxc auth identity group add "tls/${tls_identity_fingerprint}" identity-managers
+  lxc config set core.trust_ca_certificates true
+
+  # Permission to delete or edit identities is not enough.
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim || false
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim-pending || false
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete "tls:tls/${tls_identity_fingerprint}" || false
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote query -X PATCH tls:/1.0/auth/identities/tls/victim --data "${victim_new_cert}" || false
+  lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim.crt")"
+  lxc auth identity list --format csv | grep -F victim-pending
+
+  # Permission to edit the server configuration is enough.
+  lxc auth group permission add identity-managers server can_edit
+  LXD_CONF="${LXD_CONF2}" lxc_remote query -X PATCH tls:/1.0/auth/identities/tls/victim --data "${victim_new_cert}"
+  lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim-new.crt")"
+  LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim
+  LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim-pending
+  lxc auth group permission remove identity-managers server can_edit
+
+  # With core.trust_ca_certificates disabled, permission to delete identities is enough again.
+  lxc config unset core.trust_ca_certificates
+  lxc auth identity create tls/victim "${TEST_DIR}/victim.crt"
+  LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim
+  ! lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim.crt")" || false
+  lxc auth group delete identity-managers
+
+  # Send an incomplete request body that the handler waits for after the access check passed.
+  local slow_body_out
+  slow_body_out="$(mktemp -p "${TEST_DIR}" XXX)"
+  printf 'PUT /1.0/auth/identities/tls/test-user HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{' "${LXD_ADDR}" | openssl s_client -quiet -connect "${LXD_ADDR}" -cert "${LXD_CONF2}/client.crt" -key "${LXD_CONF2}/client.key" > "${slow_body_out}" 2>&1 &
+  local slow_body_pid=$!
+  sleep 1
+  kill -0 "${slow_body_pid}"
+
   # The TLS identity can see and delete itself
   LXD_CONF="${LXD_CONF2}" lxc_remote auth identity list tls: --format csv | grep -wF "${tls_identity_fingerprint}"
   [ "$(lxd sql global --format csv "SELECT COUNT(*) FROM certificates WHERE fingerprint = '${tls_identity_fingerprint}'")" = 1 ]
   LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete "tls:tls/${tls_identity_fingerprint}"
   ! lxc auth identity list --format csv | grep -F "${tls_identity_fingerprint}" || false
   [ "$(lxd sql global --format csv "SELECT COUNT(*) FROM certificates WHERE fingerprint = '${tls_identity_fingerprint}'")" = 0 ]
+
+  sub_test "Verify a request of a TLS identity is closed while it sends the body when the identity is deleted"
+  tls_stream_wait_closed "${slow_body_pid}"
+  ! grep -F 'HTTP/1.1' "${slow_body_out}" || false
 
   # The TLS identity is not trusted after deletion.
   LXD_CONF="${LXD_CONF2}" lxc_remote query tls:/1.0 | jq --exit-status '.auth == "untrusted"'
@@ -1001,6 +1052,100 @@ fine_grained_authorization() {
   lxc storage volume delete "${pool_name}" copy-target-vol-notype
   lxc storage volume delete "${pool_name}" copy-source-vol
 
+  sub_test "Instance refresh requires can_edit on the existing target"
+  lxc init --empty refresh-source
+  lxc init --empty refresh-target
+  lxc snapshot refresh-target snap0
+
+  # Send the target's own config and architecture so that only the permission check can refuse the refresh.
+  refresh_config="$(lxc query /1.0/instances/refresh-target | jq --exit-status --compact-output '.config')"
+  refresh_arch="$(lxc query /1.0/instances/refresh-target | jq --exit-status --raw-output '.architecture')"
+  refresh_body='{"name":"refresh-target","config":'"${refresh_config}"',"source":{"type":"copy","source":"refresh-source","project":"default","refresh":true}}'
+  refresh_start_body='{"name":"refresh-target","start":true,"config":'"${refresh_config}"',"source":{"type":"copy","source":"refresh-source","project":"default","refresh":true}}'
+  refresh_migration_body='{"name":"refresh-target","architecture":"'"${refresh_arch}"'","config":'"${refresh_config}"',"source":{"type":"migration","mode":"push","refresh":true}}'
+  refresh_live_body='{"name":"refresh-target","architecture":"'"${refresh_arch}"'","config":'"${refresh_config}"',"source":{"type":"migration","mode":"push","live":true,"refresh":true}}'
+
+  lxc auth group permission add test-group project default can_view
+  lxc auth group permission add test-group project default can_create_instances
+  lxc auth group permission add test-group instance refresh-source can_view project=default
+
+  # Without permission on the target, a migration refresh is refused before any operation is created.
+  [ "$("${_LXC}" query -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_migration_body}" 2>&1 >/dev/null)" = 'Error: Not Found' ]
+
+  # Viewing the target is not enough to refresh it, for either source type.
+  lxc auth group permission add test-group instance refresh-target can_view project=default
+  [ "$("${_LXC}" query --wait -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+  [ "$("${_LXC}" query -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_migration_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+
+  # The snapshot is still there, so the target was not refreshed.
+  lxc query /1.0/instances/refresh-target/snapshots | jq --exit-status '. == ["/1.0/instances/refresh-target/snapshots/snap0"]'
+
+  # A refresh towards an unused name is a plain create.
+  lxc_remote query --wait -X POST "${remote}:/1.0/instances?project=default" -d '{"name":"refresh-new","source":{"type":"copy","source":"refresh-source","project":"default","refresh":true}}'
+  lxc query /1.0/instances/refresh-new | jq --exit-status '.name == "refresh-new"'
+
+  # With can_edit the refresh is allowed, but starting the target also needs can_update_state.
+  lxc auth group permission add test-group instance refresh-target can_edit project=default
+  [ "$("${_LXC}" query --wait -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_start_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+
+  # A live migration starts the target as well.
+  [ "$("${_LXC}" query -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_live_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+  lxc query /1.0/instances/refresh-target/snapshots | jq --exit-status '. == ["/1.0/instances/refresh-target/snapshots/snap0"]'
+
+  lxc_remote query --wait -X POST "${remote}:/1.0/instances?project=default" -d "${refresh_body}"
+  lxc query /1.0/instances/refresh-target/snapshots | jq --exit-status '. == []'
+
+  lxc auth group permission remove test-group instance refresh-target can_edit project=default
+  lxc auth group permission remove test-group instance refresh-target can_view project=default
+  lxc auth group permission remove test-group instance refresh-source can_view project=default
+  lxc auth group permission remove test-group project default can_create_instances
+  lxc auth group permission remove test-group project default can_view
+  lxc delete refresh-new refresh-target refresh-source
+
+  sub_test "Storage volume refresh requires can_edit on the existing target"
+  pool_name="$(lxc storage list -f csv | cut -d, -f1)"
+  lxc storage volume create "${pool_name}" refresh-source-vol
+  lxc storage volume create "${pool_name}" refresh-target-vol
+  lxc storage volume snapshot "${pool_name}" refresh-target-vol snap0
+
+  refresh_vol_url="/1.0/storage-pools/${pool_name}/volumes/custom?project=default"
+  refresh_vol_body='{"name":"refresh-target-vol","type":"custom","source":{"name":"refresh-source-vol","type":"copy","pool":"'"${pool_name}"'","project":"default","refresh":true}}'
+  refresh_vol_migration_body='{"name":"refresh-target-vol","type":"custom","source":{"type":"migration","mode":"push","refresh":true}}'
+
+  lxc auth group permission add test-group project default can_view
+  lxc auth group permission add test-group project default can_create_storage_volumes
+  lxc auth group permission add test-group storage_volume refresh-source-vol can_view project=default pool="${pool_name}" type=custom
+
+  # Without permission on the target, a migration refresh is refused before any operation is created.
+  [ "$("${_LXC}" query -X POST "${remote}:${refresh_vol_url}" -d "${refresh_vol_migration_body}" 2>&1 >/dev/null)" = 'Error: Not Found' ]
+
+  # Viewing the target is not enough to refresh it, for either source type.
+  lxc auth group permission add test-group storage_volume refresh-target-vol can_view project=default pool="${pool_name}" type=custom
+  [ "$("${_LXC}" query --wait -X POST "${remote}:${refresh_vol_url}" -d "${refresh_vol_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+  [ "$("${_LXC}" query -X POST "${remote}:${refresh_vol_url}" -d "${refresh_vol_migration_body}" 2>&1 >/dev/null)" = 'Error: Forbidden' ]
+  lxc storage volume show "${pool_name}" refresh-target-vol/snap0
+
+  # A refresh towards an unused name is a plain create.
+  lxc_remote query --wait -X POST "${remote}:${refresh_vol_url}" -d '{"name":"refresh-new-vol","type":"custom","source":{"name":"refresh-source-vol","type":"copy","pool":"'"${pool_name}"'","project":"default","refresh":true}}'
+  lxc storage volume show "${pool_name}" refresh-new-vol
+
+  # With can_edit the refresh is allowed and removes the target-only snapshot.
+  lxc auth group permission add test-group storage_volume refresh-target-vol can_edit project=default pool="${pool_name}" type=custom
+  lxc_remote query --wait -X POST "${remote}:${refresh_vol_url}" -d "${refresh_vol_body}"
+  if lxc storage volume show "${pool_name}" refresh-target-vol/snap0; then
+    echo "ERROR: the allowed refresh left the target snapshot in place, so it did not run"
+    exit 1
+  fi
+
+  lxc auth group permission remove test-group storage_volume refresh-target-vol can_edit project=default pool="${pool_name}" type=custom
+  lxc auth group permission remove test-group storage_volume refresh-target-vol can_view project=default pool="${pool_name}" type=custom
+  lxc auth group permission remove test-group storage_volume refresh-source-vol can_view project=default pool="${pool_name}" type=custom
+  lxc auth group permission remove test-group project default can_create_storage_volumes
+  lxc auth group permission remove test-group project default can_view
+  lxc storage volume delete "${pool_name}" refresh-new-vol
+  lxc storage volume delete "${pool_name}" refresh-target-vol
+  lxc storage volume delete "${pool_name}" refresh-source-vol
+
   echo "==> Checking 'can_view_warnings' entitlement..."
   # Delete previous warnings
   lxc query --wait /1.0/warnings\?recursion=1 | jq --exit-status --raw-output '.[].uuid' | xargs -n1 lxc warning delete
@@ -1372,8 +1517,8 @@ auth_project_features() {
   # Create a custom volume.
   lxc_remote storage volume create "${remote}:${pool_name}" blah-volume --project blah
 
-  # There should now be two volume URLs, one instance, one image, and one profile URL in the used-by list.
-  [ "$(lxc_remote project list "${remote}:" --format csv | cut -d, -f9)" = "5" ]
+  # The instance root volume is reported through the instance, so the used-by list holds one custom volume, one instance, one image, and one profile URL.
+  [ "$(lxc_remote project list "${remote}:" --format csv | cut -d, -f9)" = "4" ]
 
   # Delete resources in project blah so that we can modify project features.
   lxc_remote delete "${remote}:blah-instance" --project blah
@@ -1422,6 +1567,25 @@ auth_project_features() {
   ! lxc_remote image import "${TEST_DIR}/${test_image_fingerprint}.tar"* "${remote}:" --project blah || false
   lxc auth group permission add test-group project default can_create_images
   lxc_remote image import "${TEST_DIR}/${test_image_fingerprint}.tar"* "${remote}:" --project blah
+
+  sub_test "Verify can_create_images in the default project only publishes instances the caller can view"
+  lxc init "${test_image_fingerprint}" blah-instance --project blah
+  publish_fingerprint="$(lxc_remote query -X POST --wait "${remote}:/1.0/images?project=blah" --data '{"source":{"type":"instance","name":"blah-instance"}}' | jq --exit-status --raw-output '.metadata.fingerprint')"
+  lxc image delete "${publish_fingerprint}" --project default
+  lxc delete blah-instance --project blah
+
+  lxc project create blah-hidden -c features.images=false -c features.profiles=false
+  # The image was imported through project blah, so it has no profiles in the default project. Use the default profile
+  # of the default project, which project blah-hidden shares, to get a root disk.
+  lxc init "${test_image_fingerprint}" hidden-instance --project blah-hidden --profile default
+  # Only compare the last line, as xtrace output (LXD_VERBOSE) is also captured by 2>&1.
+  err="$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"instance","name":"hidden-instance"}}' 2>&1 || true)"
+  [ "${err##*$'\n'}" = "Error: Not Found" ]
+  lxc snapshot hidden-instance snap0 --project blah-hidden
+  err="$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"snapshot","name":"hidden-instance/snap0"}}' 2>&1 || true)"
+  [ "${err##*$'\n'}" = "Error: Not Found" ]
+  lxc delete hidden-instance --project blah-hidden
+  lxc project delete blah-hidden
 
   # Members of test-group cannot create image aliases unless they have can_create_image_aliases in the default project.
   ! lxc_remote image alias create "${remote}:testimage" "${test_image_fingerprint}" --project blah || false
@@ -1869,6 +2033,18 @@ entities_enrichment_with_entitlements() {
   lxc auth group permission add test-group instance test-foo can_edit project=default
   lxc auth group permission add test-group instance test-foo can_delete project=default
   lxc auth group permission add test-group instance test-bar operator project=default
+  lxc query -X POST --wait -d '{"name":"test-backup"}' /1.0/instances/test-foo/backups
+
+  # A caller with view permission cannot export an instance backup.
+  if lxc_remote query "oidc:/1.0/instances/test-foo/backups/test-backup/export?project=default" >/dev/null 2>&1; then
+    echo "ERROR: A caller with view permission exported an instance backup" >&2
+    exit 1
+  fi
+
+  # A caller with can_manage_backups can export an instance backup.
+  lxc auth group permission add test-group instance test-foo can_manage_backups project=default
+  lxc_remote query "oidc:/1.0/instances/test-foo/backups/test-backup/export?project=default" >/dev/null
+  lxc auth group permission remove test-group instance test-foo can_manage_backups project=default
 
   # Test instances with multiple levels of recursion to ensure entitlements are reported on instance and expanded instance responses.
   lxc_remote query "oidc:/1.0/instances/test-foo?project=default&recursion=1&with-access-entitlements=can_view,can_edit,can_delete,can_exec" | jq --exit-status '.access_entitlements | sort | @csv == "can_delete","can_edit","can_view"'
@@ -1895,6 +2071,7 @@ entities_enrichment_with_entitlements() {
       end
     )
   '
+  lxc query -X DELETE --wait /1.0/instances/test-foo/backups/test-backup
   lxc delete test-foo
   lxc delete test-bar
 
@@ -1935,8 +2112,21 @@ entities_enrichment_with_entitlements() {
   lxc auth group permission add test-group storage_volume test-volume1 can_edit project=default pool="${pool_name}" type=custom
   lxc auth group permission add test-group storage_volume test-volume1 can_delete project=default pool="${pool_name}" type=custom
   lxc auth group permission add test-group storage_volume test-volume2 can_view project=default pool="${pool_name}" type=custom
+  lxc query -X POST --wait -d '{"name":"test-backup"}' "/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2/backups?project=default"
   lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom/test-volume1?project=default&with-access-entitlements=can_view,can_edit,can_delete,can_manage_backups,can_manage_snapshots" | jq --exit-status '.access_entitlements | sort | @csv == "can_delete","can_edit","can_view"'
   lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2?project=default&with-access-entitlements=can_view,can_edit,can_delete,can_manage_backups,can_manage_snapshots" | jq --exit-status '.access_entitlements | sort | @csv == "\"can_view\""'
+
+  # A caller with view permission cannot export a custom volume backup.
+  if lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2/backups/test-backup/export?project=default" >/dev/null 2>&1; then
+    echo "ERROR: A caller with view permission exported a custom volume backup" >&2
+    exit 1
+  fi
+
+  # A caller with can_manage_backups can export a custom volume backup.
+  lxc auth group permission add test-group storage_volume test-volume2 can_manage_backups project=default pool="${pool_name}" type=custom
+  lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2/backups/test-backup/export?project=default" >/dev/null
+  lxc auth group permission remove test-group storage_volume test-volume2 can_manage_backups project=default pool="${pool_name}" type=custom
+
   lxc_remote query "oidc:/1.0/storage-pools/${pool_name}/volumes/custom?recursion=1&with-access-entitlements=can_view,can_edit,can_delete,can_manage_backups,can_manage_snapshots" | jq --exit-status '
     all(
       if .name == "test-volume1" then
@@ -1949,6 +2139,7 @@ entities_enrichment_with_entitlements() {
     )
   '
 
+  lxc query -X DELETE --wait "/1.0/storage-pools/${pool_name}/volumes/custom/test-volume2/backups/test-backup?project=default"
   lxc storage volume delete "${pool_name}" test-volume1
   lxc storage volume delete "${pool_name}" test-volume2
 
@@ -2125,6 +2316,8 @@ entities_enrichment_with_entitlements() {
 
   lxc network zone create zone1
   lxc network zone create zone2
+  lxc network zone set zone1 peers.viewer.key=viewer-secret
+  lxc network zone set zone2 peers.editor.key=editor-secret
 
   lxc auth group permission add test-group network_zone zone1 can_view project=default
   lxc auth group permission add test-group network_zone zone2 can_view project=default
@@ -2132,6 +2325,8 @@ entities_enrichment_with_entitlements() {
   lxc auth group permission add test-group network_zone zone2 can_delete project=default
   lxc_remote query "oidc:/1.0/network-zones/zone1?project=default&with-access-entitlements=can_view,can_edit,can_delete" | jq --exit-status '.access_entitlements | sort | @csv == "\"can_view\""'
   lxc_remote query "oidc:/1.0/network-zones/zone2?project=default&with-access-entitlements=can_view,can_edit,can_delete" | jq --exit-status '.access_entitlements | sort | @csv == "can_delete","can_edit","can_view"'
+  lxc_remote query "oidc:/1.0/network-zones/zone1?project=default" | jq --exit-status '.config | has("peers.viewer.key") | not'
+  lxc_remote query "oidc:/1.0/network-zones/zone2?project=default" | jq --exit-status '.config."peers.editor.key" == "editor-secret"'
   lxc_remote query "oidc:/1.0/network-zones?project=default&recursion=1&with-access-entitlements=can_view,can_edit,can_delete" | jq --exit-status '
     all(
       if .name == "zone1" then
@@ -2142,6 +2337,10 @@ entities_enrichment_with_entitlements() {
         false
       end
     )
+  '
+  lxc_remote query "oidc:/1.0/network-zones?project=default&recursion=1" | jq --exit-status '
+    (map(select(.name == "zone1"))[0].config | has("peers.viewer.key") | not) and
+    (map(select(.name == "zone2"))[0].config."peers.editor.key" == "editor-secret")
   '
 
   lxc network zone delete zone1
@@ -2232,6 +2431,7 @@ test_ui_initial_access_link() {
   LXD_CONF="${TEST_DIR}" gen_cert_and_key "initial-tls-user"
   curl --silent --insecure -X "POST" \
     -H "User-Agent: Mozilla" \
+    -H "Sec-Fetch-Site: same-origin" \
     -H "Cookie: token_bearer_session=${cookie}" \
     -H "Content-Type: application/json" \
     -d '{"name":"initial-tls-user", "groups":["admins"]}' \

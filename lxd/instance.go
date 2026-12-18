@@ -286,6 +286,7 @@ type instanceCreateAsCopyOpts struct {
 	applyTemplateTrigger     bool              // Apply deferred TemplateTriggerCopy.
 	allowInconsistent        bool              // Ignore some copy errors
 	overrideSnapshotProfiles bool              // Copy the target instance profiles to the instance snapshots
+	move                     bool              // Copy for a move, which keeps the custom volume snapshots "volatile.attached_volumes" names
 }
 
 // instanceRefreshRestoreHook returns a hook that restores the instance record as it is now. A refresh applies
@@ -328,20 +329,16 @@ func instanceCreateAsCopy(ctx context.Context, s *state.State, opts instanceCrea
 	defer revert.Fail()
 
 	if opts.refresh {
-		// Load the target instance.
+		// Load the target instance, as the caller only asks for a refresh of an existing one.
 		inst, err = instance.LoadByProjectAndName(s, opts.targetInstance.Project, opts.targetInstance.Name)
 		if err != nil {
-			if !api.StatusErrorCheck(err, http.StatusNotFound) {
-				return nil, err
-			}
+			return nil, err
+		}
 
-			opts.refresh = false // Instance doesn't exist, so switch to copy mode.
-		} else {
-			// Validate and apply refresh target config before the storage refresh.
-			err = inst.Update(ctx, opts.targetInstance, instance.UpdateActionUserRefresh)
-			if err != nil {
-				return nil, fmt.Errorf("Failed applying refresh target instance config: %w", err)
-			}
+		// Validate and apply refresh target config before the storage refresh.
+		err = inst.Update(ctx, opts.targetInstance, instance.UpdateActionUserRefresh)
+		if err != nil {
+			return nil, fmt.Errorf("Failed applying refresh target instance config: %w", err)
 		}
 	}
 
@@ -439,9 +436,17 @@ func instanceCreateAsCopy(ctx context.Context, s *state.State, opts instanceCrea
 
 			_, origSnapName, _ := strings.Cut(srcSnap.Name(), shared.SnapshotDelimiter)
 			newSnapName := inst.Name() + "/" + origSnapName
+
+			// A copy shares no custom volume snapshot with its source, so "volatile.attached_volumes" would name
+			// volume snapshots of the source. A move keeps them, so the key still names the right ones.
+			snapConfig := maps.Clone(srcSnap.LocalConfig())
+			if !opts.move {
+				delete(snapConfig, "volatile.attached_volumes")
+			}
+
 			snapInstArgs := db.InstanceArgs{
 				Architecture: srcSnap.Architecture(),
-				Config:       srcSnap.LocalConfig(),
+				Config:       snapConfig,
 				Type:         opts.sourceInstance.Type(),
 				Snapshot:     true,
 				Devices:      snapLocalDevices,

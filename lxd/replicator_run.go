@@ -636,7 +636,7 @@ func replicatorRunInstanceRestoreDurableOperationHook(ctx context.Context, op *o
 		Source: api.InstanceSource{
 			Type:            api.SourceTypeMigration,
 			Mode:            "push",
-			Refresh:         true,
+			Refresh:         inst != nil, // The sink only refreshes an existing instance.
 			DiskVolumesMode: diskVolumesMode,
 		},
 	}
@@ -670,7 +670,7 @@ func replicatorRunInstanceRestoreDurableOperationHook(ctx context.Context, op *o
 		return fmt.Errorf("Failed scheduling migration sink operation for instance %q: %w", instName, err)
 	}
 
-	_, sinkOpAPI := sinkOp.Render()
+	_, sinkOpAPI := sinkOp.RenderWithSecrets()
 	sinkSecrets, err := sinkOpAPI.WebsocketSecrets()
 	if err != nil {
 		return fmt.Errorf("Failed getting websocket secrets from local sink for instance %q: %w", instName, err)

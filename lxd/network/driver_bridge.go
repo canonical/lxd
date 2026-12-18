@@ -3652,7 +3652,7 @@ func (n *bridge) Leases(projectName string, clientType request.ClientType) ([]ap
 
 	// Get dynamic leases.
 	leaseFile := shared.VarPath("networks", n.name, "dnsmasq.leases")
-	content, err := os.ReadFile(leaseFile)
+	file, err := os.Open(leaseFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return leases, nil
@@ -3661,7 +3661,13 @@ func (n *bridge) Leases(projectName string, clientType request.ClientType) ([]ap
 		return nil, err
 	}
 
-	for lease := range strings.SplitSeq(string(content), "\n") {
+	defer func() { _ = file.Close() }()
+
+	for lease, err := range dnsmasq.LeaseLines(file) {
+		if err != nil {
+			return nil, err
+		}
+
 		fields := strings.Fields(lease)
 		if len(fields) >= 5 {
 			// Parse the MAC.

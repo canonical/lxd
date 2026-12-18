@@ -8,7 +8,7 @@ GOPATH := $(GOPATH)
 CGO_LDFLAGS_ALLOW ?= (-Wl,-wrap,pthread_create)|(-Wl,-z,now)
 SPHINXENV=doc/.sphinx/venv/bin/activate
 SPHINXPIPPATH=doc/.sphinx/venv/bin/pip
-GOMIN=1.27.4
+GOMIN=1.27.5
 GOTOOLCHAIN=local
 export GOTOOLCHAIN
 GOCOVERDIR ?= $(shell go env GOCOVERDIR)
@@ -124,8 +124,33 @@ sysinfo:
 	go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/sysinfo
 	@echo "$@ built successfully"
 
+.PHONY: threadmknod
+threadmknod:
+	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/threadmknod
+	@echo "$@ built successfully"
+
+.PHONY: setxattr
+setxattr:
+	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/setxattr
+	@echo "$@ built successfully"
+
+.PHONY: sched_setscheduler
+sched_setscheduler:
+	go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/sched_setscheduler
+	@echo "$@ built successfully"
+
+.PHONY: syscallmount
+syscallmount:
+	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/syscallmount
+	@echo "$@ built successfully"
+
+.PHONY: bpfload
+bpfload:
+	CGO_ENABLED=0 go install -C test -v -trimpath -buildvcs=false $(COVER) ./syscall/bpfload
+	@echo "$@ built successfully"
+
 .PHONY: test-binaries
-test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo
+test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo threadmknod setxattr sched_setscheduler syscallmount bpfload
 	@echo "$@ built successfully"
 
 .PHONY: dqlite

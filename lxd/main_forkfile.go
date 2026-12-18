@@ -1,27 +1,202 @@
 package main
 
 /*
+#cgo LDFLAGS: -ldl
+
 #include "config.h"
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <gnu/lib-names.h>
+#include <grp.h>
+#include <iconv.h>
+#include <limits.h>
+#include <locale.h>
+#include <nss.h>
+#include <pwd.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/capability.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
-#include <limits.h>
 
 #include "lxd.h"
+#include "macro.h"
 #include "memory_utils.h"
+#include "mount_utils.h"
+#include "syscall_numbers.h"
+
+define_cleanup_function(cap_t, cap_free);
+#define __do_cap_free call_cleaner(cap_free)
+
+static void forkfile_init_libc(void)
+{
+	static const char *const nss_dbs[] = {
+		"aliases",
+		"ethers",
+		"group",
+		"gshadow",
+		"hosts",
+		"initgroups",
+		"netgroup",
+		"networks",
+		"passwd",
+		"protocols",
+		"publickey",
+		"rpc",
+		"services",
+		"shadow",
+	};
+	__do_free char *gocoverdir = NULL, *path = NULL;
+	struct passwd pwd, *pwd_res = NULL;
+	struct group grp, *grp_res = NULL;
+	char buf[4096];
+	iconv_t cd;
+	const char *env_val, *err_str;
+	void *handle;
+	int ret;
+
+	env_val = getenv("PATH");
+	if (env_val != NULL) {
+		path = strdup(env_val);
+		if (path == NULL) {
+			error("error: strdup");
+			_exit(1);
+		}
+	}
+
+	env_val = getenv("GOCOVERDIR");
+	if (env_val != NULL) {
+		gocoverdir = strdup(env_val);
+		if (gocoverdir == NULL) {
+			error("error: strdup");
+			_exit(1);
+		}
+	}
+
+	if (clearenv() != 0) {
+		error("error: clearenv");
+		_exit(1);
+	}
+
+	if (path != NULL && setenv("PATH", path, 1) < 0) {
+		error("error: setenv");
+		_exit(1);
+	}
+
+	if (gocoverdir != NULL && setenv("GOCOVERDIR", gocoverdir, 1) < 0) {
+		error("error: setenv");
+		_exit(1);
+	}
+
+	if (setenv("LC_ALL", "C", 1) < 0 || setenv("LANG", "C", 1) < 0 || setenv("TZ", "UTC", 1) < 0) {
+		error("error: setenv");
+		_exit(1);
+	}
+
+	if (setlocale(LC_ALL, "C") == NULL) {
+		error("error: setlocale");
+		_exit(1);
+	}
+
+	tzset();
+	err_str = strerror(ENOENT);
+	(void)err_str;
+
+	cd = iconv_open("UTF-8", "ASCII");
+	if (cd != (iconv_t)-1)
+		(void)iconv_close(cd);
+
+	handle = dlopen(LIBGCC_S_SO, RTLD_NOW | RTLD_GLOBAL);
+	(void)handle;
+
+	for (size_t i = 0; i < ARRAY_SIZE(nss_dbs); i++) {
+		if (__nss_configure_lookup(nss_dbs[i], "files") < 0) {
+			error("error: __nss_configure_lookup");
+			_exit(1);
+		}
+	}
+
+	ret = getpwuid_r(0, &pwd, buf, sizeof(buf), &pwd_res);
+	(void)ret;
+	ret = getgrgid_r(0, &grp, buf, sizeof(buf), &grp_res);
+	(void)ret;
+}
+
+static bool forkfile_drop_caps(void)
+{
+	static const cap_value_t keep[] = {
+		CAP_CHOWN,
+		CAP_DAC_OVERRIDE,
+		CAP_DAC_READ_SEARCH,
+		CAP_FOWNER,
+		CAP_FSETID,
+		CAP_SYS_RESOURCE,
+	};
+	__do_cap_free cap_t cur_caps = NULL, new_caps = NULL;
+
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+		return false;
+
+	cur_caps = cap_get_proc();
+	if (!cur_caps)
+		return false;
+
+	new_caps = cap_init();
+	if (!new_caps)
+		return false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(keep); i++) {
+		cap_value_t cap = keep[i];
+		cap_flag_value_t val = CAP_CLEAR;
+
+		if (cap_get_flag(cur_caps, cap, CAP_PERMITTED, &val) == 0 && val == CAP_SET) {
+			if (cap_set_flag(new_caps, CAP_PERMITTED, 1, &cap, CAP_SET) < 0)
+				return false;
+		}
+
+		val = CAP_CLEAR;
+		if (cap_get_flag(cur_caps, cap, CAP_EFFECTIVE, &val) == 0 && val == CAP_SET) {
+			if (cap_set_flag(new_caps, CAP_EFFECTIVE, 1, &cap, CAP_SET) < 0)
+				return false;
+		}
+	}
+
+	if (cap_set_proc(new_caps) < 0)
+		return false;
+
+	return true;
+}
+
+// Joins the namespace @ns of the process behind @ns_fd if it differs from ours.
+static bool forkfile_join_ns(int ns_fd, const char *ns, int flag)
+{
+	__do_close int fd = -EBADF;
+
+	fd = in_same_namespace(getpid(), ns_fd, ns);
+	if (fd == -EINVAL)
+		return true;
+
+	if (fd < 0)
+		return false;
+
+	return setns(fd, flag) == 0;
+}
 
 void forkfile(void)
 {
-	int ns_fd = -EBADF, pidfd = -EBADF, rootfs_fd = -EBADF;
+	__do_close int ns_fd = -EBADF;
+	int pidfd = -EBADF, rootfs_fd = -EBADF;
 	char *listenfd = NULL;
 	pid_t pid = 0;
 
@@ -42,6 +217,10 @@ void forkfile(void)
 		_exit(1);
 	}
 
+	// Initialize C library locale, NSS, and unwind support on the host before
+	// switching into the instance's root filesystem.
+	forkfile_init_libc();
+
 	// Get the container rootfs.
 	rootfs_fd = atoi(advance_arg(true));
 
@@ -58,6 +237,15 @@ void forkfile(void)
 
 	// Attach to the container.
 	if (ns_fd >= 0) {
+		// Parts of /proc follow the namespaces of the reader, so join those too.
+		if (!forkfile_join_ns(ns_fd, "net", CLONE_NEWNET) ||
+		    !forkfile_join_ns(ns_fd, "ipc", CLONE_NEWIPC) ||
+		    !forkfile_join_ns(ns_fd, "uts", CLONE_NEWUTS) ||
+		    !forkfile_join_ns(ns_fd, "cgroup", CLONE_NEWCGROUP)) {
+			error("error: setns");
+			_exit(1);
+		}
+
 		attach_userns_fd(ns_fd);
 
 		if (!change_namespaces(pidfd, ns_fd, CLONE_NEWNS)) {
@@ -65,13 +253,61 @@ void forkfile(void)
 			_exit(1);
 		}
 	} else {
+		struct lxc_mount_attr nodev_attr = {
+			.attr_set = MOUNT_ATTR_NODEV,
+		};
+		// Where the rootfs bind is mounted before it becomes the root.
+		// pivot_root() below detaches everything else, this included.
+		static const char bind_path[] = "/tmp";
+
+		// A stopped container's forkfile runs as root on the host with no device
+		// cgroup, so a device node in the instance's filesystem (from an imported
+		// image or backup) would open the matching host device. Make a nodev bind
+		// of the rootfs the root of a private mount namespace, so the kernel
+		// refuses to open any device node. This must happen before
+		// forkfile_drop_caps() drops CAP_SYS_ADMIN below.
+		//
+		// Enter the rootfs before unsharing, so that "." is this namespace's copy
+		// of it and can be used as the bind source.
 		if (fchdir(rootfs_fd) < 0) {
 			error("error: fchdir");
 			_exit(1);
 		}
 
-		if (chroot(".") < 0) {
-			error("error: chroot");
+		if (unshare(CLONE_NEWNS) < 0) {
+			error("error: unshare mount namespace");
+			_exit(1);
+		}
+
+		if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) {
+			error("error: make mounts private");
+			_exit(1);
+		}
+
+		if (mount(".", bind_path, NULL, MS_BIND | MS_REC, NULL) < 0) {
+			error("error: bind rootfs");
+			_exit(1);
+		}
+
+		if (lxd_mount_setattr(AT_FDCWD, bind_path, AT_RECURSIVE, &nodev_attr, sizeof(nodev_attr)) < 0) {
+			error("error: set rootfs nodev");
+			_exit(1);
+		}
+
+		// Make the bind the root and detach the old root, so this namespace does
+		// not keep other instances' mounts busy.
+		if (chdir(bind_path) < 0) {
+			error("error: chdir rootfs");
+			_exit(1);
+		}
+
+		if (syscall(SYS_pivot_root, ".", ".") < 0) {
+			error("error: pivot_root");
+			_exit(1);
+		}
+
+		if (umount2(".", MNT_DETACH) < 0) {
+			error("error: detach old root");
 			_exit(1);
 		}
 
@@ -79,6 +315,14 @@ void forkfile(void)
 			error("error: chdir");
 			_exit(1);
 		}
+	}
+
+	if (pidfd > STDERR_FILENO)
+		close_prot_errno_disarm(pidfd);
+
+	if (!forkfile_drop_caps()) {
+		error("error: drop capabilities");
+		_exit(1);
 	}
 }
 */
@@ -127,6 +371,9 @@ func (c *cmdForkfile) run(cmd *cobra.Command, args []string) error {
 	var mu sync.RWMutex
 	var connections uint64
 	var transactions uint64
+
+	// Avoid reading /etc/localtime or /usr/share/zoneinfo inside the instance.
+	time.Local = time.UTC
 
 	// Convert the listener FD number.
 	listenFD, err := strconv.Atoi(args[0])

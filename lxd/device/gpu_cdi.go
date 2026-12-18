@@ -22,12 +22,12 @@ import (
 
 // cdiHooksFilePath returns the path to the CDI hooks file for the named device.
 func cdiHooksFilePath(devicesPath, devName string) string {
-	return filepath.Join(devicesPath, devName+cdi.CDIHooksFileSuffix)
+	return filepath.Join(devicesPath, deviceConfig.FileName(devName)+cdi.CDIHooksFileSuffix)
 }
 
 // cdiConfigDevicesFilePath returns the path to the CDI config devices file for the named device.
 func cdiConfigDevicesFilePath(devicesPath, devName string) string {
-	return filepath.Join(devicesPath, devName+cdi.CDIConfigDevicesFileSuffix)
+	return filepath.Join(devicesPath, deviceConfig.FileName(devName)+cdi.CDIConfigDevicesFileSuffix)
 }
 
 // startCDIDevices starts all the devices given in a CDI specification:
@@ -58,7 +58,7 @@ func startCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *
 		}
 
 		// Remove the CDI device files (both unix-char and disk devices as long as JSON CDI metadata files).
-		if strings.HasPrefix(e.Name(), filesystem.PathNameEncode(cdi.CDIUnixPrefix+"."+d.name+".")) ||
+		if unixDeviceIsOurFile(e.Name(), cdi.CDIUnixPrefix, d.name, "") ||
 			strings.HasPrefix(e.Name(), filesystem.PathNameEncode(cdi.CDIDiskPrefix+"."+d.name+".")) ||
 			path == hooksFilePath || path == deviceConfigFilePath {
 			err = os.Remove(path)
@@ -112,8 +112,8 @@ func startCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *
 	}
 
 	// Create the devices directory if missing.
-	err = os.Mkdir(devicesPath, 0711)
-	if err != nil && !errors.Is(err, fs.ErrExist) {
+	err = createDevicesDir(d.inst)
+	if err != nil {
 		return err
 	}
 
