@@ -892,10 +892,21 @@ container_devices_proxy_stop_during_start() {
       fi
     done
 
-    lxc config device remove proxyTester proxyDev
+    # On 5.21 the instance can be listed as stopped while its stop operation still runs, which refuses changes.
+    for _ in $(seq 20); do
+      lxc config device remove proxyTester proxyDev && break
+      sleep 0.5
+    done
+
+    ! lxc config device get proxyTester proxyDev type || false
   done
 
-  lxc delete -f proxyTester
+  for _ in $(seq 20); do
+    lxc delete -f proxyTester && break
+    sleep 0.5
+  done
+
+  ! lxc info proxyTester || false
   lxc network delete "${netName}"
 }
 
