@@ -2,6 +2,7 @@ package device
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -11,7 +12,7 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
-	liblxc "gopkg.in/lxc/go-lxc.v2"
+	log "gopkg.in/inconshreveable/log15.v2"
 
 	"github.com/canonical/lxd/lxd/apparmor"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
@@ -200,6 +201,18 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 				return nil // Don't proceed with forkproxy setup.
 			}
 
+			// Don't spawn forkproxy for an instance that already stopped.
+			// Its device stop may have run already, so clean up anything left behind.
+			if d.inst.InitPID() <= 0 {
+				d.logger.Debug("Instance stopped before proxy device start, stopping device")
+				_, err = d.Stop()
+				if err != nil {
+					d.logger.Warn("Failed stopping proxy device after the instance stopped", log.Ctx{"err": err})
+				}
+
+				return nil
+			}
+
 			proxyValues, err := d.setupProxyProcInfo()
 			if err != nil {
 				return err
@@ -246,38 +259,105 @@ func (d *proxy) Start() (*deviceConfig.RunConfig, error) {
 				return fmt.Errorf("Failed to start device %q: Failed running: %s %s: %w", d.name, command, strings.Join(forkproxyargs, " "), err)
 			}
 
+			// Save the process details straight away so that a concurrent device stop can find and
+			// kill the process, even if it happens before forkproxy reports that it started.
+			saveErr := p.Save(pidPath)
+
+			// Check whether the instance is still running using its pidfd (if available).
+			// If it stopped in the meantime, the device stop may already have run.
+			// This is best-effort: the pidfd is only available when pidfds are supported, and a just
+			// exited but unreaped init still passes. The post-start hook below is the backstop.
+			var initErr error
+			if len(proxyValues.inheritFds) > 0 {
+				initErr = shared.PidfdSendSignal(int(proxyValues.inheritFds[0].Fd()), 0, 0)
+			}
+
 			for _, file := range proxyValues.inheritFds {
 				file.Close()
+			}
+
+			if saveErr != nil {
+				// Kill process if started, but could not save the file.
+				err = p.Stop()
+				if err != nil {
+					return fmt.Errorf("Could not kill subprocess while handling saving error: %s: %s", saveErr, err)
+				}
+
+				_ = apparmor.ForkproxyUnload(d.state.OS, d.inst, d)
+
+				return fmt.Errorf("Failed to start device %q: Failed saving subprocess details: %w", d.name, saveErr)
+			}
+
+			if initErr != nil {
+				// The instance stopped during setup, don't leave the process behind.
+				// This is not an error as there is nothing left to start the device for.
+				d.logger.Debug("Instance stopped during proxy device start, stopping device", log.Ctx{"err": initErr})
+				_ = p.Stop()
+				_, err = d.Stop()
+				if err != nil {
+					d.logger.Warn("Failed stopping proxy device after the instance stopped", log.Ctx{"err": err})
+				}
+
+				return nil
 			}
 
 			// Poll log file a few times until we see "Started" to indicate successful start.
 			for i := 0; i < 10; i++ {
 				started, err := d.checkProcStarted(logPath)
 				if err != nil {
-					p.Stop()
+					// Stop the process we spawned even if the device state file was replaced.
+					_ = p.Stop()
+					_, _ = d.Stop()
+
+					// Errors are expected if the instance is gone, e.g. its namespaces cannot be opened.
+					if d.inst.InitPID() <= 0 {
+						return nil
+					}
+
 					return fmt.Errorf("Error occurred when starting proxy device: %s", err)
 				}
 
 				if started {
-					err = p.Save(pidPath)
-					if err != nil {
-						// Kill Process if started, but could not save the file
-						err2 := p.Stop()
-						if err != nil {
-							return fmt.Errorf("Could not kill subprocess while handling saving error: %s: %s", err, err2)
-						}
-
-						return fmt.Errorf("Failed to start device %q: Failed saving subprocess details: %w", d.name, err)
-					}
-
 					return nil
 				}
 
-				time.Sleep(time.Second)
+				// Wait for a second, but stop waiting early if forkproxy exited.
+				waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+				_, waitErr := p.Wait(waitCtx)
+				waitCancel()
+				if !errors.Is(waitErr, context.DeadlineExceeded) {
+					break
+				}
 			}
 
-			p.Stop()
+			// Stop the process we spawned even if the device state file was replaced.
+			_ = p.Stop()
+			_, _ = d.Stop()
+
+			// There is nothing left to start the device for if the instance is gone.
+			if d.inst.InitPID() <= 0 {
+				return nil
+			}
+
+			// forkproxy may have exited before its error was logged on the last check, so check the log once more.
+			_, err = d.checkProcStarted(logPath)
+			if err != nil {
+				return fmt.Errorf("Error occurred when starting proxy device: %s", err)
+			}
+
 			return fmt.Errorf("Failed to start device %q: Please look in %s", d.name, logPath)
+		},
+		func() error {
+			// If the instance stopped while the device was being set up, the device stop may have run
+			// before the NAT rules or the proxy process were set up. Clean them up now.
+			if d.inst.InitPID() <= 0 {
+				_, err := d.Stop()
+				if err != nil {
+					d.logger.Warn("Failed stopping proxy device after the instance stopped", log.Ctx{"err": err})
+				}
+			}
+
+			return nil
 		},
 	}
 
@@ -456,25 +536,20 @@ func (d *proxy) rewriteHostAddr(addr string) string {
 }
 
 func (d *proxy) setupProxyProcInfo() (*proxyProcInfo, error) {
-	cname := project.Instance(d.inst.Project(), d.inst.Name())
-	cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
-	if err != nil {
-		return nil, err
+	// Go through the instance, which checks that the LXC monitor answering is the container's own.
+	c, ok := d.inst.(instance.Container)
+	if !ok {
+		return nil, errors.New("Instance is not a container")
 	}
 
-	// Discard any config liblxc loaded from the (untrusted) instance volume.
-	cc.ClearConfig()
-
-	defer cc.Release()
-
-	containerPid := strconv.Itoa(cc.InitPid())
+	containerPid := strconv.Itoa(c.InitPID())
 	lxdPid := strconv.Itoa(os.Getpid())
 
 	containerPidFd := -1
 	lxdPidFd := -1
 	var inheritFd []*os.File
 	if d.state.OS.PidFds {
-		cPidFd, err := cc.InitPidFd()
+		cPidFd, err := c.InitPidFd()
 		if err == nil {
 			dPidFd, err := shared.PidFdOpen(os.Getpid(), 0)
 			if err == nil {
@@ -528,7 +603,7 @@ func (d *proxy) setupProxyProcInfo() (*proxyProcInfo, error) {
 		listenAddrMode: listenAddrMode,
 		securityGID:    d.config["security.gid"],
 		securityUID:    d.config["security.uid"],
-		proxyProtocol:  d.config["proxy_protocol"],
+		proxyProtocol:  strconv.FormatBool(shared.IsTrue(d.config["proxy_protocol"])),
 		inheritFds:     inheritFd,
 	}
 

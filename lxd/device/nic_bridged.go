@@ -1,7 +1,6 @@
 package device
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
@@ -693,6 +692,12 @@ func (d *nicBridged) setupHostFilters(oldConfig deviceConfig.Device) error {
 		}
 	}
 
+	// Check the filters can be enforced on the parent before clearing existing rules.
+	err := d.checkFiltersSupported()
+	if err != nil {
+		return err
+	}
+
 	// Remove any old network filters if non-empty oldConfig supplied as part of update.
 	if oldConfig != nil && (shared.IsTrue(oldConfig["security.mac_filtering"]) || shared.IsTrue(oldConfig["security.ipv4_filtering"]) || shared.IsTrue(oldConfig["security.ipv6_filtering"])) {
 		d.removeFilters(oldConfig)
@@ -772,6 +777,32 @@ func (d *nicBridged) removeFilters(m deviceConfig.Device) {
 	}
 }
 
+// checkFiltersSupported checks that the enabled filters can be enforced on the parent.
+// IP filtering relies on the bridge netfilter hooks, which traffic on Open vSwitch bridges doesn't go through.
+// MAC filtering is still enforced for the source MAC by the nftables ingress chain on the host interface,
+// while the xtables driver has no rules that apply outside of a native bridge.
+func (d *nicBridged) checkFiltersSupported() error {
+	macFiltering := shared.IsTrue(d.config["security.mac_filtering"])
+	ipFiltering := shared.IsTrue(d.config["security.ipv4_filtering"]) || shared.IsTrue(d.config["security.ipv6_filtering"])
+	if !macFiltering && !ipFiltering {
+		return nil
+	}
+
+	if d.config["parent"] == "" || network.IsNativeBridge(d.config["parent"]) {
+		return nil
+	}
+
+	if ipFiltering {
+		return fmt.Errorf("Failed setting network filters: IP filtering requires parent %q to be a native Linux bridge", d.config["parent"])
+	}
+
+	if d.state.Firewall.String() != "nftables" {
+		return fmt.Errorf("Failed setting network filters: MAC filtering on parent %q that is not a native Linux bridge requires the nftables firewall driver", d.config["parent"])
+	}
+
+	return nil
+}
+
 // setFilters sets up any network level filters defined for the instance.
 // These are controlled by the security.mac_filtering, security.ipv4_Filtering and security.ipv6_filtering config keys.
 func (d *nicBridged) setFilters() (err error) {
@@ -785,6 +816,10 @@ func (d *nicBridged) setFilters() (err error) {
 
 	if d.config["parent"] == "" {
 		return fmt.Errorf("Failed to set network filters: require parent defined")
+	}
+
+	if !network.IsNativeBridge(d.config["parent"]) {
+		d.logger.Warn("MAC filtering only enforces the source MAC on a parent that is not a native Linux bridge", log.Ctx{"parent": d.config["parent"]})
 	}
 
 	// Parse device config.
@@ -925,7 +960,7 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 
 	var dstDUID string
 	errs := []error{}
-	scanner := bufio.NewScanner(file)
+	scanner := dnsmasq.NewLeaseScanner(file)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		fieldsLen := len(fields)

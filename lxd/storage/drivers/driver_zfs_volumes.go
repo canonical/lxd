@@ -440,20 +440,21 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 			}
 
 			// Scan the received filesystem volume and its snapshots (including VM config volumes).
-			isImage := v.volType != VolumeTypeCustom
-			scan := func(mountPath string, _ *operations.Operation) error {
-				return filesystem.SecurityScan(mountPath, isImage)
+			scan := func(scanVol Volume) func(mountPath string, _ *operations.Operation) error {
+				return func(mountPath string, _ *operations.Operation) error {
+					return securityScanVolume(d, scanVol, mountPath)
+				}
 			}
 
 			for _, snapName := range srcBackup.Snapshots {
 				snapVol := NewVolume(d, d.name, v.volType, v.contentType, GetSnapshotVolumeName(v.name, snapName), v.config, v.poolConfig)
-				err = snapVol.MountTask(scan, op)
+				err = snapVol.MountTask(scan(snapVol), op)
 				if err != nil {
 					return nil, nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
 				}
 			}
 
-			err = v.MountTask(scan, op)
+			err = v.MountTask(scan(v), op)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -719,6 +720,12 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 		}
 	}
 
+	revert := revert.New()
+	defer revert.Fail()
+
+	// Delete the volume on failure if the migration created it, as the custom volume migration caller does not.
+	revert.Add(revertNewVolume(d, vol, op))
+
 	// Handle zfs send/receive migration.
 	if len(volTargetArgs.Snapshots) > 0 {
 		// Create the parent directory.
@@ -776,6 +783,11 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 
 	// Remove any snapshots that were transferred but are not needed.
 	for _, entry := range entries {
+		// Refuse a dataset received below the volume, as only snapshots of the volume are expected.
+		if !strings.HasPrefix(entry, "@") {
+			return fmt.Errorf("Received unexpected dataset %q below volume %q", entry, vol.name)
+		}
+
 		if !keepDataset(entry) {
 			_, err := shared.RunCommand("zfs", "destroy", fmt.Sprintf("%s%s", d.dataset(vol, false), entry))
 			if err != nil {
@@ -808,8 +820,33 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 		if err != nil {
 			return err
 		}
+
+		// Scan the received filesystem volume and its snapshots (including VM config volumes).
+		scan := func(v Volume) func(mountPath string, _ *operations.Operation) error {
+			return func(mountPath string, _ *operations.Operation) error {
+				return securityScanVolume(d, v, mountPath)
+			}
+		}
+
+		for _, snapName := range volTargetArgs.Snapshots {
+			snapVol, err := vol.NewSnapshot(snapName)
+			if err != nil {
+				return err
+			}
+
+			err = snapVol.MountTask(scan(snapVol), op)
+			if err != nil {
+				return fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+			}
+		}
+
+		err = vol.MountTask(scan(vol), op)
+		if err != nil {
+			return err
+		}
 	}
 
+	revert.Success()
 	return nil
 }
 

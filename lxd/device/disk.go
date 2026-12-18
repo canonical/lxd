@@ -689,6 +689,13 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 				}
 				revert.Add(revertFunc)
 
+				// The share stays mounted on the host while the VM runs, and only virtiofsd and virtfs-proxy-helper need it.
+				// Setuid files and device nodes that the guest puts on it must not take effect on the host.
+				err = filesystem.SetMountNoSuidNoDev(srcPath)
+				if err != nil {
+					return nil, err
+				}
+
 				mount.TargetPath = d.config["path"]
 				mount.FSType = "9p"
 
@@ -1172,11 +1179,9 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 	}
 
 	// Create the devices directory if missing.
-	if !shared.PathExists(d.inst.DevicesPath()) {
-		err := os.Mkdir(d.inst.DevicesPath(), 0711)
-		if err != nil {
-			return nil, "", false, err
-		}
+	err := createDevicesDir(d.inst)
+	if err != nil {
+		return nil, "", false, err
 	}
 
 	// Clean any existing entry.
@@ -1203,7 +1208,7 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 	}
 
 	// Mount the fs.
-	err := DiskMount(srcPath, devPath, isReadOnly, isRecursive, d.config["propagation"], mntOptions, fsName)
+	err = DiskMount(srcPath, devPath, isReadOnly, isRecursive, d.config["propagation"], mntOptions, fsName)
 	if err != nil {
 		return nil, "", false, err
 	}

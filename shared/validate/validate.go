@@ -895,3 +895,74 @@ func ValidateSHA256Hex(value string) error {
 
 	return IsLowercaseHex(value)
 }
+
+// MaxCPUSetValue is the upper bound (exclusive) for CPU IDs and CPU counts in a CPU set.
+// It matches the largest NR_CPUS supported by the Linux kernel.
+const MaxCPUSetValue = 8192
+
+// IsValidCPUSet checks value is a valid CPU set.
+func IsValidCPUSet(value string) error {
+	// Validate the CPU set syntax.
+	match, _ := regexp.MatchString("^([0-9]+([,-][0-9]+)?)(,[0-9]+([,-][0-9]+)*)?$", value)
+	if !match {
+		return fmt.Errorf("Invalid CPU limit syntax")
+	}
+
+	cpus := make(map[int64]int)
+	chunks := strings.Split(value, ",")
+
+	for _, chunk := range chunks {
+		if strings.Contains(chunk, "-") {
+			// Range
+			fields := strings.SplitN(chunk, "-", 2)
+			if len(fields) != 2 {
+				return fmt.Errorf("Invalid cpuset value: %s", value)
+			}
+
+			low, err := strconv.ParseInt(fields[0], 10, 64)
+			if err != nil {
+				return fmt.Errorf("Invalid cpuset value: %s", value)
+			}
+
+			high, err := strconv.ParseInt(fields[1], 10, 64)
+			if err != nil {
+				return fmt.Errorf("Invalid cpuset value: %s", value)
+			}
+
+			// Reject reversed ranges as they would result in an empty CPU set.
+			if low > high {
+				return fmt.Errorf("Invalid cpuset range: %s", chunk)
+			}
+
+			// Bound the range to avoid unbounded loops and allocations.
+			if high >= MaxCPUSetValue {
+				return fmt.Errorf("CPU value too large in %q (must be lower than %d)", chunk, MaxCPUSetValue)
+			}
+
+			for i := low; i <= high; i++ {
+				cpus[i]++
+			}
+		} else {
+			// Simple entry
+			nr, err := strconv.ParseInt(chunk, 10, 64)
+			if err != nil {
+				return fmt.Errorf("Invalid cpuset value: %s", value)
+			}
+
+			if nr >= MaxCPUSetValue {
+				return fmt.Errorf("CPU value too large in %q (must be lower than %d)", chunk, MaxCPUSetValue)
+			}
+
+			cpus[nr]++
+		}
+	}
+
+	for i := range cpus {
+		// The CPU was specified more than once, e.g. 1-3,3.
+		if cpus[i] > 1 {
+			return fmt.Errorf("Cannot define CPU multiple times")
+		}
+	}
+
+	return nil
+}

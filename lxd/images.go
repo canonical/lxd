@@ -536,6 +536,16 @@ func imgPostURLInfo(d *Daemon, r *http.Request, req api.ImagesPost, op *operatio
 	return info, nil
 }
 
+// cloneProperties returns a non-nil copy of the given properties.
+func cloneProperties(props map[string]string) map[string]string {
+	properties := make(map[string]string, len(props))
+	for k, v := range props {
+		properties[k] = v
+	}
+
+	return properties
+}
+
 func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string, post *os.File) (*api.Image, error) {
 	info := api.Image{}
 	var imageMeta *api.ImageMetadata
@@ -657,7 +667,7 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 	info.CreatedAt = time.Unix(imageMeta.CreationDate, 0)
 	info.ExpiresAt = time.Unix(imageMeta.ExpiryDate, 0)
 
-	info.Properties = imageMeta.Properties
+	info.Properties = cloneProperties(imageMeta.Properties)
 	if len(propHeaders) > 0 {
 		for _, ph := range propHeaders {
 			p, _ := url.ParseQuery(ph)
@@ -891,6 +901,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return err
 	})
 	if err != nil {
+		cleanup(builddir, post)
 		return response.SmartError(err)
 	}
 
@@ -915,6 +926,11 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		imageUpload = true
+	}
+
+	if !imageUpload && req.Source == nil {
+		cleanup(builddir, post)
+		return response.BadRequest(fmt.Errorf("Image source is required"))
 	}
 
 	if !imageUpload && !shared.StringInSlice(req.Source.Type, []string{"container", "instance", "virtual-machine", "snapshot", "image", "url"}) {
@@ -1084,7 +1100,12 @@ func getImageMetadata(ctx context.Context, sysOS *sys.OS, fname string) (*api.Im
 				return nil, "unknown", fmt.Errorf("Cannot read non-regular file %q", hdr.Name)
 			}
 
-			err = yaml.NewDecoder(tr).Decode(&result)
+			// The size limit is per file and decoding another metadata.yaml into result merges with the first one.
+			if hasMeta {
+				return nil, "unknown", errors.New("Metadata tarball has more than one metadata.yaml")
+			}
+
+			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&result)
 			if err != nil {
 				return nil, "unknown", err
 			}

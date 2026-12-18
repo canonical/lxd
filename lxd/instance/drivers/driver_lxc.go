@@ -290,6 +290,7 @@ func lxcCreate(s *state.State, args db.InstanceArgs, volumeConfig map[string]str
 	if !d.IsPrivileged() {
 		idmap, base, err = findIdmap(
 			s,
+			d.project,
 			args.Name,
 			d.expandedConfig["security.idmap.isolated"],
 			d.expandedConfig["security.idmap.base"],
@@ -501,7 +502,7 @@ func idmapSize(state *state.State, isolatedStr string, size string) (int64, erro
 
 var idmapLock sync.Mutex
 
-func findIdmap(state *state.State, cName string, isolatedStr string, configBase string, configSize string, rawIdmap string) (*idmap.IdmapSet, int64, error) {
+func findIdmap(state *state.State, cProject string, cName string, isolatedStr string, configBase string, configSize string, rawIdmap string) (*idmap.IdmapSet, int64, error) {
 	isolated := false
 	if shared.IsTrue(isolatedStr) {
 		isolated = true
@@ -577,10 +578,8 @@ func findIdmap(state *state.State, cName string, isolatedStr string, configBase 
 			continue
 		}
 
-		name := container.Name()
-
-		/* Don't change our map Just Because. */
-		if name == cName {
+		/* Don't change our map Just Because. Instance names are only unique within a project. */
+		if container.Project() == cProject && container.Name() == cName {
 			continue
 		}
 
@@ -610,36 +609,18 @@ func findIdmap(state *state.State, cName string, isolatedStr string, configBase 
 
 	sort.Sort(mapentries)
 
-	for i := range mapentries {
-		if i == 0 {
-			if mapentries[0].Hostid < offset+size {
-				offset = mapentries[0].Hostid + mapentries[0].Maprange
-				continue
-			}
-
-			set, err := mkIdmap(offset, size)
-			if err != nil && err == idmap.ErrHostIdIsSubId {
-				return nil, 0, err
-			}
-
-			return set, offset, nil
-		}
-
-		if mapentries[i-1].Hostid+mapentries[i-1].Maprange > offset {
-			offset = mapentries[i-1].Hostid + mapentries[i-1].Maprange
+	// Find the first gap that fits, only ever moving the offset up.
+	for _, entry := range mapentries {
+		// Skip ranges ending below the offset, such as those of containers recording a base of 0.
+		if entry.Hostid+entry.Maprange <= offset {
 			continue
 		}
 
-		offset = mapentries[i-1].Hostid + mapentries[i-1].Maprange
-		if offset+size < mapentries[i].Hostid {
-			set, err := mkIdmap(offset, size)
-			if err != nil && err == idmap.ErrHostIdIsSubId {
-				return nil, 0, err
-			}
-
-			return set, offset, nil
+		if offset+size <= entry.Hostid {
+			break
 		}
-		offset = mapentries[i].Hostid + mapentries[i].Maprange
+
+		offset = entry.Hostid + entry.Maprange
 	}
 
 	if offset+size < state.OS.IdmapSet.Idmap[0].Hostid+state.OS.IdmapSet.Idmap[0].Maprange {
@@ -1600,8 +1581,14 @@ func (d *lxc) deviceAttachNIC(configCopy map[string]string, netIF []deviceConfig
 		return err
 	}
 
-	// Add the interface to the container.
-	err = d.c.AttachInterface(devName, configCopy["name"])
+	// Add the interface to the container, liblxc moves it into the namespace of the PID its LXC monitor reports.
+	running, err := d.monitorQuery(func() error {
+		return d.c.AttachInterface(devName, configCopy["name"])
+	})
+	if err == nil && !running {
+		err = errors.New("Instance is not running")
+	}
+
 	if err != nil {
 		return fmt.Errorf("Failed to attach interface: %s to %s: %s", devName, configCopy["name"], err)
 	}
@@ -2088,14 +2075,17 @@ func (d *lxc) startCommon() (string, []func() error, error) {
 		return "", nil, err
 	}
 
-	err = os.MkdirAll(d.DevicesPath(), 0711)
-	if err != nil {
-		return "", nil, err
-	}
+	// Only root in the container needs to traverse the devices and shared mounts directories.
+	for _, dirPath := range []string{d.DevicesPath(), d.ShmountsPath()} {
+		err = os.MkdirAll(dirPath, 0710)
+		if err != nil {
+			return "", nil, err
+		}
 
-	err = os.MkdirAll(d.ShmountsPath(), 0711)
-	if err != nil {
-		return "", nil, err
+		err = instance.RestrictContainerHostDir(dirPath, nextIdmap)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 
 	volatileSet := make(map[string]string)
@@ -3242,19 +3232,36 @@ func (d *lxc) getLxcState() (liblxc.State, error) {
 		return liblxc.StateMap["STOPPED"], nil
 	}
 
-	monitor := make(chan liblxc.State, 1)
+	var lxcState liblxc.State
 
-	go func(c *liblxc.Container) {
-		monitor <- c.State()
-	}(d.c)
+	// The container can only be running if its own LXC monitor is the one answering.
+	running, err := d.monitorQuery(func() error {
+		monitor := make(chan liblxc.State, 1)
 
-	select {
-	case state := <-monitor:
-		return state, nil
-	case <-time.After(5 * time.Second):
-		return liblxc.StateMap["FROZEN"], fmt.Errorf("Monitor is unresponsive")
+		go func(c *liblxc.Container) {
+			monitor <- c.State()
+		}(d.c)
+
+		select {
+		case lxcState = <-monitor:
+			return nil
+		case <-time.After(5 * time.Second):
+			return errMonitorUnresponsive
+		}
+	})
+	if errors.Is(err, errMonitorUnresponsive) {
+		return liblxc.StateMap["FROZEN"], err
 	}
+
+	if err != nil || !running {
+		return liblxc.StateMap["STOPPED"], err
+	}
+
+	return lxcState, nil
 }
+
+// errMonitorUnresponsive is returned when the LXC monitor does not answer a state query in time.
+var errMonitorUnresponsive = errors.New("Monitor is unresponsive")
 
 // Render renders the state of the instance.
 func (d *lxc) Render(options ...func(response interface{}) error) (interface{}, interface{}, error) {
@@ -4205,6 +4212,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 			// update the idmap
 			idmap, base, err = findIdmap(
 				d.state,
+				d.Project(),
 				d.Name(),
 				d.expandedConfig["security.idmap.isolated"],
 				d.expandedConfig["security.idmap.base"],
@@ -5975,18 +5983,66 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		return nil, err
 	}
 
-	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus}
-	err = cmd.Start()
-	wStatus.Close()
+	// Setup the PIPE holding the command back until the LXC monitor has been checked.
+	rGate, wGate, err := os.Pipe()
 	if err != nil {
+		wStatus.Close()
 		return nil, err
 	}
 
-	attachedPid := shared.ReadPid(rStatus)
+	defer func() { _ = wStatus.Close() }()
+	defer func() { _ = rGate.Close() }()
+	defer func() { _ = wGate.Close() }()
+
+	var attachedPid int
+
+	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, rGate}
+
+	// liblxc attaches to the PID reported by the LXC monitor, so that must be the container's own.
+	running, err := d.monitorQuery(func() error {
+		err := cmd.Start()
+		_ = wStatus.Close()
+		_ = rGate.Close()
+		if err != nil {
+			return err
+		}
+
+		attachedPid = shared.ReadPid(rStatus)
+
+		return nil
+	})
+	if err == nil && !running {
+		err = errors.New("Instance is not running")
+	}
+
+	if err != nil {
+		// Kill the attached child while it still waits on the gate, then let forkexec reap it.
+		if attachedPid > 0 {
+			_ = unix.Kill(attachedPid, unix.SIGKILL)
+		}
+
+		_ = wGate.Close()
+
+		if cmd.Process != nil {
+			_ = cmd.Wait()
+		}
+
+		return nil, err
+	}
+
 	if attachedPid <= 0 {
 		cmd.Wait()
 		d.logger.Error("Failed to retrieve PID of executing child process")
 		return nil, fmt.Errorf("Failed to retrieve PID of executing child process")
+	}
+
+	// Let the command run.
+	_, err = wGate.Write([]byte{0})
+	_ = wGate.Close()
+	if err != nil {
+		_ = unix.Kill(attachedPid, unix.SIGKILL)
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("Failed starting the command: %w", err)
 	}
 	d.logger.Debug("Retrieved PID of executing child process", log.Ctx{"attachedPid": attachedPid})
 
@@ -6424,6 +6480,11 @@ func (d *lxc) insertMountLXD(source, target, fstype string, flags int, mntnsPID 
 }
 
 func (d *lxc) insertMountLXC(source, target, fstype string, flags int) error {
+	// liblxc trusts whatever answers on the command socket, so check the monitor first.
+	if d.InitPID() <= 0 {
+		return errors.New("Cannot insert mount into stopped container")
+	}
+
 	cname := project.Instance(d.Project(), d.Name())
 	configPath := filepath.Join(d.LogPath(), "lxc.conf")
 	if fstype == "" {
@@ -6873,6 +6934,35 @@ func (d *lxc) IsRunning() bool {
 	return d.isRunningStatusCode(d.statusCode())
 }
 
+// monitorQuery runs a liblxc query of the container's LXC monitor and returns false if the container is not running.
+func (d *lxc) monitorQuery(query func() error) (bool, error) {
+	return lxcMonitorQuery(d.state.OS.LxcPath, project.Instance(d.Project(), d.Name()), query)
+}
+
+// monitorFd runs a liblxc query of the container's LXC monitor returning a file descriptor.
+func (d *lxc) monitorFd(query func() (*os.File, error)) (*os.File, error) {
+	var f *os.File
+
+	running, err := d.monitorQuery(func() error {
+		var err error
+		f, err = query()
+		return err
+	})
+	if err == nil && !running {
+		err = errors.New("Instance is not running")
+	}
+
+	if err != nil {
+		if f != nil {
+			_ = f.Close()
+		}
+
+		return nil, err
+	}
+
+	return f, nil
+}
+
 // InitPID returns PID of init process.
 func (d *lxc) InitPID() int {
 	// Load the go-lxc struct
@@ -6881,7 +6971,21 @@ func (d *lxc) InitPID() int {
 		return -1
 	}
 
-	return d.c.InitPid()
+	pid := -1
+	running, err := d.monitorQuery(func() error {
+		pid = d.c.InitPid()
+		return nil
+	})
+	if err != nil {
+		d.logger.Warn("Failed getting the init PID from the LXC monitor", log.Ctx{"err": err})
+		return -1
+	}
+
+	if !running {
+		return -1
+	}
+
+	return pid
 }
 
 // InitPidFd returns pidfd of init process.
@@ -6892,7 +6996,7 @@ func (d *lxc) InitPidFd() (*os.File, error) {
 		return nil, err
 	}
 
-	return d.c.InitPidFd()
+	return d.monitorFd(d.c.InitPidFd)
 }
 
 // DevptsFd returns dirfd of devpts mount.
@@ -6908,7 +7012,7 @@ func (d *lxc) DevptsFd() (*os.File, error) {
 		return nil, fmt.Errorf("Missing devpts_fd extension")
 	}
 
-	return d.c.DevptsFd()
+	return d.monitorFd(d.c.DevptsFd)
 }
 
 // CurrentIdmap returns current IDMAP.

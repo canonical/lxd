@@ -91,7 +91,8 @@ func llistxattr(path string, list []byte) (sz int, err error) {
 
 // GetAllXattr retrieves all extended attributes associated with a file,
 // directory or symbolic link.
-func GetAllXattr(path string) (xattrs map[string]string, err error) {
+// It fails once the names and values add up to more than maxSize bytes.
+func GetAllXattr(path string, maxSize int) (xattrs map[string]string, err error) {
 	e1 := fmt.Errorf("Extended attributes changed during retrieval")
 
 	// Call llistxattr() twice: First, to determine the size of the buffer
@@ -130,6 +131,7 @@ func GetAllXattr(path string) (xattrs map[string]string, err error) {
 		split = split[:len(split)-1]
 	}
 
+	size := 0
 	xattrs = make(map[string]string, len(split))
 
 	for _, x := range split {
@@ -142,6 +144,11 @@ func GetAllXattr(path string) (xattrs map[string]string, err error) {
 		pre, err = unix.Getxattr(path, xattr, nil)
 		if err != nil || pre < 0 {
 			return nil, err
+		}
+
+		size += len(xattr) + pre
+		if size > maxSize {
+			return nil, fmt.Errorf("Extended attributes of %q exceed %d bytes", path, maxSize)
 		}
 
 		dest = make([]byte, pre)

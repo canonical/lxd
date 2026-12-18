@@ -1243,7 +1243,8 @@ func (c *migrationSink) Do(state *state.State, revert *revert.Reverter, migrateO
 		select {
 		case err = <-restore:
 			if err != nil {
-				disconnector()
+				// Tell the source why the transfer failed so that it can report it in push mode.
+				controller(err)
 				return err
 			}
 			controller(err)

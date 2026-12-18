@@ -345,9 +345,9 @@ ipv4.address             | string  | -                 | no       | no      | An
 ipv6.address             | string  | -                 | no       | no      | An IPv6 address to assign to the instance through DHCP
 ipv4.routes              | string  | -                 | no       | no      | Comma delimited list of IPv4 static routes to add on host to NIC
 ipv6.routes              | string  | -                 | no       | no      | Comma delimited list of IPv6 static routes to add on host to NIC
-security.mac\_filtering  | boolean | false             | no       | no      | Prevent the instance from spoofing another's MAC address
-security.ipv4\_filtering | boolean | false             | no       | no      | Prevent the instance from spoofing another's IPv4 address (enables mac\_filtering)
-security.ipv6\_filtering | boolean | false             | no       | no      | Prevent the instance from spoofing another's IPv6 address (enables mac\_filtering)
+security.mac\_filtering  | boolean | false             | no       | no      | Prevent the instance from spoofing another's MAC address (on an Open vSwitch bridge, only enforces the source MAC address and requires the `nftables` firewall driver)
+security.ipv4\_filtering | boolean | false             | no       | no      | Prevent the instance from spoofing another's IPv4 address (enables mac\_filtering, requires a native Linux bridge)
+security.ipv6\_filtering | boolean | false             | no       | no      | Prevent the instance from spoofing another's IPv6 address (enables mac\_filtering, requires a native Linux bridge)
 maas.subnet.ipv4         | string  | -                 | no       | yes     | MAAS IPv4 subnet to register the instance in
 maas.subnet.ipv6         | string  | -                 | no       | yes     | MAAS IPv6 subnet to register the instance in
 boot.priority            | integer | -                 | no       | no      | Boot priority for VMs (higher boots first)
@@ -889,8 +889,9 @@ connect=tcp:[2001:db8::1]:80
 You can specify that the connect address should be the IP of the instance by setting the connect IP to the wildcard
 address (`0.0.0.0` for IPv4 and `[::]` for IPv6).
 
-The listen address can also use wildcard addresses when using non-NAT mode. However when using `nat` mode you must
-specify an IP address on the LXD host.
+The listen address can also use wildcard addresses when using non-NAT mode.
+`0.0.0.0` listens on IPv4 only; use `[::]` to listen on both IPv4 and IPv6.
+However when using `nat` mode you must specify an IP address on the LXD host.
 
 Key             | Type      | Default       | Required  | Description
 :--             | :--       | :--           | :--       | :--

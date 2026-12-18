@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
+	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/state"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
 	"github.com/canonical/lxd/shared"
@@ -181,12 +182,10 @@ func UnixDeviceCreate(s *state.State, idmapSet *idmap.IdmapSet, devicesPath stri
 		}
 	}
 
-	// Create the devices directory if missing.
-	if !shared.PathExists(devicesPath) {
-		os.Mkdir(devicesPath, 0711)
-		if err != nil {
-			return nil, fmt.Errorf("Failed to create devices path: %s", err)
-		}
+	// Create the devices directory if missing, restricted to container root as unix devices are for containers.
+	err = instance.CreateContainerHostDir(devicesPath, idmapSet)
+	if err != nil {
+		return nil, fmt.Errorf("Failed creating devices path: %w", err)
 	}
 
 	destPath := unixDeviceDestPath(m)

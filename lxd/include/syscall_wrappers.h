@@ -54,6 +54,12 @@ static inline int move_mount(int from_dfd, const char *from_pathname, int to_dfd
 		       to_pathname, flags);
 }
 
+// The libc faccessat() wrapper does not always pass AT_EACCESS to the kernel.
+static inline int lxd_faccessat2(int dfd, const char *path, int mode, int flags)
+{
+	return syscall(__NR_faccessat2, dfd, path, mode, flags);
+}
+
 /* arg1 of prctl() */
 #ifndef PR_SCHED_CORE
 #define PR_SCHED_CORE 62

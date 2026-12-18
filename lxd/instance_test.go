@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -340,6 +341,89 @@ func (suite *containerTestSuite) TestContainer_findIdmap_isolated() {
 	}
 }
 
+func (suite *containerTestSuite) TestContainer_findIdmap_sameNameOtherProject() {
+	err := suite.d.cluster.Transaction(func(tx *db.ClusterTx) error {
+		project := db.Project{}
+		project.Name = "p2"
+		project.Config = map[string]string{"features.profiles": "false"}
+		_, err := tx.CreateProject(project)
+		return err
+	})
+	suite.Req.NoError(err)
+
+	c1, op, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type:    instancetype.Container,
+		Project: "default",
+		Name:    "isol",
+		Config: map[string]string{
+			"security.idmap.isolated": "true",
+		},
+	}, true, nil, revert.New())
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c1.Delete(true) }()
+
+	c2, op, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type:    instancetype.Container,
+		Project: "p2",
+		Name:    "isol",
+		Config: map[string]string{
+			"security.idmap.isolated": "true",
+		},
+	}, true, nil, revert.New())
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c2.Delete(true) }()
+
+	map1, err := c1.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+	map2, err := c2.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+
+	host := suite.d.os.IdmapSet.Idmap[0]
+	suite.Req.Equal(host.Hostid+65536, map1.Idmap[0].Hostid)
+	suite.Req.Equal(host.Hostid+65536*2, map2.Idmap[0].Hostid, "same-named container in another project got an overlapping range")
+}
+
+// TestContainer_patchRestrictInstanceDevicesAccess checks that the upgrade patch restricts the directories of an existing container.
+// Changing ownership needs root, for example in a user namespace with `unshare --map-auto --map-root-user`.
+func (suite *containerTestSuite) TestContainer_patchRestrictInstanceDevicesAccess() {
+	if os.Geteuid() != 0 {
+		suite.T().Skip("Needs root to change the ownership of the directories")
+	}
+
+	c, op, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "patched",
+	}, true, nil, revert.New())
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c.Delete(true) }()
+
+	ct, ok := c.(instance.Container)
+	suite.Req.True(ok)
+
+	// Directories left by a container started before the upgrade.
+	dirPaths := []string{ct.DevicesPath(), ct.ShmountsPath()}
+	for _, dirPath := range dirPaths {
+		dirPath := dirPath
+		suite.Req.NoError(os.MkdirAll(dirPath, 0o711))
+		suite.Req.NoError(os.Chmod(dirPath, 0o711))
+		defer func() { _ = os.RemoveAll(dirPath) }()
+	}
+
+	// A second run, as after an interrupted upgrade, gives the same result.
+	for i := 0; i < 2; i++ {
+		suite.Req.NoError(patchRestrictInstanceDevicesAccess("instance_restrict_devices_access", suite.d))
+
+		for _, dirPath := range dirPaths {
+			fi, err := os.Stat(dirPath)
+			suite.Req.NoError(err)
+			suite.Req.Equal(os.FileMode(0o710), fi.Mode().Perm(), dirPath)
+		}
+	}
+}
+
 func (suite *containerTestSuite) TestContainer_findIdmap_mixed() {
 	c1, op, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
 		Type: instancetype.Container,
@@ -380,6 +464,41 @@ func (suite *containerTestSuite) TestContainer_findIdmap_mixed() {
 		suite.Req.Equal(host.Hostid+65536, map2.Idmap[i].Hostid, "hostids don't match")
 		suite.Req.Equal(int64(0), map2.Idmap[i].Nsid, "nsid nonzero")
 		suite.Req.Equal(int64(65536), map2.Idmap[i].Maprange, "incorrect maprange")
+	}
+}
+
+func (suite *containerTestSuite) TestContainer_findIdmap_profile() {
+	c1, op, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "isol-1",
+	}, true, nil, revert.New())
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c1.Delete(true) }()
+
+	// Mark as isolated without allocating, as a profile change does before its instances are updated.
+	err = suite.d.cluster.Transaction(func(tx *db.ClusterTx) error {
+		return tx.UpdateInstanceConfig(c1.ID(), map[string]string{"security.idmap.isolated": "true"})
+	})
+	suite.Req.NoError(err)
+
+	c2, op, err := instance.CreateInternal(suite.d.State(), db.InstanceArgs{
+		Type: instancetype.Container,
+		Name: "isol-2",
+		Config: map[string]string{
+			"security.idmap.isolated": "true",
+		},
+	}, true, nil, revert.New())
+	suite.Req.NoError(err)
+	op.Done(nil)
+	defer func() { _ = c2.Delete(true) }()
+
+	map2, err := c2.(instance.Container).NextIdmap()
+	suite.Req.NoError(err)
+
+	host := suite.d.os.IdmapSet.Idmap[0]
+	for _, entry := range map2.Idmap {
+		suite.Req.Equal(host.Hostid+65536, entry.Hostid, "range is outside of the host's one")
 	}
 }
 

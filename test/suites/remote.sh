@@ -125,6 +125,65 @@ test_remote_admin() {
   fi
 }
 
+test_remote_header_size_limit() {
+  # Credentials in the request line, headers and cookies are parsed before the caller is authenticated, so the
+  # servers bound the request line and headers to 32KiB in total. Go allows up to 4KiB beyond that on HTTP/1.1.
+  # Build the large values and send the requests in subshells with xtrace disabled so the values are not dumped to
+  # test logs while keeping tracing intact in the parent shell. Each subshell prints the response codes.
+  local codes
+
+  echo "==> Headers below the limit are accepted"
+  codes="$(
+    { set +x; } 2>/dev/null
+    accepted="$(head -c 16384 /dev/zero | tr '\0' 'a')"
+    for proto in --http1.1 --http2; do
+      curl -k -s "${proto}" -o /dev/null -w '%{http_code} ' -H "Authorization: Bearer ${accepted}" "https://${LXD_ADDR}/1.0"
+      curl -k -s "${proto}" -o /dev/null -w '%{http_code} ' -H "Cookie: token_bearer_session=${accepted}" "https://${LXD_ADDR}/1.0"
+      curl -k -s "${proto}" -o /dev/null -w '%{http_code} ' "https://${LXD_ADDR}/1.0?token=${accepted}"
+    done
+
+    curl -s --unix-socket "${LXD_DIR}/unix.socket" -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${accepted}" "lxd/1.0"
+  )"
+  [ "${codes}" = "200 200 200 200 200 200 200" ]
+
+  echo "==> Oversized headers are rejected over HTTP/1.1"
+  codes="$(
+    { set +x; } 2>/dev/null
+    rejected="$(head -c 40960 /dev/zero | tr '\0' 'a')"
+
+    # Many headers that are each small are bounded by the same limit.
+    many_headers=()
+    for i in $(seq 40); do
+      many_headers+=(-H "X-LXD-test-${i}: ${rejected:0:1024}")
+    done
+
+    curl -k -s --http1.1 -o /dev/null -w '%{http_code} ' -H "Authorization: Bearer ${rejected}" "https://${LXD_ADDR}/1.0"
+    curl -k -s --http1.1 -o /dev/null -w '%{http_code} ' -H "Cookie: token_bearer_session=${rejected}" "https://${LXD_ADDR}/1.0"
+    curl -k -s --http1.1 -o /dev/null -w '%{http_code} ' "https://${LXD_ADDR}/1.0?token=${rejected}"
+    curl -k -s --http1.1 -o /dev/null -w '%{http_code}' "${many_headers[@]}" "https://${LXD_ADDR}/1.0"
+  )"
+  [ "${codes}" = "431 431 431 431" ]
+
+  echo "==> Oversized headers are rejected over the unix socket"
+  codes="$(
+    { set +x; } 2>/dev/null
+    rejected="$(head -c 40960 /dev/zero | tr '\0' 'a')"
+    curl -s --unix-socket "${LXD_DIR}/unix.socket" -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${rejected}" "lxd/1.0"
+  )"
+  [ "${codes}" = "431" ]
+
+  # Over HTTP/2 the server advertises the limit in its settings and closes the connection when a client exceeds it,
+  # so no response is received.
+  echo "==> Oversized headers are rejected over HTTP/2"
+  codes="$(
+    { set +x; } 2>/dev/null
+    rejected="$(head -c 40960 /dev/zero | tr '\0' 'a')"
+    curl -k -s --http2 -o /dev/null -w '%{http_code} ' -H "Authorization: Bearer ${rejected}" "https://${LXD_ADDR}/1.0" || true
+    curl -k -s --http2 -o /dev/null -w '%{http_code}' "https://${LXD_ADDR}/1.0?token=${rejected}" || true
+  )"
+  [ "${codes}" = "000 000" ]
+}
+
 test_remote_usage() {
   local LXD2_DIR LXD2_ADDR
   LXD2_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)

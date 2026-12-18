@@ -398,7 +398,8 @@ func deviceTaskBalance(s *state.State) {
 			// Pinned
 			containerCpus, err := resources.ParseCpuset(cpulimit)
 			if err != nil {
-				return
+				logger.Warn("Failed parsing instance CPU limit", log.Ctx{"instance": c.Name(), "project": c.Project(), "err": err})
+				continue
 			}
 			for _, nr := range containerCpus {
 				if !shared.Int64InSlice(nr, cpus) {

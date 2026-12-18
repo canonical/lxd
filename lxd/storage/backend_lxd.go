@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -393,15 +394,15 @@ func (b *lxdBackend) ApplyPatch(name string) error {
 // stripImageMetadata strips disallowed entries from an unpacked image directory and errors if any were found.
 func stripImageMetadata(path string) error {
 	disallowed, err := filesystem.CheckInstanceMetadata(path, true)
-	if err != nil {
-		return err
-	}
-
 	if len(disallowed) > 0 {
+		if err != nil {
+			return fmt.Errorf("Image metadata contained disallowed entries: %v: %w", disallowed, err)
+		}
+
 		return fmt.Errorf("Image metadata contained disallowed entries: %v", disallowed)
 	}
 
-	return nil
+	return err
 }
 
 // stripVolumeMetadata mounts the instance volume (or snapshot), checks and (for writable volumes)
@@ -418,16 +419,16 @@ func (b *lxdBackend) stripVolumeMetadata(vol drivers.Volume, op *operations.Oper
 
 	return vol.MountTask(func(mountPath string, _ *operations.Operation) error {
 		disallowed, err := filesystem.CheckInstanceMetadata(mountPath, remove)
-		if err != nil {
-			return err
-		}
-
 		if len(disallowed) > 0 {
 			b.logger.Warn("Disallowed entries found in instance metadata", log.Ctx{"volume": vol.Name(), "paths": disallowed})
+			if err != nil {
+				return fmt.Errorf("Instance metadata contained disallowed entries: %v: %w", disallowed, err)
+			}
+
 			return fmt.Errorf("Instance metadata contained disallowed entries: %v", disallowed)
 		}
 
-		return nil
+		return err
 	}, op)
 }
 
@@ -722,6 +723,14 @@ func (b *lxdBackend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.
 	// We don't know the volume's config yet as tarball hasn't been unpacked.
 	// We will apply the config as part of the post hook function returned if driver needs to.
 	vol := b.newVolume(volType, contentType, volStorageName, nil)
+
+	// Refuse to take over the path of an existing instance whose volume lives elsewhere, such as on
+	// another pool. A dangling symlink is a leftover and may be replaced.
+	symlinkPath := InstancePath(instanceType, srcBackup.Project, srcBackup.Name, false)
+	symlinkTarget, err := os.Readlink(symlinkPath)
+	if err == nil && symlinkTarget != vol.MountPath() && shared.PathExists(symlinkTarget) {
+		return nil, nil, api.StatusErrorf(http.StatusConflict, "Cannot restore instance %q, it already exists on another storage pool", srcBackup.Name)
+	}
 
 	revert := revert.New()
 	defer revert.Fail()
@@ -1188,6 +1197,14 @@ func (b *lxdBackend) RefreshInstance(inst instance.Instance, src instance.Instan
 			}
 		}
 
+		// A failed refresh cannot be reverted, so strip whatever it left behind in the instance volume.
+		revert.Add(func() {
+			err := b.stripVolumeMetadata(vol, op)
+			if err != nil {
+				logger.Warn("Failed stripping instance metadata after failed refresh", log.Ctx{"err": err})
+			}
+		})
+
 		err = b.driver.RefreshVolume(vol, srcVol, srcSnapVols, op)
 		if err != nil {
 			return err
@@ -1553,6 +1570,20 @@ func (b *lxdBackend) CreateInstanceFromMigration(inst instance.Instance, conn io
 		if !b.driver.HasVolume(snapVol) {
 			newSnapshots = append(newSnapshots, snapVol)
 		}
+	}
+
+	// A failed refresh cannot be reverted, so strip whatever it left behind in the instance volume.
+	if args.Refresh {
+		defer func() {
+			if !revert {
+				return
+			}
+
+			err := b.stripVolumeMetadata(vol, op)
+			if err != nil {
+				logger.Warn("Failed stripping instance metadata after failed refresh", log.Ctx{"err": err})
+			}
+		}()
 	}
 
 	err = b.driver.CreateVolumeFromMigration(vol, conn, args, &preFiller, op)
@@ -2420,6 +2451,18 @@ func (b *lxdBackend) RestoreInstanceSnapshot(inst instance.Instance, src instanc
 
 	// Use the source snapshot's rootfs config (as this will later be restored into inst too).
 	vol := b.newVolume(volType, contentType, volStorageName, rootDiskConf)
+
+	revert := revert.New()
+	defer revert.Fail()
+
+	// A failed restore cannot be reverted, so strip whatever it left behind in the instance volume.
+	revert.Add(func() {
+		err := b.stripVolumeMetadata(vol, op)
+		if err != nil {
+			logger.Warn("Failed stripping instance metadata after failed restore", log.Ctx{"err": err})
+		}
+	})
+
 	err = b.driver.RestoreVolume(vol, snapshotName, op)
 	if err != nil {
 		snapErr, ok := err.(drivers.ErrDeleteSnapshots)
@@ -2461,6 +2504,7 @@ func (b *lxdBackend) RestoreInstanceSnapshot(inst instance.Instance, src instanc
 		return err
 	}
 
+	revert.Success()
 	return nil
 }
 

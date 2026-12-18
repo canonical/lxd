@@ -112,6 +112,8 @@ lxc config device override <instance> <NIC> security.mac_filtering=true
 Used together, these features can prevent an instance connected to a bridge from spoofing MAC and IP addresses.
 These options are implemented using either `xtables` (iptables, ip6tables and ebtables) or `nftables`, depending on what is available on the host.
 Full support for MAC filtering, including when it is enabled by `security.ipv4_filtering` or `security.ipv6_filtering`, requires the `nftables` firewall driver.
+IP filtering requires a native Linux bridge, and a NIC using it cannot be started on an Open vSwitch bridge.
+On an Open vSwitch bridge, MAC filtering only enforces the source MAC address and requires the `nftables` firewall driver.
 
 It's worth noting that those options effectively prevent nested containers from using the parent network with a different MAC address (i.e using bridged or macvlan NICs).
 

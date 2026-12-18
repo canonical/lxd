@@ -596,3 +596,135 @@ migration() {
   lxc_remote delete --force l2:migratee
   lxc_remote delete --force l1:migratee-new-name
 }
+
+# test_migration_device_node checks that device nodes received through migration are rejected.
+test_migration_device_node() {
+  local LXD2_DIR LXD2_ADDR pool1 pool2 mode out rejected
+
+  # Optimized transfers (and hosts without AppArmor) reject device nodes in the security scan, but the AppArmor
+  # profile of the rsync receiver denies CAP_MKNOD, so rsync fails first when creating them.
+  rejected='Untrusted file tree contains device node|mknod ".*devnode" failed: Operation not permitted'
+
+  ensure_import_testimage
+
+  LXD2_DIR="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  chmod +x "${LXD2_DIR}"
+  spawn_lxd "${LXD2_DIR}" true
+  LXD2_ADDR="$(< "${LXD2_DIR}/lxd.addr")"
+  LXD_DIR="${LXD2_DIR}" ensure_import_testimage
+
+  lxc_remote remote add l1 "${LXD_ADDR}" --accept-certificate --password foo
+  lxc_remote remote add l2 "${LXD2_ADDR}" --accept-certificate --password foo
+
+  pool1="lxdtest-$(basename "${LXD_DIR}")"
+  pool2="lxdtest-$(basename "${LXD2_DIR}")"
+
+  # Device nodes are created from within a privileged container, in both its root disk and a custom volume.
+  # The custom volume is only attached while writing to it, as the target does not have the source pool.
+  lxc_remote init testimage l1:c1 -c security.privileged=true
+  lxc_remote storage volume create "l1:${pool1}" vol1
+
+  echo "==> Copy volumes containing whiteouts but no device nodes"
+  lxc_remote storage volume attach "l1:${pool1}" vol1 c1 /mnt
+  lxc_remote start l1:c1
+  lxc_remote exec l1:c1 -- mknod /root/whiteout c 0 0
+  lxc_remote exec l1:c1 -- mknod /mnt/whiteout c 0 0
+  lxc_remote stop -f l1:c1
+  lxc_remote storage volume detach "l1:${pool1}" vol1 c1
+  lxc_remote copy l1:c1 l2:c2
+  lxc_remote query "l2:/1.0/instances/c2/files?path=/root" | jq --exit-status 'any(. == "whiteout")'
+  lxc_remote storage volume copy "l1:${pool1}/vol1" "l2:${pool2}/vol2"
+  lxc_remote storage volume delete "l2:${pool2}" vol2
+  lxc_remote delete l2:c2
+
+  # Plant the device nodes.
+  lxc_remote storage volume attach "l1:${pool1}" vol1 c1 /mnt
+  lxc_remote start l1:c1
+  lxc_remote exec l1:c1 -- mknod /root/devnode c 1 3
+  lxc_remote exec l1:c1 -- mknod /mnt/devnode c 1 3
+  lxc_remote stop -f l1:c1
+  lxc_remote storage volume detach "l1:${pool1}" vol1 c1
+
+  for mode in pull push relay; do
+    echo "==> Reject copying an instance containing a device node in ${mode} mode"
+    if out="$(lxc_remote copy l1:c1 l2:c3 --instance-only --mode="${mode}" 2>&1)"; then
+      echo "ERROR: Copying an instance with a device node in ${mode} mode unexpectedly succeeded" >&2
+      exit 1
+    fi
+
+    echo "${out}" | grep -E "${rejected}"
+    if lxc_remote info l2:c3 > /dev/null 2>&1; then
+      echo "ERROR: Instance c3 unexpectedly exists after a rejected copy" >&2
+      exit 1
+    fi
+
+    echo "==> Reject copying a custom volume containing a device node in ${mode} mode"
+    if out="$(lxc_remote storage volume copy "l1:${pool1}/vol1" "l2:${pool2}/vol2" --volume-only --mode="${mode}" 2>&1)"; then
+      echo "ERROR: Copying a custom volume with a device node in ${mode} mode unexpectedly succeeded" >&2
+      exit 1
+    fi
+
+    echo "${out}" | grep -E "${rejected}"
+    if lxc_remote storage volume show "l2:${pool2}" vol2 > /dev/null 2>&1; then
+      echo "ERROR: Custom volume vol2 unexpectedly exists after a rejected copy" >&2
+      exit 1
+    fi
+  done
+
+  echo "==> Reject moving an instance containing a device node"
+  if lxc_remote move l1:c1 l2:c3 --instance-only; then
+    echo "ERROR: Moving an instance with a device node unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  lxc_remote info l1:c1 > /dev/null
+  if lxc_remote info l2:c3 > /dev/null 2>&1; then
+    echo "ERROR: Instance c3 unexpectedly exists after a rejected move" >&2
+    exit 1
+  fi
+
+  # Remove the device nodes from the main volumes so that they are only present in the snapshots.
+  lxc_remote snapshot l1:c1 snap0
+  lxc_remote storage volume snapshot "l1:${pool1}" vol1 snap0
+  lxc_remote storage volume attach "l1:${pool1}" vol1 c1 /mnt
+  lxc_remote start l1:c1
+  lxc_remote exec l1:c1 -- rm /root/devnode /mnt/devnode
+  lxc_remote stop -f l1:c1
+  lxc_remote storage volume detach "l1:${pool1}" vol1 c1
+
+  echo "==> Reject copying an instance containing a device node in a snapshot"
+  if out="$(lxc_remote copy l1:c1 l2:c3 2>&1)"; then
+    echo "ERROR: Copying an instance with a device node in a snapshot unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${out}" | grep -E "${rejected}"
+  if lxc_remote info l2:c3 > /dev/null 2>&1; then
+    echo "ERROR: Instance c3 unexpectedly exists after a rejected copy" >&2
+    exit 1
+  fi
+
+  echo "==> Reject copying a custom volume containing a device node in a snapshot"
+  if out="$(lxc_remote storage volume copy "l1:${pool1}/vol1" "l2:${pool2}/vol2" 2>&1)"; then
+    echo "ERROR: Copying a custom volume with a device node in a snapshot unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${out}" | grep -E "${rejected}"
+  if lxc_remote storage volume show "l2:${pool2}" vol2 > /dev/null 2>&1; then
+    echo "ERROR: Custom volume vol2 unexpectedly exists after a rejected copy" >&2
+    exit 1
+  fi
+
+  echo "==> Copy the volumes once the device nodes are removed"
+  lxc_remote copy l1:c1 l2:c3 --instance-only
+  lxc_remote storage volume copy "l1:${pool1}/vol1" "l2:${pool2}/vol2" --volume-only
+  lxc_remote delete l2:c3
+  lxc_remote storage volume delete "l2:${pool2}" vol2
+
+  lxc_remote delete l1:c1
+  lxc_remote storage volume delete "l1:${pool1}" vol1
+  lxc_remote remote remove l1
+  lxc_remote remote remove l2
+  kill_lxd "${LXD2_DIR}"
+}

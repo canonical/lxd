@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/x509"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"io/fs"
@@ -61,6 +63,7 @@ import (
 	"github.com/canonical/lxd/shared/osroot"
 	"github.com/canonical/lxd/shared/subprocess"
 	"github.com/canonical/lxd/shared/units"
+	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
 )
 
@@ -84,6 +87,9 @@ const qemuNetDevIDPrefix = "lxd_"
 
 // qemuSparseUSBPorts is the amount of sparse USB ports for VMs.
 const qemuSparseUSBPorts = 4
+
+// qemuAgentCertMaxSize is the maximum size of an agent certificate or key file.
+const qemuAgentCertMaxSize = 64 * 1024
 
 var errQemuAgentOffline = fmt.Errorf("LXD VM agent isn't currently running")
 
@@ -567,7 +573,42 @@ func (d *qemu) generateAgentCert() (string, string, string, string, error) {
 		return "", "", "", "", err
 	}
 
+	for _, f := range []struct {
+		name     string
+		contents []byte
+	}{
+		{name: "agent.crt", contents: agentCert},
+		{name: "agent-client.crt", contents: clientCert},
+		{name: "agent-client.key", contents: clientKey},
+	} {
+		if len(f.contents) > qemuAgentCertMaxSize {
+			return "", "", "", "", fmt.Errorf("Agent TLS material %q is larger than %d bytes", f.name, qemuAgentCertMaxSize)
+		}
+	}
+
+	// The files can come with an image or a backup, and signing with a large RSA key costs a lot of CPU on
+	// each agent connection. LXD only generates EC keys.
+	err = validateAgentClientKey(clientKey)
+	if err != nil {
+		return "", "", "", "", err
+	}
+
 	return string(agentCert), string(agentKey), string(clientCert), string(clientKey), nil
+}
+
+// validateAgentClientKey checks that the agent client key is an EC private key.
+func validateAgentClientKey(key []byte) error {
+	block, _ := pem.Decode(key)
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		return errors.New("Agent client key is not an EC private key")
+	}
+
+	_, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("Failed parsing agent client key: %w", err)
+	}
+
+	return nil
 }
 
 // Freeze freezes the instance.
@@ -2876,6 +2917,11 @@ func (d *qemu) addCPUMemoryConfig(sb *strings.Builder) (int, error) {
 	cpuCount, err := strconv.Atoi(cpus)
 	hostNodes := []uint64{}
 	if err == nil {
+		// Bound the vCPU count to avoid unbounded loops and allocations for stored configurations.
+		if cpuCount < 1 || cpuCount >= validate.MaxCPUSetValue {
+			return -1, fmt.Errorf("Invalid CPU limit %q (must be between 1 and %d)", cpus, validate.MaxCPUSetValue-1)
+		}
+
 		// If not pinning, default to exposing cores.
 		ctx["cpuCount"] = cpuCount
 		ctx["cpuSockets"] = 1
@@ -2958,6 +3004,10 @@ func (d *qemu) addCPUMemoryConfig(sb *strings.Builder) (int, error) {
 
 	// Determine per-node memory limit.
 	memSizeBytes = memSizeBytes / 1024 / 1024
+	if len(hostNodes) == 0 {
+		return -1, fmt.Errorf("No NUMA nodes available for the requested CPUs")
+	}
+
 	nodeMemory := int64(memSizeBytes / int64(len(hostNodes)))
 	memSizeBytes = nodeMemory * int64(len(hostNodes))
 	ctx["memory"] = nodeMemory
@@ -3252,11 +3302,7 @@ func (d *qemu) addNetDevConfig(cpuCount int, busName string, qemuDev map[string]
 			"ifname":     nicName,
 		}
 
-		// Number of queues is the same as number of vCPUs. Run with a minimum of two queues.
-		queueCount := cpuCount
-		if queueCount < 2 {
-			queueCount = 2
-		}
+		queueCount := nicQueueCount(cpuCount)
 
 		if queueCount > 0 {
 			qemuNetDev["queues"] = queueCount
@@ -5715,17 +5761,40 @@ func (d *qemu) UpdateBackupFile() error {
 	return pool.UpdateInstanceBackupFile(d, nil)
 }
 
+// nicQueueMax is the maximum number of queues the kernel allows on a TAP device.
+const nicQueueMax = 256
+
+// nicQueueCount returns the number of NIC queues to use for the given number of vCPUs.
+// The number of queues is the same as the number of vCPUs, with a minimum of two queues
+// and capped at the maximum number of queues supported by the kernel.
+func nicQueueCount(cpuCount int) int {
+	if cpuCount < 2 {
+		return 2
+	}
+
+	if cpuCount > nicQueueMax {
+		return nicQueueMax
+	}
+
+	return cpuCount
+}
+
 // cpuTopology takes a user cpu range and returns the number of sockets, cores and threads to configure
 // as well as a map of vcpu to threadid for pinning and a map of numa nodes to vcpus for NUMA layout.
 func (d *qemu) cpuTopology(limit string) (int, int, int, map[uint64]uint64, map[uint64][]uint64, error) {
-	// Get CPU topology.
-	cpus, err := resources.GetCPU()
+	// Expand the pins.
+	pins, err := resources.ParseCpuset(limit)
 	if err != nil {
 		return -1, -1, -1, nil, nil, err
 	}
 
-	// Expand the pins.
-	pins, err := resources.ParseCpuset(limit)
+	// An empty set (e.g. a reversed range such as "3-1") would result in an invalid topology.
+	if len(pins) == 0 {
+		return -1, -1, -1, nil, nil, fmt.Errorf("No CPUs requested: %s", limit)
+	}
+
+	// Get CPU topology.
+	cpus, err := resources.GetCPU()
 	if err != nil {
 		return -1, -1, -1, nil, nil, err
 	}

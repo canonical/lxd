@@ -4,10 +4,14 @@
 package idmap
 
 import (
+	"encoding/binary"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIdmapSetAddSafe_split(t *testing.T) {
@@ -199,4 +203,72 @@ func TestIdmapHostIDMapRange(t *testing.T) {
 	assert.Equal(t, false, combinedEntry.HostIDsCoveredBy(allowedCombinedMaps, nil))
 	assert.Equal(t, false, combinedEntry.HostIDsCoveredBy(nil, allowedCombinedMaps))
 	assert.Equal(t, true, combinedEntry.HostIDsCoveredBy(allowedCombinedMaps, allowedCombinedMaps))
+}
+
+func TestUidshiftIntoContainerRelativePath(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(tmp, "my-dir"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "my-dir", "file"), nil, 0644))
+
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+
+	defer func() { _ = os.Chdir(cwd) }()
+
+	require.NoError(t, os.Chdir(tmp))
+
+	set := IdmapSet{Idmap: []IdmapEntry{{
+		Isuid:    true,
+		Isgid:    true,
+		Hostid:   100000,
+		Nsid:     0,
+		Maprange: 65536,
+	}}}
+
+	for _, path := range []string{"my-dir", "./my-dir"} {
+		assert.NoError(t, set.UidshiftIntoContainer(path, true), path)
+	}
+
+	require.NoError(t, os.Chdir(filepath.Join(tmp, "my-dir")))
+	assert.NoError(t, set.UidshiftIntoContainer(".", true))
+}
+
+func Test_shiftCapsRootUID(t *testing.T) {
+	set := &IdmapSet{Idmap: []IdmapEntry{{Isuid: true, Isgid: true, Hostid: 1000000, Nsid: 0, Maprange: 65536}}}
+
+	// Revision 2 capabilities have no root user ID.
+	v2 := make([]byte, 20)
+	binary.LittleEndian.PutUint32(v2, 0x02000001)
+
+	v3 := func(rootUID uint32) []byte {
+		caps := make([]byte, 24)
+		binary.LittleEndian.PutUint32(caps, 0x03000001)
+		binary.LittleEndian.PutUint32(caps[20:], rootUID)
+		return caps
+	}
+
+	tests := []struct {
+		name string
+		caps []byte
+		how  string
+		want int64
+	}{
+		{"in_v2", v2, "in", 1000000},
+		{"in_v3_root", v3(0), "in", 1000000},
+		{"in_v3_user", v3(1000), "in", 1001000},
+		{"in_v3_unmapped", v3(70000), "in", -1},
+		{"out_v2", v2, "out", 0},
+		{"out_v3_root", v3(1000000), "out", 0},
+		{"out_v3_user", v3(1001000), "out", 1000},
+		{"out_v3_unmapped", v3(5), "out", -1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := shiftCapsRootUID(set, tt.caps, tt.how)
+			if got != tt.want {
+				t.Errorf("shiftCapsRootUID() = %d, want %d", got, tt.want)
+			}
+		})
+	}
 }

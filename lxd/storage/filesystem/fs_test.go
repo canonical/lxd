@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/shared/osroot"
 )
@@ -212,4 +213,150 @@ func TestRemoveLXCConfigFile(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		require.NoError(t, RemoveLXCConfigFile(t.TempDir()))
 	})
+}
+
+// TestSetMountNoSuidNoDev checks that the flags apply to a bind mount and the mounts below it, not to the source.
+// Mounting needs root, for example in a user and mount namespace with `unshare -Urm`.
+func TestSetMountNoSuidNoDev(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to create mounts")
+	}
+
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	dst := filepath.Join(base, "dst")
+	require.NoError(t, os.Mkdir(src, 0o700))
+	require.NoError(t, os.Mkdir(dst, 0o700))
+
+	// A source filesystem with a second filesystem below it, as a recursive disk share has.
+	require.NoError(t, unix.Mount("tmpfs", src, "tmpfs", 0, ""))
+	t.Cleanup(func() { _ = unix.Unmount(src, unix.MNT_DETACH) })
+	require.NoError(t, os.Mkdir(filepath.Join(src, "sub"), 0o700))
+	require.NoError(t, unix.Mount("tmpfs", filepath.Join(src, "sub"), "tmpfs", 0, ""))
+
+	// The host-side share mount is a recursive bind mount of the source.
+	require.NoError(t, unix.Mount(src, dst, "none", unix.MS_BIND|unix.MS_REC, ""))
+	t.Cleanup(func() { _ = unix.Unmount(dst, unix.MNT_DETACH) })
+
+	require.NoError(t, SetMountNoSuidNoDev(dst))
+
+	flags := func(path string) int64 {
+		var st unix.Statfs_t
+		require.NoError(t, unix.Statfs(path, &st))
+		// Statfs_t.Flags is int32 on 32-bit targets such as armhf, so convert it explicitly.
+		return int64(st.Flags)
+	}
+
+	paths := []string{dst}
+
+	// The fallback for kernels without mount_setattr does not reach the mounts below the share.
+	probeErr := unix.MountSetattr(-1, "", 0, &unix.MountAttr{})
+	if !errors.Is(probeErr, unix.ENOSYS) && !errors.Is(probeErr, unix.EPERM) {
+		paths = append(paths, filepath.Join(dst, "sub"))
+	}
+
+	for _, path := range paths {
+		assert.NotZero(t, flags(path)&unix.ST_NOSUID, "%q is not nosuid", path)
+		assert.NotZero(t, flags(path)&unix.ST_NODEV, "%q is not nodev", path)
+	}
+
+	// The flags belong to the bind mount, so the source mount keeps its own.
+	assert.Zero(t, flags(src)&unix.ST_NOSUID, "source mount became nosuid")
+	assert.Zero(t, flags(src)&unix.ST_NODEV, "source mount became nodev")
+}
+
+func TestUnescapeMountinfoPath(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{`/var/lib/lxd/devices/v1/disk.share.mnt`, `/var/lib/lxd/devices/v1/disk.share.mnt`},
+		{`/mnt/a\040b`, `/mnt/a b`},
+		{`/mnt/tab\011x`, "/mnt/tab\tx"},
+		{`/mnt/nl\012x`, "/mnt/nl\nx"},
+		{`/mnt/back\134slash`, `/mnt/back\slash`},
+		{`/mnt/trailing\`, `/mnt/trailing\`},
+		{`/mnt/short\04`, `/mnt/short\04`},
+		{`/mnt/notoctal\09x`, `/mnt/notoctal\09x`},
+		{`/mnt/toolarge\777`, `/mnt/toolarge\777`},
+	}
+
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, unescapeMountinfoPath(tt.in), tt.in)
+	}
+}
+
+// TestIsMountPointSpacedBindMount checks bind mounts on the same filesystem whose paths have spaces.
+// The device numbers are equal, so only the mountinfo entry can tell that the path is a mount point.
+// The kernel escapes ASCII whitespace in mountinfo but leaves other Unicode whitespace as it is.
+// Mounting needs root, for example in a user and mount namespace with `unshare -Urm`.
+func TestIsMountPointSpacedBindMount(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to create mounts")
+	}
+
+	for _, name := range []string{"dst dir", "dst\ttab", "dst\u2003em space", "dst\u00a0no-break space"} {
+		t.Run(name, func(t *testing.T) {
+			base := filepath.Join(t.TempDir(), "with space")
+			require.NoError(t, os.Mkdir(base, 0o700))
+
+			src := filepath.Join(base, "src dir")
+			dst := filepath.Join(base, name)
+			require.NoError(t, os.Mkdir(src, 0o700))
+			require.NoError(t, os.Mkdir(dst, 0o700))
+
+			require.NoError(t, unix.Mount(src, dst, "none", unix.MS_BIND, ""))
+			t.Cleanup(func() { _ = unix.Unmount(dst, unix.MNT_DETACH) })
+
+			assert.True(t, IsMountPoint(dst), "bind mount at %q is not detected", dst)
+			assert.False(t, IsMountPoint(src), "bind source is not a mount point")
+		})
+	}
+}
+
+// TestSetMountNoSuidNoDevFallback checks the bind remount that runs when the kernel has no mount_setattr.
+// Mounting needs root, for example in a user and mount namespace with `unshare -Urm`.
+func TestSetMountNoSuidNoDevFallback(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to create mounts")
+	}
+
+	origMountSetattr := mountSetattr
+	mountSetattr = func(int, string, uint, *unix.MountAttr) error { return unix.ENOSYS }
+	t.Cleanup(func() { mountSetattr = origMountSetattr })
+
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	dst := filepath.Join(base, "dst")
+	require.NoError(t, os.Mkdir(src, 0o700))
+	require.NoError(t, os.Mkdir(dst, 0o700))
+
+	require.NoError(t, unix.Mount("tmpfs", src, "tmpfs", 0, ""))
+	t.Cleanup(func() { _ = unix.Unmount(src, unix.MNT_DETACH) })
+	require.NoError(t, os.Mkdir(filepath.Join(src, "sub"), 0o700))
+	require.NoError(t, unix.Mount("tmpfs", filepath.Join(src, "sub"), "tmpfs", 0, ""))
+
+	// A read-only and noexec recursive bind mount, as a read-only disk share can have.
+	require.NoError(t, unix.Mount(src, dst, "none", unix.MS_BIND|unix.MS_REC, ""))
+	t.Cleanup(func() { _ = unix.Unmount(dst, unix.MNT_DETACH) })
+	require.NoError(t, unix.Mount("", dst, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOEXEC, ""))
+
+	require.NoError(t, SetMountNoSuidNoDev(dst))
+
+	flags := func(path string) int64 {
+		var st unix.Statfs_t
+		require.NoError(t, unix.Statfs(path, &st))
+		return int64(st.Flags)
+	}
+
+	for _, flag := range []int64{unix.ST_NOSUID, unix.ST_NODEV, unix.ST_RDONLY, unix.ST_NOEXEC} {
+		assert.NotZero(t, flags(dst)&flag, "%q misses flag 0x%x", dst, flag)
+	}
+
+	// The remount does not reach the mounts below the share.
+	assert.Zero(t, flags(filepath.Join(dst, "sub"))&unix.ST_NOSUID, "submount became nosuid")
+
+	// The flags belong to the bind mount, so the source mount keeps its own.
+	assert.Zero(t, flags(src)&unix.ST_NOSUID, "source mount became nosuid")
+	assert.Zero(t, flags(src)&unix.ST_RDONLY, "source mount became read-only")
 }

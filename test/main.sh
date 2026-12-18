@@ -222,6 +222,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_basic_usage "basic usage"
     run_test test_remote_url "remote url handling"
     run_test test_remote_admin "remote administration"
+    run_test test_remote_header_size_limit "remote header size limit"
     run_test test_remote_usage "remote usage"
 fi
 
@@ -282,9 +283,12 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_container_devices_unix_char "container devices - unix-char"
     run_test test_container_devices_unix_block "container devices - unix-block"
     run_test test_container_syscall_interception "container syscall interception"
+    run_test test_container_syscall_interception_fuse "container syscall interception - fuse"
+    run_test test_container_syscall_interception_caller_rights "container syscall interception - caller rights"
     run_test test_security "security features"
     run_test test_security_protection "container protection"
     run_test test_image_expiry "image expiry"
+    run_test test_image_post_cleanup "image POST cleanup"
     run_test test_image_list_all_aliases "image list all aliases"
     run_test test_image_auto_update "image auto-update"
     run_test test_image_prefer_cached "image prefer cached"
@@ -319,6 +323,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_fuidshift "fuidshift"
     run_test test_migration "migration"
     run_test test_migration_rsync_refresh "migration rsync refresh"
+    run_test test_migration_device_node "migration device nodes"
     run_test test_fdleak "fd leak"
     run_test test_storage "storage"
     run_test test_storage_volume_snapshots "storage volume snapshots"

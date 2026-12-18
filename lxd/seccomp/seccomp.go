@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/pkg/errors"
@@ -853,19 +854,34 @@ func NewSeccompServer(s *state.State, path string, findPID func(pid int32, state
 					return
 				}
 
+				// Handlers reply on the raw descriptor, so only close it once they are all done.
+				var handlers sync.WaitGroup
+
+				defer func() {
+					_ = c.Close()
+					handlers.Wait()
+					_ = unixFile.Close()
+				}()
+
 				for {
 					siov := NewSeccompIovec(ucred)
 					bytes, err := siov.ReceiveSeccompIovec(int(unixFile.Fd()))
 					if err != nil {
 						logger.Debugf("Disconnected from seccomp socket after failed receive: pid=%v, err=%s", ucred.Pid, err)
-						c.Close()
 						return
 					}
 
+					handlers.Add(1)
 					if siov.IsValidSeccompIovec(bytes) {
-						go server.HandleValid(int(unixFile.Fd()), siov, findPID)
+						go func() {
+							defer handlers.Done()
+							_ = server.HandleValid(int(unixFile.Fd()), siov, findPID)
+						}()
 					} else {
-						go server.HandleInvalid(int(unixFile.Fd()), siov)
+						go func() {
+							defer handlers.Done()
+							server.HandleInvalid(int(unixFile.Fd()), siov)
+						}()
 					}
 				}
 			}()
@@ -1343,6 +1359,10 @@ func (s *Server) HandleSetxattrSyscall(c Instance, siov *Iovec) int {
 		"setxattr",
 		fmt.Sprintf("%d", args.pid),
 		fmt.Sprintf("%d", pidFdNr),
+		fmt.Sprintf("%d", uid),
+		fmt.Sprintf("%d", gid),
+		fmt.Sprintf("%d", fsuid),
+		fmt.Sprintf("%d", fsgid),
 		fmt.Sprintf("%d", args.nsuid),
 		fmt.Sprintf("%d", args.nsgid),
 		fmt.Sprintf("%d", args.nsfsuid),
@@ -1551,7 +1571,6 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	}
 	args.source = C.GoString(&mntSource[0])
 	ctx["source"] = args.source
-	args.idmapType = s.MountSyscallShift(c, args.source)
 
 	// const char *target
 	if siov.req.data.args[1] != 0 {
@@ -1671,14 +1690,26 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 			fmt.Sprintf("%d", args.pid),
 			fmt.Sprintf("%d", pidFdNr),
 			fmt.Sprintf("%d", 1),
-			fmt.Sprintf("%d", args.uid),
-			fmt.Sprintf("%d", args.gid),
-			fmt.Sprintf("%d", args.fsuid),
-			fmt.Sprintf("%d", args.fsgid),
+			// forksyscall switches to these IDs inside the container's user namespace.
+			fmt.Sprintf("%d", args.nsuid),
+			fmt.Sprintf("%d", args.nsgid),
+			fmt.Sprintf("%d", args.nsfsuid),
+			fmt.Sprintf("%d", args.nsfsgid),
 			fmt.Sprintf("%s", fuseSource),
 			fmt.Sprintf("%s", args.target),
 			fmt.Sprintf("%s", fuseOpts))
 	} else {
+		args.idmapType = idmap.IdmapStorageNone
+		if args.fstype != "hugetlbfs" {
+			args.idmapType, err = s.resolveMountSyscallShift(c, siov.procFd, siov.notifyValid, args.source, args.fstype)
+			if err != nil {
+				ctx["err"] = fmt.Sprintf("Failed validating mount syscall requestor: %s", err)
+				ctx["syscall_continue"] = "true"
+				C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+				return 0
+			}
+		}
+
 		_, _, err = shared.RunCommandSplit(
 			nil,
 			[]*os.File{pidFd},
@@ -1865,17 +1896,113 @@ func (s *Server) MountSyscallValid(c Instance, args *MountArgs) (bool, string) {
 	return false, ""
 }
 
-// MountSyscallShift checks whether this mount syscall needs shiftfs.
-func (s *Server) MountSyscallShift(c Instance, path string) idmap.IdmapStorageType {
+// openMountSourceInDir opens source relative to rootFd (when absolute) or cwdFd
+// (when relative), strictly confined so neither ".." nor symlinks nor /proc
+// magic links can escape the directory. It returns an O_PATH fd that the caller
+// must close, or (-1, nil) when source is empty.
+func openMountSourceInDir(rootFd int, cwdFd int, source string) (int, error) {
+	if source == "" {
+		return -1, nil
+	}
+
+	dirFd := cwdFd
+	resolveFlags := uint64(unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS)
+	if strings.HasPrefix(source, "/") {
+		dirFd = rootFd
+		resolveFlags = unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS
+	}
+
+	fd, err := unix.Openat2(dirFd, source, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: resolveFlags,
+	})
+	if err != nil {
+		return -1, err
+	}
+
+	return fd, nil
+}
+
+// openMountSourceInProc opens source inside the trapped process's root or
+// working directory via its pinned /proc/<pid> directory fd.
+func openMountSourceInProc(procFd int, source string) (int, error) {
+	if source == "" {
+		return -1, nil
+	}
+
+	dirName := "cwd"
+	if strings.HasPrefix(source, "/") {
+		dirName = "root"
+	}
+
+	dirFd, err := unix.Openat(procFd, dirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+
+	defer func() { _ = unix.Close(dirFd) }()
+
+	return openMountSourceInDir(dirFd, dirFd, source)
+}
+
+func (s *Server) mountSyscallShiftNeeded(c Instance) bool {
 	if shared.IsTrue(c.ExpandedConfig()["security.syscalls.intercept.mount.shift"]) {
 		diskIdmap, err := c.DiskIdmap()
 		if err != nil {
-			return idmap.IdmapStorageNone
+			return false
 		}
 
-		if diskIdmap == nil {
-			return c.IdmappedStorage(path)
+		return diskIdmap == nil
+	}
+
+	return false
+}
+
+// resolveMountSyscallShift resolves source within the trapped process's root
+// or working directory and probes the shifting support of what it finds there.
+func (s *Server) resolveMountSyscallShift(c Instance, procFd int, validate func() error, source string, fsType string) (idmap.IdmapStorageType, error) {
+	if !s.mountSyscallShiftNeeded(c) {
+		return idmap.IdmapStorageNone, nil
+	}
+
+	srcFd, err := openMountSourceInProc(procFd, source)
+	if err == nil && srcFd >= 0 {
+		defer func() { _ = unix.Close(srcFd) }()
+	}
+
+	// Verify the trapped task is still alive so the /proc fd and opened
+	// source belong to it before probing.
+	if validate != nil {
+		validErr := validate()
+		if validErr != nil {
+			return idmap.IdmapStorageNone, validErr
 		}
+	}
+
+	if err == nil && srcFd >= 0 {
+		return s.MountSyscallShift(c, fmt.Sprintf("/proc/self/fd/%d", srcFd)), nil
+	}
+
+	// Kernels without openat2() also lack idmapped mounts, so there the probe never looks at a path.
+	if errors.Is(err, unix.ENOSYS) {
+		return s.MountSyscallShift(c, ""), nil
+	}
+
+	// Never fall back to probing a host path when source does not exist
+	// inside the container. Only allow empty-path probing for non-bind
+	// filesystems when source is a non-path label (e.g. "tmpfs" or "none").
+	bindMount := fsType == "" || fsType == "none"
+	if bindMount || strings.Contains(source, "/") {
+		return idmap.IdmapStorageNone, nil
+	}
+
+	return s.MountSyscallShift(c, ""), nil
+}
+
+// MountSyscallShift checks whether this mount syscall needs shiftfs.
+func (s *Server) MountSyscallShift(c Instance, path string) idmap.IdmapStorageType {
+	if s.mountSyscallShiftNeeded(c) {
+		return c.IdmappedStorage(path)
 	}
 
 	return idmap.IdmapStorageNone

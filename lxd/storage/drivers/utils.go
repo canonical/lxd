@@ -952,3 +952,12 @@ func ValidVolumeName(volumeName string) error {
 
 	return nil
 }
+
+// revertNewVolume returns a revert function that deletes vol only if vol did not exist when revertNewVolume was called.
+func revertNewVolume(d Driver, vol Volume, op *operations.Operation) func() {
+	if d.HasVolume(vol) {
+		return func() {}
+	}
+
+	return func() { _ = d.DeleteVolume(vol, op) }
+}

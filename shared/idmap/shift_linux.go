@@ -4,6 +4,8 @@
 package idmap
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
@@ -356,19 +358,33 @@ func ShiftOwner(basepath string, path string, uid int, gid int) error {
 	return nil
 }
 
-// GetCaps extracts the list of capabilities effective on the file
+// GetCaps extracts the list of capabilities effective on the file, following symlinks.
 func GetCaps(path string) ([]byte, error) {
-	xattrs, err := shared.GetAllXattr(path)
+	// Large enough for any revision of the capability xattr.
+	buf := make([]byte, 64)
+	n, err := unix.Getxattr(path, "security.capability", buf)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.EOPNOTSUPP) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("Failed getting file capabilities from %q: %w", path, err)
 	}
 
-	valueStr, ok := xattrs["security.capability"]
-	if !ok {
-		return nil, nil
+	return buf[:n], nil
+}
+
+// capsRootUID returns the root user ID that file capabilities are restricted to (0 prior to revision 3).
+func capsRootUID(caps []byte) int64 {
+	if len(caps) < C.sizeof_struct_vfs_ns_cap_data {
+		return 0
 	}
 
-	return []byte(valueStr), nil
+	if binary.LittleEndian.Uint32(caps)&C.VFS_CAP_REVISION_MASK != C.VFS_CAP_REVISION_3 {
+		return 0
+	}
+
+	return int64(binary.LittleEndian.Uint32(caps[C.sizeof_struct_vfs_ns_cap_data-4:]))
 }
 
 // SetCaps applies the caps for a particular root uid
@@ -445,12 +461,16 @@ func shiftAclType(path string, aclType int, shiftIds func(uid int64, gid int64) 
 			return fmt.Errorf("Failed to get current ACL value for %s", path)
 		}
 
+		// The qualifier is a copy allocated by libacl.
+		id := int64(*idp)
+		C.acl_free(unsafe.Pointer(idp))
+
 		// Shift the value
 		newId := int64(-1)
 		if tag == C.ACL_USER {
-			newId, _ = shiftIds((int64)(*idp), -1)
+			newId, _ = shiftIds(id, -1)
 		} else {
-			_, newId = shiftIds(-1, (int64)(*idp))
+			_, newId = shiftIds(-1, id)
 		}
 
 		// Update the new entry with the shifted value
@@ -478,15 +498,27 @@ func SupportsVFS3Fscaps(prefix string) bool {
 	if err != nil {
 		return false
 	}
-	tmpfile.Close()
 	defer os.Remove(tmpfile.Name())
 
-	err = os.Chmod(tmpfile.Name(), 0001)
+	// Only go through file descriptors, as the file may get replaced in a tree that is in use.
+	err = tmpfile.Chmod(0001)
+	if err != nil {
+		_ = tmpfile.Close()
+		return false
+	}
+
+	// The file cannot be run while open for writing, so pin it with an O_PATH descriptor instead.
+	pathFd, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", tmpfile.Fd()), unix.O_PATH|unix.O_CLOEXEC, 0)
+	_ = tmpfile.Close()
 	if err != nil {
 		return false
 	}
 
-	cpath := C.CString(tmpfile.Name())
+	defer func() { _ = unix.Close(pathFd) }()
+
+	fdPath := fmt.Sprintf("/proc/self/fd/%d", pathFd)
+
+	cpath := C.CString(fdPath)
 	defer C.free(unsafe.Pointer(cpath))
 
 	r := C.spoof_fs_ns_caps(cpath)
@@ -494,7 +526,7 @@ func SupportsVFS3Fscaps(prefix string) bool {
 		return false
 	}
 
-	cmd := exec.Command(tmpfile.Name())
+	cmd := exec.Command(fdPath)
 	err = cmd.Run()
 	if err != nil {
 		errno, isErrno := shared.GetErrno(err)

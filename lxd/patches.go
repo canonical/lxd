@@ -124,6 +124,7 @@ var patches = []patch{
 	{name: "clustering_server_cert_trust", stage: patchPreDaemonStorage, run: patchClusteringServerCertTrust},
 	{name: "dnsmasq_entries_include_device_name", stage: patchPostDaemonStorage, run: patchDnsmasqEntriesIncludeDeviceName},
 	{name: "pool_fix_default_permissions", stage: patchPostDaemonStorage, run: patchDefaultStoragePermissions},
+	{name: "instance_restrict_devices_access", stage: patchPostDaemonStorage, run: patchRestrictInstanceDevicesAccess},
 }
 
 type patch struct {
@@ -3874,6 +3875,78 @@ func patchDefaultStoragePermissions(_ string, d *Daemon) error {
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
 					return fmt.Errorf("Failed to set directory mode %q: %w", path, err)
 				}
+			}
+		}
+	}
+
+	return nil
+}
+
+// patchRestrictInstanceDevicesAccess keeps other host users away from the disk mounts of existing instances.
+// It restricts the devices and shared mounts directories of containers to container root, and sets nosuid and
+// nodev on the mounted disk shares of VMs. New starts do the same, so this only covers instances that existed
+// before the upgrade.
+//
+// This is a soft patch: it never returns an error, so a failure cannot stop the daemon from starting.
+func patchRestrictInstanceDevicesAccess(name string, d *Daemon) error {
+	instances, err := instance.LoadNodeAll(d.State(), instancetype.Any)
+	if err != nil {
+		logger.Error("Failed loading instances, skipping devices access restriction", log.Ctx{"name": name, "err": err})
+		return nil
+	}
+
+	for _, inst := range instances {
+		c, isContainer := inst.(instance.Container)
+		if isContainer {
+			idmapSet, err := c.CurrentIdmap()
+			if err != nil {
+				logger.Warn("Failed getting container ID map", log.Ctx{"name": name, "project": inst.Project(), "instance": inst.Name(), "err": err})
+				continue
+			}
+
+			for _, dirPath := range []string{c.DevicesPath(), c.ShmountsPath()} {
+				if !shared.PathExists(dirPath) {
+					continue
+				}
+
+				err = instance.RestrictContainerHostDir(dirPath, idmapSet)
+				if err != nil {
+					logger.Warn("Failed restricting container directory", log.Ctx{"name": name, "project": inst.Project(), "instance": inst.Name(), "path": dirPath, "err": err})
+				}
+			}
+
+			continue
+		}
+
+		// Check every VM, as one whose monitor is unreachable reports an error state while QEMU still runs.
+		// Only the mounted shares below are changed.
+		if inst.Type() != instancetype.VM {
+			continue
+		}
+
+		entries, err := os.ReadDir(inst.DevicesPath())
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				logger.Warn("Failed listing VM devices directory", log.Ctx{"name": name, "project": inst.Project(), "instance": inst.Name(), "err": err})
+			}
+
+			continue
+		}
+
+		for _, entry := range entries {
+			// Disk shares are mounted at "disk.<device>.<path>".
+			if !strings.HasPrefix(entry.Name(), "disk.") {
+				continue
+			}
+
+			sharePath := filepath.Join(inst.DevicesPath(), entry.Name())
+			if !filesystem.IsMountPoint(sharePath) {
+				continue
+			}
+
+			err = filesystem.SetMountNoSuidNoDev(sharePath)
+			if err != nil {
+				logger.Warn("Failed restricting VM disk share mount", log.Ctx{"name": name, "project": inst.Project(), "instance": inst.Name(), "path": sharePath, "err": err})
 			}
 		}
 	}
