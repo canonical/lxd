@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
@@ -351,37 +350,7 @@ func MigrateLegacyTPMPIDFile(devicesPath string, deviceName string) error {
 	legacyPath := filepath.Join(devicesPath, legacyTPMPIDFileName(deviceName))
 	currentPath := filepath.Join(devicesPath, tpmPIDFileName(deviceName))
 
-	info, err := os.Lstat(legacyPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-
-		return err
-	}
-
-	// A symlink, directory or device node is not a swtpm PID file.
-	if !info.Mode().IsRegular() {
-		return nil
-	}
-
-	// The daemon already wrote the prefixed file, so leave the legacy one for device cleanup.
-	if shared.PathExists(currentPath) {
-		return nil
-	}
-
-	// A disk mounted at the legacy name is a mount point, so skip it.
-	if filesystem.IsMountPoint(legacyPath) {
-		return nil
-	}
-
-	// The daemon writes the PID file as root, so a file owned by another user is not ours.
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != 0 {
-		return nil
-	}
-
-	return os.Rename(legacyPath, currentPath)
+	return migrateLegacyPIDFile(legacyPath, currentPath, "")
 }
 
 // tpmPIDFileName returns the name of the swtpm PID file in the instance's devices directory.

@@ -1029,9 +1029,31 @@ func (d *disk) startContainer() (*deviceConfig.RunConfig, error) {
 
 // vmVirtfsProxyHelperPaths returns the path for PID file to use with virtfs-proxy-helper process.
 func (d *disk) vmVirtfsProxyHelperPaths() string {
-	pidPath := filepath.Join(d.inst.DevicesPath(), filesystem.PathNameEncode(d.name)+".pid")
+	return filepath.Join(d.inst.DevicesPath(), virtfsProxyHelperPIDFileName(d.name))
+}
 
-	return pidPath
+// virtfsProxyHelperPIDFileName returns the name of the virtfs-proxy-helper PID file in the instance's devices
+// directory. A device name cannot start with a dot, so the leading dot keeps the name apart from any file or
+// mount that is named after a device, such as a disk mount or a virtiofsd PID file.
+func virtfsProxyHelperPIDFileName(deviceName string) string {
+	return ".virtfs-proxy-" + filesystem.PathNameEncode(deviceName) + ".pid"
+}
+
+// legacyVirtfsProxyHelperPIDFileName returns the virtfs-proxy-helper PID file name used before the name was
+// prefixed.
+func legacyVirtfsProxyHelperPIDFileName(deviceName string) string {
+	return filesystem.PathNameEncode(deviceName) + ".pid"
+}
+
+// MigrateLegacyVirtfsProxyHelperPIDFile renames a disk device's unprefixed virtfs-proxy-helper PID file to the
+// prefixed name. An upgrade patch uses it so that stopping the device can find a virtfs-proxy-helper started
+// before the name was prefixed. Besides the checks of migrateLegacyPIDFile, the file must record a
+// virtfs-proxy-helper process, as the legacy name of a device can match the virtiofsd PID file of another.
+func MigrateLegacyVirtfsProxyHelperPIDFile(devicesPath string, deviceName string) error {
+	legacyPath := filepath.Join(devicesPath, legacyVirtfsProxyHelperPIDFileName(deviceName))
+	currentPath := filepath.Join(devicesPath, virtfsProxyHelperPIDFileName(deviceName))
+
+	return migrateLegacyPIDFile(legacyPath, currentPath, "virtfs-proxy-helper")
 }
 
 // vmVirtiofsdPaths returns the path for the socket and PID file to use with virtiofsd process.
