@@ -172,6 +172,9 @@ func (s *Server) broadcast(event api.Event, eventSource EventSource) error {
 		s.notify(event)
 	}
 
+	// Listeners are closed after the lock is released, because closing one logs a message and a logging
+	// event broadcast on this server would then wait for the lock held here.
+	var dropped []*Listener
 	listeners := s.listeners
 	for _, listener := range listeners {
 		// If the event is project specific, check if the listener is requesting events from that project.
@@ -196,7 +199,7 @@ func (s *Server) broadcast(event api.Event, eventSource EventSource) error {
 		if err != nil {
 			// Drop a listener that does not read its events fast enough.
 			delete(s.listeners, listener.id)
-			listener.Close()
+			dropped = append(dropped, listener)
 			continue
 		}
 
@@ -230,6 +233,10 @@ func (s *Server) broadcast(event api.Event, eventSource EventSource) error {
 	}
 
 	s.lock.Unlock()
+
+	for _, listener := range dropped {
+		listener.Close()
+	}
 
 	return nil
 }
