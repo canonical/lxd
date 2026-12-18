@@ -561,13 +561,19 @@ func (set *IdmapSet) doUidshiftIntoContainer(dir string, testmode bool, how stri
 		}
 	}
 
+	// The walked entries are checked against the absolute paths of their descriptors, so start from an absolute path.
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return errors.Wrapf(err, "Failed resolving %q", dir)
+	}
+
 	// Expand any symlink before the final path component
-	tmp := filepath.Dir(dir)
-	tmp, err := filepath.EvalSymlinks(tmp)
+	tmp := filepath.Dir(absDir)
+	tmp, err = filepath.EvalSymlinks(tmp)
 	if err != nil {
 		return errors.Wrap(err, "Expand symlinks")
 	}
-	dir = filepath.Join(tmp, filepath.Base(dir))
+	dir = filepath.Join(tmp, filepath.Base(absDir))
 	dir = strings.TrimRight(dir, "/")
 
 	hardLinks := []uint64{}
