@@ -378,8 +378,21 @@ EOF
     lxc_remote info pki-lxd: | grep -F 'core.https_address'
     curl -s --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0" | jq -e '.metadata.config."core.https_address"'
 
+    sub_test "Verify an event stream of a PKI client is closed when its certificate is added to the trust store"
+    # The certificate then authenticates through the restricted trust store entry instead (GHSA-q3xj-r9qq-p638).
+    tls_stream_open "${LXD5_ADDR}" "${LXD_CONF}/client.crt" "${LXD_CONF}/client.key" /1.0/events websocket "Sec-WebSocket-Version: 13" "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    kill -0 "${TLS_STREAM_PID}"
+    lxc config trust add "${LXD_CONF}/client.crt" --restricted
+    tls_stream_wait_closed "${TLS_STREAM_PID}"
+    lxc config trust remove "${fingerprint}"
+
+    sub_test "Verify an event stream of a PKI client is closed when core.trust_ca_certificates is disabled"
+    tls_stream_open "${LXD5_ADDR}" "${LXD_CONF}/client.crt" "${LXD_CONF}/client.key" /1.0/events websocket "Sec-WebSocket-Version: 13" "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    kill -0 "${TLS_STREAM_PID}"
+
     # Unset `core.trust_ca_certificates` (this should work because the certificate is trusted as root as `core.trust_ca_certificates` is still enabled).
     lxc_remote config unset pki-lxd: core.trust_ca_certificates
+    tls_stream_wait_closed "${TLS_STREAM_PID}"
 
     # Check that we no longer have access.
     lxc_remote info pki-lxd: | grep -F 'auth: untrusted'
