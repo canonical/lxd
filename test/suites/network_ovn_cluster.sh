@@ -5,12 +5,14 @@ test_network_ovn_cluster() {
     return
   fi
 
+  # shellcheck disable=SC2039,3043,SC2034
+  local LXD_DIR ns driver port index target secret
   # shellcheck disable=SC2039,3043
   local LXD_ONE_DIR LXD_TWO_DIR cert nb_conn ovn_id router_port switch_name nd_rs_uuid ns1_pid ns2_pid
-  # Ensure setup_clustering_netns uses the same prefix as spawn_lxd_and_bootstrap_cluster even if
-  # an earlier test in group:network overwrote the global prefix variable.
-  # shellcheck disable=SC2034,SC2154
-  local prefix="${bridge}"
+  local prefix="lxd$$"
+  local bridge="${prefix}"
+  local ns1="${prefix}1"
+  local ns2="${prefix}2"
   local uplink="ovnuplink$$"
   local ovs_br="ovnbr$$"
   local ovnnet="ovnnet$$"
@@ -19,9 +21,17 @@ test_network_ovn_cluster() {
   # Ensure OVN NB starts clean.
   clear_ovn_nb_db
 
-  spawn_lxd_and_bootstrap_cluster
-  cert="$(cert_to_yaml "${LXD_ONE_DIR}/cluster.crt")"
-  spawn_lxd_and_join_cluster "${cert}" 2 1 "${LXD_ONE_DIR}"
+  setup_clustering_bridge
+
+  setup_clustering_netns 1
+  LXD_ONE_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)
+  spawn_lxd_and_bootstrap_cluster "${ns1}" "${bridge}" "${LXD_ONE_DIR}"
+
+  cert=$(sed ':a;N;$!ba;s/\n/\n\n/g' "${LXD_ONE_DIR}/cluster.crt")
+
+  setup_clustering_netns 2
+  LXD_TWO_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)
+  spawn_lxd_and_join_cluster "${ns2}" "${bridge}" "${cert}" 2 1 "${LXD_TWO_DIR}"
 
   # Cluster members run in isolated network namespaces bridged via 100.64.1.1/16,
   # so rewrite loopback OVN NB endpoints to the host bridge address.
@@ -39,9 +49,7 @@ test_network_ovn_cluster() {
   # Create a host OVS bridge and matching dummy interfaces in each member netns so a
   # physical uplink can be attached via OVN bridge mappings without cross-netns veths.
   ovs-vsctl --may-exist add-br "${ovs_br}"
-  # shellcheck disable=SC2154
   ns1_pid="$(< "${TEST_DIR}/ns/${ns1}/PID")"
-  # shellcheck disable=SC2154
   ns2_pid="$(< "${TEST_DIR}/ns/${ns2}/PID")"
   nsenter -m -n -t "${ns1_pid}" -- ip link add "${ovs_br}" type dummy
   nsenter -m -n -t "${ns1_pid}" -- ip link set "${ovs_br}" up
@@ -87,7 +95,6 @@ test_network_ovn_cluster() {
 
   # Restart non-selected member (node2) first: it must mark the patch applied without touching OVN NB.
   shutdown_lxd "${LXD_TWO_DIR}"
-  # shellcheck disable=SC2154
   LXD_NETNS="${ns2}" respawn_lxd "${LXD_TWO_DIR}" true
   LXD_DIR="${LXD_TWO_DIR}" lxd sql local --format csv "SELECT name FROM patches WHERE name='network_ovn_acl_rules'" | grep -Fx "network_ovn_acl_rules"
   ovn-nbctl --bare --columns=match find acl "external_ids:lxd_switch=${switch_name}" "direction=to-lport" | grep -Fx "outport == \"${router_port}\" && nd_rs"
@@ -95,7 +102,6 @@ test_network_ovn_cluster() {
 
   # Restart selected member (node1): it must upgrade the baseline rules and restore from-lport rules.
   shutdown_lxd "${LXD_ONE_DIR}"
-  # shellcheck disable=SC2154
   LXD_NETNS="${ns1}" respawn_lxd "${LXD_ONE_DIR}" true
   LXD_DIR="${LXD_ONE_DIR}" lxd sql local --format csv "SELECT name FROM patches WHERE name='network_ovn_acl_rules'" | grep -Fx "network_ovn_acl_rules"
   ovn-nbctl --bare --columns=match find acl "external_ids:lxd_switch=${switch_name}" "direction=to-lport" | grep -Fx "outport == \"${router_port}\" && ip6.dst == ff02::2 && nd_rs"
