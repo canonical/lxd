@@ -86,6 +86,19 @@ func (d *pci) Start() (*deviceConfig.RunConfig, error) {
 		return nil, err
 	}
 
+	// Binding to vfio-pci would take the device away from any other instance using it.
+	slots, err := pciFunctionSlots(pciSysDevicesPath, pciDev.SlotName)
+	if err != nil {
+		return nil, err
+	}
+
+	unlock, err := d.claimPCIDevice(slots...)
+	if err != nil {
+		return nil, err
+	}
+
+	defer unlock()
+
 	err = pcidev.DeviceDriverOverride(pciDev, "vfio-pci")
 	if err != nil {
 		return nil, fmt.Errorf("Failed overriding IOMMU group driver: %w", err)
