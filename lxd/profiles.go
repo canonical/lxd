@@ -430,15 +430,7 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 	err = doProfileUpdate(d, projectName, name, id, profile, req)
 
 	if err == nil && !isClusterNotification(r) {
-		// Notify all other nodes. If a node is down, it will be ignored.
-		notifier, err := cluster.NewNotifier(d.State(), d.endpoints.NetworkCert(), d.serverCert(), cluster.NotifyAlive)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		err = notifier(func(client lxd.InstanceServer) error {
-			return client.UseProject(projectName).UpdateProfile(name, profile.ProfilePut, "")
-		})
+		err := profileUpdateNotify(d, projectName, name, profile.ProfilePut)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -448,6 +440,20 @@ func profilePut(d *Daemon, r *http.Request) response.Response {
 	d.State().Events.SendLifecycle(projectName, lifecycle.ProfileUpdated.Event(name, projectName, requestor, nil))
 
 	return response.SmartError(err)
+}
+
+// profileUpdateNotify notifies the other cluster members that a profile was updated, so that they apply it to
+// their instances. The old profile config is sent, as the new one is already in the database.
+// Members that are down are ignored.
+func profileUpdateNotify(d *Daemon, projectName string, profileName string, old api.ProfilePut) error {
+	notifier, err := cluster.NewNotifier(d.State(), d.endpoints.NetworkCert(), d.serverCert(), cluster.NotifyAlive)
+	if err != nil {
+		return err
+	}
+
+	return notifier(func(client lxd.InstanceServer) error {
+		return client.UseProject(projectName).UpdateProfile(profileName, old, "")
+	})
 }
 
 // swagger:operation PATCH /1.0/profiles/{name} profiles profile_patch
@@ -568,7 +574,12 @@ func profilePatch(d *Daemon, r *http.Request) response.Response {
 	requestor := request.CreateRequestor(r)
 	d.State().Events.SendLifecycle(projectName, lifecycle.ProfileUpdated.Event(name, projectName, requestor, nil))
 
-	return response.SmartError(doProfileUpdate(d, projectName, name, id, profile, req))
+	err = doProfileUpdate(d, projectName, name, id, profile, req)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	return response.SmartError(profileUpdateNotify(d, projectName, name, profile.ProfilePut))
 }
 
 // swagger:operation POST /1.0/profiles/{name} profiles profile_post

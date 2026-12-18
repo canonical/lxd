@@ -30,6 +30,7 @@ import (
 
 	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/apparmor"
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/filter"
@@ -41,8 +42,10 @@ import (
 	projectutils "github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
+	"github.com/canonical/lxd/lxd/revert"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/lxd/task"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
@@ -142,7 +145,7 @@ func compressFile(s *state.State, compress string, infile io.Reader, outfile io.
 		return err
 	}
 
-	err = validate.IsCompressionAlgorithm(fields[0])
+	err = validate.IsCompressionAlgorithm(compress)
 	if err != nil {
 		return err
 	}
@@ -547,6 +550,8 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 
 	sha256 := sha256.New()
 	var size int64
+	var imageTmpFilename string
+	var rootfsTmpFilename string
 
 	if ctype == "multipart/form-data" {
 		// Create a temporary file for the image tarball
@@ -555,6 +560,7 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 			return nil, err
 		}
 		defer os.Remove(imageTarf.Name())
+		imageTmpFilename = imageTarf.Name()
 
 		// Parse the POST data
 		post.Seek(0, 0)
@@ -601,6 +607,7 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 			return nil, err
 		}
 		defer os.Remove(rootfsTarf.Name())
+		rootfsTmpFilename = rootfsTarf.Name()
 
 		size, err = io.Copy(io.MultiWriter(rootfsTarf, sha256), part)
 		info.Size += size
@@ -612,39 +619,6 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 		}
 
 		info.Filename = part.FileName()
-		info.Fingerprint = fmt.Sprintf("%x", sha256.Sum(nil))
-
-		expectedFingerprint := r.Header.Get("X-LXD-fingerprint")
-		if expectedFingerprint != "" && info.Fingerprint != expectedFingerprint {
-			err = fmt.Errorf("fingerprints don't match, got %s expected %s", info.Fingerprint, expectedFingerprint)
-			return nil, err
-		}
-
-		imageMeta, _, err = getImageMetadata(imageTarf.Name())
-		if err != nil {
-			logger.Error("Failed to get image metadata", log.Ctx{"err": err})
-			return nil, err
-		}
-
-		imgfname := shared.VarPath("images", info.Fingerprint)
-		err = shared.FileMove(imageTarf.Name(), imgfname)
-		if err != nil {
-			logger.Error("Failed to move the image tarfile", log.Ctx{
-				"err":    err,
-				"source": imageTarf.Name(),
-				"dest":   imgfname})
-			return nil, err
-		}
-
-		rootfsfname := shared.VarPath("images", info.Fingerprint+".rootfs")
-		err = shared.FileMove(rootfsTarf.Name(), rootfsfname)
-		if err != nil {
-			logger.Error("Failed to move the rootfs tarfile", log.Ctx{
-				"err":    err,
-				"source": rootfsTarf.Name(),
-				"dest":   imgfname})
-			return nil, err
-		}
 	} else {
 		post.Seek(0, 0)
 		size, err = io.Copy(sha256, post)
@@ -655,34 +629,28 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 		info.Size = size
 
 		info.Filename = r.Header.Get("X-LXD-filename")
-		info.Fingerprint = fmt.Sprintf("%x", sha256.Sum(nil))
+		imageTmpFilename = post.Name()
+	}
 
-		expectedFingerprint := r.Header.Get("X-LXD-fingerprint")
-		if expectedFingerprint != "" && info.Fingerprint != expectedFingerprint {
-			logger.Error("Fingerprints don't match", log.Ctx{
-				"got":      info.Fingerprint,
-				"expected": expectedFingerprint})
-			err = fmt.Errorf("fingerprints don't match, got %s expected %s", info.Fingerprint, expectedFingerprint)
-			return nil, err
-		}
+	info.Fingerprint = fmt.Sprintf("%x", sha256.Sum(nil))
 
-		var imageType string
-		imageMeta, imageType, err = getImageMetadata(post.Name())
-		if err != nil {
-			logger.Error("Failed to get image metadata", log.Ctx{"err": err})
-			return nil, err
-		}
+	expectedFingerprint := r.Header.Get("X-LXD-fingerprint")
+	if expectedFingerprint != "" && info.Fingerprint != expectedFingerprint {
+		logger.Error("Fingerprints don't match", log.Ctx{
+			"got":      info.Fingerprint,
+			"expected": expectedFingerprint})
+		return nil, fmt.Errorf("fingerprints don't match, got %s expected %s", info.Fingerprint, expectedFingerprint)
+	}
+
+	var imageType string
+	imageMeta, imageType, err = getImageMetadata(d.shutdownCtx, d.os, imageTmpFilename)
+	if err != nil {
+		logger.Error("Failed to get image metadata", log.Ctx{"err": err})
+		return nil, err
+	}
+
+	if info.Type == "" {
 		info.Type = imageType
-
-		imgfname := shared.VarPath("images", info.Fingerprint)
-		err = shared.FileMove(post.Name(), imgfname)
-		if err != nil {
-			logger.Error("Failed to move the tarfile", log.Ctx{
-				"err":    err,
-				"source": post.Name(),
-				"dest":   imgfname})
-			return nil, err
-		}
 	}
 
 	info.Architecture = imageMeta.Architecture
@@ -708,13 +676,58 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 	if exists {
 		// Do not create a database entry if the request is coming from the internal
 		// cluster communications for image synchronization
-		if isClusterNotification(r) {
-			err := d.cluster.AddImageToLocalNode(project, info.Fingerprint)
-			if err != nil {
-				return nil, err
-			}
-		} else {
+		if !isClusterNotification(r) {
 			return &info, fmt.Errorf("Image with same fingerprint already exists")
+		}
+	}
+
+	imgfname := shared.VarPath("images", info.Fingerprint)
+	rootfsfname := imgfname + ".rootfs"
+	imageFileExisted := shared.PathExists(imgfname)
+	rootfsFileExisted := false
+	if rootfsTmpFilename != "" {
+		rootfsFileExisted = shared.PathExists(rootfsfname)
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	if !imageFileExisted {
+		reverter.Add(func() { _ = os.Remove(imgfname) })
+	}
+
+	if rootfsTmpFilename != "" && !rootfsFileExisted {
+		reverter.Add(func() { _ = os.Remove(rootfsfname) })
+	}
+
+	// The fingerprint covers the content, so with an existing image record (cluster sync) a file
+	// already in place (e.g. on shared image storage) is identical and must not be overwritten.
+	if !exists || !imageFileExisted {
+		err = shared.FileMove(imageTmpFilename, imgfname)
+		if err != nil {
+			logger.Error("Failed to move the image tarfile", log.Ctx{
+				"err":    err,
+				"source": imageTmpFilename,
+				"dest":   imgfname})
+			return nil, err
+		}
+	}
+
+	if rootfsTmpFilename != "" && (!exists || !rootfsFileExisted) {
+		err = shared.FileMove(rootfsTmpFilename, rootfsfname)
+		if err != nil {
+			logger.Error("Failed to move the rootfs tarfile", log.Ctx{
+				"err":    err,
+				"source": rootfsTmpFilename,
+				"dest":   rootfsfname})
+			return nil, err
+		}
+	}
+
+	if exists {
+		err = d.cluster.AddImageToLocalNode(project, info.Fingerprint)
+		if err != nil {
+			return nil, err
 		}
 	} else {
 		// Create the database entry
@@ -723,6 +736,8 @@ func getImgPostInfo(d *Daemon, r *http.Request, builddir string, project string,
 			return nil, err
 		}
 	}
+
+	reverter.Success()
 
 	return &info, nil
 }
@@ -1016,8 +1031,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	return operations.OperationResponse(op)
 }
 
-func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
-	var tr *tar.Reader
+func getImageMetadata(ctx context.Context, sysOS *sys.OS, fname string) (*api.ImageMetadata, string, error) {
 	var result api.ImageMetadata
 
 	// Open the file
@@ -1032,40 +1046,20 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 	if err != nil {
 		return nil, "unknown", err
 	}
-	r.Seek(0, 0)
-
-	if unpacker == nil {
-		return nil, "unknown", fmt.Errorf("Unsupported backup compression")
+	inputPath := ""
+	if algo == ".squashfs" {
+		// Metadata inspection only needs file contents and names. Older sqfs2tar
+		// versions cannot decode all out-of-line xattr values.
+		unpacker = append(unpacker, "--no-xattr")
+		inputPath = fname
 	}
 
-	// Open the tarball
-	if len(unpacker) > 0 {
-		if algo == ".squashfs" {
-			// sqfs2tar can only read from a file
-			unpacker = append(unpacker, fname)
-		}
-		cmd := exec.Command(unpacker[0], unpacker[1:]...)
-		cmd.Stdin = r
-
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, "unknown", err
-		}
-		defer stdout.Close()
-
-		err = cmd.Start()
-		if err != nil {
-			return nil, "unknown", err
-		}
-		defer cmd.Wait()
-
-		// Double close stdout, this is to avoid blocks in Wait()
-		defer stdout.Close()
-
-		tr = tar.NewReader(stdout)
-	} else {
-		tr = tar.NewReader(r)
+	tr, cleanup, err := archive.CompressedTarReader(sysOS, ctx, r, unpacker, inputPath)
+	if err != nil {
+		return nil, "unknown", err
 	}
+
+	defer cleanup()
 
 	// Parse the content
 	hasMeta := false

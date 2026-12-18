@@ -2,8 +2,6 @@ package backup
 
 import (
 	"fmt"
-	"io/ioutil"
-	"os"
 	"path/filepath"
 
 	"gopkg.in/yaml.v2"
@@ -11,9 +9,11 @@ import (
 	"github.com/canonical/lxd/lxd/db"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/osarch"
+	"github.com/canonical/lxd/shared/osroot"
 )
 
 // Config represents the config of a backup that can be stored in a backup.yaml file (or embedded in index.yaml).
@@ -54,8 +54,17 @@ func (c *Config) ToInstanceDBArgs(projectName string) *db.InstanceArgs {
 }
 
 // ParseConfigYamlFile decodes the YAML file at path specified into a Config.
+// The file is opened through a root confined to its parent directory as it may come from an untrusted
+// source. It must be a regular file (no symlink, FIFO or device) within that directory.
 func ParseConfigYamlFile(path string) (*Config, error) {
-	data, err := ioutil.ReadFile(path)
+	root, err := osroot.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	data, err := filesystem.ReadRegularFileNoFollowInRoot(root, filepath.Base(path))
 	if err != nil {
 		return nil, err
 	}
@@ -135,23 +144,19 @@ func UpdateInstanceConfigStoragePool(c *db.Cluster, b Info, mountPath string) er
 			return fmt.Errorf("No root device could be found")
 		}
 
-		file, err := os.Create(path)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-
 		data, err := yaml.Marshal(&backup)
 		if err != nil {
 			return err
 		}
 
-		_, err = file.Write(data)
+		root, err := osroot.OpenRoot(filepath.Dir(path))
 		if err != nil {
 			return err
 		}
 
-		return nil
+		defer func() { _ = root.Close() }()
+
+		return filesystem.WriteRegularFileInRoot(root, filepath.Base(path), data, 0644)
 	}
 
 	err = f(filepath.Join(mountPath, "backup.yaml"))

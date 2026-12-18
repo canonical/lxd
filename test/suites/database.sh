@@ -84,7 +84,6 @@ EOF
 }
 
 test_database_no_disk_space(){
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   LXD_NOSPACE_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)

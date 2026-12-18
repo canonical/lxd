@@ -15,16 +15,8 @@ import (
 )
 
 func doProfileUpdate(d *Daemon, projectName string, name string, id int64, profile *api.Profile, req api.ProfilePut) error {
-	// Check project limits.
-	err := d.cluster.Transaction(func(tx *db.ClusterTx) error {
-		return project.AllowProfileUpdate(tx, projectName, name, req)
-	})
-	if err != nil {
-		return err
-	}
-
 	// Quick checks.
-	err = instance.ValidConfig(d.os, req.Config, false, instancetype.Any)
+	err := instance.ValidConfig(d.os, req.Config, false, instancetype.Any)
 	if err != nil {
 		return err
 	}
@@ -79,6 +71,13 @@ func doProfileUpdate(d *Daemon, projectName string, name string, id int64, profi
 
 	// Update the database.
 	err = d.cluster.Transaction(func(tx *db.ClusterTx) error {
+		// Check project limits in the same transaction as the update, so that the profile
+		// being checked is guaranteed to be the one being updated.
+		err := project.AllowProfileUpdate(tx, projectName, name, req)
+		if err != nil {
+			return err
+		}
+
 		devices, err := db.APIToDevices(req.Devices)
 		if err != nil {
 			return err
@@ -186,6 +185,28 @@ func doProfileUpdateInstance(d *Daemon, name string, old api.ProfilePut, nodeNam
 			profiles[i].Devices = old.Devices
 			break
 		}
+	}
+
+	// The instance data was queried some time ago. Refresh the instance's own settings so that concurrent
+	// changes are not reverted, while keeping the old profile config for detecting the profile changes.
+	err = d.cluster.Transaction(func(tx *db.ClusterTx) error {
+		dbInst, err := tx.GetInstance(args.Project, args.Name)
+		if err != nil {
+			return err
+		}
+
+		fresh := db.InstanceToArgs(dbInst)
+		args.ID = fresh.ID
+		args.Architecture = fresh.Architecture
+		args.Config = fresh.Config
+		args.Description = fresh.Description
+		args.Devices = fresh.Devices
+		args.Ephemeral = fresh.Ephemeral
+
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("Failed refreshing instance %q in project %q: %w", args.Name, args.Project, err)
 	}
 
 	// Load the instance using the old profile config.

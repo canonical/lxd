@@ -71,6 +71,9 @@ func instancePatch(d *Daemon, r *http.Request) response.Response {
 		return resp
 	}
 
+	unlock := instanceOperationLock(projectName, name)
+	defer unlock()
+
 	c, err := instance.LoadByProjectAndName(d.State(), projectName, name)
 	if err != nil {
 		return response.NotFound(err)

@@ -1,5 +1,4 @@
 test_incremental_copy() {
-  # shellcheck disable=SC2039,SC3043
   local lxd_backend
   lxd_backend=$(storage_backend "$LXD_DIR")
 
@@ -16,7 +15,6 @@ test_incremental_copy() {
         return
     fi
 
-    # shellcheck disable=SC2039,SC3043
     local source_pool
     source_pool="lxdtest-$(basename "${LXD_DIR}")-dir-pool"
     lxc storage create "${source_pool}" dir
@@ -26,9 +24,7 @@ test_incremental_copy() {
 }
 
 do_copy() {
-  # shellcheck disable=SC2039,SC3043
   local source_pool=$1
-  # shellcheck disable=SC2039,SC3043
   local target_pool=$2
 
   # Make sure the containers don't exist
@@ -91,6 +87,50 @@ do_copy() {
   # shellcheck disable=2086
   lxc copy c1 c2 --refresh ${pool}
   ! lxc config show c2/snap1 || false
+
+  # Reject snapshot with disallowed metadata entry on copy and refresh
+  local effective_target_pool
+  effective_target_pool="${target_pool}"
+  if [ -z "${effective_target_pool}" ]; then
+    effective_target_pool=$(lxc profile device get default root pool)
+  fi
+
+  local c1_templates_dir
+  c1_templates_dir="$(realpath "${LXD_DIR}/containers/c1")/templates"
+  mkdir -p "${c1_templates_dir}"
+  ln -s /etc/shadow "${c1_templates_dir}/evil.tpl"
+  lxc snapshot c1 snap-bad
+  rm -f "${c1_templates_dir}/evil.tpl"
+  lxc stop -f c1
+
+  local copy_err
+  # shellcheck disable=2086
+  if copy_err="$(lxc copy c1 c-bad-copy ${pool} 2>&1)"; then
+    echo "ERROR: Copying an instance with a disallowed entry in snapshot metadata unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${copy_err}" | grep -qF "disallowed entries"
+  ! lxc info c-bad-copy || false
+  ! lxc storage volume show "${effective_target_pool}" container/c-bad-copy || false
+  ! lxc storage volume show "${effective_target_pool}" container/c-bad-copy/snap-bad || false
+  [ ! -e "${LXD_DIR}/storage-pools/${effective_target_pool}/containers/c-bad-copy" ]
+  [ ! -e "${LXD_DIR}/storage-pools/${effective_target_pool}/containers-snapshots/c-bad-copy/snap-bad" ]
+
+  # shellcheck disable=2086
+  if copy_err="$(lxc copy c1 c2 --refresh ${pool} 2>&1)"; then
+    echo "ERROR: Refreshing an instance with a disallowed entry in snapshot metadata unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${copy_err}" | grep -qF "disallowed entries"
+  lxc info c2
+  lxc storage volume show "${effective_target_pool}" container/c2
+  lxc config show c2/snap0
+  lxc storage volume show "${effective_target_pool}" container/c2/snap0
+  ! lxc config show c2/snap-bad || false
+  ! lxc storage volume show "${effective_target_pool}" container/c2/snap-bad || false
+  [ ! -e "${LXD_DIR}/storage-pools/${effective_target_pool}/containers-snapshots/c2/snap-bad" ]
 
   lxc rm -f c1 c2
 }

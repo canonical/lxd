@@ -518,7 +518,7 @@ func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, expectedSnapshots []s
 	header := BTRFSMetaDataHeader{}
 
 	// Extract.
-	tr, cancelFunc, err := backup.TarReader(r)
+	tr, cancelFunc, err := backup.TarReader(r, d.state.OS)
 	if err != nil {
 		return nil, err
 	}

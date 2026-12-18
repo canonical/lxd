@@ -160,6 +160,7 @@ func (d *infinibandPhysical) postStop() error {
 	defer d.volatileSet(map[string]string{
 		"host_name":         "",
 		"last_state.hwaddr": "",
+		"last_state.device": "",
 		"last_state.mtu":    "",
 	})
 

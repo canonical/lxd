@@ -461,6 +461,10 @@ func (d *proxy) setupProxyProcInfo() (*proxyProcInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// Discard any config liblxc loaded from the (untrusted) instance volume.
+	cc.ClearConfig()
+
 	defer cc.Release()
 
 	containerPid := strconv.Itoa(cc.InitPid())

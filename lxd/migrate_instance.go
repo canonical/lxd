@@ -27,6 +27,7 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -503,6 +504,11 @@ func (s *migrationSourceWs) Do(state *state.State, migrateOp *operations.Operati
 
 	// If we are in refresh mode, only send the snapshots the target has asked for.
 	if respHeader.GetRefresh() {
+		err = migration.ValidateRequestedSnapshots(snapshotNames, respHeader.GetSnapshotNames())
+		if err != nil {
+			return abort(fmt.Errorf("Failed validating snapshots requested by target: %w", err))
+		}
+
 		sendSnapshotNames = respHeader.GetSnapshotNames()
 	}
 
@@ -1033,11 +1039,18 @@ func (c *migrationSink) Do(state *state.State, revert *revert.Reverter, migrateO
 			srcIdmap.Idmap = idmap.Extend(srcIdmap.Idmap, e)
 		}
 
+		var fsConn *websocket.Conn
+		if c.push {
+			fsConn = c.dest.fsConn
+		} else {
+			fsConn = c.src.fsConn
+		}
+
 		// We do the fs receive in parallel so we don't have to reason about when to receive
 		// what. The sending side is smart enough to send the filesystem bits that it can
 		// before it seizes the container to start checkpointing, so the total transfer time
 		// will be minimized even if we're dumb here.
-		fsTransfer := make(chan error)
+		fsTransfer := make(chan error, 1)
 		go func() {
 			snapshots := []*migration.Snapshot{}
 
@@ -1051,13 +1064,6 @@ func (c *migrationSink) Do(state *state.State, revert *revert.Reverter, migrateO
 				}
 			} else {
 				snapshots = offerHeader.Snapshots
-			}
-
-			var fsConn *websocket.Conn
-			if c.push {
-				fsConn = c.dest.fsConn
-			} else {
-				fsConn = c.src.fsConn
 			}
 
 			// Default to not expecting to receive the final rootfs sync.
@@ -1106,10 +1112,19 @@ func (c *migrationSink) Do(state *state.State, revert *revert.Reverter, migrateO
 			fsTransfer <- nil
 		}()
 
+		cancelFsTransfer := func() {
+			if fsConn != nil {
+				_ = fsConn.Close()
+			}
+
+			<-fsTransfer
+		}
+
 		if live {
 			var err error
 			imagesDir, err = ioutil.TempDir("", "lxd_restore_")
 			if err != nil {
+				cancelFsTransfer()
 				restore <- err
 				return
 			}
@@ -1133,9 +1148,18 @@ func (c *migrationSink) Do(state *state.State, revert *revert.Reverter, migrateO
 					// Transfer a CRIU pre-dump.
 					err = rsync.Recv(shared.AddSlash(imagesDir), &shared.WebsocketIO{Conn: criuConn}, nil, rsyncFeatures)
 					if err != nil {
+						cancelFsTransfer()
 						restore <- err
 						return
 					}
+
+					err = filesystem.SanitizeReceivedCRIUDir(imagesDir)
+					if err != nil {
+						cancelFsTransfer()
+						restore <- err
+						return
+					}
+
 					logger.Debugf("Done receiving from rsync")
 
 					logger.Debugf("About to receive header")
@@ -1143,15 +1167,18 @@ func (c *migrationSink) Do(state *state.State, revert *revert.Reverter, migrateO
 					// Only the FinalPreDump element if of interest.
 					mtype, data, err := criuConn.ReadMessage()
 					if err != nil {
+						cancelFsTransfer()
 						restore <- err
 						return
 					}
 					if mtype != websocket.BinaryMessage {
+						cancelFsTransfer()
 						restore <- err
 						return
 					}
 					err = proto.Unmarshal(data, sync)
 					if err != nil {
+						cancelFsTransfer()
 						restore <- err
 						return
 					}
@@ -1161,6 +1188,14 @@ func (c *migrationSink) Do(state *state.State, revert *revert.Reverter, migrateO
 			// Final CRIU dump.
 			err = rsync.Recv(shared.AddSlash(imagesDir), &shared.WebsocketIO{Conn: criuConn}, nil, rsyncFeatures)
 			if err != nil {
+				cancelFsTransfer()
+				restore <- err
+				return
+			}
+
+			err = filesystem.SanitizeReceivedCRIUDir(imagesDir)
+			if err != nil {
+				cancelFsTransfer()
 				restore <- err
 				return
 			}

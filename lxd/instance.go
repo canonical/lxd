@@ -16,7 +16,9 @@ import (
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/instance/operationlock"
+	"github.com/canonical/lxd/lxd/locking"
 	"github.com/canonical/lxd/lxd/operations"
+	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/revert"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
@@ -596,4 +598,12 @@ func pruneExpiredContainerSnapshots(ctx context.Context, d *Daemon, snapshots []
 	}
 
 	return nil
+}
+
+// instanceOperationLock acquires a lock for operating on an instance and returns the unlock function.
+func instanceOperationLock(projectName string, instanceName string) locking.UnlockFunc {
+	logger.Debug("Acquiring lock for instance", log.Ctx{"project": projectName, "instance": instanceName})
+	defer logger.Debug("Lock acquired for instance", log.Ctx{"project": projectName, "instance": instanceName})
+
+	return locking.Lock(fmt.Sprintf("InstanceOperation_%s", project.Instance(projectName, instanceName)))
 }

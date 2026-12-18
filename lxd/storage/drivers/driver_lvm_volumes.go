@@ -104,7 +104,7 @@ func (d *lvm) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 
 // CreateVolumeFromBackup restores a backup tarball onto the storage device.
 func (d *lvm) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
-	return genericVFSBackupUnpack(d, vol, srcBackup.Snapshots, srcData, op)
+	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, op)
 }
 
 // CreateVolumeFromCopy provides same-pool volume copying functionality.
@@ -122,19 +122,7 @@ func (d *lvm) CreateVolumeFromCopy(vol, srcVol Volume, copySnapshots bool, op *o
 
 	// We can use optimised copying when the pool is backed by an LVM thinpool.
 	if d.usesThinpool() {
-		err = d.copyThinpoolVolume(vol, srcVol, srcSnapshots, false)
-		if err != nil {
-			return err
-		}
-
-		// For VMs, also copy the filesystem volume.
-		if vol.IsVMBlock() {
-			srcFSVol := srcVol.NewVMBlockFilesystemVolume()
-			fsVol := vol.NewVMBlockFilesystemVolume()
-			return d.copyThinpoolVolume(fsVol, srcFSVol, srcSnapshots, false)
-		}
-
-		return nil
+		return d.copyThinpoolVolume(vol, srcVol, srcSnapshots, false)
 	}
 
 	// Before doing a generic volume copy, we need to ensure volume (or snap volume parent) is activated to
@@ -804,17 +792,12 @@ func (d *lvm) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) err
 	parentVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, parentName, snapVol.config, snapVol.poolConfig)
 	snapPath := snapVol.MountPath()
 
-	// Create the parent directory.
-	err := createParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
-	if err != nil {
-		return err
-	}
-
 	revert := revert.New()
 	defer revert.Fail()
 
-	// Create snapshot directory.
-	err = snapVol.EnsureMountPath()
+	// Reserve the name before creating the LV, so a concurrent snapshot
+	// cannot clean up another snapshot's mount path on failure.
+	err := snapVol.ensureMountPath(true)
 	if err != nil {
 		return err
 	}

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"io/ioutil"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -45,6 +47,7 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -54,11 +57,28 @@ import (
 	"github.com/canonical/lxd/shared/logging"
 	"github.com/canonical/lxd/shared/netutils"
 	"github.com/canonical/lxd/shared/osarch"
+	"github.com/canonical/lxd/shared/osroot"
 	"github.com/canonical/lxd/shared/units"
 	"github.com/canonical/lxd/shared/validate"
 )
 
 // Helper functions
+
+// lxcNewContainer returns a new go-lxc struct for the given container with an empty configuration.
+// liblxc automatically loads "<lxcpath>/<name>/config" if it exists. As that path is the root of the
+// instance's storage volume (whose content may come from untrusted images, backups or migrations),
+// any configuration loaded from it must be discarded so that it cannot inject LXC config (e.g. hooks).
+func lxcNewContainer(name string, lxcPath string) (*liblxc.Container, error) {
+	cc, err := liblxc.NewContainer(name, lxcPath)
+	if err != nil {
+		return nil, err
+	}
+
+	cc.ClearConfig()
+
+	return cc, nil
+}
+
 func lxcSetConfigItem(c *liblxc.Container, key string, value string) error {
 	if c == nil {
 		return fmt.Errorf("Uninitialized go-lxc struct")
@@ -669,7 +689,7 @@ func (d *lxc) initLXC(config bool) error {
 
 	// Load the go-lxc struct
 	cname := project.Instance(d.Project(), d.Name())
-	cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+	cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 	if err != nil {
 		return err
 	}
@@ -1695,7 +1715,7 @@ func (d *lxc) deviceDetachNIC(configCopy map[string]string, netIF []deviceConfig
 	if instanceRunning {
 		// For some reason, having network config confuses detach, so get our own go-lxc struct.
 		cname := project.Instance(d.Project(), d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 		if err != nil {
 			return err
 		}
@@ -4156,7 +4176,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	// If raw.lxc changed, re-validate the config.
 	if shared.StringInSlice("raw.lxc", changedConfig) && d.expandedConfig["raw.lxc"] != "" {
 		// Get a new liblxc instance.
-		cc, err := liblxc.NewContainer(d.name, d.state.OS.LxcPath)
+		cc, err := lxcNewContainer(d.name, d.state.OS.LxcPath)
 		if err != nil {
 			return err
 		}
@@ -4755,22 +4775,70 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 	// Path inside the tar image is the pathname starting after cDir.
 	offset := len(cDir) + 1
 
-	writeToTar := func(path string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
+	writeToTar := func(root *osroot.Root) filepath.WalkFunc {
+		rootName := root.Name()
+		return func(path string, _ os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
 
-		err = tarWriter.WriteFile(path[offset:], path, fi, false)
-		if err != nil {
-			d.logger.Debug("Error tarring up", log.Ctx{"path": path, "err": err})
-			return err
+			relPath, err := filepath.Rel(rootName, path)
+			if err != nil {
+				return err
+			}
+
+			err = tarWriter.WriteFileInRoot(path[offset:], root, relPath, false)
+			if err != nil {
+				d.logger.Debug("Error tarring up", log.Ctx{"path": path, "err": err})
+				return err
+			}
+
+			return nil
 		}
-		return nil
 	}
 
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		tarWriter.Close()
+		d.logger.Error("Failed exporting instance", ctxMap)
+		return meta, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
 	// Look for metadata.yaml.
-	fnam := filepath.Join(cDir, "metadata.yaml")
-	if !shared.PathExists(fnam) {
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		tarWriter.Close()
+		d.logger.Error("Failed exporting instance", ctxMap)
+		return meta, err
+	}
+
+	var fnam string
+	var existingMetadata *api.ImageMetadata
+
+	if metadataFile != nil {
+		defer func() { _ = metadataFile.Close() }()
+
+		metadataFileContents, err := io.ReadAll(metadataFile)
+		if err != nil {
+			tarWriter.Close()
+			d.logger.Error("Failed exporting instance", ctxMap)
+			return meta, err
+		}
+
+		// Parse the metadata file.
+		err = yaml.Unmarshal(metadataFileContents, &existingMetadata)
+		if err != nil {
+			tarWriter.Close()
+			d.logger.Error("Failed exporting instance", ctxMap)
+			return meta, err
+		}
+
+		fnam = filepath.Join(instanceRoot.Name(), "metadata.yaml")
+	}
+
+	if existingMetadata == nil {
 		// Generate a new metadata.yaml.
 		tempDir, err := ioutil.TempDir("", "lxd_lxd_metadata_")
 		if err != nil {
@@ -4828,35 +4896,15 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 			return meta, err
 		}
 
-		fi, err := os.Lstat(fnam)
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
-			tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		tmpOffset := len(path.Dir(fnam)) + 1
-		if err := tarWriter.WriteFile(fnam[tmpOffset:], fnam, fi, false); err != nil {
 			tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", log.Ctx{"err": err})
 			d.logger.Error("Failed exporting instance", ctxMap)
 			return meta, err
 		}
 	} else {
-		// Parse the metadata.
-		content, err := ioutil.ReadFile(fnam)
-		if err != nil {
-			tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		err = yaml.Unmarshal(content, &meta)
-		if err != nil {
-			tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
+		meta = *existingMetadata
 
 		if !expiration.IsZero() {
 			meta.ExpiryDate = expiration.UTC().Unix()
@@ -4893,21 +4941,8 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 			}
 		}
 
-		// Include metadata.yaml in the tarball.
-		fi, err := os.Lstat(fnam)
-		if err != nil {
-			tarWriter.Close()
-			d.logger.Debug("Error statting during export", log.Ctx{"fileName": fnam})
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		if properties != nil || !expiration.IsZero() {
-			tmpOffset := len(path.Dir(fnam)) + 1
-			err = tarWriter.WriteFile(fnam[tmpOffset:], fnam, fi, false)
-		} else {
-			err = tarWriter.WriteFile(fnam[offset:], fnam, fi, false)
-		}
+		// In both sub-cases the desired tar entry name is always "metadata.yaml".
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
 			tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", log.Ctx{"err": err})
@@ -4917,25 +4952,31 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 	}
 
 	// Include all the rootfs files.
-	fnam, err = d.RootfsPath()
+	rootfsRoot, err := d.OpenRootfs()
 	if err != nil {
+		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err
 	}
 
-	err = filepath.Walk(fnam, writeToTar)
+	defer func() { _ = rootfsRoot.Close() }()
+
+	err = filepath.Walk(rootfsRoot.Name(), writeToTar(rootfsRoot))
 	if err != nil {
 		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err
 	}
 
 	// Include all the templates.
-	fnam, err = d.TemplatesPath()
-	if err != nil {
+	templatesRoot, err := filesystem.OpenDirInRoot(instanceRoot, "templates")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err
 	}
 
-	if shared.PathExists(fnam) {
-		err = filepath.Walk(fnam, writeToTar)
+	if templatesRoot != nil {
+		defer func() { _ = templatesRoot.Close() }()
+
+		err = filepath.Walk(templatesRoot.Name(), writeToTar(templatesRoot))
 		if err != nil {
 			d.logger.Error("Failed exporting instance", ctxMap)
 			return meta, err
@@ -5185,23 +5226,28 @@ func (d *lxc) Migrate(args *instance.CriuMigrationArgs) error {
 }
 
 func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
-	// If there's no metadata, just return
-	fname := filepath.Join(d.Path(), "metadata.yaml")
-	if !shared.PathExists(fname) {
-		return nil
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
 	}
 
-	// Parse the metadata
-	content, err := ioutil.ReadFile(fname)
+	defer func() { _ = instanceRoot.Close() }()
+
+	metadataFile, err := filesystem.ReadRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
+		// If there's no metadata, just return.
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
 		return errors.Wrap(err, "Failed to read metadata")
 	}
 
+	// Parse the metadata
 	metadata := new(api.ImageMetadata)
-	err = yaml.Unmarshal(content, &metadata)
-
+	err = yaml.Unmarshal(metadataFile, &metadata)
 	if err != nil {
-		return errors.Wrapf(err, "Could not parse %s", fname)
+		return errors.Wrap(err, "Could not parse metadata.yaml")
 	}
 
 	// Find rootUID and rootGID
@@ -5245,14 +5291,31 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 		containerMeta["privileged"] = "false"
 	}
 
-	rootfsPath, err := d.RootfsPath()
+	rootfsRoot, err := d.OpenRootfs()
 	if err != nil {
 		return err
 	}
 
-	templatesPath, err := d.TemplatesPath()
+	defer func() { _ = rootfsRoot.Close() }()
+
+	templatesRoot, err := d.OpenTemplates()
 	if err != nil {
 		return err
+	}
+
+	defer func() { _ = templatesRoot.Close() }()
+
+	checkTemplateSource := func(templateFile string) error {
+		tplFileStat, err := templatesRoot.Lstat(templateFile)
+		if err != nil {
+			return errors.Wrap(err, "Could not access template file")
+		}
+
+		if !tplFileStat.Mode().IsRegular() {
+			return errors.New("Template file is not a regular file")
+		}
+
+		return nil
 	}
 
 	// Sort template keys to ensure deterministic iteration order.
@@ -5281,45 +5344,73 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 				return nil
 			}
 
-			// Open the file to template, create if needed
-			fullpath, err := shared.SecurePathJoin(rootfsPath, tplPath, false)
+			// Perform security checks on the template source file.
+			err := checkTemplateSource(tpl.Template)
 			if err != nil {
-				return fmt.Errorf("Invalid template output path: %w", err)
+				return errors.Wrapf(err, "Template security check failed for %q", tplPath)
 			}
 
-			if shared.PathExists(fullpath) {
-				if tpl.CreateOnly {
-					return nil
-				}
+			// Convert to relative path and clean.
+			relPath := path.Clean(strings.TrimLeft(tplPath, "/"))
+			if relPath == "." {
+				return fmt.Errorf("Invalid template target path %q", tplPath)
+			}
 
-				// Open the existing file
-				w, err = os.Create(fullpath)
-				if err != nil {
-					return errors.Wrap(err, "Failed to create template file")
-				}
-			} else {
-				// Create the directories leading to the file
-				shared.MkdirAllOwner(path.Dir(fullpath), 0755, int(rootUID), int(rootGID))
-
-				// Create the file itself
-				w, err = os.Create(fullpath)
+			// Atomically create the target file if it doesn't already exist. Using
+			// O_CREATE|O_EXCL lets us determine existence at open time without a
+			// separate stat, avoiding a time-of-check to time-of-use race. The
+			// enclosing root prevents the path from escaping the container rootfs.
+			w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+			if errors.Is(err, fs.ErrNotExist) {
+				// A parent directory is missing, create the tree and retry.
+				err = filesystem.MkdirAllOwner(rootfsRoot, path.Dir(relPath), 0755, int(rootUID), int(rootGID))
 				if err != nil {
 					return err
 				}
 
-				// Fix ownership and mode
-				w.Chown(int(rootUID), int(rootGID))
-				w.Chmod(0644)
-			}
-			defer w.Close()
-
-			// Read the template, ensuring the template file cannot escape the templates directory.
-			tplFullPath, err := shared.SecurePathJoin(templatesPath, tpl.Template, true)
-			if err != nil {
-				return fmt.Errorf("Invalid template file path: %w", err)
+				w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 			}
 
-			tplString, err := ioutil.ReadFile(tplFullPath)
+			switch {
+			case err == nil:
+				defer func() { _ = w.Close() }()
+
+				// The file was newly created, fix ownership and mode.
+				err = w.Chown(int(rootUID), int(rootGID))
+				if err != nil {
+					return err
+				}
+
+				err = w.Chmod(0644)
+				if err != nil {
+					return err
+				}
+
+			case errors.Is(err, fs.ErrExist):
+				// The target already exists.
+				if tpl.CreateOnly {
+					return nil
+				}
+
+				// Open the existing file for writing, truncating it. Opening a
+				// directory for writing fails atomically with EISDIR.
+				w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_TRUNC, 0)
+				if err != nil {
+					if errors.Is(err, unix.EISDIR) {
+						return fmt.Errorf("Template target path %q is a directory, not a regular file", tplPath)
+					}
+
+					return errors.Wrapf(err, "Failed opening template file %q", tplPath)
+				}
+
+				defer func() { _ = w.Close() }()
+
+			default:
+				return errors.Wrapf(err, "Failed creating template file %q", tplPath)
+			}
+
+			// Read the template.
+			tplString, err := filesystem.ReadRegularFileNoFollowInRoot(templatesRoot, tpl.Template)
 			if err != nil {
 				return errors.Wrap(err, "Failed to read template file")
 			}
@@ -5490,6 +5581,10 @@ func (d *lxc) FilePull(srcpath string, dstpath string) (int64, int64, os.FileMod
 				return -1, -1, 0, "", nil, os.ErrNotExist
 			}
 
+			if errStr == "Cannot transfer special file" {
+				return -1, -1, 0, "", nil, api.StatusErrorf(http.StatusBadRequest, "Cannot transfer special file %q in instance %q", srcpath, d.Name())
+			}
+
 			return -1, -1, 0, "", nil, fmt.Errorf(errStr)
 		}
 
@@ -5641,6 +5736,10 @@ func (d *lxc) FilePush(fileType string, srcpath string, dstpath string, uid int6
 			errno := strings.TrimPrefix(line, "errno: ")
 			if errno == "2" {
 				return os.ErrNotExist
+			}
+
+			if errStr == "Cannot transfer special file" {
+				return api.StatusErrorf(http.StatusBadRequest, "Cannot transfer special file %q in instance %q", dstpath, d.Name())
 			}
 
 			return fmt.Errorf(errStr)
@@ -6414,8 +6513,11 @@ func (d *lxc) removeMount(mount string) error {
 	return nil
 }
 
-// InsertSeccompUnixDevice inserts a seccomp device.
-func (d *lxc) InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error {
+// InsertSeccompUnixDevice inserts a seccomp device on behalf of the task with the given PID.
+// That task's root, working directory and IDs are looked up by PID, so validate is called once
+// they have been read and must return an error if the PID may have been recycled since the
+// request was made.
+func (d *lxc) InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error {
 	if pid < 0 {
 		return fmt.Errorf("Invalid request PID specified")
 	}
@@ -6451,6 +6553,13 @@ func (d *lxc) InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid 
 		m["path"] = filepath.Join(rootPath, prefixPath, m["path"])
 	} else {
 		m["path"] = filepath.Join(rootPath, m["path"])
+	}
+
+	// Everything above was resolved through the PID. Make sure it still belonged to the
+	// requestor before acting on any of it.
+	err = validate()
+	if err != nil {
+		return fmt.Errorf("Failed validating requestor process: %w", err)
 	}
 
 	idmapSet, err := d.CurrentIdmap()
@@ -6538,7 +6647,7 @@ func (d *lxc) FillNetworkDevice(name string, m deviceConfig.Device) (deviceConfi
 
 		// Attempt to include all existing interfaces
 		cname := project.Instance(d.Project(), d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 		if err == nil {
 			defer cc.Release()
 

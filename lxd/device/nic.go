@@ -18,7 +18,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		"mtu":                     validate.Optional(validate.IsNetworkMTU),
 		"vlan":                    validate.IsNetworkVLAN,
 		"hwaddr":                  validate.IsNetworkMAC,
-		"host_name":               validate.IsAny,
+		"host_name":               validate.Optional(validate.IsInterfaceName),
 		"limits.ingress":          validate.IsAny,
 		"limits.egress":           validate.IsAny,
 		"limits.max":              validate.IsAny,

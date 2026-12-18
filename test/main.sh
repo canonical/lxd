@@ -1,4 +1,5 @@
-#!/bin/sh -eu
+#!/bin/bash
+set -eu
 [ -n "${GOPATH:-}" ] && export "PATH=${GOPATH}/bin:${PATH}"
 
 # Don't translate lxc output for parsing in it in tests.
@@ -29,10 +30,9 @@ LXD_NETNS=""
 
 import_subdir_files() {
     test "$1"
-    # shellcheck disable=SC2039,3043
     local file
     for file in "$1"/*.sh; do
-        # The snap test helpers are bash only and only meant for test/snap/
+        # These helpers are only meant for the snap tests
         case "${file}" in
             */snap.sh|*/snap-helpers.sh|*/coverage.sh) continue ;;
         esac
@@ -165,7 +165,6 @@ run_test() {
   echo "==> TEST BEGIN: ${TEST_CURRENT_DESCRIPTION}"
   START_TIME=$(date +%s)
 
-  # shellcheck disable=SC2039,3043
   local skip=false
 
   # Skip test if requested.
@@ -270,6 +269,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_container_devices_nic_p2p "container devices - nic - p2p"
     run_test test_container_devices_nic_bridged "container devices - nic - bridged"
     run_test test_container_devices_nic_bridged_filtering "container devices - nic - bridged - filtering"
+    run_test test_container_devices_nic_bridged_mac_guard "container devices - nic - bridged - mac guard"
     run_test test_container_devices_nic_physical "container devices - nic - physical"
     run_test test_container_devices_nic_macvlan "container devices - nic - macvlan"
     run_test test_container_devices_nic_ipvlan "container devices - nic - ipvlan"
@@ -281,6 +281,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_container_devices_gpu "container devices - gpu"
     run_test test_container_devices_unix_char "container devices - unix-char"
     run_test test_container_devices_unix_block "container devices - unix-block"
+    run_test test_container_syscall_interception "container syscall interception"
     run_test test_security "security features"
     run_test test_security_protection "container protection"
     run_test test_image_expiry "image expiry"
@@ -293,6 +294,9 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_image_with_template_escape "image with template escape"
     run_test test_image_import_metadata "import image with invalid metadata"
     run_test test_image_import_metadata_not_regular_file "import image with non-regular metadata file"
+    run_test test_image_import_device_node "import image with device nodes"
+    run_test test_image_split_root_metadata "split image root metadata"
+    run_test test_image_import_vm_qcow2_external_file "import VM image with qcow2 backing or data file"
     run_test test_exec "exec"
     run_test test_concurrent_exec "concurrent exec"
     run_test test_concurrent "concurrent startup"
@@ -314,6 +318,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_devlxd "/dev/lxd"
     run_test test_fuidshift "fuidshift"
     run_test test_migration "migration"
+    run_test test_migration_rsync_refresh "migration rsync refresh"
     run_test test_fdleak "fd leak"
     run_test test_storage "storage"
     run_test test_storage_volume_snapshots "storage volume snapshots"
@@ -333,6 +338,7 @@ if [ "${1:-"all"}" != "cluster" ]; then
     run_test test_query "query"
     run_test test_storage_local_volume_handling "storage local volume handling"
     run_test test_backup_import "backup import"
+    run_test test_backup_import_device_node "backup import with device nodes"
     run_test test_backup_export "backup export"
     run_test test_backup_rename "backup rename"
     run_test test_container_local_cross_pool_handling "container local cross pool handling"

@@ -15,6 +15,7 @@ import (
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/idmap"
+	"github.com/canonical/lxd/shared/osroot"
 )
 
 // HookStart hook used when instance has started.
@@ -133,6 +134,9 @@ type Instance interface {
 
 	// Paths.
 	Path() string
+	OpenRoot() (*osroot.Root, error)
+	OpenRootfs() (*osroot.Root, error)
+	OpenTemplates() (*osroot.Root, error)
 	RootfsPath() (string, error)
 	TemplatesPath() (string, error)
 	StatePath() string
@@ -162,7 +166,7 @@ type Container interface {
 	DiskIdmap() (*idmap.IdmapSet, error)
 	NextIdmap() (*idmap.IdmapSet, error)
 	ConsoleLog(opts liblxc.ConsoleLogOptions) (string, error)
-	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
+	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
 	DevptsFd() (*os.File, error)
 	IdmappedStorage(path string) idmap.IdmapStorageType
 }

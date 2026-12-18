@@ -381,7 +381,7 @@ type Instance interface {
 	CurrentIdmap() (*idmap.IdmapSet, error)
 	DiskIdmap() (*idmap.IdmapSet, error)
 	IdmappedStorage(path string) idmap.IdmapStorageType
-	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
+	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
 }
 
 var seccompPath = shared.VarPath("security", "seccomp")
@@ -500,17 +500,27 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 
 	// Policy header
 	policy := seccompHeader
-	allowlist := config["security.syscalls.allow"]
+	allowlistKey := "security.syscalls.allow"
+	allowlist := config[allowlistKey]
 	if allowlist == "" {
-		allowlist = config["security.syscalls.whitelist"]
+		allowlistKey = "security.syscalls.whitelist"
+		allowlist = config[allowlistKey]
 	}
 	if allowlist != "" {
+		err := shared.IsSeccompSyscallList(allowlist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid %s: %w", allowlistKey, err)
+		}
+
 		if s.OS.LXCFeatures["seccomp_allow_deny_syntax"] {
 			policy += "allowlist\n[all]\n"
 		} else {
 			policy += "whitelist\n[all]\n"
 		}
 		policy += allowlist
+		if !strings.HasSuffix(allowlist, "\n") {
+			policy += "\n"
+		}
 	} else {
 		if s.OS.LXCFeatures["seccomp_allow_deny_syntax"] {
 			policy += "denylist\n[all]\n"
@@ -573,11 +583,18 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 		policy += fmt.Sprintf(compatBlockingPolicy, arch)
 	}
 
-	denylist, ok := config["security.syscalls.deny"]
+	denylistKey := "security.syscalls.deny"
+	denylist, ok := config[denylistKey]
 	if !ok {
-		denylist = config["security.syscalls.blacklist"]
+		denylistKey = "security.syscalls.blacklist"
+		denylist = config[denylistKey]
 	}
 	if denylist != "" {
+		err := shared.IsSeccompSyscallList(denylist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid %s: %w", denylistKey, err)
+		}
+
 		policy += denylist
 	}
 
@@ -689,6 +706,20 @@ func (siov *Iovec) PutSeccompIovec() {
 	C.free(unsafe.Pointer(siov.resp))
 	C.free(unsafe.Pointer(siov.cookie))
 	C.free(unsafe.Pointer(siov.iov))
+}
+
+// notifyValid returns nil if the task that raised the seccomp notification is still blocked
+// waiting for a response, and unix.ENOENT if the notification is gone. A nil result proves the
+// task has been alive since it trapped, so its ID cannot have been recycled in the meantime and
+// anything looked up through that ID before this call belongs to the task that issued the
+// system call.
+func (siov *Iovec) notifyValid() error {
+	ret := C.seccomp_notify_id_valid(C.int(siov.notifyFd), C.uint64_t(siov.req.id))
+	if ret != 0 {
+		return unix.Errno(-ret)
+	}
+
+	return nil
 }
 
 // ReceiveSeccompIovec receives a seccomp iovec.
@@ -851,6 +882,38 @@ func TaskIDs(pid int) (int64, int64, int64, int64, error) {
 		return -1, -1, -1, -1, err
 	}
 
+	return taskIDsFromStatus(status)
+}
+
+// readProcFdFile reads a regular file (such as "status") relative to a pinned /proc/<pid>
+// directory fd. Using the fd rather than re-deriving the path from the PID guarantees the
+// read targets the same process the fd was opened for, even if that PID has since been
+// recycled.
+func readProcFdFile(procFd int, name string) ([]byte, error) {
+	fd, err := unix.Openat(procFd, name, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	f := os.NewFile(uintptr(fd), "/proc/<pid>/"+name)
+	defer f.Close()
+
+	return io.ReadAll(f)
+}
+
+// taskIDsFromProcFd returns the task IDs read through a pinned /proc/<pid> directory fd.
+func taskIDsFromProcFd(procFd int) (int64, int64, int64, int64, error) {
+	status, err := readProcFdFile(procFd, "status")
+	if err != nil {
+		return -1, -1, -1, -1, err
+	}
+
+	return taskIDsFromStatus(status)
+}
+
+// taskIDsFromStatus parses the effective and filesystem UID/GID out of the contents of a
+// /proc/<pid>/status file.
+func taskIDsFromStatus(status []byte) (int64, int64, int64, int64, error) {
 	reUID := regexp.MustCompile(`^Uid:\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)`)
 	reGID := regexp.MustCompile(`^Gid:\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)`)
 	var UID int64 = -1
@@ -917,29 +980,47 @@ func TaskIDs(pid int) (int64, int64, int64, int64, error) {
 		}
 	}
 
+	// Callers hand these IDs to helpers that treat -1 as "leave unchanged".
+	if !UIDFound || !GIDFound {
+		return -1, -1, -1, -1, errors.New("Task IDs not found in process status")
+	}
+
 	return UID, GID, fsUID, fsGID, nil
 }
 
-// CallForkmknod executes fork mknod.
-func CallForkmknod(c Instance, dev deviceConfig.Device, requestPID int, s *state.State) int {
-	uid, gid, fsuid, fsgid, err := TaskIDs(requestPID)
+// dupNotifyFd duplicates a seccomp notify fd into a file that a forksyscall helper can inherit.
+// The caller must close it.
+func dupNotifyFd(notifyFd int) (*os.File, error) {
+	fd, err := unix.FcntlInt(uintptr(notifyFd), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	return os.NewFile(uintptr(fd), "seccomp-notify"), nil
+}
+
+// CallForkmknod executes the forksyscall mknod helper on behalf of the task that raised the
+// seccomp notification notifyID on notifyFd. The helper inherits the notify fd and confirms the
+// notification is still valid right before creating the node, so that nothing it resolved
+// through the requestor's ID can belong to a different task that reused that ID.
+func CallForkmknod(c Instance, dev deviceConfig.Device, uid int64, gid int64, fsuid int64, fsgid int64, notifyFd int, notifyID uint64) int {
+	notifyFile, err := dupNotifyFd(notifyFd)
 	if err != nil {
 		return int(-C.EPERM)
 	}
 
-	pidFdNr, pidFd := MakePidFd(requestPID, s)
-	if pidFdNr >= 0 {
-		defer pidFd.Close()
-	}
+	defer notifyFile.Close()
 
+	// The first inherited file is file descriptor 3 in the helper.
 	_, stderr, err := shared.RunCommandSplit(
 		nil,
-		[]*os.File{pidFd},
+		[]*os.File{notifyFile},
 		util.GetExecPath(),
 		"forksyscall",
 		"mknod",
 		dev["pid"],
-		fmt.Sprintf("%d", pidFdNr),
+		"3",
+		fmt.Sprintf("%d", notifyID),
 		dev["path"],
 		dev["mode_t"],
 		dev["dev_t"],
@@ -976,6 +1057,11 @@ type MknodArgs struct {
 }
 
 func (s *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
+	ctx := log.Ctx{
+		"project":  c.Project(),
+		"instance": c.Name(),
+	}
+
 	dev := deviceConfig.Device{}
 	dev["type"] = "unix-char"
 	dev["mode"] = fmt.Sprintf("%#o", args.cMode)
@@ -986,12 +1072,26 @@ func (s *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
 	dev["mode_t"] = fmt.Sprintf("%d", args.cMode)
 	dev["dev_t"] = fmt.Sprintf("%d", args.cDev)
 
-	errno := CallForkmknod(c, dev, int(args.cPid), s.s)
+	// Read the requestor's ids through the seccomp-validated /proc handle rather than its PID.
+	uid, gid, fsuid, fsgid, err := taskIDsFromProcFd(siov.procFd)
+	if err != nil {
+		ctx["err"] = err
+		logger.Error("Failed reading task IDs for mknod requestor process", ctx)
+		return int(-C.EPERM)
+	}
+
+	// Each path below revalidates the notification between its last by-ID lookup and the work
+	// it guards: the forksyscall helper re-checks it right before mknodat, and the fallback
+	// re-checks it after resolving the requestor's root, cwd and ids. So no separate check is
+	// needed here.
+	errno := CallForkmknod(c, dev, uid, gid, fsuid, fsgid, siov.notifyFd, uint64(siov.req.id))
 	if errno != int(-C.ENOMEDIUM) {
 		return errno
 	}
 
-	err := c.InsertSeccompUnixDevice(fmt.Sprintf("forkmknod.unix.%d", int(args.cPid)), dev, int(args.cPid))
+	// The fallback resolves the requestor's root, cwd and ids through its ID once more, so it is
+	// handed the notification check to run once it has done so.
+	err = c.InsertSeccompUnixDevice(fmt.Sprintf("forkmknod.unix.%d", int(args.cPid)), dev, int(args.cPid), siov.notifyValid)
 	if err != nil {
 		return int(-C.EPERM)
 	}

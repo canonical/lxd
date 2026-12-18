@@ -222,6 +222,43 @@ func TestGetImageFileSanitizesFilePaths(t *testing.T) {
 	}
 }
 
+func TestGetImageFileRejectsDotfileAndInvalidPaths(t *testing.T) {
+	metaContent := []byte("fake-metadata-content")
+	rootfsContent := []byte("fake-rootfs-content")
+	combinedFP := computeCombinedFingerprint(metaContent, rootfsContent)
+
+	tests := []struct {
+		name       string
+		metaPath   string
+		rootfsPath string
+	}{
+		{
+			name:       "dotfile metadata path",
+			metaPath:   "images/test/.bashrc",
+			rootfsPath: "images/test/rootfs.squashfs",
+		},
+		{
+			name:       "dotfile rootfs path",
+			metaPath:   "images/test/meta.tar.xz",
+			rootfsPath: "images/test/.bashrc",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newTestSimpleStreamsServer(t, tt.metaPath, metaContent, tt.rootfsPath, rootfsContent, combinedFP, nil, nil)
+			defer server.Close()
+
+			metaFile, rootfsFile := newImageTargets(t)
+			_, err := newTestSimpleStream(server).GetImageFile(combinedFP, ImageFileRequest{
+				MetaFile:   metaFile,
+				RootfsFile: rootfsFile,
+			})
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestGetImageFileDeltaSanitizesRootfsPath(t *testing.T) {
 	if _, err := exec.LookPath("xdelta3"); err != nil {
 		t.Skip("Missing xdelta3")

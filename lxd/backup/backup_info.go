@@ -7,6 +7,7 @@ import (
 	"github.com/pkg/errors"
 	"gopkg.in/yaml.v2"
 
+	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -48,7 +49,7 @@ type Info struct {
 }
 
 // GetInfo extracts backup information from a given ReadSeeker.
-func GetInfo(r io.ReadSeeker) (*Info, error) {
+func GetInfo(r io.ReadSeeker, sysOS *sys.OS) (*Info, error) {
 	result := Info{}
 	hasIndexFile := false
 
@@ -57,7 +58,7 @@ func GetInfo(r io.ReadSeeker) (*Info, error) {
 	optimizedHeaderFalse := false
 
 	// Extract.
-	tr, cancelFunc, err := TarReader(r)
+	tr, cancelFunc, err := TarReader(r, sysOS)
 	if err != nil {
 		return nil, err
 	}

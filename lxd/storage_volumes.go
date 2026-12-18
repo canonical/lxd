@@ -981,18 +981,25 @@ func storagePoolVolumeTypePostRename(d *Daemon, r *http.Request, poolName string
 	revert := revert.New()
 	defer revert.Fail()
 
-	// Update devices using the volume in instances and profiles.
-	err = storagePoolVolumeUpdateUsers(d, projectName, pool.Name(), vol, pool.Name(), &newVol)
-	if err != nil {
-		return response.SmartError(err)
-	}
-
 	// Use an empty operation for this sync response to pass the requestor
 	op := &operations.Operation{}
 	op.SetRequestor(r)
 
 	err = pool.RenameCustomVolume(projectName, vol.Name, req.Name, op)
 	if err != nil {
+		return response.SmartError(err)
+	}
+
+	// Update the users after the destination volume exists.
+	err = storagePoolVolumeUpdateUsers(d, projectName, pool.Name(), vol, pool.Name(), &newVol, revert)
+	if err != nil {
+		// Restore the source volume before rolling back its device references.
+		revert.Add(func() {
+			err := pool.RenameCustomVolume(projectName, req.Name, vol.Name, op)
+			if err != nil {
+				logger.Error("Failed reverting custom volume rename", log.Ctx{"project": projectName, "pool": poolName, "volume": req.Name, "err": err})
+			}
+		})
 		return response.SmartError(err)
 	}
 
@@ -1020,11 +1027,10 @@ func storagePoolVolumeTypePostMove(d *Daemon, r *http.Request, poolName string, 
 		defer revert.Fail()
 
 		// Update devices using the volume in instances and profiles.
-		err = storagePoolVolumeUpdateUsers(d, projectName, pool.Name(), vol, newPool.Name(), &newVol)
+		err := storagePoolVolumeUpdateUsers(d, projectName, pool.Name(), vol, newPool.Name(), &newVol, revert)
 		if err != nil {
 			return err
 		}
-		revert.Add(func() { storagePoolVolumeUpdateUsers(d, projectName, newPool.Name(), &newVol, pool.Name(), vol) })
 
 		// Provide empty description and nil config to instruct CreateCustomVolumeFromCopy to copy it
 		// from source volume.

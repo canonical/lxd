@@ -103,6 +103,18 @@ func (d *disk) isRequired(devConfig deviceConfig.Device) bool {
 	return false
 }
 
+// sourceIsCephFs returns true if the disks source config setting is a CephFS share.
+// With a "pool" set the source is the name of a custom volume, even if it starts with "cephfs:".
+func (d *disk) sourceIsCephFs() bool {
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "cephfs:")
+}
+
+// sourceIsCeph returns true if the disks source config setting is a Ceph RBD.
+// With a "pool" set the source is the name of a custom volume, even if it starts with "ceph:".
+func (d *disk) sourceIsCeph() bool {
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "ceph:")
+}
+
 // sourceIsLocalPath returns true if the source supplied should be considered a local path on the host.
 // It returns false if the disk source is empty, a VM cloud-init config drive, or a remote ceph/cephfs path.
 func (d *disk) sourceIsLocalPath(source string) bool {
@@ -114,7 +126,7 @@ func (d *disk) sourceIsLocalPath(source string) bool {
 		return false
 	}
 
-	if shared.StringHasPrefix(d.config["source"], "ceph:", "cephfs:") {
+	if d.sourceIsCeph() || d.sourceIsCephFs() {
 		return false
 	}
 
@@ -157,7 +169,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		"ceph.cluster_name": validate.IsAny,
 		"ceph.user_name":    validate.IsAny,
 		"boot.priority":     validate.Optional(validate.IsUint32),
-		"path":              validate.IsAny,
+		"path":              validate.IsNoParentPathComponent,
 	}
 
 	err := d.config.Validate(rules)
@@ -198,7 +210,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 	}
 
 	// Check ceph options are only used when ceph or cephfs type source is specified.
-	if !shared.StringHasPrefix(d.config["source"], "ceph:", "cephfs:") && (d.config["ceph.cluster_name"] != "" || d.config["ceph.user_name"] != "") {
+	if !d.sourceIsCeph() && !d.sourceIsCephFs() && (d.config["ceph.cluster_name"] != "" || d.config["ceph.user_name"] != "") {
 		return fmt.Errorf("Invalid options ceph.cluster_name/ceph.user_name for source %q", d.config["source"])
 	}
 
@@ -613,7 +625,7 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 		revert := revert.New()
 		defer revert.Fail()
 
-		if strings.HasPrefix(d.config["source"], "ceph:") {
+		if d.sourceIsCeph() {
 			// Get the pool and volume names.
 			fields := strings.SplitN(d.config["source"], ":", 2)
 			fields = strings.SplitN(fields[1], "/", 2)
@@ -665,7 +677,7 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 			// If the source being added is a directory or cephfs share, then we will use the lxd-agent
 			// directory sharing feature to mount the directory inside the VM, and as such we need to
 			// indicate to the VM the target path to mount to.
-			if shared.IsDir(srcPath) || strings.HasPrefix(d.config["source"], "cephfs:") {
+			if shared.IsDir(srcPath) || d.sourceIsCephFs() {
 				// Mount the source in the instance devices directory.
 				// This will ensure that if the exported directory configured as readonly that this
 				// takes effect event if using virtio-fs (which doesn't support read only mode) by
@@ -1086,7 +1098,7 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 
 	var isFile bool
 	if d.config["pool"] == "" {
-		if strings.HasPrefix(d.config["source"], "cephfs:") {
+		if d.sourceIsCephFs() {
 			// Get fs name and path from d.config.
 			fields := strings.SplitN(d.config["source"], ":", 2)
 			fields = strings.SplitN(fields[1], "/", 2)
@@ -1106,7 +1118,7 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 			fsName = "ceph"
 			srcPath = mntSrcPath
 			isFile = false
-		} else if strings.HasPrefix(d.config["source"], "ceph:") {
+		} else if d.sourceIsCeph() {
 			// Get the pool and volume names.
 			fields := strings.SplitN(d.config["source"], ":", 2)
 			fields = strings.SplitN(fields[1], "/", 2)
@@ -1453,7 +1465,7 @@ func (d *disk) postStop() error {
 		}
 	}
 
-	if strings.HasPrefix(d.config["source"], "ceph:") {
+	if d.sourceIsCeph() {
 		v := d.volatileGet()
 		err := diskCephRbdUnmap(v["ceph_rbd"])
 		if err != nil {
@@ -1876,7 +1888,31 @@ local-hostname: %s
 	// templates on first boot. The vendor-data template then modifies the system so that the
 	// config drive is mounted and the agent is started on subsequent boots.
 	isoPath := filepath.Join(d.inst.Path(), "config.iso")
-	_, err = shared.RunCommand(mkisofsPath, "-J", "-R", "-V", "cidata", "-o", isoPath, scratchDir)
+
+	// Create the ISO file through the confined instance root. Any existing entry is removed first and the file
+	// is created exclusively, so that a planted symlink is never written through. mkisofs then writes to the
+	// created file through its file descriptor.
+	instanceRoot, err := d.inst.OpenRoot()
+	if err != nil {
+		return "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	err = instanceRoot.Remove("config.iso")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", errors.Wrapf(err, "Failed removing existing %s file", diskSourceCloudInit)
+	}
+
+	isoFile, err := filesystem.OpenRegularFileInRoot(instanceRoot, "config.iso", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", errors.Wrapf(err, "Failed creating %s file", diskSourceCloudInit)
+	}
+
+	defer func() { _ = isoFile.Close() }()
+
+	// The inherited file shows up as file descriptor 3 in the child.
+	_, err = shared.RunCommandInheritFds([]*os.File{isoFile}, mkisofsPath, "-J", "-R", "-V", "cidata", "-o", "/dev/fd/3", scratchDir)
 	if err != nil {
 		return "", err
 	}

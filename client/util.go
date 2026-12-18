@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 
 	"github.com/canonical/lxd/shared"
@@ -208,4 +209,15 @@ func urlsToResourceNames(matchPathPrefix string, urls ...string) ([]string, erro
 	}
 
 	return resourceNames, nil
+}
+
+// cleanImageFileName takes the basename of raw and rejects hidden, root, or NUL names.
+func cleanImageFileName(raw string) (string, error) {
+	normalized := strings.ReplaceAll(raw, "\\", "/")
+	name := path.Base(normalized)
+	if name == "/" || strings.HasPrefix(name, ".") || strings.ContainsRune(name, '\x00') {
+		return "", fmt.Errorf("Invalid image filename %q", raw)
+	}
+
+	return name, nil
 }

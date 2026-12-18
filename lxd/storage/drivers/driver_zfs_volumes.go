@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 	log "gopkg.in/inconshreveable/log15.v2"
 
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/migration"
@@ -277,7 +278,7 @@ func (d *zfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
 	// Handle the non-optimized tarballs through the generic unpacker.
 	if !*srcBackup.OptimizedStorage {
-		return genericVFSBackupUnpack(d, vol, srcBackup.Snapshots, srcData, op)
+		return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, op)
 	}
 
 	if d.HasVolume(vol) {
@@ -306,7 +307,7 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 	// Define function to unpack a volume from a backup tarball file.
 	unpackVolume := func(v Volume, r io.ReadSeeker, unpacker []string, srcFile string, target string) error {
 		d.Logger().Debug("Unpacking optimized volume", log.Ctx{"source": srcFile, "target": target})
-		tr, cancelFunc, err := shared.CompressedTarReader(context.Background(), r, unpacker)
+		tr, cancelFunc, err := archive.CompressedTarReader(d.state.OS, context.Background(), r, unpacker, "")
 		if err != nil {
 			return err
 		}
@@ -434,6 +435,25 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 
 			// Apply the blocksize.
 			err = d.setBlocksizeFromConfig(v)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			// Scan the received filesystem volume and its snapshots (including VM config volumes).
+			isImage := v.volType != VolumeTypeCustom
+			scan := func(mountPath string, _ *operations.Operation) error {
+				return filesystem.SecurityScan(mountPath, isImage)
+			}
+
+			for _, snapName := range srcBackup.Snapshots {
+				snapVol := NewVolume(d, d.name, v.volType, v.contentType, GetSnapshotVolumeName(v.name, snapName), v.config, v.poolConfig)
+				err = snapVol.MountTask(scan, op)
+				if err != nil {
+					return nil, nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+				}
+			}
+
+			err = v.MountTask(scan, op)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1656,13 +1676,7 @@ func (d *zfs) BackupVolume(vol Volume, tarWriter *instancewriter.InstanceTarWrit
 			return err
 		}
 
-		// Get info (importantly size) of the generated file for tarball header.
-		tmpFileInfo, err := os.Lstat(tmpFile.Name())
-		if err != nil {
-			return err
-		}
-
-		err = tarWriter.WriteFile(fileName, tmpFile.Name(), tmpFileInfo, false)
+		err = tarWriter.WriteFile(fileName, tmpFile.Name(), false)
 		if err != nil {
 			return err
 		}

@@ -1,5 +1,4 @@
 test_clustering_enable() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   LXD_INIT_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)
@@ -179,7 +178,6 @@ test_clustering_enable() {
 }
 
 test_clustering_membership() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -279,6 +277,16 @@ test_clustering_membership() {
   # The node isn't clustered anymore.
   ! LXD_DIR="${LXD_FOUR_DIR}" lxc cluster list || false
 
+  # Renaming a cluster member renames its server certificate trust store entry (keyed by member name). Otherwise the
+  # entry is stranded under the old name and stays trusted after the member is removed (GHSA-q3xj-r9qq-p638).
+  LXD_DIR="${LXD_ONE_DIR}" lxd sql global 'SELECT name FROM certificates WHERE type = 2' | grep -wF node5
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5 node5renamed
+  ! LXD_DIR="${LXD_ONE_DIR}" lxd sql global 'SELECT name FROM certificates WHERE type = 2' | grep -wF node5 || false
+  LXD_DIR="${LXD_ONE_DIR}" lxd sql global 'SELECT name FROM certificates WHERE type = 2' | grep -wF node5renamed
+  # Rename back so the rest of the test is unaffected.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5renamed node5
+  LXD_DIR="${LXD_ONE_DIR}" lxd sql global 'SELECT name FROM certificates WHERE type = 2' | grep -wF node5
+
   # Generate a join token for the sixth node.
   LXD_DIR="${LXD_ONE_DIR}" lxc cluster list
   token=$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster add node6 | tail -n 1)
@@ -339,7 +347,6 @@ test_clustering_membership() {
 }
 
 test_clustering_containers() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -512,7 +519,6 @@ test_clustering_containers() {
 }
 
 test_clustering_storage() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -855,7 +861,6 @@ test_clustering_storage() {
 # two-stage process required multi-node clusters, or directly with the normal
 # procedure for non-clustered daemons.
 test_clustering_storage_single_node() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -930,7 +935,6 @@ test_clustering_storage_single_node() {
 }
 
 test_clustering_network() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -1079,7 +1083,6 @@ test_clustering_network() {
 # Perform an upgrade of a 2-member cluster, then a join a third member and
 # perform one more upgrade
 test_clustering_upgrade() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR LXD_NETNS
 
   setup_clustering_bridge
@@ -1175,7 +1178,6 @@ test_clustering_upgrade() {
 
 # Perform an upgrade of an 8-member cluster.
 test_clustering_upgrade_large() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR LXD_NETNS N
 
   setup_clustering_bridge
@@ -1231,7 +1233,6 @@ test_clustering_upgrade_large() {
 }
 
 test_clustering_publish() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -1283,7 +1284,6 @@ test_clustering_publish() {
 }
 
 test_clustering_profiles() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -1340,6 +1340,11 @@ EOF
   LXD_DIR="${LXD_TWO_DIR}" lxc exec c1 ls /mnt | grep -q hello
   LXD_DIR="${LXD_TWO_DIR}" lxc exec c2 ls /mnt | grep -q hello
 
+  # Check a profile PATCH is applied on every member.
+  LXD_DIR="${LXD_TWO_DIR}" lxc query --wait -X PATCH /1.0/profiles/web -d "{\\\"devices\\\": {\\\"web2\\\": {\\\"type\\\": \\\"disk\\\", \\\"source\\\": \\\"${source}\\\", \\\"path\\\": \\\"/mnt2\\\"}}}"
+  LXD_DIR="${LXD_TWO_DIR}" lxc exec c1 -- test -e /mnt2/hello
+  LXD_DIR="${LXD_TWO_DIR}" lxc exec c2 -- test -e /mnt2/hello
+
   LXD_DIR="${LXD_TWO_DIR}" lxc stop c1 --force
   LXD_DIR="${LXD_ONE_DIR}" lxc stop c2 --force
 
@@ -1357,7 +1362,6 @@ EOF
 }
 
 test_clustering_update_cert() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -1436,7 +1440,6 @@ test_clustering_update_cert() {
 }
 
 test_clustering_join_api() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR LXD_NETNS
 
   setup_clustering_bridge
@@ -1476,7 +1479,6 @@ test_clustering_join_api() {
 }
 
 test_clustering_shutdown_nodes() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -1548,7 +1550,6 @@ test_clustering_shutdown_nodes() {
 }
 
 test_clustering_projects() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -1613,7 +1614,6 @@ test_clustering_projects() {
 }
 
 test_clustering_address() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -1691,7 +1691,6 @@ test_clustering_address() {
 }
 
 test_clustering_image_replication() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -1854,8 +1853,7 @@ test_clustering_image_replication() {
 }
 
 test_clustering_dns() {
-  # shellcheck disable=SC2039,SC3043
-  local LXD_DIR
+  local lxdDir
 
   # Because we do not want tests to only run on Ubuntu (due to cluster's fan network dependency)
   # instead we will just spawn forkdns directly and check DNS resolution.
@@ -1940,7 +1938,6 @@ test_clustering_dns() {
 }
 
 test_clustering_recover() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -2022,7 +2019,6 @@ test_clustering_recover() {
 # When a voter cluster member is shutdown, its role gets transferred to a spare
 # node.
 test_clustering_handover() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -2140,7 +2136,6 @@ test_clustering_handover() {
 # If a voter node crashes and is detected as offline, its role is migrated to a
 # stand-by.
 test_clustering_rebalance() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -2228,7 +2223,6 @@ test_clustering_rebalance() {
 # Recover a cluster where a raft node was removed from the nodes table but not
 # from the raft configuration.
 test_clustering_remove_raft_node() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -2349,7 +2343,6 @@ test_clustering_remove_raft_node() {
 }
 
 test_clustering_failure_domains() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -2405,17 +2398,11 @@ test_clustering_failure_domains() {
 
   # Set failure domains
 
-  # shellcheck disable=SC2039,SC3043
   printf "roles: [\"database\"]\nfailure_domain: \"az1\"" | LXD_DIR="${LXD_THREE_DIR}" lxc cluster edit node1
-  # shellcheck disable=SC2039,SC3043
   printf "roles: [\"database\"]\nfailure_domain: \"az2\"" | LXD_DIR="${LXD_THREE_DIR}" lxc cluster edit node2
-  # shellcheck disable=SC2039,SC3043
   printf "roles: [\"database\"]\nfailure_domain: \"az3\"" | LXD_DIR="${LXD_THREE_DIR}" lxc cluster edit node3
-  # shellcheck disable=SC2039,SC3043
   printf "roles: []\nfailure_domain: \"az1\"" | LXD_DIR="${LXD_THREE_DIR}" lxc cluster edit node4
-  # shellcheck disable=SC2039,SC3043
   printf "roles: []\nfailure_domain: \"az2\"" | LXD_DIR="${LXD_THREE_DIR}" lxc cluster edit node5
-  # shellcheck disable=SC2039,SC3043
   printf "roles: []\nfailure_domain: \"az3\"" | LXD_DIR="${LXD_THREE_DIR}" lxc cluster edit node6
 
   LXD_DIR="${LXD_ONE_DIR}" lxc cluster show node2 | grep -q "failure_domain: az2"
@@ -2452,7 +2439,6 @@ test_clustering_failure_domains() {
 }
 
 test_clustering_image_refresh() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -2658,7 +2644,6 @@ test_clustering_image_refresh() {
 }
 
 test_clustering_edit_configuration() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge
@@ -2807,7 +2792,6 @@ test_clustering_edit_configuration() {
 }
 
 test_clustering_remove_members() {
-  # shellcheck disable=SC2039,SC3043
   local LXD_DIR
 
   setup_clustering_bridge

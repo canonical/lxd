@@ -301,6 +301,52 @@ test_backup_import_with_project() {
 
   rm -rf "${LXD_DIR}/traversal" "${LXD_DIR}/c1-traversal.tar.gz"
 
+  # Special files, symlinks and hard links in the metadata area must be rejected on import.
+  mkdir "${LXD_DIR}/special"
+  tar -xzf "${LXD_DIR}/c1.tar.gz" -C "${LXD_DIR}/special"
+  mkfifo "${LXD_DIR}/special/backup/container/pipe"
+  tar -czf "${LXD_DIR}/c1-special.tar.gz" -C "${LXD_DIR}/special" backup
+
+  OUTPUT="$(! lxc import "${LXD_DIR}/c1-special.tar.gz" 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "special file in the instance metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c1 || false
+  rm -rf "${LXD_DIR}/special" "${LXD_DIR}/c1-special.tar.gz"
+
+  mkdir "${LXD_DIR}/symlink"
+  tar -xzf "${LXD_DIR}/c1.tar.gz" -C "${LXD_DIR}/symlink"
+  mkdir -p "${LXD_DIR}/symlink/backup/container/templates"
+  ln -s /etc/shadow "${LXD_DIR}/symlink/backup/container/templates/shadow.tpl"
+  tar -czf "${LXD_DIR}/c1-symlink.tar.gz" -C "${LXD_DIR}/symlink" backup
+
+  OUTPUT="$(! lxc import "${LXD_DIR}/c1-symlink.tar.gz" 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "symlink in the instance metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c1 || false
+  rm -rf "${LXD_DIR}/symlink" "${LXD_DIR}/c1-symlink.tar.gz"
+
+  mkdir "${LXD_DIR}/hardlink"
+  tar -xzf "${LXD_DIR}/c1.tar.gz" -C "${LXD_DIR}/hardlink"
+  mkdir -p "${LXD_DIR}/hardlink/backup/container/templates"
+  touch "${LXD_DIR}/hardlink/backup/container/rootfs/guestfile"
+  ln "${LXD_DIR}/hardlink/backup/container/rootfs/guestfile" "${LXD_DIR}/hardlink/backup/container/templates/linked.tpl"
+  tar -czf "${LXD_DIR}/c1-hardlink.tar.gz" -C "${LXD_DIR}/hardlink" backup
+
+  OUTPUT="$(! lxc import "${LXD_DIR}/c1-hardlink.tar.gz" 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "hard link in the instance metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c1 || false
+  rm -rf "${LXD_DIR}/hardlink" "${LXD_DIR}/c1-hardlink.tar.gz"
+
   # with snapshots
 
   if [ "$lxd_backend" = "btrfs" ] || [ "$lxd_backend" = "zfs" ]; then
@@ -309,6 +355,22 @@ test_backup_import_with_project() {
 
   lxc export c2 "${LXD_DIR}/c2.tar.gz"
   lxc delete --force c2
+
+  # Disallowed entries hidden inside a snapshot's metadata area must also be rejected on import.
+  mkdir "${LXD_DIR}/snap-symlink"
+  tar -xzf "${LXD_DIR}/c2.tar.gz" -C "${LXD_DIR}/snap-symlink"
+  mkdir -p "${LXD_DIR}/snap-symlink/backup/snapshots/snap0/templates"
+  ln -s /etc/shadow "${LXD_DIR}/snap-symlink/backup/snapshots/snap0/templates/shadow.tpl"
+  tar -czf "${LXD_DIR}/c2-snap-symlink.tar.gz" -C "${LXD_DIR}/snap-symlink" backup
+
+  OUTPUT="$(! lxc import "${LXD_DIR}/c2-snap-symlink.tar.gz" 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "symlink in snapshot metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c2 || false
+  rm -rf "${LXD_DIR}/snap-symlink" "${LXD_DIR}/c2-snap-symlink.tar.gz"
 
   lxc import "${LXD_DIR}/c2.tar.gz"
   lxc info c2 | grep snap0
@@ -397,6 +459,86 @@ test_backup_import_with_project() {
     lxc project delete "$project"
     lxc project delete "$project-b"
   fi
+}
+
+test_backup_import_device_node() {
+  local lxd_backend tmpDir modes mode kind out exportFlags backup_import_err
+
+  lxd_backend="$(storage_backend "${LXD_DIR}")"
+  tmpDir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+
+  ensure_import_testimage
+
+  modes="non-optimized"
+  if [ "${lxd_backend}" = "btrfs" ] || [ "${lxd_backend}" = "zfs" ]; then
+    modes="${modes} optimized"
+  fi
+
+  # Device nodes are created from within a privileged container.
+  lxc launch testimage c1 -c security.privileged=true
+  lxc exec c1 -- sh -c 'mkdir -p /root && mknod /root/devnode c 1 3'
+  lxc stop -f c1
+
+  # Export the instance with the device node present in the main volume.
+  for mode in ${modes}; do
+    exportFlags="--compression none"
+    if [ "${mode}" = "optimized" ]; then
+      exportFlags="${exportFlags} --optimized-storage"
+    fi
+
+    lxc export c1 "${tmpDir}/c1-main-${mode}.tar" --instance-only ${exportFlags}
+  done
+
+  # Snapshot the instance then remove the device node so that it is only present in the snapshot.
+  lxc snapshot c1 snap0
+  lxc start c1
+  lxc exec c1 -- rm /root/devnode
+  lxc stop -f c1
+
+  for mode in ${modes}; do
+    exportFlags="--compression none"
+    if [ "${mode}" = "optimized" ]; then
+      exportFlags="${exportFlags} --optimized-storage"
+    fi
+
+    lxc export c1 "${tmpDir}/c1-snapshot-${mode}.tar" ${exportFlags}
+    lxc export c1 "${tmpDir}/c1-clean-${mode}.tar" --instance-only ${exportFlags}
+  done
+
+  # Backups are imported using the original instance name.
+  lxc delete c1
+
+  for mode in ${modes}; do
+    for kind in main snapshot; do
+      # XXX: skip btrfs optimized snapshot import as it fails with `ERROR: cannot find parent subvolume`
+      if [ "${lxd_backend}" = "btrfs" ] && [ "${mode}" = "optimized" ] && [ "${kind}" = "snapshot" ]; then
+        continue
+      fi
+
+      echo "==> Reject importing a ${mode} instance backup containing a device node in the ${kind} volume"
+      if out="$(lxc import "${tmpDir}/c1-${kind}-${mode}.tar" 2>&1)"; then
+        echo "ERROR: Importing a ${mode} instance backup with a device node in the ${kind} volume unexpectedly succeeded" >&2
+        exit 1
+      fi
+
+      backup_import_err="Cannot mknod: Operation not permitted"
+      if [ "${mode}" = "optimized" ] || [ ! -d /sys/kernel/security/apparmor ]; then
+        backup_import_err='Untrusted file tree contains device node'
+      fi
+
+      echo "${out}" | grep -F "${backup_import_err}"
+      if lxc info c1 > /dev/null 2>&1; then
+        echo "ERROR: Instance c1 unexpectedly exists after a rejected import" >&2
+        exit 1
+      fi
+    done
+
+    echo "==> Import ${mode} backups without device nodes"
+    lxc import "${tmpDir}/c1-clean-${mode}.tar"
+    lxc delete c1
+  done
+
+  rm -rf "${tmpDir}"
 }
 
 test_backup_export() {

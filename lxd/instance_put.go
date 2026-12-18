@@ -14,6 +14,7 @@ import (
 	"github.com/canonical/lxd/lxd/operations"
 	projecthelpers "github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/response"
+	"github.com/canonical/lxd/lxd/revert"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
@@ -72,6 +73,14 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 		return resp
 	}
 
+	revert := revert.New()
+	defer revert.Fail()
+
+	unlock := instanceOperationLock(projectName, name)
+	revert.Add(func() {
+		unlock()
+	})
+
 	inst, err := instance.LoadByProjectAndName(d.State(), projectName, name)
 	if err != nil {
 		return response.NotFound(err)
@@ -107,6 +116,8 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 
 		// Update container configuration
 		do = func(op *operations.Operation) error {
+			defer unlock()
+
 			args := db.InstanceArgs{
 				Architecture: architecture,
 				Config:       configRaw.Config,
@@ -129,6 +140,8 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 	} else {
 		// Snapshot Restore
 		do = func(op *operations.Operation) error {
+			defer unlock()
+
 			return instanceSnapRestore(d.State(), projectName, name, configRaw.Restore, configRaw.Stateful)
 		}
 
@@ -147,6 +160,7 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
+	revert.Success()
 	return operations.OperationResponse(op)
 }
 
@@ -169,6 +183,21 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 		default:
 			return err
 		}
+	}
+
+	// Restoring a snapshot re-applies its config and devices to the instance, so
+	// check the project's current restrictions before restoring it.
+	snapConfig := api.InstancePut{
+		Config:   source.LocalConfig(),
+		Devices:  source.LocalDevices().CloneNative(),
+		Profiles: source.Profiles(),
+	}
+
+	err = s.Cluster.Transaction(func(tx *db.ClusterTx) error {
+		return projecthelpers.AllowInstanceUpdate(tx, projectName, name, snapConfig, inst.LocalConfig())
+	})
+	if err != nil {
+		return err
 	}
 
 	err = inst.Restore(source, stateful)

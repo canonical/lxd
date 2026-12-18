@@ -256,7 +256,7 @@ func instanceFilePost(c instance.Instance, path string, r *http.Request) respons
 		// Transfer the file into the container
 		err = c.FilePush("file", temp.Name(), path, uid, gid, mode, write)
 		if err != nil {
-			return response.InternalError(err)
+			return response.SmartError(err)
 		}
 
 		return response.EmptySyncResponse

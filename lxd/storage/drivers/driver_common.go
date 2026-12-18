@@ -161,6 +161,11 @@ func (d *common) MigrationTypes(contentType ContentType, refresh bool) []migrati
 	}
 }
 
+// rsyncRefreshSnapshotName returns the name of the recovery snapshot for a refresh.
+func (d *common) rsyncRefreshSnapshotName(vol Volume, incomingSnapshots []string, id string) (string, error) {
+	return "refresh-" + id, nil
+}
+
 // Name returns the pool name.
 func (d *common) Name() string {
 	return d.name

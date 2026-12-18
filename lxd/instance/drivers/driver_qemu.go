@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"io/ioutil"
 	"net"
 	"net/http"
@@ -57,6 +58,7 @@ import (
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/logging"
 	"github.com/canonical/lxd/shared/osarch"
+	"github.com/canonical/lxd/shared/osroot"
 	"github.com/canonical/lxd/shared/subprocess"
 	"github.com/canonical/lxd/shared/units"
 	"github.com/canonical/lxd/shared/version"
@@ -490,6 +492,32 @@ func (d *qemu) unmount() (bool, error) {
 	return unmounted, nil
 }
 
+// findOrGenCertRoot generates the certificate and key files inside root unless both already exist.
+func (d *qemu) findOrGenCertRoot(root *osroot.Root, certFile string, keyFile string, client bool) error {
+	_, certErr := root.Stat(certFile)
+	_, keyErr := root.Stat(keyFile)
+	if certErr == nil && keyErr == nil {
+		return nil
+	}
+
+	certBytes, keyBytes, err := shared.GenerateMemCert(client, false)
+	if err != nil {
+		return err
+	}
+
+	err = filesystem.WriteRegularFileInRoot(root, certFile, certBytes, 0644)
+	if err != nil {
+		return fmt.Errorf("Failed writing cert file: %w", err)
+	}
+
+	err = filesystem.WriteRegularFileInRoot(root, keyFile, keyBytes, 0600)
+	if err != nil {
+		return fmt.Errorf("Failed writing key file: %w", err)
+	}
+
+	return nil
+}
+
 // generateAgentCert creates the necessary server key and certificate if needed.
 func (d *qemu) generateAgentCert() (string, string, string, string, error) {
 	// Mount the instance's config volume if needed.
@@ -499,40 +527,42 @@ func (d *qemu) generateAgentCert() (string, string, string, string, error) {
 	}
 	defer d.unmount()
 
-	agentCertFile := filepath.Join(d.Path(), "agent.crt")
-	agentKeyFile := filepath.Join(d.Path(), "agent.key")
-	clientCertFile := filepath.Join(d.Path(), "agent-client.crt")
-	clientKeyFile := filepath.Join(d.Path(), "agent-client.key")
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
 
 	// Create server certificate.
-	err = shared.FindOrGenCert(agentCertFile, agentKeyFile, false, false)
+	err = d.findOrGenCertRoot(instanceRoot, "agent.crt", "agent.key", false)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
 	// Create client certificate.
-	err = shared.FindOrGenCert(clientCertFile, clientKeyFile, true, false)
+	err = d.findOrGenCertRoot(instanceRoot, "agent-client.crt", "agent-client.key", true)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
 	// Read all the files
-	agentCert, err := ioutil.ReadFile(agentCertFile)
+	agentCert, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent.crt")
 	if err != nil {
 		return "", "", "", "", err
 	}
 
-	agentKey, err := ioutil.ReadFile(agentKeyFile)
+	agentKey, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent.key")
 	if err != nil {
 		return "", "", "", "", err
 	}
 
-	clientCert, err := ioutil.ReadFile(clientCertFile)
+	clientCert, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent-client.crt")
 	if err != nil {
 		return "", "", "", "", err
 	}
 
-	clientKey, err := ioutil.ReadFile(clientKeyFile)
+	clientKey, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent-client.key")
 	if err != nil {
 		return "", "", "", "", err
 	}
@@ -861,9 +891,16 @@ func (d *qemu) killQemuProcess(pid int) error {
 
 // restoreState restores the saved state of the VM.
 func (d *qemu) restoreState(monitor *qmp.Monitor) error {
-	stateFile, err := os.Open(d.StatePath())
+	instanceRoot, err := d.OpenRoot()
 	if err != nil {
-		return err
+		return errors.Wrapf(err, "Failed opening instance root")
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	stateFile, err := filesystem.OpenRegularInRoot(instanceRoot, filepath.Base(d.StatePath()))
+	if err != nil {
+		return errors.Wrapf(err, "Failed opening state file %q", d.StatePath())
 	}
 
 	uncompressedState, err := gzip.NewReader(stateFile)
@@ -903,10 +940,24 @@ func (d *qemu) restoreState(monitor *qmp.Monitor) error {
 // saveState dumps the current VM state to disk.
 // Once dumped, the VM is in a paused state and it's up to the caller to resume or kill it.
 func (d *qemu) saveState(monitor *qmp.Monitor) error {
-	os.Remove(d.StatePath())
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
+	}
 
-	// Prepare the state file.
-	stateFile, err := os.Create(d.StatePath())
+	defer func() { _ = instanceRoot.Close() }()
+
+	stateFileName := filepath.Base(d.StatePath())
+
+	// Save the checkpoint to state file, creating it exclusively through the confined instance root so that
+	// a planted symlink is never written through.
+	// No user other than the owner should have access to the state file.
+	err = instanceRoot.Remove(stateFileName)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	stateFile, err := filesystem.OpenRegularFileInRoot(instanceRoot, stateFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -1121,7 +1172,21 @@ func (d *qemu) Start(stateful bool) error {
 
 	// Copy OVMF settings firmware to nvram file.
 	// This firmware file can be modified by the VM so it must be copied from the defaults.
-	if !shared.PathExists(d.nvramPath()) {
+	// Stat follows a symlink only inside the confined instance root, so a dangling link counts as missing.
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		op.Done(err)
+		return err
+	}
+
+	_, err = instanceRoot.Stat(filepath.Base(d.nvramPath()))
+	_ = instanceRoot.Close()
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			op.Done(err)
+			return err
+		}
+
 		err = d.setupNvram()
 		if err != nil {
 			op.Done(err)
@@ -1182,8 +1247,16 @@ func (d *qemu) Start(stateful bool) error {
 
 	// Mount the config drive device as readonly. This way it will be readonly irrespective of whether its
 	// exported via 9p for virtio-fs.
-	configSrcPath := filepath.Join(d.Path(), "config")
-	err = device.DiskMount(configSrcPath, configMntPath, true, false, "", nil, "none")
+	// Open the config directory as confined root first, this fails if it is not a real directory
+	// (e.g. a symlink planted through an imported backup) and would otherwise expose arbitrary host paths.
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return errors.Wrapf(err, "Failed opening config drive directory")
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	err = device.DiskMount(configRoot.Name(), configMntPath, true, false, "", nil, "none")
 	if err != nil {
 		return errors.Wrapf(err, "Failed mounting device mount path %q for config drive", configMntPath)
 	}
@@ -1326,19 +1399,13 @@ func (d *qemu) Start(stateful bool) error {
 		// to the VM. In order to ensure that non-root users in the VM cannot access these
 		// files be sure to mount the 9P share in the VM with the "access=0" option to allow
 		// only root user in VM to access the mounted share.
-		err := filepath.Walk(filepath.Join(d.Path(), "config"),
-			func(path string, info os.FileInfo, err error) error {
-				if err != nil {
-					return err
-				}
+		err := fs.WalkDir(configRoot.FS(), ".", func(path string, _ fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
 
-				err = os.Chown(path, int(d.state.OS.UnprivUID), -1)
-				if err != nil {
-					return err
-				}
-
-				return nil
-			})
+			return configRoot.Lchown(path, int(d.state.OS.UnprivUID), -1)
+		})
 		if err != nil {
 			op.Done(err)
 			return err
@@ -1595,8 +1662,34 @@ func (d *qemu) setupNvram() error {
 		return missingEFIFirmwareErr
 	}
 
-	os.Remove(d.nvramPath())
-	err = shared.FileCopy(srcOvmfFile, d.nvramPath())
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	// Copy the template through the confined instance root. Any existing entry is removed first so that
+	// a planted symlink or other non-regular file is never written through.
+	varsFile, err := os.Open(srcOvmfFile)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = varsFile.Close() }()
+
+	varsInfo, err := varsFile.Stat()
+	if err != nil {
+		return err
+	}
+
+	nvramName := filepath.Base(d.nvramPath())
+	err = instanceRoot.Remove(nvramName)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	err = filesystem.CopyToRegularFileInRoot(instanceRoot, nvramName, varsFile, varsInfo.Mode().Perm())
 	if err != nil {
 		return err
 	}
@@ -1939,6 +2032,20 @@ func (d *qemu) monitorPath() string {
 	return filepath.Join(d.LogPath(), "qemu.monitor")
 }
 
+// openNvram opens the UEFI firmware variables file through the confined instance root.
+// The nvram file must be a regular file inside the instance directory, symlinks resolving outside of it fail.
+// The caller must close the returned file.
+func (d *qemu) openNvram(flag int) (*os.File, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenRegularFileInRoot(instanceRoot, filepath.Base(d.nvramPath()), flag, 0)
+}
+
 func (d *qemu) nvramPath() string {
 	return filepath.Join(d.Path(), "qemu.nvram")
 }
@@ -1956,14 +2063,22 @@ func (d *qemu) spiceCmdlineConfig() string {
 // inside the VM's config volume so that it can be restricted by quota.
 // Requires the instance be mounted before calling this function.
 func (d *qemu) generateConfigShare() error {
-	configDrivePath := filepath.Join(d.Path(), "config")
-
-	// Create config drive dir if doesn't exist, if it does exist, leave it around so we don't regenerate all
-	// files causing unnecessary config drive snapshot usage.
-	err := os.MkdirAll(configDrivePath, 0500)
+	instanceRoot, err := d.OpenRoot()
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	// Create config drive dir if doesn't exist, if it does exist, leave it around so we don't regenerate all
+	// files causing unnecessary config drive snapshot usage.
+	// All following operations are confined to this directory, symlinks leaving the instance directory are rejected.
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return errors.Wrapf(err, "Failed opening config drive directory")
+	}
+
+	defer func() { _ = configRoot.Close() }()
 
 	// Add the VM agent.
 	lxdAgentSrcPath, err := exec.LookPath("lxd-agent")
@@ -1981,41 +2096,52 @@ func (d *qemu) generateConfigShare() error {
 			return errors.Wrapf(err, "Failed getting info for lxd-agent source %q", lxdAgentSrcPath)
 		}
 
-		lxdAgentInstallPath := filepath.Join(configDrivePath, "lxd-agent")
+		lxdAgentInstallPath := filepath.Join(configRoot.Name(), "lxd-agent")
 		lxdAgentNeedsInstall := true
 
-		if shared.PathExists(lxdAgentInstallPath) {
-			lxdAgentInstallInfo, err := os.Stat(lxdAgentInstallPath)
-			if err != nil {
-				return errors.Wrapf(err, "Failed getting info for existing lxd-agent install %q", lxdAgentInstallPath)
-			}
-
-			if lxdAgentInstallInfo.ModTime() == lxdAgentSrcInfo.ModTime() && lxdAgentInstallInfo.Size() == lxdAgentSrcInfo.Size() {
+		// Use Lstat so that any symlink or other non-regular entry is replaced rather than followed.
+		lxdAgentInstallInfo, err := configRoot.Lstat("lxd-agent")
+		if err == nil {
+			if !lxdAgentInstallInfo.Mode().IsRegular() {
+				err = configRoot.RemoveAll("lxd-agent")
+				if err != nil {
+					return errors.Wrapf(err, "Failed removing existing lxd-agent install %q", lxdAgentInstallPath)
+				}
+			} else if lxdAgentInstallInfo.ModTime().Equal(lxdAgentSrcInfo.ModTime()) && lxdAgentInstallInfo.Size() == lxdAgentSrcInfo.Size() {
 				lxdAgentNeedsInstall = false
 			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return errors.Wrapf(err, "Failed getting info for existing lxd-agent install %q", lxdAgentInstallPath)
 		}
 
 		// Only install the lxd-agent into config drive if the existing one is different to the source one.
 		// Otherwise we would end up copying it again and this can cause unnecessary snapshot usage.
 		if lxdAgentNeedsInstall {
 			d.logger.Debug("Installing lxd-agent", log.Ctx{"srcPath": lxdAgentSrcPath, "installPath": lxdAgentInstallPath})
-			err = shared.FileCopy(lxdAgentSrcPath, lxdAgentInstallPath)
+			lxdAgentSrc, err := os.Open(lxdAgentSrcPath)
 			if err != nil {
 				return err
 			}
 
-			err = os.Chmod(lxdAgentInstallPath, 0500)
+			defer func() { _ = lxdAgentSrc.Close() }()
+
+			err = filesystem.CopyToRegularFileInRoot(configRoot, "lxd-agent", lxdAgentSrc, 0500)
 			if err != nil {
 				return err
 			}
 
-			err = os.Chown(lxdAgentInstallPath, 0, 0)
+			err = configRoot.Chmod("lxd-agent", 0500)
+			if err != nil {
+				return err
+			}
+
+			err = configRoot.Chown("lxd-agent", 0, 0)
 			if err != nil {
 				return err
 			}
 
 			// Ensure we copy the source file's timestamps so they can be used for comparison later.
-			err = os.Chtimes(lxdAgentInstallPath, lxdAgentSrcInfo.ModTime(), lxdAgentSrcInfo.ModTime())
+			err = configRoot.Chtimes("lxd-agent", lxdAgentSrcInfo.ModTime(), lxdAgentSrcInfo.ModTime())
 			if err != nil {
 				return errors.Wrapf(err, "Failed setting lxd-agent timestamps")
 			}
@@ -2029,26 +2155,28 @@ func (d *qemu) generateConfigShare() error {
 		return err
 	}
 
-	err = ioutil.WriteFile(filepath.Join(configDrivePath, "server.crt"), []byte(clientCert), 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "server.crt", []byte(clientCert), 0400)
 	if err != nil {
 		return err
 	}
 
-	err = ioutil.WriteFile(filepath.Join(configDrivePath, "agent.crt"), []byte(agentCert), 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "agent.crt", []byte(agentCert), 0400)
 	if err != nil {
 		return err
 	}
 
-	err = ioutil.WriteFile(filepath.Join(configDrivePath, "agent.key"), []byte(agentKey), 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "agent.key", []byte(agentKey), 0400)
 	if err != nil {
 		return err
 	}
 
 	// Systemd units.
-	err = os.MkdirAll(filepath.Join(configDrivePath, "systemd"), 0500)
+	systemdRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, "systemd", 0500)
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = systemdRoot.Close() }()
 
 	lxdAgentServiceUnit := `[Unit]
 Description=LXD - agent
@@ -2071,7 +2199,7 @@ StartLimitBurst=10
 WantedBy=multi-user.target
 `
 
-	err = ioutil.WriteFile(filepath.Join(configDrivePath, "systemd", "lxd-agent.service"), []byte(lxdAgentServiceUnit), 0400)
+	err = filesystem.WriteRegularFileInRoot(systemdRoot, "lxd-agent.service", []byte(lxdAgentServiceUnit), 0400)
 	if err != nil {
 		return err
 	}
@@ -2117,19 +2245,21 @@ rmdir "${PREFIX}/.mnt"
 chown -R root:root "${PREFIX}"
 `
 
-	err = ioutil.WriteFile(filepath.Join(configDrivePath, "systemd", "lxd-agent-setup"), []byte(lxdAgentSetupScript), 0500)
+	err = filesystem.WriteRegularFileInRoot(systemdRoot, "lxd-agent-setup", []byte(lxdAgentSetupScript), 0500)
 	if err != nil {
 		return err
 	}
 
 	// Udev rules
-	err = os.MkdirAll(filepath.Join(configDrivePath, "udev"), 0500)
+	udevRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, "udev", 0500)
 	if err != nil {
 		return err
 	}
 
+	defer func() { _ = udevRoot.Close() }()
+
 	lxdAgentRules := `ACTION=="add", SYMLINK=="virtio-ports/org.linuxcontainers.lxd", TAG+="systemd", ACTION=="add", RUN+="/bin/systemctl start lxd-agent.service"`
-	err = ioutil.WriteFile(filepath.Join(configDrivePath, "udev", "99-lxd-agent.rules"), []byte(lxdAgentRules), 0400)
+	err = filesystem.WriteRegularFileInRoot(udevRoot, "99-lxd-agent.rules", []byte(lxdAgentRules), 0400)
 	if err != nil {
 		return err
 	}
@@ -2164,7 +2294,7 @@ echo "LXD agent has been installed, reboot to confirm setup."
 echo "To start it now, unmount this filesystem and run: systemctl start lxd-agent"
 `
 
-	err = ioutil.WriteFile(filepath.Join(configDrivePath, "install.sh"), []byte(lxdConfigShareInstall), 0700)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "install.sh", []byte(lxdConfigShareInstall), 0700)
 	if err != nil {
 		return err
 	}
@@ -2176,20 +2306,24 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 	}
 
 	// Templated files.
-	templateFilesPath := filepath.Join(configDrivePath, "files")
-
 	// Clear path and recreate.
-	os.RemoveAll(templateFilesPath)
-	err = os.MkdirAll(templateFilesPath, 0500)
+	err = configRoot.RemoveAll("files")
 	if err != nil {
 		return err
 	}
+
+	templateFilesRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, "files", 0500)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = templateFilesRoot.Close() }()
 
 	// Template anything that needs templating.
 	key := "volatile.apply_template"
 	if d.localConfig[key] != "" {
 		// Run any template that needs running.
-		err = d.templateApplyNow(instance.TemplateTrigger(d.localConfig[key]), templateFilesPath)
+		err = d.templateApplyNow(instance.TemplateTrigger(d.localConfig[key]), templateFilesRoot)
 		if err != nil {
 			return err
 		}
@@ -2201,40 +2335,50 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 		}
 	}
 
-	err = d.templateApplyNow("start", templateFilesPath)
+	err = d.templateApplyNow("start", templateFilesRoot)
 	if err != nil {
 		return err
 	}
 
 	// Copy the template metadata itself too.
-	metaPath := filepath.Join(d.Path(), "metadata.yaml")
-	if shared.PathExists(metaPath) {
-		err = shared.FileCopy(metaPath, filepath.Join(templateFilesPath, "metadata.yaml"))
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
+	if err == nil {
+		defer func() { _ = metadataFile.Close() }()
+
+		err = filesystem.CopyToRegularFileInRoot(templateFilesRoot, "metadata.yaml", metadataFile, 0644)
 		if err != nil {
 			return err
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 
 	return nil
 }
 
-func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) error {
-	// If there's no metadata, just return.
-	fname := filepath.Join(d.Path(), "metadata.yaml")
-	if !shared.PathExists(fname) {
-		return nil
+func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, outputRoot *osroot.Root) error {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
 	}
 
-	// Parse the metadata.
-	content, err := ioutil.ReadFile(fname)
+	defer func() { _ = instanceRoot.Close() }()
+
+	metadataFile, err := filesystem.ReadRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
+		// If there's no metadata, just return.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
 		return errors.Wrap(err, "Failed to read metadata")
 	}
 
+	// Parse the metadata.
 	metadata := new(api.ImageMetadata)
-	err = yaml.Unmarshal(content, &metadata)
+	err = yaml.Unmarshal(metadataFile, &metadata)
 	if err != nil {
-		return errors.Wrapf(err, "Could not parse %s", fname)
+		return errors.Wrap(err, "Could not parse metadata.yaml")
 	}
 
 	// Figure out the instance architecture.
@@ -2258,10 +2402,12 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 		instanceMeta["ephemeral"] = "false"
 	}
 
-	templatesPath, err := d.TemplatesPath()
+	templatesRoot, err := d.OpenTemplates()
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = templatesRoot.Close() }()
 
 	// Sort template keys to ensure deterministic iteration order.
 	tplPaths := make([]string, 0, len(metadata.Templates))
@@ -2289,25 +2435,27 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 				return nil
 			}
 
-			// Read the template, ensuring the template file cannot escape the templates directory.
-			tplFullPath, err := shared.SecurePathJoin(templatesPath, tpl.Template, true)
+			// Create the file itself. The confined root prevents the target
+			// path from escaping the output directory.
+			relPath := filepath.Clean(tpl.Template + ".out")
+
+			w, err = filesystem.OpenRegularFileInRoot(outputRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 			if err != nil {
-				return fmt.Errorf("Invalid template file path: %w", err)
+				return fmt.Errorf("Failed creating template file %q: %w", tpl.Template, err)
 			}
 
-			// Create the file itself.
-			w, err = os.Create(filepath.Join(path, fmt.Sprintf("%s.out", tpl.Template)))
+			defer func() { _ = w.Close() }()
+
+			// Fix ownership and mode.
+			err = w.Chmod(0644)
 			if err != nil {
 				return err
 			}
 
-			// Fix ownership and mode.
-			w.Chmod(0644)
-			defer w.Close()
-
-			tplString, err := ioutil.ReadFile(tplFullPath)
+			// Read the template, the confined root prevents the template file from escaping the templates directory.
+			tplString, err := filesystem.ReadRegularFileNoFollowInRoot(templatesRoot, tpl.Template)
 			if err != nil {
-				return errors.Wrap(err, "Failed to read template file")
+				return fmt.Errorf("Failed to read template file: %w", err)
 			}
 
 			configGet := func(confKey, confDefault *pongo2.Value) *pongo2.Value {
@@ -2334,7 +2482,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 				return fmt.Errorf("Failed rendering template: %w", err)
 			}
 
-			return nil
+			return w.Close()
 		}(tplPath, tpl)
 		if err != nil {
 			return err
@@ -2406,10 +2554,22 @@ func (d *qemu) generateQemuConfigFile(mountInfo *storagePools.MountInfo, busName
 		return "", nil, err
 	}
 
+	// UEFI only on x86_64 and aarch64.
+	nvramPath := ""
+	if shared.IntInSlice(d.architecture, []int{osarch.ARCH_64BIT_INTEL_X86, osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN}) {
+		// Open the UEFI NVRAM file through the confined instance root and pass it via file descriptor to QEMU.
+		nvRAMFile, err := d.openNvram(os.O_RDONLY)
+		if err != nil {
+			return "", nil, errors.Wrapf(err, "Failed opening NVRAM file")
+		}
+
+		nvramPath = fmt.Sprintf("/dev/fd/%d", d.addFileDescriptor(fdFiles, nvRAMFile))
+	}
+
 	err = qemuDriveFirmware.Execute(sb, map[string]interface{}{
 		"architecture": d.architectureName,
 		"roPath":       filepath.Join(d.ovmfPath(), "OVMF_CODE.fd"),
-		"nvramPath":    d.nvramPath(),
+		"nvramPath":    nvramPath,
 	})
 	if err != nil {
 		return "", nil, err
@@ -2668,8 +2828,14 @@ func (d *qemu) generateQemuConfigFile(mountInfo *storagePools.MountInfo, busName
 		return "", nil, errors.Wrapf(err, "Failed marshalling agent mounts to JSON")
 	}
 
-	agentMountFile := filepath.Join(d.Path(), "config", "agent-mounts.json")
-	err = ioutil.WriteFile(agentMountFile, agentMountJSON, 0400)
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return "", nil, errors.Wrapf(err, "Failed opening instance config directory")
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	err = filesystem.WriteRegularFileInRoot(configRoot, "agent-mounts.json", agentMountJSON, 0400)
 	if err != nil {
 		return "", nil, errors.Wrapf(err, "Failed writing agent mounts file")
 	}
@@ -4634,23 +4800,70 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 	cDir := d.Path()
 	offset := len(cDir) + 1
 
-	writeToTar := func(path string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
+	writeToTar := func(root *osroot.Root) filepath.WalkFunc {
+		rootName := root.Name()
+		return func(path string, _ os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
 
-		err = tarWriter.WriteFile(path[offset:], path, fi, false)
-		if err != nil {
-			d.logger.Debug("Error tarring up", log.Ctx{"path": path, "err": err})
-			return err
-		}
+			relPath, err := filepath.Rel(rootName, path)
+			if err != nil {
+				return err
+			}
 
-		return nil
+			err = tarWriter.WriteFileInRoot(path[offset:], root, relPath, false)
+			if err != nil {
+				d.logger.Debug("Error tarring up", log.Ctx{"path": path, "err": err})
+				return err
+			}
+
+			return nil
+		}
 	}
 
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		tarWriter.Close()
+		d.logger.Error("Failed exporting instance", ctxMap)
+		return meta, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
 	// Look for metadata.yaml.
-	fnam := filepath.Join(cDir, "metadata.yaml")
-	if !shared.PathExists(fnam) {
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		tarWriter.Close()
+		d.logger.Error("Failed exporting instance", ctxMap)
+		return meta, err
+	}
+
+	var fnam string
+	var existingMetadata *api.ImageMetadata
+
+	if metadataFile != nil {
+		defer func() { _ = metadataFile.Close() }()
+
+		metadataFileContents, err := io.ReadAll(metadataFile)
+		if err != nil {
+			tarWriter.Close()
+			d.logger.Error("Failed exporting instance", ctxMap)
+			return meta, err
+		}
+
+		// Parse the metadata file.
+		err = yaml.Unmarshal(metadataFileContents, &existingMetadata)
+		if err != nil {
+			tarWriter.Close()
+			d.logger.Error("Failed exporting instance", ctxMap)
+			return meta, err
+		}
+
+		fnam = filepath.Join(instanceRoot.Name(), "metadata.yaml")
+	}
+
+	if existingMetadata == nil {
 		// Generate a new metadata.yaml.
 		tempDir, err := ioutil.TempDir("", "lxd_lxd_metadata_")
 		if err != nil {
@@ -4708,34 +4921,14 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 			return meta, err
 		}
 
-		fi, err := os.Lstat(fnam)
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
-			tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		tmpOffset := len(filepath.Dir(fnam)) + 1
-		if err := tarWriter.WriteFile(fnam[tmpOffset:], fnam, fi, false); err != nil {
 			tarWriter.Close()
 			d.logger.Error("Failed exporting instance", ctxMap)
 			return meta, err
 		}
 	} else {
-		// Parse the metadata.
-		content, err := ioutil.ReadFile(fnam)
-		if err != nil {
-			tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		err = yaml.Unmarshal(content, &meta)
-		if err != nil {
-			tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
+		meta = *existingMetadata
 
 		if !expiration.IsZero() {
 			meta.ExpiryDate = expiration.UTC().Unix()
@@ -4772,21 +4965,8 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 			}
 		}
 
-		// Include metadata.yaml in the tarball.
-		fi, err := os.Lstat(fnam)
-		if err != nil {
-			tarWriter.Close()
-			d.logger.Debug("Error statting during export", log.Ctx{"fileName": fnam})
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		if properties != nil || !expiration.IsZero() {
-			tmpOffset := len(filepath.Dir(fnam)) + 1
-			err = tarWriter.WriteFile(fnam[tmpOffset:], fnam, fi, false)
-		} else {
-			err = tarWriter.WriteFile(fnam[offset:], fnam, fi, false)
-		}
+		// In both sub-cases the desired tar entry name is always "metadata.yaml".
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
 			tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", log.Ctx{"err": err})
@@ -4812,25 +4992,23 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 		return meta, fmt.Errorf("Failed converting image to qcow2: %v", err)
 	}
 
-	fi, err := os.Lstat(fPath)
-	if err != nil {
-		return meta, err
-	}
-
 	imgOffset := len(tmpPath) + 1
-	err = tarWriter.WriteFile(fPath[imgOffset:], fPath, fi, false)
+	err = tarWriter.WriteFile(fPath[imgOffset:], fPath, false)
 	if err != nil {
 		return meta, err
 	}
 
 	// Include all the templates.
-	fnam, err = d.TemplatesPath()
-	if err != nil {
+	templatesRoot, err := filesystem.OpenDirInRoot(instanceRoot, "templates")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err
 	}
 
-	if shared.PathExists(fnam) {
-		err = filepath.Walk(fnam, writeToTar)
+	if templatesRoot != nil {
+		defer func() { _ = templatesRoot.Close() }()
+
+		err = filepath.Walk(templatesRoot.Name(), writeToTar(templatesRoot))
 		if err != nil {
 			d.logger.Error("Failed exporting instance", ctxMap)
 			return meta, err
@@ -5688,7 +5866,6 @@ func (d *qemu) writeInstanceData() error {
 	}
 
 	// Instance data for devlxd.
-	configDrivePath := filepath.Join(d.Path(), "config")
 	userConfig := make(map[string]string)
 
 	for k, v := range d.ExpandedConfig() {
@@ -5707,7 +5884,14 @@ func (d *qemu) writeInstanceData() error {
 		return err
 	}
 
-	err = ioutil.WriteFile(filepath.Join(configDrivePath, "instance-data"), out, 0600)
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return errors.Wrapf(err, "Failed opening config drive directory")
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	err = filesystem.WriteRegularFileInRoot(configRoot, "instance-data", out, 0600)
 	if err != nil {
 		return err
 	}

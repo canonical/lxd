@@ -1,18 +1,30 @@
 package shared
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"os/exec"
+	"path"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/shared/ioprogress"
 	"github.com/canonical/lxd/shared/logger"
+	"github.com/canonical/lxd/shared/osroot"
 )
 
+// Unpack extracts image from archive.
+// /dev is excluded:
+//   - Security scanning of the unpacked tree (performed by the caller) will fail if device nodes are present, else
+//     static device nodes can reference host devices.
+//   - Standard devices are mounted under /dev by LXD. No other devices are allowed, unless added via
+//     `unix-{char,block}` devices in instance or profile configuration.
+//   - Images from the built-in "ubuntu" image registry contain device nodes (only under /dev), so these files must be
+//     excluded to be compatible and pass security scans (this also simplifies the resulting filesystem).
 func Unpack(file string, path string, blockBackend bool, runningInUserns bool, tracker *ioprogress.ProgressTracker) error {
 	extractArgs, extension, _, err := DetectCompression(file)
 	if err != nil {
@@ -21,17 +33,21 @@ func Unpack(file string, path string, blockBackend bool, runningInUserns bool, t
 
 	command := ""
 	args := []string{}
+	clearDev := false
 	var reader io.Reader
 	if strings.HasPrefix(extension, ".tar") {
 		command = "tar"
-		if runningInUserns {
-			// We can't create char/block devices so avoid extracting them.
-			args = append(args, "--wildcards")
-			args = append(args, "--exclude=dev/*")
-			args = append(args, "--exclude=./dev/*")
-			args = append(args, "--exclude=rootfs/dev/*")
-			args = append(args, "--exclude=rootfs/./dev/*")
-		}
+
+		// Exclude /dev.
+		args = append(args, "--anchored")
+		args = append(args, "--wildcards")
+		args = append(args, "--exclude=dev/*")
+		args = append(args, "--exclude=/dev/*")
+		args = append(args, "--exclude=./dev/*")
+		args = append(args, "--exclude=rootfs/dev/*")
+		args = append(args, "--exclude=/rootfs/dev/*")
+		args = append(args, "--exclude=./rootfs/dev/*")
+
 		args = append(args, "--restrict", "--force-local")
 		args = append(args, "-C", path, "--numeric-owner", "--xattrs-include=*")
 		args = append(args, extractArgs...)
@@ -63,6 +79,14 @@ func Unpack(file string, path string, blockBackend bool, runningInUserns bool, t
 		// so ProgressTracker is not possible.
 		command = "unsquashfs"
 		args = append(args, "-f", "-d", path, "-n")
+
+		// Exclude /dev. The arguments below cover both split and unified images.
+		// Older versions of unsquashfs do not support exclusion, so /dev is cleared after unpacking instead.
+		if unsquashfsSupportsExcludeList() {
+			args = append(args, "-ex", "dev/*", "rootfs/dev/*", ";")
+		} else {
+			clearDev = true
+		}
 
 		// Limit unsquashfs chunk size to 10% of memory and up to 256MB (default)
 		// When running on a low memory system, also disable multi-processing
@@ -108,6 +132,10 @@ func Unpack(file string, path string, blockBackend bool, runningInUserns bool, t
 
 			if !found {
 				// All good, assume everything unpacked.
+				if clearDev {
+					return unpackClearDev(path)
+				}
+
 				return nil
 			}
 		}
@@ -134,32 +162,84 @@ func Unpack(file string, path string, blockBackend bool, runningInUserns bool, t
 		return fmt.Errorf("Unpack failed, %s.", err)
 	}
 
-	// Check if none of the metadata files are symlinks.
-	// This blocks using images which reference external files.
-	err = CheckMetadataFilesAreRegular(path)
-	if err != nil {
-		return err
+	if clearDev {
+		return unpackClearDev(path)
 	}
 
 	return nil
 }
 
-// CheckMetadataFilesAreRegular verifies that the metadata files inside root are regular files and not symlinks.
-// Missing files are allowed.
-func CheckMetadataFilesAreRegular(root string) error {
-	metadataFiles := []string{"metadata.yaml", "backup.yaml"}
-	for _, file := range metadataFiles {
-		fullPath := filepath.Join(root, file)
+// unsquashfsSupportsExcludeList returns true if unsquashfs supports the -ex[clude-list] option (added in 4.6).
+func unsquashfsSupportsExcludeList() bool {
+	// The output is of the form "unsquashfs version 4.6.1 (2023/03/25)".
+	out, _ := exec.Command("unsquashfs", "-version").CombinedOutput()
+	fields := strings.Fields(string(out))
+	for i := 0; i < len(fields)-1; i++ {
+		if fields[i] != "version" {
+			continue
+		}
 
-		// Some metadata files (e.g. backup.yaml) are not present right after unpack.
-		// Therefore accept if they are missing.
-		info, err := os.Lstat(fullPath)
-		if err != nil && !os.IsNotExist(err) {
+		parts := strings.SplitN(fields[i+1], ".", 3)
+		if len(parts) < 2 {
+			return false
+		}
+
+		major, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return false
+		}
+
+		minor, err := strconv.Atoi(strings.TrimRightFunc(parts[1], func(r rune) bool { return r < '0' || r > '9' }))
+		if err != nil {
+			return false
+		}
+
+		return major > 4 || (major == 4 && minor >= 6)
+	}
+
+	return false
+}
+
+// unpackClearDev removes the contents of the dev and rootfs/dev directories inside the unpacked tree at
+// unpackPath. This is equivalent to excluding them from the unpack, which covers both split and unified images.
+func unpackClearDev(unpackPath string) error {
+	root, err := osroot.OpenRoot(unpackPath)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	for _, dir := range []string{"dev", "rootfs/dev"} {
+		info, err := root.Lstat(dir)
+		if err != nil {
+			if os.IsNotExist(err) || errors.Is(err, unix.ENOTDIR) {
+				continue
+			}
+
 			return err
 		}
 
-		if info != nil && !info.Mode().IsRegular() {
-			return fmt.Errorf("Image file %s is not a regular file", fullPath)
+		if !info.IsDir() {
+			continue
+		}
+
+		f, err := root.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+
+		names, err := f.Readdirnames(-1)
+		_ = f.Close()
+		if err != nil {
+			return err
+		}
+
+		for _, name := range names {
+			err = root.RemoveAll(path.Join(dir, name))
+			if err != nil {
+				return err
+			}
 		}
 	}
 

@@ -2,6 +2,7 @@ package drivers
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/kballard/go-shellquote"
 	"github.com/pkg/errors"
 
 	"github.com/canonical/lxd/lxd/project"
@@ -134,20 +136,11 @@ func (d Xtables) ebtablesInUse() bool {
 	ebtablesMu.Lock()
 	defer ebtablesMu.Unlock()
 
-	cmd := exec.Command("ebtables", "-L", "--Lmac2", "--Lx")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return false
-	}
-	err = cmd.Start()
-	if err != nil {
-		return false
-	}
-	defer cmd.Wait()
-
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		return true
+	for _, table := range []string{"filter", "nat"} {
+		out, err := exec.Command("ebtables", "-t", table, "-L", "--Lmac2", "--Lx").Output()
+		if err == nil && len(bytes.TrimSpace(out)) > 0 {
+			return true
+		}
 	}
 
 	return false
@@ -446,6 +439,26 @@ func (d Xtables) InstanceSetupBridgeFilter(projectName string, instanceName stri
 		}
 	}
 
+	// ebtables cannot read the DHCP payload, so iptables drops DHCPv4 packets from the instance whose chaddr is
+	// not the instance MAC. The ebtables rules above drop frames with any other source MAC, so the source MAC
+	// identifies the instance.
+	// The u32 match reads the IPv4 header length to find the UDP header, and compares chaddr 36 bytes after it.
+	mac, err := net.ParseMAC(hwAddr)
+	if err != nil {
+		return err
+	}
+
+	// The match below compares 6 bytes of chaddr and the Ethernet source MAC.
+	if len(mac) != 6 {
+		return fmt.Errorf("Invalid MAC address %q: Must be 6 bytes", hwAddr)
+	}
+
+	chaddr := "0>>22&0x3C@36=0x" + hex.EncodeToString(mac[:4]) + "&&0>>22&0x3C@40>>16=0x" + hex.EncodeToString(mac[4:6])
+	err = d.iptablesPrepend(4, comment, "raw", "PREROUTING", "-i", parentName, "-m", "mac", "--mac-source", mac.String(), "-p", "udp", "--dport", "67", "-m", "u32", "!", "--u32", chaddr, "-j", "DROP")
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -458,43 +471,50 @@ func (d Xtables) InstanceClearBridgeFilter(projectName string, instanceName stri
 
 	ebtablesMu.Lock()
 
-	// Get a current list of rules active on the host.
-	out, err := shared.RunCommand("ebtables", "-L", "--Lmac2", "--Lx")
-	if err != nil {
-		ebtablesMu.Unlock()
-		return errors.Wrapf(err, "Failed to get a list of network filters to for %q", deviceName)
-	}
-
 	errs := []error{}
-	// Iterate through each active rule on the host and try and match it to one the LXD rules.
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		fields := strings.Fields(line)
-		fieldsLen := len(fields)
+	for _, table := range []string{"filter", "nat"} {
+		// Get a current list of rules active on the host.
+		out, err := shared.RunCommand("ebtables", "-t", table, "-L", "--Lmac2", "--Lx")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed getting a list of network filters for %q (%s): %w", deviceName, table, err))
+			continue
+		}
 
-		for _, rule := range rules {
-			// Rule doesn't match if the field lenths aren't the same, move on.
-			if len(rule) != fieldsLen {
-				continue
-			}
+		// Iterate through each active rule on the host and try and match it to one of the LXD rules.
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			fields := strings.Fields(line)
+			fieldsLen := len(fields)
 
-			// Check whether active rule matches one of our rules to delete.
-			if !d.matchEbtablesRule(fields, rule, true) {
-				continue
-			}
+			for _, rule := range rules {
+				// Rule doesn't match if the field lengths aren't the same, move on.
+				if len(rule) != fieldsLen {
+					continue
+				}
 
-			// If we get this far, then the current host rule matches one of our LXD
-			// rules, so we should run the modified command to delete it.
-			_, err = shared.RunCommand(fields[0], fields[1:]...)
-			if err != nil {
-				errs = append(errs, err)
+				// Check whether active rule matches one of our rules to delete.
+				if !d.matchEbtablesRule(fields, rule, true) {
+					continue
+				}
+
+				// If we get this far, then the current host rule matches one of our LXD
+				// rules, so we should run the modified command to delete it.
+				_, err = shared.RunCommand(fields[0], fields[1:]...)
+				if err != nil {
+					errs = append(errs, err)
+				}
 			}
 		}
 	}
 
 	ebtablesMu.Unlock()
 
-	// Remove any ip6tables rules added as part of bridge filtering.
+	// Remove any iptables and ip6tables rules added as part of bridge filtering.
+	err := d.iptablesClear(4, []string{comment}, "raw")
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	err = d.iptablesClear(6, []string{comment}, "filter")
 	if err != nil {
 		errs = append(errs, err)
@@ -608,8 +628,10 @@ func (d Xtables) InstanceClearProxyNAT(projectName string, instanceName string, 
 // generateFilterEbtablesRules returns a customised set of ebtables filter rules based on the device.
 func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv4 net.IP, IPv6 net.IP) [][]string {
 	// MAC source filtering rules. Block any packet coming from instance with an incorrect Ethernet source MAC.
+	// Drop in nat PREROUTING before the bridge FDB can learn the spoofed source MAC.
 	// This is required for IP filtering too.
 	rules := [][]string{
+		{"ebtables", "-t", "nat", "-A", "PREROUTING", "-s", "!", hwAddr, "-i", hostName, "-j", "DROP"},
 		{"ebtables", "-t", "filter", "-A", "INPUT", "-s", "!", hwAddr, "-i", hostName, "-j", "DROP"},
 		{"ebtables", "-t", "filter", "-A", "FORWARD", "-s", "!", hwAddr, "-i", hostName, "-j", "DROP"},
 	}
@@ -855,12 +877,17 @@ func (d Xtables) iptablesClear(ipVersion uint, comments []string, fromTables ...
 					continue
 				}
 
+				// Split the listed rule as a shell would, without running one.
+				fields, err := shellquote.Split(line)
+				if err != nil {
+					return fmt.Errorf("Failed parsing IPv%d rule %q: %w", ipVersion, line, err)
+				}
+
 				// Remove the entry.
-				fields := strings.Fields(line)
 				fields[0] = "-D"
 
 				args = append(baseArgs, fields...)
-				_, err = shared.TryRunCommand("sh", "-c", fmt.Sprintf("%s %s", cmd, strings.Join(args, " ")))
+				_, err = shared.TryRunCommand(cmd, args...)
 				if err != nil {
 					return err
 				}

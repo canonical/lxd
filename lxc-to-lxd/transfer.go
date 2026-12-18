@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -8,14 +9,48 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/pborman/uuid"
 
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/rsync"
 	"github.com/canonical/lxd/shared"
 )
+
+func buildRsyncSendArgs(path string, rsyncCmd string, rsyncArgs string) []string {
+	args := []string{
+		"-ar",
+		"--devices",
+		"--numeric-ids",
+		"--partial",
+		"--sparse",
+		// Exclude static /dev contents from the source rootfs: LXD populates standard
+		// /dev devices at container start and rejects untrusted device nodes on receive.
+		"--exclude=/rootfs/dev/*",
+		"--xattrs",
+		"--delete",
+		"--compress",
+		"--compress-level=2",
+	}
+
+	if rsync.AtLeast("3.1.3") {
+		args = append(args, "--filter=-x security.selinux")
+	}
+
+	if rsync.AtLeast("3.1.0") {
+		args = append(args, "--ignore-missing-args")
+	}
+
+	if rsyncArgs != "" {
+		args = append(args, strings.Split(rsyncArgs, " ")...)
+	}
+
+	args = append(args, []string{path, "localhost:/tmp/foo"}...)
+	args = append(args, []string{"-e", rsyncCmd}...)
+
+	return args
+}
 
 // Send an rsync stream of a path over a websocket
 func rsyncSend(conn *websocket.Conn, path string, rsyncArgs string) error {
@@ -50,51 +85,27 @@ func rsyncSend(conn *websocket.Conn, path string, rsyncArgs string) error {
 
 // Spawn the rsync process
 func rsyncSendSetup(path string, rsyncArgs string) (*exec.Cmd, net.Conn, io.ReadCloser, error) {
-	auds := fmt.Sprintf("@lxc-to-lxd/%s", uuid.New())
-	if len(auds) > shared.ABSTRACT_UNIX_SOCK_LEN-1 {
-		auds = auds[:shared.ABSTRACT_UNIX_SOCK_LEN-1]
-	}
-
-	l, err := net.Listen("unix", auds)
+	// Any local user can connect to an abstract socket, so use one in /run that only root can reach.
+	l, closeListener, err := rsync.ListenPrivate("/run")
 	if err != nil {
 		return nil, nil, nil, err
 	}
+
+	defer closeListener()
+
+	socketPath := l.Addr().String()
 
 	execPath, err := os.Readlink("/proc/self/exe")
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	rsyncCmd := fmt.Sprintf("sh -c \"%s netcat %s\"", execPath, auds)
+	rsyncCmd := fmt.Sprintf("sh -c \"%s netcat %s\"", execPath, socketPath)
 
-	args := []string{
-		"-ar",
-		"--devices",
-		"--numeric-ids",
-		"--partial",
-		"--sparse",
-		"--xattrs",
-		"--delete",
-		"--compress",
-		"--compress-level=2",
-	}
-
-	if rsync.AtLeast("3.1.3") {
-		args = append(args, "--filter=-x security.selinux")
-	}
-
-	if rsync.AtLeast("3.1.0") {
-		args = append(args, "--ignore-missing-args")
-	}
-
-	if rsyncArgs != "" {
-		args = append(args, strings.Split(rsyncArgs, " ")...)
-	}
-
-	args = append(args, []string{path, "localhost:/tmp/foo"}...)
-	args = append(args, []string{"-e", rsyncCmd}...)
+	args := buildRsyncSendArgs(path, rsyncCmd, rsyncArgs)
 
 	cmd := exec.Command("rsync", args...)
+	cmd.Env = rsync.CleanEnv(os.Environ())
 	cmd.Stdout = os.Stderr
 
 	stderr, err := cmd.StderrPipe()
@@ -106,15 +117,30 @@ func rsyncSendSetup(path string, rsyncArgs string) (*exec.Cmd, net.Conn, io.Read
 		return nil, nil, nil, err
 	}
 
-	conn, err := l.Accept()
-	if err != nil {
+	chConn := make(chan net.Conn, 1)
+	chErr := make(chan error, 1)
+	go func() {
+		conn, acceptErr := rsync.AcceptRoot(l)
+		if acceptErr != nil {
+			chErr <- acceptErr
+			return
+		}
+
+		chConn <- conn
+	}()
+
+	select {
+	case conn := <-chConn:
+		return cmd, conn, stderr, nil
+	case acceptErr := <-chErr:
 		cmd.Process.Kill()
 		cmd.Wait()
-		return nil, nil, nil, err
+		return nil, nil, nil, acceptErr
+	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		cmd.Wait()
+		return nil, nil, nil, errors.New("Timed out waiting for rsync socket connection")
 	}
-	l.Close()
-
-	return cmd, conn, stderr, nil
 }
 
 func protoSendError(ws *websocket.Conn, err error) {

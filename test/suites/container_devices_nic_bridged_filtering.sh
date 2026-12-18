@@ -72,25 +72,39 @@ test_container_devices_nic_bridged_filtering() {
       echo "MAC filter not applied as part of mac_filtering in ebtables"
       false
     fi
+    if ! iptables -w -t raw -S PREROUTING | grep -iF -- "--mac-source ${ctAMAC} -m udp --dport 67 -m u32 ! --u32"; then
+      echo "MAC DHCP chaddr filter not applied as part of mac_filtering in iptables"
+      false
+    fi
   else
-    macHex=$(echo "${ctAMAC}" |sed "s/://g")
+    macHex="${ctAMAC//:/}"
     macDec=$(printf "%d" 0x"${macHex}")
     macHex=$(printf "0x%x" "${macDec}")
+
+    for table in "prert" "in"
+    do
+      if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
+        echo "MAC filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
+        false
+      fi
+    done
 
     for table in "in" "fwd"
     do
       rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
 
-      if ! echo "${rules}" | grep -e "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
-        echo "MAC filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
-        false
-      fi
       if ! echo "${rules}" | grep -e "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
       if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,528,48 != (${macHex}|${macDec}) drop"; then
         echo "MAC NDP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
+        false
+      fi
+      # DHCP chaddr anti-spoof: an instance must not release or alter another instance's lease or
+      # DNS name by forging the BOOTP chaddr (GHSA-ch2g-rpx5-6fhp).
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" ether type 0x0800 udp dport 67 @th,288,48 != (${macHex}|${macDec}) drop"; then
+        echo "MAC DHCP chaddr filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
     done
@@ -125,8 +139,12 @@ test_container_devices_nic_bridged_filtering() {
         echo "MAC filter still applied as part of mac_filtering in ebtables"
         false
     fi
+    if iptables -w -t raw -S PREROUTING | grep -iF -- "--mac-source ${ctAMAC} "; then
+        echo "MAC DHCP chaddr filter still applied as part of mac_filtering in iptables"
+        false
+    fi
   else
-    for table in "in" "fwd"
+    for table in "prert" "in" "fwd"
     do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -e "${ctAHost}"; then
         echo "MAC filter still applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
@@ -159,12 +177,16 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"
+    for table in "prert" "in"
     do
       if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -e "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
         echo "MAC filter not applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
+    done
+
+    for table in "in" "fwd"
+    do
       if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -e "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
@@ -214,7 +236,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"
+    for table in "prert" "in" "fwd"
     do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -e "${ctAHost}"; then
         echo "IPv4 filter still applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
@@ -285,7 +307,7 @@ test_container_devices_nic_bridged_filtering() {
 
   # Check MAC filter is present in firewall.
   ctAHost=$(lxc config get "${ctPrefix}A" volatile.eth0.host_name)
-  macHex=$(echo "${ctAMAC}" |sed "s/://g")
+  macHex="${ctAMAC//:/}"
 
   if [ "$firewallDriver" = "xtables" ]; then
     if ! ebtables --concurrent -L --Lmac2 --Lx | grep -e "-s ! ${ctAMAC} -i ${ctAHost} -j DROP" ; then
@@ -322,14 +344,18 @@ test_container_devices_nic_bridged_filtering() {
     ipv6Hex="0x20010db8000000000000000000000002"
     ipv6Dec="42540766411282592856903984951653826562"
 
-    rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
-
-    for table in "in" "fwd"
+    for table in "prert" "in"
     do
-      if ! echo "${rules}" | grep "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
+      if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
         echo "MAC filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
+    done
+
+    for table in "in" "fwd"
+    do
+      rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
+
       if ! echo "${rules}" | grep "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of ipv6_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
@@ -397,7 +423,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"
+    for table in "prert" "in" "fwd"
     do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -e "${ctAHost}"; then
         echo "IPv6 filter still applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
@@ -469,7 +495,7 @@ test_container_devices_nic_bridged_filtering() {
   # Check MAC filter is present in ebtables.
   ctAHost=$(lxc config get "${ctPrefix}A" volatile.eth0.host_name)
   ctAMAC=$(lxc config get "${ctPrefix}A" volatile.eth0.hwaddr)
-  macHex=$(echo "${ctAMAC}" |sed "s/://g")
+  macHex="${ctAMAC//:/}"
 
   if [ "$firewallDriver" = "xtables" ]; then
     # Check MAC filter is present in ebtables.
@@ -502,20 +528,24 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    macHex=$(echo "${ctAMAC}" |sed "s/://g")
+    macHex="${ctAMAC//:/}"
     macDec=$(printf "%d" 0x"${macHex}")
     macHex=$(printf "0x%x" "${macDec}")
     ipv6Hex="0x20010db8000000000000000000000002"
     ipv6Dec="42540766411282592856903984951653826562"
 
-    rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
-
-    for table in "in" "fwd"
+    for table in "prert" "in"
     do
-      if ! echo "${rules}" | grep "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
+      if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
         echo "MAC filter not applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
+    done
+
+    for table in "in" "fwd"
+    do
+      rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
+
       if ! echo "${rules}" | grep "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of ipv4_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
@@ -553,7 +583,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"
+    for table in "prert" "in" "fwd"
     do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -e "${ctAHost}"; then
         echo "nftables filter still applied after delete (${table}.${ctPrefix}A.eth0)"
@@ -587,18 +617,22 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    macHex=$(echo "${ctAMAC}" |sed "s/://g")
+    macHex="${ctAMAC//:/}"
     macDec=$(printf "%d" 0x"${macHex}")
     macHex=$(printf "0x%x" "${macDec}")
 
-    rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
-
-    for table in "in" "fwd"
+    for table in "prert" "in"
     do
-      if ! echo "${rules}" | grep "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
+      if ! nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -F "iifname \"${ctAHost}\" ether saddr != ${ctAMAC} drop"; then
         echo "MAC filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
+    done
+
+    for table in "in" "fwd"
+    do
+      rules=$(nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0")
+
       if ! echo "${rules}" | grep "iifname \"${ctAHost}\" arp saddr ether != ${ctAMAC} drop"; then
         echo "MAC ARP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
@@ -606,6 +640,12 @@ test_container_devices_nic_bridged_filtering() {
 
       if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" icmpv6 type 136 @nh,528,48 != (${macHex}|${macDec}) drop"; then
         echo "MAC NDP filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
+        false
+      fi
+      # DHCP chaddr anti-spoof: an instance must not release or alter another instance's lease or
+      # DNS name by forging the BOOTP chaddr (GHSA-ch2g-rpx5-6fhp).
+      if ! echo "${rules}" | grep -P "iifname \"${ctAHost}\" ether type 0x0800 udp dport 67 @th,288,48 != (${macHex}|${macDec}) drop"; then
+        echo "MAC DHCP chaddr filter not applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
         false
       fi
     done
@@ -619,7 +659,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"
+    for table in "prert" "in" "fwd"
     do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -e "${ctAHost}"; then
         echo "MAC filter still applied as part of mac_filtering in nftables (${table}.${ctPrefix}A.eth0)"
@@ -699,7 +739,7 @@ test_container_devices_nic_bridged_filtering() {
         false
     fi
   else
-    for table in "in" "fwd"
+    for table in "prert" "in" "fwd"
     do
       if nft -nn list chain bridge lxd "${table}.${ctPrefix}A.eth0" | grep -e "${ctAHost}"; then
         echo "Filters still applied as part of IP filtering in nftables (${table}.${ctPrefix}A.eth0)"

@@ -5,7 +5,6 @@ spawn_lxd() {
     # LXD_DIR is local here because since $(lxc) is actually a function, it
     # overwrites the environment and we would lose LXD_DIR's value otherwise.
 
-    # shellcheck disable=2039,3043
     local LXD_DIR lxddir lxd_backend
 
     lxddir=${1}
@@ -47,7 +46,7 @@ spawn_lxd() {
     echo "==> Spawned LXD (PID is ${LXD_PID})"
 
     echo "==> Confirming lxd is responsive (PID is ${LXD_PID})"
-    LXD_DIR="${lxddir}" lxd waitready --timeout=300 || (echo "Killing PID ${LXD_PID}" ; kill -9 "${LXD_PID}" ; false)
+    LXD_DIR="${lxddir}" lxd waitready --timeout=300 || { kill_hung_go_proc "${LXD_PID}" ; false; }
 
     if [ "${LXD_NETNS}" = "" ]; then
         echo "==> Binding to network"
@@ -82,7 +81,6 @@ respawn_lxd() {
     # LXD_DIR is local here because since $(lxc) is actually a function, it
     # overwrites the environment and we would lose LXD_DIR's value otherwise.
 
-    # shellcheck disable=2039,3043
     local LXD_DIR
 
     lxddir=${1}
@@ -105,7 +103,7 @@ respawn_lxd() {
 
     if [ "${wait}" = true ]; then
         echo "==> Confirming lxd is responsive (PID is ${LXD_PID})"
-        LXD_DIR="${lxddir}" lxd waitready --timeout=300 || (echo "Killing PID ${LXD_PID}" ; kill -9 "${LXD_PID}" ; false)
+        LXD_DIR="${lxddir}" lxd waitready --timeout=300 || { kill_hung_go_proc "${LXD_PID}" ; false; }
     fi
 
     if [ -n "${DEBUG:-}" ]; then
@@ -117,7 +115,6 @@ kill_lxd() {
     # LXD_DIR is local here because since $(lxc) is actually a function, it
     # overwrites the environment and we would lose LXD_DIR's value otherwise.
 
-    # shellcheck disable=2039,3043
     local LXD_DIR daemon_dir daemon_pid check_leftovers lxd_backend
 
     daemon_dir=${1}
@@ -174,7 +171,7 @@ kill_lxd() {
         done
 
         # Kill the daemon
-        timeout -k 30 30 lxd shutdown || kill -9 "${daemon_pid}" 2>/dev/null || true
+        timeout -k 30 30 lxd shutdown || kill_hung_go_proc "${daemon_pid}" || true
 
         sleep 2
 
@@ -252,7 +249,6 @@ shutdown_lxd() {
     # LXD_DIR is local here because since $(lxc) is actually a function, it
     # overwrites the environment and we would lose LXD_DIR's value otherwise.
 
-    # shellcheck disable=2039,3043
     local LXD_DIR
 
     daemon_dir=${1}
@@ -262,7 +258,7 @@ shutdown_lxd() {
     echo "==> Shutting down LXD at ${daemon_dir} (${daemon_pid})"
 
     # Shutting down the daemon
-    lxd shutdown || kill -9 "${daemon_pid}" 2>/dev/null || true
+    timeout -k 30 30 lxd shutdown || kill_hung_go_proc "${daemon_pid}" || true
 
     # Wait for any cleanup activity that might be happening right
     # after the websocket is closed.
@@ -270,7 +266,6 @@ shutdown_lxd() {
 }
 
 wait_for() {
-    # shellcheck disable=SC2039,3043
     local addr op
 
     addr=${1}
@@ -287,7 +282,6 @@ wipe() {
         fi
     fi
 
-    # shellcheck disable=SC2039,3043
     local pid
     # shellcheck disable=SC2009
     ps aux | grep lxc-monitord | grep "${1}" | awk '{print $2}' | while read -r pid; do
@@ -303,7 +297,6 @@ wipe() {
 
 # Kill and cleanup LXD instances and related resources
 cleanup_lxds() {
-    # shellcheck disable=SC2039,3043
     local test_dir daemon_dir
     test_dir="$1"
 
@@ -329,4 +322,32 @@ cleanup_lxds() {
     wipe "$test_dir"
 
     umount_loops "$test_dir"
+}
+
+# Ends a Go process that did not exit when asked to, keeping a record of where it was stuck.
+# The Go runtime exits with a stack dump on a SIGABRT that the program does not handle itself.
+# SIGQUIT would do the same, but LXD handles it as a shutdown request (lxd/main_daemon.go).
+# GOTRACEBACK=all or crash, as set in CI, prints every goroutine. With crash the runtime also
+# aborts, and the core_pattern set by test/main.sh writes the core dump to /var/crash, which
+# fails the next test through check_coredumps. Writing that core takes about 10 seconds.
+# A process still alive 30 seconds later is killed with SIGKILL.
+kill_hung_go_proc() {
+  local pid="${1}"
+  if [ ! -d "/proc/${pid}" ]; then
+    return 0
+  fi
+
+  echo "==> Process ${pid} did not exit, sending SIGABRT to dump its goroutines"
+  if ! kill -ABRT "${pid}" 2>/dev/null; then
+    [ -d "/proc/${pid}" ] || return 0
+    kill -9 "${pid}"
+    return 1
+  fi
+
+  for _ in $(seq 300); do
+    [ -d "/proc/${pid}" ] || return 0
+    sleep 0.1
+  done
+
+  kill -9 "${pid}" 2>/dev/null || true
 }

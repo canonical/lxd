@@ -8,6 +8,7 @@ import (
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/osarch"
+	"github.com/canonical/lxd/shared/validate"
 )
 
 // Products represents the base of download.json
@@ -130,6 +131,11 @@ func (s *Products) ToLXD() ([]api.Image, map[string][][]string) {
 					return fmt.Errorf("No LXD image fingerprint found")
 				}
 
+				err := validate.ValidateSHA256Hex(fingerprint)
+				if err != nil {
+					return fmt.Errorf("Invalid LXD image fingerprint %q: %w", fingerprint, err)
+				}
+
 				// Figure out the size
 				size := meta.Size
 				if root != nil {
@@ -243,6 +249,11 @@ func (s *Products) ToLXD() ([]api.Image, map[string][][]string) {
 
 					if srcFingerprint == "" {
 						// Couldn't find the image
+						continue
+					}
+
+					err := validate.ValidateSHA256Hex(srcFingerprint)
+					if err != nil {
 						continue
 					}
 
