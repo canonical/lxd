@@ -465,6 +465,16 @@ func (c *ClusterTx) UpdateStoragePoolVolume(ctx context.Context, projectName str
 		return err
 	}
 
+	if isSnapshot {
+		err = cluster.CheckLimits(ctx, c.tx, "storage_volumes_snapshots", "storage_volume_snapshot", volume.ID, volumeConfig, nil)
+	} else {
+		err = cluster.CheckLimits(ctx, c.tx, "storage_volumes", "storage_volume", volume.ID, volumeConfig, nil)
+	}
+
+	if err != nil {
+		return err
+	}
+
 	err = storageVolumeConfigClear(c.tx, volume.ID, isSnapshot)
 	if err != nil {
 		return err
@@ -537,6 +547,11 @@ func (c *ClusterTx) CreateStoragePoolVolume(ctx context.Context, projectName str
 
 	if shared.IsSnapshot(volumeName) {
 		return -1, errors.New("Volume name may not be a snapshot")
+	}
+
+	err := cluster.CheckLimits(ctx, c.tx, "storage_volumes", "storage_volume", -1, volumeConfig, nil)
+	if err != nil {
+		return -1, err
 	}
 
 	remoteDrivers := StorageRemoteDriverNames()

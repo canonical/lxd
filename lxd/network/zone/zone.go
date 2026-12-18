@@ -9,6 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/miekg/dns"
 
 	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/cluster"
@@ -16,7 +19,6 @@ import (
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/request"
-	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
@@ -92,33 +94,15 @@ func (d *zone) networkUsesZone(netConfig map[string]string) bool {
 // usedBy returns a list of API endpoints referencing this zone.
 // If firstOnly is true then search stops at first result.
 func (d *zone) usedBy(ctx context.Context, firstOnly bool) ([]string, error) {
-	usedBy := []string{}
+	var projectNetworks map[string]map[int64]api.Network
 
-	var networkNames []string
-
+	// Networks of any project can use the zone, so all of them are checked.
 	err := d.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 
-		// Find networks using the zone.
-		networkNames, err = tx.GetCreatedNetworkNamesByProject(ctx, d.projectName)
-		if err != nil && !response.IsNotFoundError(err) {
-			return fmt.Errorf("Failed loading networks for project %q: %w", d.projectName, err)
-		}
-
-		for _, networkName := range networkNames {
-			_, network, _, err := tx.GetNetworkInAnyState(ctx, d.projectName, networkName)
-			if err != nil {
-				return fmt.Errorf("Failed getting network config for %q: %w", networkName, err)
-			}
-
-			// Check if the network is using this zone.
-			if d.networkUsesZone(network.Config) {
-				u := api.NewURL().Path(version.APIVersion, "networks", networkName)
-				usedBy = append(usedBy, u.String())
-				if firstOnly {
-					return nil
-				}
-			}
+		projectNetworks, err = tx.GetCreatedNetworks(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed loading all networks: %w", err)
 		}
 
 		return nil
@@ -126,6 +110,23 @@ func (d *zone) usedBy(ctx context.Context, firstOnly bool) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	usedBy := []string{}
+	for netProjectName, networks := range projectNetworks {
+		for _, network := range networks {
+			if !d.networkUsesZone(network.Config) {
+				continue
+			}
+
+			u := api.NewURL().Path(version.APIVersion, "networks", network.Name).Project(netProjectName)
+			usedBy = append(usedBy, u.String())
+			if firstOnly {
+				return usedBy, nil
+			}
+		}
+	}
+
+	slices.Sort(usedBy)
 
 	return usedBy, nil
 }
@@ -160,6 +161,23 @@ func (d *zone) validateName(name string) error {
 		return errors.New(`Name cannot start with "/"`)
 	}
 
+	return validateZoneFileName(name)
+}
+
+// validateZoneFileName checks that name is written into a zone file as a single domain name.
+func validateZoneFileName(name string) error {
+	hasSpecialChar := strings.ContainsFunc(name, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(`;()"\`, r)
+	})
+	if hasSpecialChar {
+		return errors.New(`Name cannot contain whitespace, control characters or any of ;()"\`)
+	}
+
+	_, ok := dns.IsDomainName(name + ".")
+	if !ok {
+		return errors.New("Name is not a valid domain name")
+	}
+
 	return nil
 }
 
@@ -175,7 +193,7 @@ func (d *zone) validateConfig(info *api.NetworkZonePut) error {
 	//  type: string set
 	//  required: no
 	//  shortdesc: Comma-separated list of DNS server FQDNs (for NS records)
-	rules["dns.nameservers"] = validate.IsListOf(validate.IsAny)
+	rules["dns.nameservers"] = validate.IsListOf(validateZoneFileName)
 	// lxdmeta:generate(entities=network-zone; group=config-options; key=network.nat)
 	//
 	// ---
@@ -407,6 +425,12 @@ func (d *zone) Content(ctx context.Context) (*strings.Builder, error) {
 			isReverse6 := isReverse == 2
 
 			genRecord := func(name string, ip net.IP) map[string]string {
+				// Skip names that cannot be written into the zone file, as a single bad line fails the
+				// transfer of the whole zone. A PTR name includes the forward zone name of another project.
+				if validateZoneFileName(name) != nil {
+					return nil
+				}
+
 				isV4 := ip.To4() != nil
 
 				// Skip disabled families.
@@ -511,6 +535,11 @@ func (d *zone) Content(ctx context.Context) (*strings.Builder, error) {
 	}
 
 	for _, extraRecord := range extraRecords {
+		// Skip records stored before their name and entries were validated, as they are written into the zone file as is.
+		if validateZoneFileName(extraRecord.Name+"."+d.info.Name) != nil || d.validateEntries(extraRecord.Writable()) != nil {
+			continue
+		}
+
 		for _, entry := range extraRecord.Entries {
 			record := map[string]string{}
 			if entry.TTL > 0 {

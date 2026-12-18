@@ -116,6 +116,31 @@ func (op *operation) RemoveHandler(target *EventTarget) error {
 	return op.listener.RemoveHandler(target)
 }
 
+// applyUpdate replaces the tracked operation with newOp.
+// The websocket connection secrets arrive only in the response that created the operation, so applyUpdate keeps them
+// when a later render of the operation does not include them.
+func (op *operation) applyUpdate(newOp api.Operation) {
+	for _, key := range api.WebsocketSecretKeys {
+		_, ok := newOp.Metadata[key]
+		if ok {
+			continue
+		}
+
+		value, ok := op.Metadata[key]
+		if !ok {
+			continue
+		}
+
+		if newOp.Metadata == nil {
+			newOp.Metadata = make(map[string]any)
+		}
+
+		newOp.Metadata[key] = value
+	}
+
+	op.Operation = newOp
+}
+
 // Refresh pulls the current version of the operation and updates the struct.
 func (op *operation) Refresh() error {
 	// Get the current version of the operation
@@ -125,7 +150,7 @@ func (op *operation) Refresh() error {
 	}
 
 	// Update the operation struct
-	op.Operation = *newOp
+	op.applyUpdate(*newOp)
 
 	return nil
 }
@@ -149,7 +174,7 @@ func (op *operation) WaitContext(ctx context.Context) error {
 			return err
 		}
 
-		op.Operation = *opAPI
+		op.applyUpdate(*opAPI)
 
 		if opAPI.Err != "" {
 			return errors.New(opAPI.Err)
@@ -243,7 +268,7 @@ func (op *operation) setupListener() error {
 		}
 
 		// Update the struct
-		op.Operation = newOp
+		op.applyUpdate(newOp)
 
 		// And check if we're done
 		if op.StatusCode.IsFinal() {

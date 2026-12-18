@@ -32,9 +32,16 @@ const (
 	// This is used for group permission consistency checks.
 	CtxOpenFGAContextualTuplesOnly CtxKey = "openfga_context_only"
 
+	// CtxAccessChecks is the list of auth.AccessCheck that the request checked.
+	CtxAccessChecks CtxKey = "access_checks"
+
 	// CtxSecurityEventBase carries the per-request OWASP audit fields used to
 	// populate security events emitted while handling a request.
 	CtxSecurityEventBase CtxKey = "security_event_base"
+
+	// CtxAuthConnUnregister is the function that stops closing the connection of the request when its TLS certificate
+	// no longer authenticates the caller.
+	CtxAuthConnUnregister CtxKey = "auth_conn_unregister"
 )
 
 // Headers.
@@ -47,6 +54,9 @@ const (
 
 	// headerForwardedProtocol is the forwarded protocol field in request header.
 	headerForwardedProtocol = "X-LXD-forwarded-protocol"
+
+	// headerForwardedExpiresAt is the expiry of the credential of the forwarded caller in request header (RFC 3339).
+	headerForwardedExpiresAt = "X-LXD-forwarded-expires-at"
 )
 
 const (

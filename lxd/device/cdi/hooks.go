@@ -3,7 +3,6 @@ package cdi
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -19,7 +18,7 @@ import (
 )
 
 const (
-	// CDIHooksFileSuffix is the suffix for the file that contains the CDI hooks.
+	// CDIHooksFileSuffix is the suffix for the file in which earlier LXD versions stored the CDI hooks.
 	CDIHooksFileSuffix = "_cdi_hooks.json"
 	// CDIConfigDevicesFileSuffix is the suffix for the file that contains the CDI config devices.
 	CDIConfigDevicesFileSuffix = "_cdi_config_devices.json"
@@ -134,7 +133,7 @@ func resolveTargetRelativeToLink(link string, target string) (string, error) {
 
 // ApplyHooksToContainer applies CDI hooks to a container by creating symlinks
 // and updating the linker configuration using SFTP.
-func ApplyHooksToContainer(hooksFilePath string, c instance.Container) error {
+func ApplyHooksToContainer(hooks *Hooks, c instance.Container) error {
 	// Use FileSFTPNoLock so we can use the SFTP client during instance start operations.
 	sftpClient, err := c.FileSFTPNoLock()
 	if err != nil {
@@ -143,7 +142,7 @@ func ApplyHooksToContainer(hooksFilePath string, c instance.Container) error {
 
 	defer func() { _ = sftpClient.Close() }()
 
-	err = applyHooksWithFS(hooksFilePath, &sftpContainerFS{client: sftpClient})
+	err = applyHooksWithFS(hooks, &sftpContainerFS{client: sftpClient})
 	if err != nil {
 		return err
 	}
@@ -155,20 +154,7 @@ func ApplyHooksToContainer(hooksFilePath string, c instance.Container) error {
 
 // applyHooksWithFS is the testable core of ApplyHooksToContainer.
 // It applies CDI hooks using the provided containerFS implementation.
-func applyHooksWithFS(hooksFilePath string, cfs containerFS) error {
-	hookFile, err := os.Open(hooksFilePath)
-	if err != nil {
-		return fmt.Errorf("Failed opening the CDI hooks file at %q: %w", hooksFilePath, err)
-	}
-
-	defer hookFile.Close()
-
-	hooks := &Hooks{}
-	err = json.NewDecoder(hookFile).Decode(hooks)
-	if err != nil {
-		return fmt.Errorf("Failed decoding the CDI hooks file at %q: %w", hooksFilePath, err)
-	}
-
+func applyHooksWithFS(hooks *Hooks, cfs containerFS) error {
 	// Creating the symlinks
 	for _, symlink := range hooks.Symlinks {
 		// Resolve hook link from target
@@ -194,7 +180,7 @@ func applyHooksWithFS(hooksFilePath string, cfs containerFS) error {
 	// Updating the linker configuration.
 	if len(hooks.LDCacheUpdates) > 0 {
 		ldConfDirPath := "/etc/ld.so.conf.d"
-		err = cfs.MkdirAll(ldConfDirPath)
+		err := cfs.MkdirAll(ldConfDirPath)
 		if err != nil {
 			return fmt.Errorf("Failed creating the linker conf directory at %q: %w", ldConfDirPath, err)
 		}

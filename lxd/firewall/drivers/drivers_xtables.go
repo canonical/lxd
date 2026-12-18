@@ -2,6 +2,7 @@ package drivers
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/kballard/go-shellquote"
 
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/shared"
@@ -129,22 +132,11 @@ func (d Xtables) ebtablesInUse() bool {
 	ebtablesMu.Lock()
 	defer ebtablesMu.Unlock()
 
-	cmd := exec.Command("ebtables", "-L", "--Lmac2", "--Lx")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return false
-	}
-
-	err = cmd.Start()
-	if err != nil {
-		return false
-	}
-
-	defer func() { _ = cmd.Wait() }()
-
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		return true
+	for _, table := range []string{"filter", "nat"} {
+		out, err := exec.Command("ebtables", "-t", table, "-L", "--Lmac2", "--Lx").Output()
+		if err == nil && len(bytes.TrimSpace(out)) > 0 {
+			return true
+		}
 	}
 
 	return false
@@ -821,7 +813,10 @@ func (d Xtables) instanceDeviceIPTablesComment(projectName string, instanceName 
 func (d Xtables) InstanceSetupBridgeFilter(projectName string, instanceName string, deviceName string, parentName string, hostName string, hwAddr string, IPv4Nets []*net.IPNet, IPv6Nets []*net.IPNet, parentManaged bool) error {
 	comment := d.instanceDeviceIPTablesComment(projectName, instanceName, deviceName)
 
-	rules := d.generateFilterEbtablesRules(hostName, hwAddr, IPv4Nets, IPv6Nets)
+	rules, err := d.generateFilterEbtablesRules(hostName, hwAddr, IPv4Nets, IPv6Nets)
+	if err != nil {
+		return err
+	}
 
 	ebtablesMu.Lock()
 	for _, rule := range rules {
@@ -833,7 +828,7 @@ func (d Xtables) InstanceSetupBridgeFilter(projectName string, instanceName stri
 	}
 	ebtablesMu.Unlock()
 
-	rules, err := d.generateFilterIptablesRules(parentName, hostName, hwAddr, IPv6Nets, parentManaged)
+	rules, err = d.generateFilterIptablesRules(parentName, hostName, hwAddr, IPv6Nets, parentManaged)
 	if err != nil {
 		return err
 	}
@@ -850,6 +845,26 @@ func (d Xtables) InstanceSetupBridgeFilter(projectName string, instanceName stri
 		}
 	}
 
+	// ebtables cannot read the DHCP payload, so iptables drops DHCPv4 packets from the instance whose chaddr is
+	// not the instance MAC. The ebtables rules above drop frames with any other source MAC, so the source MAC
+	// identifies the instance.
+	// The u32 match reads the IPv4 header length to find the UDP header, and compares chaddr 36 bytes after it.
+	mac, err := net.ParseMAC(hwAddr)
+	if err != nil {
+		return err
+	}
+
+	// The match below compares 6 bytes of chaddr and the Ethernet source MAC.
+	if len(mac) != 6 {
+		return fmt.Errorf("Invalid MAC address %q: Must be 6 bytes", hwAddr)
+	}
+
+	chaddr := "0>>22&0x3C@36=0x" + hex.EncodeToString(mac[:4]) + "&&0>>22&0x3C@40>>16=0x" + hex.EncodeToString(mac[4:6])
+	err = d.iptablesPrepend(4, comment, "raw", "PREROUTING", "-i", parentName, "-m", "mac", "--mac-source", mac.String(), "-p", "udp", "--dport", "67", "-m", "u32", "!", "--u32", chaddr, "-j", "DROP")
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -858,47 +873,57 @@ func (d Xtables) InstanceClearBridgeFilter(projectName string, instanceName stri
 	comment := d.instanceDeviceIPTablesComment(projectName, instanceName, deviceName)
 
 	// Get a list of rules that we would have applied on instance start.
-	rules := d.generateFilterEbtablesRules(hostName, hwAddr, IPv4Nets, IPv6Nets)
+	rules, err := d.generateFilterEbtablesRules(hostName, hwAddr, IPv4Nets, IPv6Nets)
+	if err != nil {
+		return err
+	}
 
 	ebtablesMu.Lock()
 
-	// Get a current list of rules active on the host.
-	out, err := shared.RunCommand(context.TODO(), "ebtables", "-L", "--Lmac2", "--Lx")
-	if err != nil {
-		ebtablesMu.Unlock()
-		return fmt.Errorf("Failed getting a list of network filters to for %q: %w", deviceName, err)
-	}
-
 	errs := []error{}
-	// Iterate through each active rule on the host and try and match it to one the LXD rules.
-	for line := range strings.SplitSeq(out, "\n") {
-		line = strings.TrimSpace(line)
-		fields := strings.Fields(line)
-		fieldsLen := len(fields)
+	for _, table := range []string{"filter", "nat"} {
+		// Get a current list of rules active on the host.
+		out, err := shared.RunCommand(context.TODO(), "ebtables", "-t", table, "-L", "--Lmac2", "--Lx")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed getting a list of network filters for %q (%s): %w", deviceName, table, err))
+			continue
+		}
 
-		for _, rule := range rules {
-			// Rule doesn't match if the field lengths aren't the same, move on.
-			if len(rule) != fieldsLen {
-				continue
-			}
+		// Iterate through each active rule on the host and try and match it to one of the LXD rules.
+		for line := range strings.SplitSeq(out, "\n") {
+			line = strings.TrimSpace(line)
+			fields := strings.Fields(line)
+			fieldsLen := len(fields)
 
-			// Check whether active rule matches one of our rules to delete.
-			if !d.matchEbtablesRule(fields, rule, true) {
-				continue
-			}
+			for _, rule := range rules {
+				// Rule doesn't match if the field lengths aren't the same, move on.
+				if len(rule) != fieldsLen {
+					continue
+				}
 
-			// If we get this far, then the current host rule matches one of our LXD
-			// rules, so we should run the modified command to delete it.
-			_, err = shared.RunCommand(context.TODO(), fields[0], fields[1:]...)
-			if err != nil {
-				errs = append(errs, err)
+				// Check whether active rule matches one of our rules to delete.
+				if !d.matchEbtablesRule(fields, rule, true) {
+					continue
+				}
+
+				// If we get this far, then the current host rule matches one of our LXD
+				// rules, so we should run the modified command to delete it.
+				_, err = shared.RunCommand(context.TODO(), fields[0], fields[1:]...)
+				if err != nil {
+					errs = append(errs, err)
+				}
 			}
 		}
 	}
 
 	ebtablesMu.Unlock()
 
-	// Remove any ip6tables rules added as part of bridge filtering.
+	// Remove any iptables and ip6tables rules added as part of bridge filtering.
+	err = d.iptablesClear(4, []string{comment}, "raw")
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	err = d.iptablesClear(6, []string{comment}, "filter")
 	if err != nil {
 		errs = append(errs, err)
@@ -1060,10 +1085,12 @@ func (d Xtables) InstanceClearProxyNAT(projectName string, instanceName string, 
 }
 
 // generateFilterEbtablesRules returns a customised set of ebtables filter rules based on the device.
-func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv4Nets []*net.IPNet, IPv6Nets []*net.IPNet) [][]string {
+func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv4Nets []*net.IPNet, IPv6Nets []*net.IPNet) ([][]string, error) {
 	// MAC source filtering rules. Block any packet coming from instance with an incorrect Ethernet source MAC.
+	// Drop in nat PREROUTING before the bridge FDB can learn the spoofed source MAC.
 	// This is required for IP filtering too.
 	rules := [][]string{
+		{"ebtables", "-t", "nat", "-A", "PREROUTING", "-s", "!", hwAddr, "-i", hostName, "-j", "DROP"},
 		{"ebtables", "-t", "filter", "-A", "INPUT", "-s", "!", hwAddr, "-i", hostName, "-j", "DROP"},
 		{"ebtables", "-t", "filter", "-A", "FORWARD", "-s", "!", hwAddr, "-i", hostName, "-j", "DROP"},
 	}
@@ -1111,10 +1138,18 @@ func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv
 
 	if IPv6Nets != nil {
 		if len(IPv6Nets) > 0 {
+			linkLocal, err := linkLocalEUI64(hwAddr)
+			if err != nil {
+				return nil, err
+			}
+
+			linkLocalSrc := linkLocal.String() + "/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+
 			rules = append(rules,
-				// Allow DHCPv6 and Router Solicitation to the host only. This must come before the IP source filtering rules below.
-				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-s", hwAddr, "-i", hostName, "--ip6-src", "fe80::/ffc0::", "--ip6-dst", "ff02::1:2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "--ip6-proto", "udp", "--ip6-dport", "547", "-j", "ACCEPT"},
-				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-s", hwAddr, "-i", hostName, "--ip6-src", "fe80::/ffc0::", "--ip6-dst", "ff02::2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "router-solicitation", "-j", "ACCEPT"},
+				// Allow DHCPv6 and Router Solicitation from the instance's link-local address to the host only.
+				// This must come before the IP source filtering rules below.
+				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-s", hwAddr, "-i", hostName, "--ip6-src", linkLocalSrc, "--ip6-dst", "ff02::1:2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "--ip6-proto", "udp", "--ip6-dport", "547", "-j", "ACCEPT"},
+				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-s", hwAddr, "-i", hostName, "--ip6-src", linkLocalSrc, "--ip6-dst", "ff02::2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "router-solicitation", "-j", "ACCEPT"},
 				// Block any IPv6 router advertisement packets from instance.
 				[]string{"ebtables", "-t", "filter", "-A", "INPUT", "-p", "IPv6", "-i", hostName, "--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "router-advertisement", "-j", "DROP"},
 				[]string{"ebtables", "-t", "filter", "-A", "FORWARD", "-p", "IPv6", "-i", hostName, "--ip6-proto", "ipv6-icmp", "--ip6-icmp-type", "router-advertisement", "-j", "DROP"},
@@ -1140,13 +1175,14 @@ func (d Xtables) generateFilterEbtablesRules(hostName string, hwAddr string, IPv
 		)
 	}
 
-	if len(IPv4Nets)+len(IPv6Nets) > 0 {
-		// Filter unwanted ethernet frames when using IP filtering.
+	if IPv4Nets != nil || IPv6Nets != nil {
+		// Filter unwanted ethernet frames when using IP filtering, including when a family is blocked entirely.
+		// Otherwise VLAN tagged frames carry IP traffic past the per-family rules.
 		rules = append(rules, []string{"ebtables", "-t", "filter", "-A", "INPUT", "-i", hostName, "-j", "DROP"})
 		rules = append(rules, []string{"ebtables", "-t", "filter", "-A", "FORWARD", "-i", hostName, "-j", "DROP"})
 	}
 
-	return rules
+	return rules, nil
 }
 
 // generateFilterIptablesRules returns a customised set of iptables filter rules based on the device.
@@ -1208,6 +1244,9 @@ func (d Xtables) generateFilterIptablesRules(parentName string, hostName string,
 				rules = append(rules,
 					// Prevent Neighbor Advertisement MAC spoofing (prevents the instance poisoning the NDP cache of its neighbours with a MAC address that isn't its own).
 					[]string{"6", chain, "-i", parentName, "-p", "ipv6-icmp", "-m", "physdev", "--physdev-in", hostName, "-m", "icmp6", "--icmpv6-type", "136", "-m", "string", "!", "--hex-string", "|" + macHex + "|", "--algo", "bm", "--from", "66", "--to", "72", "-j", "DROP"},
+					// The fixed offsets above assume the ICMPv6 header directly follows the IPv6 header, so drop
+					// Neighbor Advertisements with extension headers that would shift the checked fields.
+					[]string{"6", chain, "-i", parentName, "-p", "ipv6-icmp", "-m", "physdev", "--physdev-in", hostName, "-m", "icmp6", "--icmpv6-type", "136", "-m", "ipv6header", "--soft", "--header", "hop,dst,route,frag,auth,esp", "-j", "DROP"},
 				)
 			}
 		}
@@ -1375,12 +1414,17 @@ func (d Xtables) iptablesClear(ipVersion uint, comments []string, fromTables ...
 					continue
 				}
 
+				// Split the listed rule as a shell would, without running one.
+				fields, err := shellquote.Split(line)
+				if err != nil {
+					return fmt.Errorf("Failed parsing IPv%d rule %q: %w", ipVersion, line, err)
+				}
+
 				// Remove the entry.
-				fields := strings.Fields(line)
 				fields[0] = "-D"
 
 				args = append(baseArgs, fields...)
-				_, err = shared.RunCommandRetry(context.TODO(), nil, "sh", "-c", cmd+" "+strings.Join(args, " "))
+				_, err = shared.RunCommandRetry(context.TODO(), nil, cmd, args...)
 				if err != nil {
 					return err
 				}

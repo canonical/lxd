@@ -143,6 +143,7 @@ This happens, for example, when you delete a snapshot and take a new one with th
 In that case, the backup tool takes a full backup.
 
 The virtual machine keeps running during the export.
+A cluster member serves at most 16 snapshot exports of the same instance at once.
 
 `````{tabs}
 ````{group-tab} CLI

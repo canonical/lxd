@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 
@@ -14,6 +15,40 @@ import (
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/revert"
 )
+
+// tcpWriteTimeout bounds how long a reply can wait on a TCP client that does not read it.
+const tcpWriteTimeout = 10 * time.Second
+
+// deadlineListener wraps a listener so that each write on the accepted connections has a deadline.
+// The DNS library does not apply a write deadline on the connections of its server.
+type deadlineListener struct {
+	net.Listener
+}
+
+// Accept waits for and returns the next connection with a write deadline applied to each write.
+func (l deadlineListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+
+	return deadlineConn{Conn: conn}, nil
+}
+
+// deadlineConn is a connection that sets a write deadline before each write.
+type deadlineConn struct {
+	net.Conn
+}
+
+// Write sets the write deadline and writes the data to the connection.
+func (c deadlineConn) Write(b []byte) (int, error) {
+	err := c.SetWriteDeadline(time.Now().Add(tcpWriteTimeout))
+	if err != nil {
+		return 0, err
+	}
+
+	return c.Conn.Write(b)
+}
 
 // ZoneRetriever is a function which fetches a DNS zone.
 type ZoneRetriever func(name string, full bool) (*Zone, error)
@@ -85,7 +120,7 @@ func (s *Server) start(address string) error {
 
 	reverter.Add(func() { _ = udpConn.Close() })
 
-	tcpServer := &dns.Server{Addr: address, Net: "tcp", Handler: handler, Listener: tcpListener}
+	tcpServer := &dns.Server{Addr: address, Net: "tcp", Handler: handler, Listener: deadlineListener{Listener: tcpListener}}
 	udpServer := &dns.Server{Addr: address, Net: "udp", Handler: handler, PacketConn: udpConn}
 
 	s.tcpDNS = tcpServer

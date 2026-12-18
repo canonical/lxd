@@ -1,9 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"time"
@@ -39,8 +40,9 @@ func main() {
 		GrantTypeRefreshToken:   true,
 		RequestObjectSupported:  true,
 		DeviceAuthorization: op.DeviceAuthorizationConfig{
-			Lifetime:     5 * time.Minute,
-			PollInterval: 5 * time.Second,
+			Lifetime: 5 * time.Minute,
+			// Poll as frequently as possible (the interval is sent in whole seconds) to speed up tests.
+			PollInterval: time.Second,
 			UserFormPath: "/device",
 			UserCode:     op.UserCodeBase20,
 		},
@@ -74,7 +76,7 @@ func main() {
 }
 
 func userCodeHandler(storage *storage.Storage, r *http.Request) {
-	name, _ := usernameAndEmail()
+	user := readUser()
 
 	err := r.ParseForm()
 	if err != nil {
@@ -86,35 +88,72 @@ func userCodeHandler(storage *storage.Storage, r *http.Request) {
 		return
 	}
 
-	if name == "" {
+	if user.Name == "" {
 		_ = storage.DenyDeviceAuthorization(r.Context(), userCode)
 		return
 	}
 
-	err = storage.CompleteDeviceAuthorization(r.Context(), userCode, name)
+	err = storage.CompleteDeviceAuthorization(r.Context(), userCode, user.Name, user.Audience)
 	if err != nil {
 		return
 	}
 
-	fmt.Printf("%s => %s\n", userCode, name)
+	fmt.Printf("%s => %s\n", userCode, user.Name)
 }
 
-func usernameAndEmail() (username string, email string) {
-	f, err := os.Open(os.Args[2])
+// user is the format of the user file passed as the second argument.
+// The file is read on every request so that tests can change the user without restarting mini-oidc.
+type user struct {
+	// Name is the subject of the user. If empty, device authorization is denied.
+	Name string `json:"name"`
+
+	// Email is the email address of the user.
+	Email string `json:"email"`
+
+	// EmailVerified is returned as the "email_verified" claim. It is any type so that non-boolean values can be
+	// returned. If it is not set, the claim is omitted.
+	EmailVerified any `json:"email_verified"`
+
+	// Audience is added to the audience of issued access tokens (in addition to the client ID).
+	Audience []string `json:"audience"`
+
+	// ExtraClaims are returned as additional claims. They take precedence over the claims above.
+	ExtraClaims map[string]any `json:"extra_claims"`
+}
+
+func readUser() user {
+	var u user
+
+	content, err := os.ReadFile(os.Args[2])
 	if err != nil {
-		return "", ""
+		return u
 	}
 
-	scanner := bufio.NewScanner(f)
-	for i := 0; i < 2 && scanner.Scan(); i++ {
-		if i == 0 {
-			username = scanner.Text()
-		} else {
-			email = scanner.Text()
-		}
+	err = json.Unmarshal(content, &u)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed parsing user file: %v\n", err)
+		return user{}
 	}
 
-	return username, email
+	return u
+}
+
+// toStorageUser converts the user into a [storage.User].
+func (u user) toStorageUser() *storage.User {
+	storageUser := &storage.User{
+		ID:       u.Name,
+		Username: u.Name,
+		Email:    u.Email,
+	}
+
+	storageUser.ExtraClaims = map[string]any{}
+	if u.EmailVerified != nil {
+		storageUser.ExtraClaims["email_verified"] = u.EmailVerified
+	}
+
+	maps.Copy(storageUser.ExtraClaims, u.ExtraClaims)
+
+	return storageUser
 }
 
 type userStore struct{}
@@ -126,22 +165,10 @@ func (u userStore) ExampleClientID() string {
 
 // GetUserByID returns a user by ID.
 func (u userStore) GetUserByID(string) *storage.User {
-	name, email := usernameAndEmail()
-
-	return &storage.User{
-		ID:       name,
-		Username: name,
-		Email:    email,
-	}
+	return readUser().toStorageUser()
 }
 
 // GetUserByUsername returns a user by username.
 func (u userStore) GetUserByUsername(string) *storage.User {
-	name, email := usernameAndEmail()
-
-	return &storage.User{
-		ID:       name,
-		Username: name,
-		Email:    email,
-	}
+	return readUser().toStorageUser()
 }

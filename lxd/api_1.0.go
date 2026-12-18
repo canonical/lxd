@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -825,7 +826,7 @@ func validateOIDCConfiguration(config *clusterConfig.Config, requestConfig map[s
 	var clientIDWillBeUnset, deviceClientIDWillBeSet bool
 	if patch {
 		// Get the current client ID.
-		_, currentClientID, _, _, _, _, _ := config.OIDCServer()
+		_, currentClientID, _, _, _, _, _, _ := config.OIDCServer()
 
 		// Get the current device client ID. Note that we are not using the value returned from config.OIDCServer here
 		// because that value defaults to the client ID if not set.
@@ -844,6 +845,39 @@ func validateOIDCConfiguration(config *clusterConfig.Config, requestConfig map[s
 
 	if clientIDWillBeUnset && deviceClientIDWillBeSet {
 		return api.NewStatusError(http.StatusBadRequest, `"oidc.device.client.id" cannot be set if "oidc.client.id" is unset`)
+	}
+
+	return nil
+}
+
+// applyOIDCConfigurationChanges enforces constraints on OIDC configuration changes that require database access.
+// It must be called within the same transaction that updates the cluster configuration.
+func applyOIDCConfigurationChanges(ctx context.Context, tx *sql.Tx, oldConfig map[string]string, changed map[string]string) error {
+	// Uniqueness of an identity is enforced as the (iss, sub) pair. See https://openid.net/specs/openid-connect-core-1_0-final.html#ClaimStability.
+	// We store the subject of each identity along with their email, and enforce that the subject does not change.
+	// If the issuer changes, we cannot guarantee identity uniqueness, so this cannot be allowed while OIDC identities exist on the system.
+	_, issuerChanged := changed["oidc.issuer"]
+	if issuerChanged {
+		oidcIdentitiesExist, err := dbCluster.OIDCIdentitiesExist(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		if oidcIdentitiesExist {
+			return api.NewStatusError(http.StatusBadRequest, "OIDC issuer cannot be changed while OIDC identities exist")
+		}
+	}
+
+	// If email verification was skipped, existing sessions may have been created for identities whose email address
+	// would not pass verification. Revoke all sessions so that every identity must re-authenticate.
+	newEmailVerificationClaim, emailVerificationClaimChanged := changed["oidc.email.verification_claim"]
+	if emailVerificationClaimChanged && oldConfig["oidc.email.verification_claim"] == "none" && newEmailVerificationClaim != "none" {
+		err := dbCluster.DeleteAllOIDCSessions(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		logger.Info("Revoked all OIDC sessions due to enabling email verification")
 	}
 
 	return nil
@@ -1013,7 +1047,11 @@ func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 			clusterChanged, err = newClusterConfig.Replace(tx, stringReqConfig)
 		}
 
-		return err
+		if err != nil {
+			return err
+		}
+
+		return applyOIDCConfigurationChanges(ctx, tx.Tx(), oldClusterConfig, clusterChanged)
 	})
 	if err != nil {
 		switch err.(type) {
@@ -1094,6 +1132,7 @@ func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 	})
 
 	// Run any update triggers.
+	authConnRelease(r.Context())
 	err = doAPI10UpdateTriggers(d, nodeChanged, clusterChanged, oldNodeConfig, newNodeConfig, newClusterConfig)
 	if err != nil {
 		return response.SmartError(err)
@@ -1116,11 +1155,16 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 	acmeCAURLChanged := false
 	oidcChanged := false
 	syslogSocketChanged := false
+	trustCAChanged := false
 
 	for key := range clusterChanged {
 		switch key {
 		case "core.https_trusted_proxy":
 			s.Endpoints.NetworkUpdateTrustedProxy(clusterChanged[key])
+		case "core.trust_ca_certificates":
+			// Close any connections of CA-signed clients that are no longer trusted.
+			d.authConns.closeUntrusted()
+			trustCAChanged = true
 		case "core.proxy_http":
 			fallthrough
 		case "core.proxy_https":
@@ -1167,7 +1211,7 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 			acmeCAURLChanged = true
 		case "acme.domain":
 			acmeDomainChanged = true
-		case "oidc.issuer", "oidc.client.id", "oidc.client.secret", "oidc.scopes", "oidc.audience", "oidc.groups.claim", "oidc.device.client.id":
+		case "oidc.issuer", "oidc.client.id", "oidc.client.secret", "oidc.scopes", "oidc.audience", "oidc.groups.claim", "oidc.device.client.id", "oidc.email.verification_claim":
 			oidcChanged = true
 		}
 	}
@@ -1320,7 +1364,7 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 	}
 
 	if oidcChanged {
-		oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcGroupsClaim, oidcDeviceClientID := newClusterConfig.OIDCServer()
+		oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcGroupsClaim, oidcDeviceClientID, emailVerificationClaim := newClusterConfig.OIDCServer()
 
 		if oidcIssuer == "" || oidcClientID == "" {
 			d.oidcVerifier.Store(nil)
@@ -1338,7 +1382,7 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 			}
 
 			sessionHandler := dbOIDC.NewSessionHandler(d.db.Cluster, d.events, expiryFunc)
-			oidcVerifier, err := oidc.NewVerifier(s.ShutdownCtx, oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcGroupsClaim, oidcDeviceClientID, newClusterConfig.ClusterUUID(), d.endpoints.NetworkAddress(), s.CoreAuthSecrets, httpClientFunc, sessionHandler)
+			oidcVerifier, err := oidc.NewVerifier(s.ShutdownCtx, oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcGroupsClaim, oidcDeviceClientID, emailVerificationClaim, newClusterConfig.ClusterUUID(), d.endpoints.NetworkAddress(), s.CoreAuthSecrets, httpClientFunc, sessionHandler)
 			if err != nil {
 				return fmt.Errorf("Failed creating verifier: %w", err)
 			}
@@ -1352,6 +1396,11 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		if err != nil {
 			return err
 		}
+	}
+
+	// Cancel any operations of CA-signed clients that are no longer trusted, once the whole change has applied.
+	if trustCAChanged {
+		go d.operationAccess.sweep(d.shutdownCtx)
 	}
 
 	return nil

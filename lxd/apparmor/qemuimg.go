@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -167,22 +166,14 @@ func QemuImg(sysOS *sys.OS, cmd []string, imgPath string, dstPath string, tracke
 func qemuImgProfileLoad(sysOS *sys.OS, imgPath string, dstPath string, allowedCmdPaths []string) (string, error) {
 	name := fmt.Sprintf("<%s>_<%s>", strings.ReplaceAll(strings.Trim(imgPath, "/"), "/", "-"), strings.ReplaceAll(strings.Trim(dstPath, "/"), "/", "-"))
 	profileName := profileName("qemu-img", name)
-	profilePath := filepath.Join(aaPath, "profiles", profileName)
-	content, err := os.ReadFile(profilePath)
-	if err != nil && !os.IsNotExist(err) {
-		return "", err
-	}
-
 	updated, err := qemuImgProfile(profileName, imgPath, dstPath, allowedCmdPaths)
 	if err != nil {
 		return "", err
 	}
 
-	if string(content) != string(updated) {
-		err = os.WriteFile(profilePath, []byte(updated), 0600)
-		if err != nil {
-			return "", err
-		}
+	err = writeProfile(profileName, updated)
+	if err != nil {
+		return "", err
 	}
 
 	err = loadProfile(sysOS, profileName)

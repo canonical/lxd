@@ -3,11 +3,65 @@ package apparmor
 import (
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/canonical/lxd/lxd/sys"
 )
+
+func TestWrapCommandUsesCachedExecPath(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	sysOS := &sys.OS{AppArmorExecPath: "/opt/apparmor/bin/aa-exec"}
+	cmd := exec.Command("/bin/echo", "-n", "hello")
+
+	wrapCommand(sysOS, cmd, "test-profile")
+
+	if cmd.Path != sysOS.AppArmorExecPath {
+		t.Errorf("Command path = %q, want %q", cmd.Path, sysOS.AppArmorExecPath)
+	}
+
+	want := []string{"aa-exec", "-p", "test-profile", "--", "/bin/echo", "-n", "hello"}
+	if !slices.Equal(cmd.Args, want) {
+		t.Errorf("Command arguments = %q, want %q", cmd.Args, want)
+	}
+}
+
+func TestRunApparmorUsesCachedParser(t *testing.T) {
+	parser := filepath.Join(t.TempDir(), "apparmor_parser")
+	err := os.Symlink("/bin/true", parser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A different parser is available on PATH after startup.
+	binDir := t.TempDir()
+	err = os.Symlink("/bin/false", filepath.Join(binDir, "apparmor_parser"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", binDir)
+	sysOS := &sys.OS{AppArmorAvailable: true, AppArmorParserPath: parser}
+	err = runApparmor(sysOS, cmdParse, "test-profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Remove(parser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = runApparmor(sysOS, cmdParse, "test-profile")
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Missing cached parser: got %v, want %v", err, os.ErrNotExist)
+	}
+}
 
 func TestLDLibraryPaths(t *testing.T) {
 	tests := []struct {
@@ -203,5 +257,86 @@ func TestProfileLibraryPaths(t *testing.T) {
 	got := profileLibraryPaths(filepath.Join(t.TempDir(), "missing"))
 	if !slices.Equal(got, []string{"/a", "/b"}) {
 		t.Errorf("profileLibraryPaths() = %q, want %q", got, []string{"/a", "/b"})
+	}
+}
+
+func TestWriteProfile(t *testing.T) {
+	oldAAPath := aaPath
+	t.Cleanup(func() { aaPath = oldAAPath })
+
+	aaPath = t.TempDir()
+	profilesDir := filepath.Join(aaPath, "profiles")
+	err := os.Mkdir(profilesDir, 0700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = writeProfile("lxd-test", "profile")
+	if err != nil {
+		t.Fatalf("Failed writing profile: %v", err)
+	}
+
+	path := filepath.Join(profilesDir, "lxd-test")
+	content, err := os.ReadFile(path)
+	if err != nil || string(content) != "profile" {
+		t.Fatalf("Unexpected profile content %q: %v", content, err)
+	}
+
+	// An unchanged profile is left alone so that its cached binary policy stays valid.
+	past := time.Now().Add(-time.Hour)
+	err = os.Chtimes(path, past, past)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = writeProfile("lxd-test", "profile")
+	if err != nil {
+		t.Fatalf("Failed writing profile: %v", err)
+	}
+
+	fi, err := os.Stat(path)
+	if err != nil || !fi.ModTime().Equal(past) {
+		t.Errorf("Expected an unchanged profile not to be rewritten: %v", err)
+	}
+
+	// Names leading outside of the profiles directory are rejected.
+	err = writeProfile("../escaped", "profile")
+	if err == nil {
+		t.Error("Expected writing a profile outside of the profiles directory to fail")
+	}
+
+	err = os.Symlink(filepath.Join(aaPath, "escaped"), filepath.Join(profilesDir, "lxd-link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = writeProfile("lxd-link", "profile")
+	if err == nil {
+		t.Error("Expected writing a profile through a symlink leading outside of the profiles directory to fail")
+	}
+
+	_, err = os.Stat(filepath.Join(aaPath, "escaped"))
+	if !os.IsNotExist(err) {
+		t.Errorf("Expected no file outside of the profiles directory: %v", err)
+	}
+
+	err = os.WriteFile(filepath.Join(aaPath, "outside"), nil, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = removeProfileFile("../outside")
+	if err == nil {
+		t.Error("Expected removing a file outside of the profiles directory to fail")
+	}
+
+	err = removeProfileFile("lxd-test")
+	if err != nil {
+		t.Fatalf("Failed removing profile: %v", err)
+	}
+
+	err = removeProfileFile("lxd-test")
+	if err != nil {
+		t.Errorf("Expected removing a missing profile to succeed: %v", err)
 	}
 }

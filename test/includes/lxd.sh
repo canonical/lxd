@@ -500,6 +500,26 @@ cleanup_lxds() {
     umount_loops "$test_dir"
 }
 
+# secrets_check_operation makes sure that the operation queries and the operation events of a websocket operation
+# do not carry the given secret keys.
+# Usage: secrets_check_operation <op_id> <monfile> <keys>, where <keys> is a jq array literal such as '["fds"]'.
+secrets_check_operation() {
+  local op_id="${1}" monfile="${2}" keys="${3}"
+  local no_secrets="(.metadata // {}) as \$m | any(${keys}[]; . as \$k | \$m | has(\$k)) | not"
+  # shellcheck disable=SC2016
+  local op_events='map(select(.metadata.id == $id))'
+
+  lxc query "/1.0/operations/${op_id}" | jq --exit-status ".class == \"websocket\" and (${no_secrets})"
+  lxc query "/1.0/operations?recursion=1" | jq --exit-status --arg id "${op_id}" "[.[][] | select(.id == \$id)] | length == 1 and all(${no_secrets})"
+
+  for _ in $(seq 50); do
+    jq --exit-status --slurp --arg id "${op_id}" "${op_events} | length >= 1" "${monfile}" >/dev/null 2>&1 && break
+    sleep 0.1
+  done
+
+  jq --exit-status --slurp --arg id "${op_id}" "${op_events} | length >= 1 and all(.metadata | ${no_secrets})" "${monfile}"
+}
+
 lxc_monitor_start() {
     local output="${1}"; shift
     local ready="${TEST_DIR}/monitor.$$.${RANDOM}.ready"

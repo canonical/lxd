@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/shared"
@@ -127,6 +128,12 @@ func networkState() map[string]api.InstanceStateNetwork {
 	}
 
 	for _, iface := range ifs {
+		// This map is JSON encoded before it reaches the host, which replaces
+		// invalid UTF-8 and would collide distinct interfaces onto one key.
+		if !utf8.ValidString(iface.Name) {
+			continue
+		}
+
 		network := api.InstanceStateNetwork{
 			Addresses: []api.InstanceStateNetworkAddress{},
 			Counters:  api.InstanceStateNetworkCounters{},

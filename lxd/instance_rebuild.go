@@ -97,7 +97,7 @@ func instanceRebuildPost(d *Daemon, r *http.Request) response.Response {
 	var sourceImage *api.Image
 	var inst instance.Instance
 	var sourceImageRef string
-	var imageAuthorizationChecker func(ctx context.Context) error
+	var imageAuthorizationChecker func() error
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), targetProjectName)
 		if err != nil {
@@ -130,7 +130,7 @@ func instanceRebuildPost(d *Daemon, r *http.Request) response.Response {
 
 	// Verify the caller has access to the image if it's from a different project, and to retrieve the image's metadata.
 	if imageAuthorizationChecker != nil {
-		err = imageAuthorizationChecker(r.Context())
+		err = imageAuthorizationChecker()
 		if err != nil {
 			return response.SmartError(err)
 		}

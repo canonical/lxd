@@ -1,9 +1,12 @@
 package device
 
 import (
+	"errors"
 	"fmt"
-	"slices"
+	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/network/acl"
@@ -47,7 +50,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		//  type: string
 		//  defaultdesc: kernel assigned
 		//  shortdesc: Name of the interface inside the instance
-		"name": validate.Optional(validate.IsInterfaceName, func(_ string) error { return nicCheckNamesUnique(instConf) }),
+		"name": validate.Optional(validate.IsInterfaceName, func(value string) error { return nicCheckNameUnique(instConf, value) }),
 		// lxdmeta:generate(entities=device-nic-{bridged+macvlan+sriov+physical}; group=device-conf; key=parent)
 		//
 		// ---
@@ -218,7 +221,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		//  type: string
 		//  defaultdesc: randomly assigned
 		//  shortdesc: Name of the interface inside the host
-		"host_name": validate.IsAny,
+		"host_name": validate.Optional(validate.IsInterfaceName),
 
 		// lxdmeta:generate(entities=device-nic-p2p; group=device-conf; key=peer)
 		// Pair this NIC with a `p2p` NIC on another instance. The value is `<instance_name>:<device_name>`.
@@ -297,8 +300,9 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		//  type: integer
 		//  shortdesc: `skb->priority` value for outgoing traffic
 		"limits.priority": validate.Optional(validate.IsUint32),
-		// lxdmeta:generate(entities=device-nic-{bridged+sriov}; group=device-conf; key=security.mac_filtering)
+		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=security.mac_filtering)
 		// Set this option to `true` to prevent the instance from spoofing another instance’s MAC address.
+		// On an Open vSwitch bridge, only the source MAC address is enforced and the `nftables` firewall driver is required.
 		// ---
 		//  type: bool
 		//  defaultdesc: `false`
@@ -308,6 +312,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=security.ipv4_filtering)
 		// Set this option to `true` to prevent the instance from spoofing another instance’s IPv4 address.
 		// This option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.
+		// The parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.
 		// ---
 		//  type: bool
 		//  defaultdesc: `false`
@@ -317,6 +322,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=security.ipv6_filtering)
 		// Set this option to `true` to prevent the instance from spoofing another instance’s IPv6 address.
 		// This option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.
+		// The parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.
 		// ---
 		//  type: bool
 		//  defaultdesc: `false`
@@ -348,12 +354,14 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		// lxdmeta:generate(entities=device-nic-ipvlan; group=device-conf; key=ipv4.address)
 		// Specify a comma-delimited list of IPv4 static addresses to add to the instance.
 		// In `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/24`.
+		// In restricted projects, at most 256 addresses can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv4 static addresses to add to the instance
 
 		// lxdmeta:generate(entities=device-nic-routed; group=device-conf; key=ipv4.address)
 		// Specify a comma-delimited list of IPv4 static addresses to add to the instance.
+		// In restricted projects, at most 256 addresses can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv4 static addresses to add to the instance
@@ -375,18 +383,21 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		// lxdmeta:generate(entities=device-nic-ipvlan; group=device-conf; key=ipv6.address)
 		// Specify a comma-delimited list of IPv6 static addresses to add to the instance.
 		// In `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/64`.
+		// In restricted projects, at most 256 addresses can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv6 static addresses to add to the instance
 
 		// lxdmeta:generate(entities=device-nic-routed; group=device-conf; key=ipv6.address)
 		// Specify a comma-delimited list of IPv6 static addresses to add to the instance.
+		// In restricted projects, at most 256 addresses can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv6 static addresses to add to the instance
 		"ipv6.address": validate.Optional(validate.IsNetworkAddressV6),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=ipv4.routes)
 		// Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -394,6 +405,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-ovn; group=device-conf; key=ipv4.routes)
 		// Specify a comma-delimited list of IPv4 static routes to route for this NIC.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -401,18 +413,21 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-routed; group=device-conf; key=ipv4.routes)
 		// Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv4 static routes for the NIC to add on the host
 
 		// lxdmeta:generate(entities=device-nic-p2p; group=device-conf; key=ipv4.routes)
 		// Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv4 static routes for the NIC to add on the host
 		"ipv4.routes": validate.Optional(validate.IsListOf(validate.IsNetworkV4)),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=ipv6.routes)
 		// Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -420,6 +435,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-ovn; group=device-conf; key=ipv6.routes)
 		// Specify a comma-delimited list of IPv6 static routes to route to the NIC.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -427,12 +443,14 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-p2p; group=device-conf; key=ipv6.routes)
 		// Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv6 static routes for the NIC to add on the host
 
 		// lxdmeta:generate(entities=device-nic-routed; group=device-conf; key=ipv6.routes)
 		// Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  shortdesc: IPv6 static routes for the NIC to add on the host
@@ -507,16 +525,18 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		"ipv6.host_address": validate.Optional(validate.IsNetworkAddressV6),
 		// lxdmeta:generate(entities=device-nic-{ipvlan+routed}; group=device-conf; key=ipv4.host_table)
 		// The custom policy routing table is in addition to the main routing table.
+		// The `unspec` (0) and `local` (255) routing tables cannot be used.
 		// ---
 		//  type: integer
 		//  shortdesc: Custom policy routing table ID to add IPv4 static routes to
-		"ipv4.host_table": validate.Optional(validate.IsUint32),
+		"ipv4.host_table": validate.Optional(validate.IsUint32, nicValidHostTable),
 		// lxdmeta:generate(entities=device-nic-{ipvlan+routed}; group=device-conf; key=ipv6.host_table)
 		// The custom policy routing table is in addition to the main routing table.
+		// The `unspec` (0) and `local` (255) routing tables cannot be used.
 		// ---
 		//  type: integer
 		//  shortdesc: Custom policy routing table ID to add IPv6 static routes to
-		"ipv6.host_table": validate.Optional(validate.IsUint32),
+		"ipv6.host_table": validate.Optional(validate.IsUint32, nicValidHostTable),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=queue.tx.length)
 		//
 		// ---
@@ -532,6 +552,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		"queue.tx.length": validate.Optional(validate.IsUint32),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=ipv4.routes.external)
 		// Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network (BGP).
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -539,6 +560,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-ovn; group=device-conf; key=ipv4.routes.external)
 		// Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -546,6 +568,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 		"ipv4.routes.external": validate.Optional(validate.IsListOf(validate.IsNetworkV4)),
 		// lxdmeta:generate(entities=device-nic-bridged; group=device-conf; key=ipv6.routes.external)
 		// Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network (BGP).
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -553,6 +576,7 @@ func nicValidationRules(requiredFields []string, optionalFields []string, instCo
 
 		// lxdmeta:generate(entities=device-nic-ovn; group=device-conf; key=ipv6.routes.external)
 		// Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network.
+		// In restricted projects, at most 256 routes can be set.
 		// ---
 		//  type: string
 		//  managed: no
@@ -669,20 +693,21 @@ func nicHasAutoGateway(value string) bool {
 	return false
 }
 
-// nicCheckNamesUnique checks that all the NICs in the instConf's expanded devices have a unique (or unset) name.
-func nicCheckNamesUnique(instConf instance.ConfigReader) error {
-	seenNICNames := []string{}
+// nicCheckNameUnique checks that no other NIC in the instConf's expanded devices uses the name.
+// Each NIC validates its own name, so checking only that name keeps validating all NICs linear per NIC.
+func nicCheckNameUnique(instConf instance.ConfigReader, name string) error {
+	found := false
 
 	for _, devConfig := range instConf.ExpandedDevices() {
-		if devConfig["type"] != "nic" || devConfig["name"] == "" {
+		if devConfig["type"] != "nic" || devConfig["name"] != name {
 			continue
 		}
 
-		if slices.Contains(seenNICNames, devConfig["name"]) {
-			return fmt.Errorf("Duplicate NIC name detected %q", devConfig["name"])
+		if found {
+			return fmt.Errorf("Duplicate NIC name detected %q", name)
 		}
 
-		seenNICNames = append(seenNICNames, devConfig["name"])
+		found = true
 	}
 
 	return nil
@@ -724,4 +749,25 @@ func nicsUseSameVLAN(bridgeDriver string, vlanA string, vlanB string) bool {
 // the port to a different untagged VLAN, so neither can reach dnsmasq.
 func nicUsesDefaultVLAN(bridgeDriver string, vlan string) bool {
 	return nicEffectiveVLAN(bridgeDriver, vlan) == nicEffectiveVLAN(bridgeDriver, "")
+}
+
+// nicValidHostTable validates a host routing table ID.
+// The kernel's unspecified table (0) is rejected as it maps to the main table.
+// The kernel's local table is rejected as routes in it take precedence over all other tables
+// and would allow taking over addresses of the host or other instances.
+func nicValidHostTable(value string) error {
+	table, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return fmt.Errorf("Invalid routing table ID %q: %w", value, err)
+	}
+
+	if table == unix.RT_TABLE_UNSPEC {
+		return errors.New("The unspecified routing table cannot be used")
+	}
+
+	if table == unix.RT_TABLE_LOCAL {
+		return errors.New("The local routing table cannot be used")
+	}
+
+	return nil
 }

@@ -463,8 +463,7 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 	unpackVolume := func(v Volume, r io.ReadSeeker, unpacker []string, srcFile string, target string) error {
 		d.Logger().Debug("Unpacking optimized volume", logger.Ctx{"source": srcFile, "target": target})
 
-		targetPath := shared.VarPath("storage-pools", target)
-		tr, cancelFunc, err := archive.CompressedTarReader(d.state, context.Background(), r, unpacker, targetPath)
+		tr, cancelFunc, err := archive.CompressedTarReader(d.state, context.Background(), r, unpacker, "")
 		if err != nil {
 			return err
 		}
@@ -483,18 +482,13 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 
 			if hdr.Name == srcFile {
 				// Extract the backup.
-				if v.ContentType() == ContentTypeBlock || d.isBlockBacked(v) {
-					err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-F", target)
-				} else {
-					err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-x", "mountpoint", "-F", target)
-				}
-
+				err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", zfsReceiveArgs(target)...)
 				if err != nil {
 					return err
 				}
 
 				cancelFunc()
-				return nil
+				return d.checkReceivedDataset(v)
 			}
 		}
 
@@ -616,6 +610,40 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 
 			// Apply the blocksize.
 			err = d.setBlocksizeFromConfig(v)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			// Scan the received filesystem volume and its snapshots (including VM config volumes).
+			scan := func(scanVol Volume) func(mountPath string, _ ioprogress.ProgressReporter) error {
+				return func(mountPath string, _ ioprogress.ProgressReporter) error {
+					return securityScanVolume(d, scanVol, mountPath)
+				}
+			}
+
+			for _, snapName := range srcBackup.Snapshots {
+				snapVol := NewVolume(d, d.name, v.volType, v.contentType, GetSnapshotVolumeName(v.name, snapName), v.config, v.poolConfig)
+				err = snapVol.MountTask(scan(snapVol), progressReporter)
+				if err != nil {
+					return nil, nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+				}
+			}
+
+			err = v.MountTask(scan(v), progressReporter)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+
+		// Hold custom volumes to their configured size, which the project limits account for.
+		// Instances get theirs from the root disk once created.
+		if v.volType == VolumeTypeCustom {
+			if IsContentBlock(v.contentType) || d.isBlockBacked(v) {
+				err = d.checkReceivedVolumeSize(v)
+			} else {
+				err = d.SetVolumeQuota(v, v.ConfigSize(), false, progressReporter)
+			}
+
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1026,7 +1054,7 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 
 	if slices.Contains(volTargetArgs.MigrationType.Features, migration.ZFSFeatureMigrationHeader) {
 		// The source will send all of its snapshots with their respective GUID.
-		buf, err := io.ReadAll(conn)
+		buf, err := migration.ReadFrame(conn)
 		if err != nil {
 			return fmt.Errorf("Failed reading ZFS migration header: %w", err)
 		}
@@ -1035,7 +1063,18 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 		if err != nil {
 			return fmt.Errorf("Failed decoding ZFS migration header: %w", err)
 		}
+
+		// The header comes from the source peer and its snapshot names are used to build the
+		// snapshot volumes to receive, so they must be validated.
+		err = d.validateDatasetHeader(migrationHeader)
+		if err != nil {
+			return err
+		}
 	}
+
+	// Record whether the target volume exists before the migration, as the refresh flag is cleared below when
+	// the existing volume is replaced by a full stream.
+	existingVolume := volTargetArgs.Refresh
 
 	// If we're refreshing, send back all snapshots of the target.
 	if volTargetArgs.Refresh && slices.Contains(volTargetArgs.MigrationType.Features, migration.ZFSFeatureMigrationHeader) {
@@ -1044,20 +1083,9 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 			return fmt.Errorf("Failed getting volume snapshots: %w", err)
 		}
 
-		// If there are no snapshots on the target, there's no point in doing an optimized
-		// refresh. Delete the existing volume if it exists so that zfs receive can create
-		// a fresh dataset (it cannot overwrite a clone with a full stream).
-		if len(snapshots) == 0 {
-			volTargetArgs.Refresh = false
-
-			err = d.DeleteVolume(vol.Volume, progressReporter)
-			if err != nil {
-				return err
-			}
-		}
-
 		var respSnapshots []ZFSDataset
 		var syncSnapshotNames []string
+		localSnapshotNames := make([]string, 0, len(snapshots))
 
 		// Get the GUIDs of all target snapshots.
 		for _, snapVol := range snapshots {
@@ -1069,6 +1097,7 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 			_, snapName, _ := api.GetParentAndSnapshotName(snapVol.name)
 
 			respSnapshots = append(respSnapshots, ZFSDataset{Name: snapName, GUID: guid})
+			localSnapshotNames = append(localSnapshotNames, snapName)
 		}
 
 		// Generate list of snapshots which need to be synced, i.e. are available on the source but not on the target.
@@ -1097,7 +1126,36 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 		//
 		// We therefore need to check the snapshots, and delete all target snapshots if the above
 		// scenario is true.
-		if !volumeOnly && len(respSnapshots) > 0 && len(migrationHeader.SnapshotDatasets) > 0 && respSnapshots[0].GUID != migrationHeader.SnapshotDatasets[0].GUID {
+		fullResync := !volumeOnly && len(respSnapshots) > 0 && len(migrationHeader.SnapshotDatasets) > 0 && respSnapshots[0].GUID != migrationHeader.SnapshotDatasets[0].GUID
+		if fullResync {
+			// Let the source know that we need all snapshots.
+			syncSnapshotNames = []string{}
+
+			for _, dataset := range migrationHeader.SnapshotDatasets {
+				syncSnapshotNames = append(syncSnapshotNames, dataset.Name)
+			}
+		}
+
+		// Only receive snapshots that were negotiated for this migration or that the target
+		// already has. Check this before deleting the target volume or any of its snapshots.
+		if !volumeOnly {
+			err = d.validateSnapshotsToSync(syncSnapshotNames, volTargetArgs.Snapshots, localSnapshotNames)
+			if err != nil {
+				return err
+			}
+		}
+
+		if len(snapshots) == 0 {
+			// If there are no snapshots on the target, there's no point in doing an optimized
+			// refresh. Delete the existing volume if it exists so that zfs receive can create
+			// a fresh dataset (it cannot overwrite a clone with a full stream).
+			volTargetArgs.Refresh = false
+
+			err = d.DeleteVolume(vol.Volume, progressReporter)
+			if err != nil {
+				return err
+			}
+		} else if fullResync {
 			for _, snapVol := range snapshots {
 				// Delete
 				err = d.DeleteVolume(snapVol, progressReporter)
@@ -1108,13 +1166,6 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 
 			// Let the source know that we don't have any snapshots.
 			respSnapshots = []ZFSDataset{}
-
-			// Let the source know that we need all snapshots.
-			syncSnapshotNames = []string{}
-
-			for _, dataset := range migrationHeader.SnapshotDatasets {
-				syncSnapshotNames = append(syncSnapshotNames, dataset.Name)
-			}
 		} else {
 			// Delete local snapshots which exist on the target but not on the source.
 			for _, snapVol := range snapshots {
@@ -1163,20 +1214,22 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 		}
 	}
 
-	return d.createVolumeFromMigrationOptimized(vol.Volume, conn, volTargetArgs, volumeOnly, preFiller, progressReporter)
+	return d.createVolumeFromMigrationOptimized(vol.Volume, conn, volTargetArgs, volumeOnly, existingVolume, preFiller, progressReporter)
 }
 
-func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, volumeOnly bool, preFiller *VolumeFiller, progressReporter ioprogress.ProgressReporter) error {
+// createVolumeFromMigrationOptimized receives vol using ZFS send/receive. If existingVolume is true, the target
+// volume existed before the migration (refresh) and is kept on failure, so that it matches its database record.
+func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, volumeOnly bool, existingVolume bool, preFiller *VolumeFiller, progressReporter ioprogress.ProgressReporter) (err error) {
 	if vol.IsVMBlock() {
 		fsVol := vol.NewVMBlockFilesystemVolume()
-		err := d.createVolumeFromMigrationOptimized(fsVol, conn, volTargetArgs, volumeOnly, preFiller, progressReporter)
+		err := d.createVolumeFromMigrationOptimized(fsVol, conn, volTargetArgs, volumeOnly, existingVolume, preFiller, progressReporter)
 		if err != nil {
 			return err
 		}
 	}
 
 	var snapshots []Volume
-	var err error
+	var rollback func() error
 
 	// Rollback to the latest identical snapshot if performing a refresh.
 	if volTargetArgs.Refresh {
@@ -1191,7 +1244,22 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 			if err != nil {
 				return err
 			}
+
+			rollback = func() error {
+				return d.restoreVolume(vol, lastIdenticalSnapshot, true, progressReporter)
+			}
 		}
+	}
+
+	// The existing volume is kept on failure. As a failure (e.g. a failed security scan) can occur after untrusted
+	// content has been received into it, roll it back to the latest identical snapshot, or else remove that content.
+	// This runs after the reverts below, which delete the received snapshots.
+	if existingVolume && vol.contentType == ContentTypeFS {
+		defer func() {
+			if err != nil {
+				err = cleanFailedRefreshVolume(d, vol, err, rollback, progressReporter)
+			}
+		}()
 	}
 
 	revert := revert.New()
@@ -1226,7 +1294,7 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 		}
 	}
 
-	if !volTargetArgs.Refresh {
+	if !existingVolume {
 		revert.Add(func() {
 			_ = d.DeleteVolume(vol, progressReporter)
 		})
@@ -1330,6 +1398,31 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 			if err != nil {
 				return err
 			}
+		}
+
+		// Scan the received filesystem volume and its snapshots (including VM config volumes).
+		// This happens after the filesystem UUID is regenerated so that block backed volumes can be mounted.
+		scan := func(v Volume) func(mountPath string, _ ioprogress.ProgressReporter) error {
+			return func(mountPath string, _ ioprogress.ProgressReporter) error {
+				return securityScanVolume(d, v, mountPath)
+			}
+		}
+
+		for _, snapName := range volTargetArgs.Snapshots {
+			snapVol, err := vol.NewSnapshot(snapName)
+			if err != nil {
+				return err
+			}
+
+			err = snapVol.MountTask(scan(snapVol), progressReporter)
+			if err != nil {
+				return fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+			}
+		}
+
+		err = vol.MountTask(scan(vol), progressReporter)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -3070,7 +3163,7 @@ func (d *zfs) MigrateVolume(vol VolumeCopy, conn io.ReadWriteCloser, volSrcArgs 
 	var migrationHeader ZFSMetaDataHeader
 
 	if volSrcArgs.Refresh && slices.Contains(volSrcArgs.MigrationType.Features, migration.ZFSFeatureMigrationHeader) {
-		buf, err := io.ReadAll(conn)
+		buf, err := migration.ReadFrame(conn)
 		if err != nil {
 			return fmt.Errorf("Failed reading ZFS migration header: %w", err)
 		}
@@ -3343,13 +3436,7 @@ func (d *zfs) BackupVolume(vol VolumeCopy, projectName string, tarWriter *instan
 			return err
 		}
 
-		// Get info (importantly size) of the generated file for tarball header.
-		tmpFileInfo, err := os.Lstat(tmpFile.Name())
-		if err != nil {
-			return err
-		}
-
-		err = tarWriter.WriteFile(fileName, tmpFile.Name(), tmpFileInfo, false)
+		err = tarWriter.WriteFile(fileName, tmpFile.Name(), false)
 		if err != nil {
 			return err
 		}

@@ -3,12 +3,12 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"go/ast"
 	"net/url"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +16,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/canonical/lxd/lxd/db/generate/lex"
+	"github.com/canonical/lxd/shared"
 )
 
 // Packages returns the AST packages in which to search for structs.
@@ -24,10 +25,13 @@ import (
 func Packages() (map[string]*packages.Package, error) {
 	packages := map[string]*packages.Package{}
 
-	_, filename, _, _ := runtime.Caller(0)
+	root, err := shared.RunCommand(context.TODO(), "go", "list", "-m", "-f", "{{.Dir}}", "github.com/canonical/lxd")
+	if err != nil {
+		return nil, err
+	}
 
 	for _, name := range defaultPackages {
-		pkg, err := lex.Parse(filepath.Join(filepath.Dir(filename), "..", "..", "..", "..", name))
+		pkg, err := lex.Parse(filepath.Join(strings.TrimSpace(root), name))
 		if err != nil {
 			return nil, fmt.Errorf("Parse %q: %w", name, err)
 		}

@@ -11,11 +11,13 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/apparmor"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/subprocess"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -31,38 +33,46 @@ func (nwc *nullWriteCloser) Close() error {
 	return nil
 }
 
-// ExtractWithFds runs extractor process under specifc AppArmor profile.
-// The allowedCmds argument specify commands which are allowed to run by apparmor.
-// The cmd argument is automatically added to allowedCmds slice.
-func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []string, stdin io.ReadCloser, output *os.File) error {
-	outputPath := output.Name()
-
-	allowedCmds = append(allowedCmds, cmd)
-	allowedCmdPaths := []string{}
-	for _, c := range allowedCmds {
-		cmdPath, err := exec.LookPath(c)
+// archiveProcess prepares a helper and returns the cleanup for its temporary profile.
+func archiveProcess(s *state.State, cmd string, args []string, allowedCmds []string, inputPath string, outputPath string, stdin io.ReadCloser, stdout io.WriteCloser, stderr io.WriteCloser) (*subprocess.Process, func(), error) {
+	var cmdPaths []string
+	for _, name := range append(allowedCmds, cmd) {
+		path, err := exec.LookPath(name)
 		if err != nil {
-			return fmt.Errorf("Failed starting extract: Failed finding executable: %w", err)
+			return nil, nil, err
 		}
 
-		allowedCmdPaths = append(allowedCmdPaths, cmdPath)
+		cmdPaths = append(cmdPaths, path)
 	}
 
-	err := apparmor.ArchiveLoad(s, outputPath, allowedCmdPaths)
+	name, cleanup, err := apparmor.ArchiveLoad(s.OS, inputPath, outputPath, cmdPaths)
 	if err != nil {
-		return fmt.Errorf("Failed starting extract: Failed loading profile: %w", err)
+		return nil, nil, err
 	}
 
-	defer func() { _ = apparmor.ArchiveDelete(s.OS, outputPath) }()
-	defer func() { _ = apparmor.ArchiveUnload(s.OS, outputPath) }()
+	if name != "" {
+		args = append([]string{"-p", name, "--", cmd}, args...)
+		cmd = s.OS.AppArmorExecPath
+	}
 
+	p := subprocess.NewProcessWithFds(cmd, args, stdin, stdout, stderr)
+	p.SetEnv(shared.CleanTarEnv(os.Environ()))
+	return p, cleanup, nil
+}
+
+// ExtractWithFds runs an archive helper with access to its input and output.
+func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []string, inputPath string, stdin io.ReadCloser, output *os.File) error {
 	var buffer bytes.Buffer
-	p := subprocess.NewProcessWithFds(cmd, args, stdin, output, &nullWriteCloser{&buffer})
-	p.SetApparmor(apparmor.ArchiveProfileName(outputPath))
+	p, cleanup, err := archiveProcess(s, cmd, args, allowedCmds, inputPath, output.Name(), stdin, output, &nullWriteCloser{&buffer})
+	if err != nil {
+		return fmt.Errorf("Failed preparing archive helper: %w", err)
+	}
+
+	defer cleanup()
 
 	err = p.Start(context.TODO())
 	if err != nil {
-		return fmt.Errorf("Failed starting extract: Failed running: tar: %w", err)
+		return fmt.Errorf("Failed starting extract: Failed running %s: %w", cmd, err)
 	}
 
 	_, err = p.Wait(context.Background())
@@ -80,62 +90,163 @@ func ExtractWithFds(s *state.State, cmd string, args []string, allowedCmds []str
 	return nil
 }
 
-// CompressedTarReader returns a tar reader from the supplied (optionally compressed) tarball stream.
-// The unpacker arguments are those returned by DetectCompressionFile().
-// The returned cancelFunc should be called when finished with reader to clean up any resources used.
-// This can be done before reading to the end of the tarball if desired.
-func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, unpacker []string, outputPath string) (*tar.Reader, context.CancelFunc, error) {
-	ctx, cancelFunc := context.WithCancel(ctx)
+// DecompressFile runs a decompression helper on inputPath and writes its output to output, failing once more
+// than limit bytes were written. A negative limit means no limit.
+func DecompressFile(s *state.State, cmd string, args []string, inputPath string, output io.Writer, limit int64) error {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return err
+	}
 
+	defer func() { _ = reader.Close() }()
+
+	var buffer bytes.Buffer
+	p, cleanup, err := archiveProcess(s, cmd, args, nil, inputPath, "", nil, writer, &nullWriteCloser{&buffer})
+	if err != nil {
+		_ = writer.Close()
+		return fmt.Errorf("Failed preparing archive helper: %w", err)
+	}
+
+	defer cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Close this end of the pipe once the process holds it, so reading stops when the process exits.
+	err = p.Start(ctx)
+	_ = writer.Close()
+	if err != nil {
+		return fmt.Errorf("Failed starting decompression: Failed running %s: %w", cmd, err)
+	}
+
+	_, copyErr := io.Copy(shared.NewQuotaWriter(output, limit), reader)
+	if copyErr != nil {
+		cancel()
+	}
+
+	_, err = p.Wait(context.Background())
+	if copyErr != nil {
+		return fmt.Errorf("Failed writing decompressed data: %w", copyErr)
+	}
+
+	if err != nil {
+		return shared.NewRunError(cmd, args, err, nil, &buffer)
+	}
+
+	return nil
+}
+
+// CompressedTarReader rewinds r and returns a tar reader and its cleanup function.
+// A non-empty inputPath is passed to unpackers that require a named input file.
+func CompressedTarReader(s *state.State, ctx context.Context, r io.ReadSeeker, unpacker []string, inputPath string) (*tar.Reader, context.CancelFunc, error) {
 	_, err := r.Seek(0, io.SeekStart)
 	if err != nil {
-		return nil, cancelFunc, err
+		return nil, nil, err
 	}
 
-	var tr *tar.Reader
-
-	if len(unpacker) > 0 {
-		cmdPath, err := exec.LookPath(unpacker[0])
-		if err != nil {
-			return nil, cancelFunc, fmt.Errorf("Failed starting unpack: Failed finding executable: %w", err)
-		}
-
-		err = apparmor.ArchiveLoad(s, outputPath, []string{cmdPath})
-		if err != nil {
-			return nil, cancelFunc, fmt.Errorf("Failed starting unpack: Failed loading profile: %w", err)
-		}
-
-		pipeReader, pipeWriter := io.Pipe()
-		p := subprocess.NewProcessWithFds(unpacker[0], unpacker[1:], io.NopCloser(r), pipeWriter, nil)
-		p.SetApparmor(apparmor.ArchiveProfileName(outputPath))
-		err = p.Start(ctx)
-		if err != nil {
-			return nil, cancelFunc, fmt.Errorf("Failed starting unpack: Failed running: %s: %w", unpacker[0], err)
-		}
-
-		ctxCancelFunc := cancelFunc
-
-		// Now that unpacker process has started, wrap context cancel function with one that waits for
-		// the unpacker process to complete.
-		cancelFunc = func() {
-			ctxCancelFunc()
-			_ = pipeWriter.Close()
-			_, _ = p.Wait(ctx)
-			_ = apparmor.ArchiveUnload(s.OS, outputPath)
-			_ = apparmor.ArchiveDelete(s.OS, outputPath)
-		}
-
-		tr = tar.NewReader(pipeReader)
-	} else {
-		tr = tar.NewReader(r)
+	if len(unpacker) == 0 {
+		return tar.NewReader(r), func() {}, nil
 	}
 
-	return tr, cancelFunc, nil
+	stdin := io.NopCloser(r)
+	args := unpacker[1:]
+	if inputPath != "" {
+		args = append(args, inputPath)
+		stdin = nil
+	}
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	defer func() { _ = writer.Close() }()
+
+	p, cleanup, err := archiveProcess(s, unpacker[0], args, nil, inputPath, "", stdin, writer, nil)
+	if err != nil {
+		_ = reader.Close()
+		return nil, nil, err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	err = p.Start(ctx)
+	if err != nil {
+		cancel()
+		_ = reader.Close()
+		cleanup()
+		return nil, nil, fmt.Errorf("Failed starting %s: %w", unpacker[0], err)
+	}
+
+	return tar.NewReader(reader), sync.OnceFunc(func() {
+		cancel()
+		_ = reader.Close()
+		_, _ = p.Wait(context.Background())
+		cleanup()
+	}), nil
+}
+
+// CommonTarExtractArgs returns the base GNU tar arguments shared across image,
+// raw tarball, and backup extractions into targetDir.
+func CommonTarExtractArgs(targetDir string) []string {
+	return []string{
+		"--restrict",
+		"--force-local",
+		"--no-selinux",
+		"--numeric-owner",
+		"--xattrs-include=*",
+		"--xattrs-exclude=security.selinux",
+		"-C", targetDir,
+	}
+}
+
+type unpackTarget int
+
+const (
+	rawVolume unpackTarget = iota
+	imageVolume
+	imageRootfs
+)
+
+func tarExtractArgs(targetDir string, target unpackTarget, extractArgs []string) []string {
+	args := []string{}
+	if target != rawVolume {
+		// Exclude /dev.
+		args = append(args,
+			"--anchored",
+			"--wildcards",
+			"--exclude=dev/*",
+			"--exclude=/dev/*",
+			"--exclude=./dev/*",
+		)
+	}
+
+	if target == imageVolume {
+		args = append(args,
+			"--exclude=rootfs/dev/*",
+			"--exclude=/rootfs/dev/*",
+			"--exclude=./rootfs/dev/*",
+		)
+	}
+
+	args = append(args, CommonTarExtractArgs(targetDir)...)
+	if target == imageVolume {
+		args = append(args, "--no-overwrite-dir")
+	}
+
+	args = append(args, extractArgs...)
+	args = append(args, "-")
+
+	return args
 }
 
 // doUnpack unpacks the specified file to the given path.
-// When protected is set to true, devices will be excluded and instance specific metadata files will be checked to ensure they are not symlinks.
-func doUnpack(s *state.State, file string, path string, blockBackend bool, protected bool, progressHandler ioprogress.ProgressHandler) error {
+// For image volumes and root filesystems, /dev is excluded:
+//   - Security scanning will fail if device nodes are present, else static device nodes can reference host devices.
+//   - Standard devices are mounted under /dev (see https://canonical.com/lxd/docs/latest/reference/standard_devices/).
+//     No other devices are allowed, unless added via `unix-{char,block}` devices in instance or profile configuration.
+//   - Images from the built-in "ubuntu" image registry contain device nodes (only under /dev), so these files must be
+//     excluded to be compatible and pass security scans (this also simplifies the resulting filesystem).
+func doUnpack(s *state.State, file string, path string, blockBackend bool, target unpackTarget, progressHandler ioprogress.ProgressHandler) error {
 	extractArgs, extension, unpacker, err := shared.DetectCompression(file)
 	if err != nil {
 		return err
@@ -147,22 +258,7 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, prote
 	var reader io.ReadCloser
 	if strings.HasPrefix(extension, ".tar") {
 		command = "tar"
-		if protected && s.OS.RunningInUserNS {
-			// We can't create char/block devices so avoid extracting them.
-			args = append(args, "--anchored")
-			args = append(args, "--wildcards")
-			args = append(args, "--exclude=dev/*")
-			args = append(args, "--exclude=/dev/*")
-			args = append(args, "--exclude=./dev/*")
-			args = append(args, "--exclude=rootfs/dev/*")
-			args = append(args, "--exclude=/rootfs/dev/*")
-			args = append(args, "--exclude=./rootfs/dev/*")
-		}
-
-		args = append(args, "--restrict", "--force-local")
-		args = append(args, "-C", path, "--numeric-owner", "--xattrs-include=*")
-		args = append(args, extractArgs...)
-		args = append(args, "-")
+		args = tarExtractArgs(path, target, extractArgs)
 
 		f, err := os.Open(file)
 		if err != nil {
@@ -189,7 +285,18 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, prote
 		// unsquashfs does not support reading from stdin,
 		// so ProgressTracker is not possible.
 		command = "unsquashfs"
-		args = append(args, "-f", "-d", path, "-n")
+		args = append(args, "-f", "-d", path, "-n", "-xattrs-exclude", `^security\.selinux$`)
+
+		// Exclude /dev. The arguments below cover both split and unified images,
+		// including dotfiles (unsquashfs globbing uses FNM_PERIOD).
+		if target != rawVolume {
+			args = append(args, "-ex", "dev/*", "dev/.*")
+			if target == imageVolume {
+				args = append(args, "rootfs/dev/*", "rootfs/dev/.*")
+			}
+
+			args = append(args, ";")
+		}
 
 		// Limit unsquashfs chunk size to 10% of memory and up to 256MiB (default)
 		// When running on a low memory system, also disable multi-processing
@@ -212,46 +319,8 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, prote
 
 	defer func() { _ = outputDir.Close() }()
 
-	err = ExtractWithFds(s, command, args, allowedCmds, reader, outputDir)
+	err = ExtractWithFds(s, command, args, allowedCmds, file, reader, outputDir)
 	if err != nil {
-		// We can't create char/block devices in unpriv containers so ignore related errors.
-		if s.OS.RunningInUserNS && command == "unsquashfs" {
-			runError, ok := err.(shared.RunError)
-			if !ok {
-				return err
-			}
-
-			stdErr := runError.StdErr().String()
-			if stdErr == "" {
-				return err
-			}
-
-			// Confirm that all errors are related to character or block devices.
-			found := false
-			for line := range strings.SplitSeq(stdErr, "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-
-				if !strings.Contains(line, "failed creating block device") {
-					continue
-				}
-
-				if !strings.Contains(line, "failed creating character device") {
-					continue
-				}
-
-				// We found an actual error.
-				found = true
-			}
-
-			if !found {
-				// All good, assume everything unpacked.
-				return nil
-			}
-		}
-
 		// Check if we ran out of space
 		fs := unix.Statfs_t{}
 
@@ -273,12 +342,102 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, prote
 		return fmt.Errorf("Unpack failed: %w", err)
 	}
 
-	// Check if none of the metadata files are symlinks.
-	// This blocks using images which reference external files.
-	if protected {
-		err := CheckMetadataFilesAreRegular(path)
+	if target != rawVolume {
+		err = cleanImageDevDirs(path, target)
 		if err != nil {
 			return err
+		}
+	}
+
+	// Scan the received tree for any malicious files.
+	err = filesystem.SecurityScan(path, target == imageVolume)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// cleanImageDevDirs removes any entries extracted under dev/ or rootfs/dev/ in an unpacked image
+// and rejects a non-directory entry at either location. GNU tar evaluates --exclude patterns before
+// normalizing member names, so non-canonical paths such as "././dev/foo" can bypass --anchored
+// --exclude rules while still landing inside dev/.
+func cleanImageDevDirs(path string, target unpackTarget) error {
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	err = cleanDevDirInRoot(root, "dev", "dev")
+	if err != nil {
+		return err
+	}
+
+	if target == imageRootfs {
+		return nil
+	}
+
+	rootfsInfo, err := root.Lstat("rootfs")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if !rootfsInfo.IsDir() {
+		return nil
+	}
+
+	rootfsRoot, err := root.OpenRoot("rootfs")
+	if err != nil {
+		return fmt.Errorf("Failed opening image rootfs directory: %w", err)
+	}
+
+	defer func() { _ = rootfsRoot.Close() }()
+
+	return cleanDevDirInRoot(rootfsRoot, "dev", "rootfs/dev")
+}
+
+func cleanDevDirInRoot(parent *os.Root, name string, displayPath string) error {
+	info, err := parent.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	if !info.IsDir() {
+		return fmt.Errorf("Image %q entry is not a directory", displayPath)
+	}
+
+	devRoot, err := parent.OpenRoot(name)
+	if err != nil {
+		return fmt.Errorf("Failed opening image %q directory: %w", displayPath, err)
+	}
+
+	defer func() { _ = devRoot.Close() }()
+
+	dirFile, err := devRoot.Open(".")
+	if err != nil {
+		return err
+	}
+
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		err = devRoot.RemoveAll(entry.Name())
+		if err != nil {
+			return fmt.Errorf("Failed removing image %q entry %q: %w", displayPath, entry.Name(), err)
 		}
 	}
 
@@ -287,40 +446,15 @@ func doUnpack(s *state.State, file string, path string, blockBackend bool, prote
 
 // UnpackImage extracts image from archive.
 func UnpackImage(s *state.State, file string, path string, blockBackend bool, progressHandler ioprogress.ProgressHandler) error {
-	return doUnpack(s, file, path, blockBackend, true, progressHandler)
+	return doUnpack(s, file, path, blockBackend, imageVolume, progressHandler)
+}
+
+// UnpackImageRootfs extracts a split image's guest filesystem, including its root metadata.
+func UnpackImageRootfs(s *state.State, file string, path string, blockBackend bool, progressHandler ioprogress.ProgressHandler) error {
+	return doUnpack(s, file, path, blockBackend, imageRootfs, progressHandler)
 }
 
 // UnpackRaw extracts all content from archive.
 func UnpackRaw(s *state.State, file string, path string, blockBackend bool, progressHandler ioprogress.ProgressHandler) error {
-	return doUnpack(s, file, path, blockBackend, false, progressHandler)
-}
-
-// CheckMetadataFilesAreRegular verifies that the metadata files inside root are regular files and not symlinks.
-// Missing files are allowed.
-func CheckMetadataFilesAreRegular(root string) error {
-	r, err := os.OpenRoot(root)
-	if err != nil {
-		return fmt.Errorf("Failed opening directory %q: %w", root, err)
-	}
-
-	defer func() { _ = r.Close() }()
-
-	// Some metadata files (e.g. backup.yaml) are not present right after unpack.
-	// Therefore accept if they are missing.
-	for _, name := range []string{"metadata.yaml", "backup.yaml"} {
-		info, err := r.Lstat(name)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-
-			return err
-		}
-
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("Metadata file %q is not a regular file", name)
-		}
-	}
-
-	return nil
+	return doUnpack(s, file, path, blockBackend, rawVolume, progressHandler)
 }

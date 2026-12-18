@@ -138,6 +138,22 @@ installLXDSnapInstance() (
   fi
 )
 
+# resetLXDSnapInstance: stop the LXD daemon inside an instance and remove its
+# generated server identity and database so copies start with unique identities.
+# Usage: resetLXDSnapInstance <instance> [project]
+resetLXDSnapInstance() (
+  { set +x; } 2>/dev/null
+  local instance="${1}"
+  local project="${2:-}"
+
+  lxc exec --project "${project}" "${instance}" -- systemctl stop snap.lxd.daemon.service snap.lxd.daemon.unix.socket
+  lxc exec --project "${project}" "${instance}" -- rm -rf \
+    /var/snap/lxd/common/lxd/database \
+    /var/snap/lxd/common/lxd/server.crt \
+    /var/snap/lxd/common/lxd/server.key \
+    /var/snap/lxd/common/lxd/server.uuid
+)
+
 # waitInstanceReady: waits for the instance to be ready (processes count > 1).
 waitInstanceReady() (
   { set +x; } 2>/dev/null
@@ -446,6 +462,33 @@ hasSupportedStorageDriver() (
     local lxc_info_out
     lxc_info_out="$(lxc info)" || exit 1
     echo "${lxc_info_out}" | grep -qE -- "^[[:space:]]+- name: ${1}\$"
+)
+
+# ensureZFSSupport: ensure LXD supports the ZFS storage driver, falling back
+# to external host ZFS tools (zfs.external=true and zfsutils-linux) when the
+# snap's bundled tools do not match the host kernel.
+ensureZFSSupport() (
+    if hasSupportedStorageDriver zfs; then
+        return 0
+    fi
+
+    # Only fall back to external ZFS tools if the host has a ZFS kernel module.
+    if [ ! -e /sys/module/zfs/version ] && ! modinfo -F version zfs >/dev/null 2>&1; then
+        return 1
+    fi
+
+    # Avoid looping if external ZFS tools are already configured and installed.
+    if [ "$(snap get lxd zfs.external 2>/dev/null || true)" = "true" ] && command -v zpool >/dev/null 2>&1; then
+        return 1
+    fi
+
+    echo "==> ZFS not supported with bundled tools, falling back to zfs.external=true"
+    install_deps zfsutils-linux || return 1
+    snap set lxd zfs.external=true || return 1
+    systemctl restart snap.lxd.daemon.service || return 1
+    lxd waitready --timeout=300 || return 1
+
+    hasSupportedStorageDriver zfs
 )
 
 # runsMinimumKernel: check if the running kernel is at least the minimum version.

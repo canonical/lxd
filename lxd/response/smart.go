@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -19,6 +20,18 @@ var httpResponseErrors = map[int][]error{
 func SmartError(err error) Response {
 	if err == nil {
 		return EmptySyncResponse
+	}
+
+	// A request body that exceeds the size limit is a client error, not a daemon failure. The standard
+	// library reports it at the router, and shared.MaxBytesReader reports it in the upload handlers.
+	maxBytesErr := &http.MaxBytesError{}
+	if errors.As(err, &maxBytesErr) {
+		return &errorResponse{http.StatusRequestEntityTooLarge, err}
+	}
+
+	sharedMaxBytesErr := &shared.MaxBytesError{}
+	if errors.As(err, &sharedMaxBytesErr) {
+		return &errorResponse{http.StatusRequestEntityTooLarge, err}
 	}
 
 	statusCode, found := api.StatusErrorMatch(err)

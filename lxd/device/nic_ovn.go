@@ -38,12 +38,14 @@ import (
 type ovnNet interface {
 	network.Network
 
-	InstanceDevicePortValidateExternalRoutes(deviceInstance instance.Instance, deviceName string, externalRoutes []*net.IPNet) error
+	InstanceDevicePortValidateACLDefaults(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, devConfig deviceConfig.Device) error
+	InstanceDevicePortValidateExternalRoutes(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, externalRoutes []*net.IPNet) error
 	InstanceDevicePortValidateUseByLoadBalancer(deviceInstance instance.Instance) error
 	InstanceDevicePortAdd(opts *network.OVNInstanceNICSetupOpts, securityACLsRemove []string) (openvswitch.OVNSwitchPort, error)
 	InstanceDevicePortStart(deviceInstance instance.Instance) error
 	InstanceDevicePortRemove(opts *network.OVNInstanceNICSetupOpts) error
 	InstanceDevicePortIPs(instanceUUID string, deviceName string) ([]net.IP, error)
+	InstanceDevicePortValidateAddresses(instanceUUID string, deviceName string, ipv4Address string, ipv6Address string, hwaddr string) error
 }
 
 type nicOVN struct {
@@ -107,7 +109,7 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 	}
 
 	// The NIC's network may be a non-default project, so lookup project and get network's project name.
-	networkProjectName, _, err := project.NetworkProject(d.state.DB.Cluster, instConf.Project().Name)
+	networkProjectName, instProject, err := project.NetworkProject(d.state.DB.Cluster, instConf.Project().Name)
 	if err != nil {
 		return fmt.Errorf("Failed loading network project name: %w", err)
 	}
@@ -262,6 +264,16 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 		}
 	}
 
+	// Internal routes are installed on the network's router, so they are reserved to the network's own project
+	// (or unrestricted projects).
+	if shared.IsTrue(instProject.Config["restricted"]) && instProject.Name != networkProjectName {
+		for _, k := range []string{"ipv4.routes", "ipv6.routes"} {
+			if d.config[k] != "" {
+				return fmt.Errorf("Cannot use %q in a restricted project on a network from another project", k)
+			}
+		}
+	}
+
 	rules := nicValidationRules(requiredFields, optionalFields, instConf)
 
 	// Now run normal validation.
@@ -284,15 +296,28 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 	}
 
 	if len(externalRoutes) > 0 {
-		err = d.network.InstanceDevicePortValidateExternalRoutes(d.inst, d.name, externalRoutes)
+		err = d.network.InstanceDevicePortValidateExternalRoutes(instConf.Project(), d.inst, d.name, externalRoutes)
 		if err != nil {
 			return err
 		}
 	}
 
-	// Check Security ACLs exist.
+	// Check the default ACL actions don't change those of a network with ACLs.
+	err = d.network.InstanceDevicePortValidateACLDefaults(instConf.Project(), d.inst, d.name, d.config)
+	if err != nil {
+		return err
+	}
+
+	// Check Security ACLs exist and can be applied to the network.
 	if d.config["security.acls"] != "" {
-		err = acl.Exists(context.TODO(), d.state, networkProjectName, shared.SplitNTrimSpace(d.config["security.acls"], ",", -1, true)...)
+		aclNames := shared.SplitNTrimSpace(d.config["security.acls"], ",", -1, true)
+
+		err = acl.Exists(context.TODO(), d.state, networkProjectName, aclNames...)
+		if err != nil {
+			return err
+		}
+
+		err = acl.OVNValidateACLPeers(context.TODO(), d.state, networkProjectName, d.config["network"], aclNames...)
 		if err != nil {
 			return err
 		}
@@ -389,7 +414,7 @@ func (d *nicOVN) checkAddressConflict() error {
 	}
 
 	// Check if any instance devices use this network.
-	return network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
+	err := network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
 		// Skip our own device. This avoids triggering duplicate device errors during
 		// updates or when making temporary copies of our instance during migrations.
 		sameLogicalInstance := instance.IsSameLogicalInstance(d.inst, &inst)
@@ -433,6 +458,26 @@ func (d *nicOVN) checkAddressConflict() error {
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// checkPortAddressConflict checks that the NIC's addresses aren't held by another port on the network's
+// internal switch (their dynamic addresses aren't in the NIC configs).
+// This needs the OVN northbound database, so it is only run right before the NIC's port is set up on start
+// or update rather than during validation. Instances with conflicting NICs can still be created, copied or
+// restored, as with the other address conflicts, but the NIC can't be started.
+// Returns api.StatusError with status code set to http.StatusConflict if conflicting address found.
+func (d *nicOVN) checkPortAddressConflict() error {
+	hwaddr := d.config["hwaddr"]
+	if hwaddr == "" {
+		hwaddr = d.volatileGet()["hwaddr"]
+	}
+
+	return d.network.InstanceDevicePortValidateAddresses(d.inst.LocalConfig()["volatile.uuid"], d.name, d.config["ipv4.address"], d.config["ipv6.address"], hwaddr)
 }
 
 // Add is run when a device is added to a non-snapshot instance whether or not the instance is running.
@@ -450,6 +495,19 @@ func (d *nicOVN) Add() error {
 		DeviceName:   d.name,
 		DeviceConfig: d.config,
 		UplinkConfig: uplinkNet.Config(),
+	}
+
+	// Don't create the port if its addresses are held by another NIC's port. As with the other address
+	// conflicts, this still allows the instance to be created, copied or restored, and the conflict is
+	// reported when starting the NIC.
+	err = d.checkPortAddressConflict()
+	if err != nil {
+		if api.StatusErrorCheck(err, http.StatusConflict) {
+			d.logger.Warn("Skipping OVN port creation due to address conflict", logger.Ctx{"err": err})
+			return nil
+		}
+
+		return err
 	}
 
 	// Add new OVN logical switch port for instance.
@@ -582,6 +640,11 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 	// The operation is idempotent and safe to call even if the port already exists.
 	// It is required for the case when the switch port couldn't be created during Add().
 	// This might happen if there is an IP conflict with an existing port (e.g. caused by copying an instance).
+	err = d.checkPortAddressConflict()
+	if err != nil {
+		return nil, err
+	}
+
 	logicalPortName, err := d.network.InstanceDevicePortAdd(nicSetupOpts, nil)
 	if err != nil {
 		return nil, fmt.Errorf("Failed adding OVN port: %w", err)
@@ -873,6 +936,13 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 
 	// If IP addresses or ACLs changed, update the OVN logical switch port.
 	if ipv4Changed || ipv6Changed || aclsChanged {
+		// Check the addresses against the other ports before creating or updating the port, which an ACL
+		// change also does, as Add() skips creating the port of a NIC with a conflicting address.
+		err := d.checkPortAddressConflict()
+		if err != nil {
+			return err
+		}
+
 		newACLs := shared.SplitNTrimSpace(d.config["security.acls"], ",", -1, true)
 
 		// Work out which ACLs have been removed.
@@ -1071,6 +1141,7 @@ func (d *nicOVN) postStop() error {
 		_ = d.volatileSet(map[string]string{
 			"host_name":                "",
 			"last_state.hwaddr":        "",
+			"last_state.device":        "",
 			"last_state.mtu":           "",
 			"last_state.created":       "",
 			"last_state.vdpa.name":     "",

@@ -2,7 +2,6 @@ package apparmor
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -66,33 +65,14 @@ func NBDServerWrapper(sysOS *sys.OS, cmd *exec.Cmd, socketPath string, readPaths
 		return func() {}, nil
 	}
 
-	revert := revert.New()
-	defer revert.Fail()
-
 	// Load the profile.
 	profileName, err := nbdServerProfileLoad(sysOS, cmd.Args[0], socketPath, readPaths, writePaths)
 	if err != nil {
 		return nil, fmt.Errorf("Failed loading %s profile: %w", cmd.Args[0], err)
 	}
 
-	cleanup := func() { _ = deleteProfile(sysOS, profileName, profileName) }
-	revert.Add(cleanup)
-
-	// Resolve aa-exec.
-	execPath, err := exec.LookPath("aa-exec")
-	if err != nil {
-		return nil, err
-	}
-
-	// Override the command.
-	newArgs := make([]string, 0, 3+len(cmd.Args))
-	newArgs = append(newArgs, "aa-exec", "-p", profileName)
-	newArgs = append(newArgs, cmd.Args...)
-	cmd.Args = newArgs
-	cmd.Path = execPath
-
-	revert.Success()
-	return cleanup, nil
+	wrapCommand(sysOS, cmd, profileName)
+	return func() { _ = deleteProfile(sysOS, profileName, profileName) }, nil
 }
 
 // nbdServerProfileLoad loads [nbdServerProfileTpl] with the given arguments.
@@ -103,8 +83,6 @@ func nbdServerProfileLoad(sysOS *sys.OS, command string, socketPath string, read
 
 	// Generate a temporary profile name.
 	name := profileName(command, uuid.New().String())
-	profilePath := filepath.Join(aaPath, "profiles", name)
-
 	// Generate the profile
 	content, err := nbdServerProfile(name, command, socketPath, readPaths, writePaths)
 	if err != nil {
@@ -112,12 +90,12 @@ func nbdServerProfileLoad(sysOS *sys.OS, command string, socketPath string, read
 	}
 
 	// Write it to disk.
-	err = os.WriteFile(profilePath, []byte(content), 0600)
+	err = writeProfile(name, content)
 	if err != nil {
 		return "", err
 	}
 
-	revert.Add(func() { _ = os.Remove(profilePath) })
+	revert.Add(func() { _ = removeProfileFile(name) })
 
 	// Load it.
 	err = loadProfile(sysOS, name)

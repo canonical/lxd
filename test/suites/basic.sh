@@ -1,7 +1,18 @@
-test_basic_usage() {
-  local lxd_backend
-  lxd_backend=$(storage_backend "$LXD_DIR")
+# _compression_argument_refused runs a command and checks that it fails on the given compression argument.
+_compression_argument_refused() {
+  local expected="${1}"
+  shift
 
+  local output
+  if output="$(CLIENT_DEBUG="" SHELL_TRACING="" "$@" 2>&1)"; then
+    echo "ERROR: Compression argument ${expected} was accepted by: $*" >&2
+    exit 1
+  fi
+
+  echo "${output}" | grep -F "Invalid compression argument \"${expected}\""
+}
+
+test_basic_usage() {
   ensure_import_testimage
   ensure_has_localhost_remote "${LXD_ADDR}"
 
@@ -259,6 +270,16 @@ test_basic_usage() {
   fi
   lxc delete c1
 
+  # Ensure only the arguments known for each compression command are accepted.
+  _compression_argument_refused "--keep" lxc publish bar --compression="gzip --keep"
+  _compression_argument_refused "-T0" lxc publish bar --compression="zstd -T0"
+  _compression_argument_refused "-9" lxc publish bar --compression="squashfs -9"
+  _compression_argument_refused "--keep" lxc query --request POST --data '{"name":"b1","compression_algorithm":"gzip --keep"}' /1.0/instances/bar/backups
+  _compression_argument_refused "--keep" lxc config set backups.compression_algorithm "gzip --keep"
+  _compression_argument_refused "--keep" lxc config set images.compression_algorithm "gzip --keep"
+  _compression_argument_refused "-T0" lxc project set default backups.compression_algorithm "zstd -T0"
+  _compression_argument_refused "-T0" lxc project set default images.compression_algorithm "zstd -T0"
+
   # Test image compression on publish
   lxc publish bar --alias=foo-image-compressed --compression=bzip2 prop=val1
   [ "$(lxc image get-property foo-image-compressed prop)" = "val1" ]
@@ -267,6 +288,8 @@ test_basic_usage() {
 
   # Test compression options
   lxc publish bar --alias=foo-image-compressed --compression="gzip --rsyncable" prop=val1
+  lxc image delete foo-image-compressed
+  lxc publish bar --alias=foo-image-compressed --compression="gzip -1" prop=val1
   lxc image delete foo-image-compressed
 
   # Test privileged container publish
@@ -313,22 +336,21 @@ test_basic_usage() {
   LXD_DIR="${LXD2_DIR}" lxc launch testimage c2 --project bar --target-project foo
   LXD_DIR="${LXD2_DIR}" lxc file push --quiet "$(command -v devlxd-client)" c2/bin/ --project foo
   LXD_DIR="${LXD2_DIR}" setup_instance_gocoverage c2 foo
-  LXD_DIR="${LXD2_DIR}" lxc exec c2 --project foo -- devlxd-client get-state
-  LXD_DIR="${LXD2_DIR}" lxc stop c2 --project foo --force
-  LXD_DIR="${LXD2_DIR}" lxc rebuild testimage c2 --project bar --target-project foo
-  LXD_DIR="${LXD2_DIR}" lxc start c2 --project foo
+  LXD_DIR="${LXD2_DIR}" lxc exec c2 --project foo -- devlxd-client get-state | jq --exit-status '.auth == "untrusted"'
+  LXD_DIR="${LXD2_DIR}" lxc rebuild testimage c2 --project bar --target-project foo --force
   ! LXD_DIR="${LXD2_DIR}" lxc exec c2 --project foo -- devlxd-client get-state || false
+  LXD_DIR="${LXD2_DIR}" lxc delete c1 c2 --project foo --force
 
   shutdown_lxd "${LXD2_DIR}"
   rm -rf "${LXD2_DIR}"
 
   # Test invalid instance names
-  ! lxc init testimage -abc || false
-  ! lxc init testimage abc- || false
-  ! lxc init testimage 1234 || false
-  ! lxc init testimage foo.bar || false
-  ! lxc init testimage a_b_c || false
-  ! lxc init testimage aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa || false
+  [ "$(! "${_LXC}" init testimage -- -abc 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "-abc": Name must not start with "-" character' ]
+  [ "$(! "${_LXC}" init testimage abc- 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "abc-": Name must not end with "-" character' ]
+  [ "$(! "${_LXC}" init testimage 1234 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "1234": Name cannot be a number' ]
+  [ "$(! "${_LXC}" init testimage foo.bar 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "foo.bar": Name can only contain alphanumeric and hyphen characters' ]
+  [ "$(! "${_LXC}" init testimage a_b_c 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "a_b_c": Name can only contain alphanumeric and hyphen characters' ]
+  [ "$(! "${_LXC}" init testimage aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2>&1 1>/dev/null || echo fail)" = 'Error: Invalid instance name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": Name must be 1-63 characters long' ]
 
   # Test snapshot publish
   lxc snapshot bar
@@ -337,6 +359,18 @@ test_basic_usage() {
   lxc list -c n | grep bar2
   lxc delete bar2
   lxc image delete foo
+
+  # Delete the bar container we've used for several tests
+  [ -L "${LXD_DIR}/snapshots/bar" ]
+  local snapshots_target
+  snapshots_target="$(readlink "${LXD_DIR}/snapshots/bar")"
+  [ -d "${snapshots_target}" ]
+  lxc delete bar
+
+  # lxc delete should also delete all snapshots of bar (the symlink and its target)
+  [ ! -L "${LXD_DIR}/snapshots/bar" ]
+  [ ! -e "${LXD_DIR}/snapshots/bar" ]
+  [ ! -e "${snapshots_target}" ]
 
   # Test alias support
   cp "${LXD_CONF}/config.yml" "${LXD_CONF}/config.yml.bak"
@@ -367,12 +401,6 @@ test_basic_usage() {
 
   # Restore the config to remove the aliases
   mv "${LXD_CONF}/config.yml.bak" "${LXD_CONF}/config.yml"
-
-  # Delete the bar container we've used for several tests
-  lxc delete bar
-
-  # lxc delete should also delete all snapshots of bar
-  [ ! -d "${LXD_DIR}/snapshots/bar" ]
 
   # Test randomly named container creation
   RDNAME="$(lxc init --empty --quiet | sed 's/Instance name is: //')"
@@ -548,6 +576,37 @@ test_basic_usage() {
   ! lxc profile set clash environment.INVALID_ENV_VALUE="${invalidEnvValue}" || false
   ! lxc config set foo environment.INVALID_ENV_VALUE="${invalidEnvValue}" || false
 
+  # check that keys written to the LXC configuration cannot contain line breaks or "=" in their key or value
+  local key
+  for key in environment.INVALID linux.sysctl.net.ipv4.ip_forward limits.kernel.nofile; do
+    ! lxc profile set clash "${key}=${invalidEnvValue}" || false
+    ! lxc config set foo "${key}=${invalidEnvValue}" || false
+    ! lxc profile set clash "${key}${invalidEnvValue}=1" || false
+    ! lxc config set foo "${key}${invalidEnvValue}=1" || false
+  done
+
+  # Profile updates run as an operation, so check the result of the operation rather than the exit code of lxc query.
+  local op_id
+  op_id="$(lxc query -X PATCH /1.0/profiles/clash --data '{"config": {"environment.FOO=BAR": "1"}}' | jq --exit-status --raw-output '.id')"
+  lxc query "/1.0/operations/${op_id}/wait?timeout=30" | jq --exit-status '
+    .status == "Failure" and
+    .err_code == 500 and
+    (.err | contains("Invalid configuration key \"environment.FOO=BAR\": Key cannot contain \"=\""))
+  '
+
+  # Instance updates via PATCH are synchronous, so lxc query fails directly.
+  [ "$(! "${_LXC}" query -X PATCH /1.0/instances/foo --data '{"config": {"environment.FOO=BAR": "1"}}' 2>&1)" = 'Error: Invalid config: Invalid configuration key "environment.FOO=BAR": Key cannot contain "="' ]
+
+  # check that a line break in the key suffix is rejected
+  op_id="$(lxc query -X PATCH /1.0/profiles/clash --data '{"config": {"environment.FOO\nBAR": "1"}}' | jq --exit-status --raw-output '.id')"
+  lxc query "/1.0/operations/${op_id}/wait?timeout=30" | jq --exit-status '
+    .status == "Failure" and
+    .err_code == 500 and
+    (.err | contains("Invalid configuration key \"environment.FOO\\nBAR\": Key cannot contain control characters (including line breaks)"))
+  '
+
+  [ "$(! "${_LXC}" query -X PATCH /1.0/instances/foo --data '{"config": {"environment.FOO\nBAR": "1"}}' 2>&1)" = 'Error: Invalid config: Invalid configuration key "environment.FOO\nBAR": Key cannot contain control characters (including line breaks)' ]
+
   lxc profile set clash environment.BEST_BAND=clash
   lxc profile add foo clash
   lxc exec foo -- env | grep -xF BEST_BAND=clash
@@ -585,8 +644,6 @@ test_basic_usage() {
   # make sure stdin is chowned to our container root uid (Issue #590)
   [ -t 0 ] && [ -t 1 ] && lxc exec foo -- chown 1000:1000 /proc/self/fd/0
 
-  echo foo | lxc exec foo -- tee /tmp/foo
-
   # test exec with/without "--" separator
   lxc exec foo -- true
   lxc exec foo true
@@ -596,10 +653,9 @@ test_basic_usage() {
   [ "${sum}" = "$(md5sum < "${LXD_DIR}/out")" ]
   rm "${LXD_DIR}/out"
 
-  # FIXME: make this backend agnostic
-  if [ "$lxd_backend" = "dir" ]; then
-    [ "$(< "${LXD_DIR}/containers/foo/rootfs/tmp/foo")" = "foo" ]
-  fi
+  # Check piping stdin into exec
+  echo foo | lxc exec foo -- tee /tmp/foo
+  [ "$(lxc file pull foo/tmp/foo -)" = "foo" ]
 
   # cleanup
   lxc delete foo -f
@@ -846,6 +902,15 @@ test_basic_usage() {
   lxc config set c1 volatile.idmap.current '[]'
   ! lxc start c1 || false
   lxc delete c1
+
+  # The saved runtime state is on the volume a rebuild replaces, so a rebuilt instance must not be stateful.
+  lxc init testimage c1
+  lxd sql global "UPDATE instances SET stateful=1 WHERE name='c1'"
+  lxc query /1.0/instances/c1 | jq --exit-status '.stateful == true'
+  lxc rebuild testimage c1
+  lxc query /1.0/instances/c1 | jq --exit-status '.stateful == false'
+  lxc start c1
+  lxc delete -f c1
 
   # Test rebuilding an instance with an empty file system.
   lxc init testimage c1

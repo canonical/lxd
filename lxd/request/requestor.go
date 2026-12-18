@@ -67,6 +67,7 @@ type Requestor struct {
 	projects                 map[string]map[string]bool
 	identityType             identity.Type
 	expiresAt                *time.Time
+	authenticatedAt          time.Time
 	isForwarded              bool
 	isTrusted                bool
 }
@@ -98,6 +99,11 @@ func (r *Requestor) IsAdmin() bool {
 	}
 
 	return r.identityType.IsAdmin()
+}
+
+// AuthenticatedAt returns when this cluster member authenticated the request.
+func (r *Requestor) AuthenticatedAt() time.Time {
+	return r.authenticatedAt
 }
 
 // ExpiresAt returns the expiration date of the credential used to authenticate the caller.
@@ -218,6 +224,17 @@ func SetRequestorHeaders(r *RequestorAuditor, req *http.Request) {
 	}
 }
 
+// SetCredentialExpiryHeader sets the expiry of the credential of the caller in the context, if the context holds a
+// [Requestor] whose credential expires, so that the cluster member that receives a forwarded request can keep it.
+func SetCredentialExpiryHeader(ctx context.Context, req *http.Request) {
+	requestor, err := GetRequestor(ctx)
+	if err != nil || requestor.expiresAt == nil {
+		return
+	}
+
+	req.Header.Set(headerForwardedExpiresAt, requestor.expiresAt.UTC().Format(time.RFC3339Nano))
+}
+
 // ClusterMemberTLSCertificateFingerprint returns the TLS certificate fingerprint of the cluster member that
 // sent the request. It returns an error if the request was not sent by another cluster member.
 func (r *Requestor) ClusterMemberTLSCertificateFingerprint() (string, error) {
@@ -233,11 +250,12 @@ func (r *Requestor) setForwardingDetails(req *http.Request) error {
 	forwardedAddress := req.Header.Get(headerForwardedAddress)
 	forwardedUsername := req.Header.Get(headerForwardedUsername)
 	forwardedProtocol := req.Header.Get(headerForwardedProtocol)
+	forwardedExpiresAt := req.Header.Get(headerForwardedExpiresAt)
 
 	// Requests can only be forwarded from other cluster members.
 	if r.Protocol != ProtocolCluster {
 		// No forwarding headers may be set if the protocol is not ProtocolCluster.
-		if forwardedAddress != "" || forwardedUsername != "" || forwardedProtocol != "" {
+		if forwardedAddress != "" || forwardedUsername != "" || forwardedProtocol != "" || forwardedExpiresAt != "" {
 			return errors.New("Received forwarded request information from non-cluster member")
 		}
 
@@ -276,6 +294,18 @@ func (r *Requestor) setForwardingDetails(req *http.Request) error {
 	r.OriginAddress = forwardedAddress
 	r.Username = forwardedUsername
 	r.Protocol = forwardedProtocol
+
+	// The expiry is that of the forwarded caller's credential, not of the forwarding member's certificate. A member
+	// that does not send it gives no expiry.
+	r.expiresAt = nil
+	if forwardedExpiresAt != "" {
+		expiresAt, err := time.Parse(time.RFC3339Nano, forwardedExpiresAt)
+		if err != nil {
+			return fmt.Errorf("Received forwarded request with invalid credential expiry: %w", err)
+		}
+
+		r.expiresAt = &expiresAt
+	}
 
 	return nil
 }
@@ -338,6 +368,8 @@ func SetRequestor(req *http.Request, hook RequestorHook, args RequestorArgs) err
 		isTrusted:     args.Trusted,
 		clientType:    clientType,
 		expiresAt:     args.ExpiresAt,
+
+		authenticatedAt: time.Now(),
 	}
 
 	err := r.setForwardingDetails(req)
@@ -416,5 +448,31 @@ func GetRequestorAuditor(ctx context.Context) (*RequestorAuditor, error) {
 // WithRequestorAuditor is used to set the [RequestorAuditor] in the given context.
 // This is used by operations to set the requestor in the context of an async task.
 func WithRequestorAuditor(ctx context.Context, requestor *RequestorAuditor) context.Context {
+	return context.WithValue(ctx, ctxRequestor, requestor)
+}
+
+// NewRequestorFromAuditor returns a trusted [Requestor] for the caller of the given [RequestorAuditor], with the
+// current identity details from the hook. It returns an error if the hook cannot get the identity of the caller.
+func NewRequestorFromAuditor(ctx context.Context, auditor *RequestorAuditor, hook RequestorHook) (*Requestor, error) {
+	if auditor == nil {
+		return nil, errors.New("Requestor auditor must be set")
+	}
+
+	r := &Requestor{
+		RequestorAuditor: *auditor,
+		clientType:       ClientTypeNormal,
+		isTrusted:        true,
+	}
+
+	err := r.setIdentity(ctx, hook)
+	if err != nil {
+		return nil, err
+	}
+
+	return r, nil
+}
+
+// WithRequestor returns a copy of the context that holds the given [Requestor] for permission checks.
+func WithRequestor(ctx context.Context, requestor *Requestor) context.Context {
 	return context.WithValue(ctx, ctxRequestor, requestor)
 }

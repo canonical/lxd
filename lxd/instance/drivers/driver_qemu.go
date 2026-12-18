@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -65,6 +66,7 @@ import (
 	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project"
+	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/resources"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
@@ -83,6 +85,7 @@ import (
 	"github.com/canonical/lxd/shared/osarch"
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/units"
+	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
 )
 
@@ -115,6 +118,9 @@ const qemuDeviceNameMaxLength = 31
 
 // qemuMigrationNBDExportName is the name of the disk device export by the migration NBD server.
 const qemuMigrationNBDExportName = "lxd_root"
+
+// qemuAgentCertMaxSize is the maximum size of an agent certificate or key file.
+const qemuAgentCertMaxSize = 64 * 1024
 
 // guestShutdownTargets maps an instance to the target of a guest initiated shutdown whose QEMU
 // process LXD ends after persisting the bitmaps.
@@ -560,7 +566,12 @@ func (d *qemu) unmount() error {
 // stray files get shadowed once the config volume is mounted over them, and
 // resurface at deletion time as "Failed removing ... directory not empty".
 func (d *qemu) readAgentCert() (agentCert string, clientCert string, clientKey string, err error) {
-	instancePath := d.Path()
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return "", "", "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
 
 	for _, f := range []struct {
 		out  *string
@@ -570,15 +581,67 @@ func (d *qemu) readAgentCert() (agentCert string, clientCert string, clientKey s
 		{&clientCert, "agent-client.crt"},
 		{&clientKey, "agent-client.key"},
 	} {
-		contents, err := os.ReadFile(filepath.Join(instancePath, f.name))
+		contents, err := filesystem.ReadRegularFileInRoot(instanceRoot, f.name)
 		if err != nil {
 			return "", "", "", fmt.Errorf("Failed reading agent TLS material %q (the instance's config volume may not be mounted in this mount namespace): %w", f.name, err)
+		}
+
+		if len(contents) > qemuAgentCertMaxSize {
+			return "", "", "", fmt.Errorf("Agent TLS material %q is larger than %d bytes", f.name, qemuAgentCertMaxSize)
 		}
 
 		*f.out = string(contents)
 	}
 
+	// The files can come with an image or a backup, and signing with a large RSA key costs a lot of CPU on
+	// each agent connection. LXD only generates EC keys.
+	err = validateAgentClientKey([]byte(clientKey))
+	if err != nil {
+		return "", "", "", err
+	}
+
 	return agentCert, clientCert, clientKey, nil
+}
+
+// validateAgentClientKey checks that the agent client key is an EC private key.
+func validateAgentClientKey(key []byte) error {
+	block, _ := pem.Decode(key)
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		return errors.New("Agent client key is not an EC private key")
+	}
+
+	_, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("Failed parsing agent client key: %w", err)
+	}
+
+	return nil
+}
+
+// findOrGenCertRoot generates the certificate and key files inside root unless both already exist.
+func (d *qemu) findOrGenCertRoot(root *os.Root, certFile string, keyFile string, client bool) error {
+	_, certErr := root.Stat(certFile)
+	_, keyErr := root.Stat(keyFile)
+	if certErr == nil && keyErr == nil {
+		return nil
+	}
+
+	certBytes, keyBytes, err := shared.GenerateMemCert(client, shared.CertOptions{})
+	if err != nil {
+		return err
+	}
+
+	err = filesystem.WriteRegularFileInRoot(root, certFile, certBytes, 0644)
+	if err != nil {
+		return fmt.Errorf("Failed writing cert file: %w", err)
+	}
+
+	err = filesystem.WriteRegularFileInRoot(root, keyFile, keyBytes, 0600)
+	if err != nil {
+		return fmt.Errorf("Failed writing key file: %w", err)
+	}
+
+	return nil
 }
 
 // generateAgentCert creates the necessary server key and certificate if needed.
@@ -588,20 +651,21 @@ func (d *qemu) readAgentCert() (agentCert string, clientCert string, clientKey s
 // Callers that merely need to read the certificates of a running instance must
 // use readAgentCert instead.
 func (d *qemu) generateAgentCert() (agentCert string, agentKey string, clientCert string, clientKey string, err error) {
-	instancePath := d.Path()
-	agentCertFile := filepath.Join(instancePath, "agent.crt")
-	agentKeyFile := filepath.Join(instancePath, "agent.key")
-	clientCertFile := filepath.Join(instancePath, "agent-client.crt")
-	clientKeyFile := filepath.Join(instancePath, "agent-client.key")
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
 
 	// Create server certificate.
-	err = shared.FindOrGenCert(agentCertFile, agentKeyFile, false, shared.CertOptions{})
+	err = d.findOrGenCertRoot(instanceRoot, "agent.crt", "agent.key", false)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
 	// Create client certificate.
-	err = shared.FindOrGenCert(clientCertFile, clientKeyFile, true, shared.CertOptions{})
+	err = d.findOrGenCertRoot(instanceRoot, "agent-client.crt", "agent-client.key", true)
 	if err != nil {
 		return "", "", "", "", err
 	}
@@ -613,7 +677,7 @@ func (d *qemu) generateAgentCert() (agentCert string, agentKey string, clientCer
 		return "", "", "", "", err
 	}
 
-	agentKeyBytes, err := os.ReadFile(agentKeyFile)
+	agentKeyBytes, err := filesystem.ReadRegularFileInRoot(instanceRoot, "agent.key")
 	if err != nil {
 		return "", "", "", "", err
 	}
@@ -715,10 +779,7 @@ func (d *qemu) onStop(ctx context.Context, target string) error {
 	}
 
 	// Record power state.
-	err = d.VolatileSet(map[string]string{
-		"volatile.last_state.power": instance.PowerStateStopped,
-		"volatile.last_state.ready": "false",
-	})
+	err = d.recordStoppedState()
 	if err != nil {
 		// Don't return an error here as we still want to cleanup the instance even if DB not available.
 		d.logger.Error("Failed recording last power state", logger.Ctx{"err": err})
@@ -1034,7 +1095,14 @@ func (d *qemu) restoreState(monitor *qmp.Monitor) error {
 		d.logger.Debug("Stateful checkpoint restore starting", logger.Ctx{"source": statePath})
 		defer d.logger.Debug("Stateful checkpoint restore finished", logger.Ctx{"source": statePath})
 
-		stateFile, err := os.Open(statePath)
+		instanceRoot, err := d.OpenRoot()
+		if err != nil {
+			return fmt.Errorf("Failed opening instance root: %w", err)
+		}
+
+		defer func() { _ = instanceRoot.Close() }()
+
+		stateFile, err := filesystem.OpenRegularInRoot(instanceRoot, filepath.Base(statePath))
 		if err != nil {
 			return fmt.Errorf("Failed opening state file %q: %w", statePath, err)
 		}
@@ -1098,11 +1166,24 @@ func (d *qemu) saveState(monitor *qmp.Monitor) error {
 	d.logger.Debug("Stateful checkpoint starting", logger.Ctx{"target": statePath})
 	defer d.logger.Debug("Stateful checkpoint finished", logger.Ctx{"target": statePath})
 
-	// Save the checkpoint to state file.
-	_ = os.Remove(statePath)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
+	}
 
-	// Prepare the state file.
-	stateFile, err := os.Create(statePath)
+	defer func() { _ = instanceRoot.Close() }()
+
+	stateFileName := filepath.Base(statePath)
+
+	// Save the checkpoint to state file, creating it exclusively through the confined instance root so that
+	// a planted symlink is never written through.
+	// No user other than the owner should have access to the state file.
+	err = instanceRoot.Remove(stateFileName)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	stateFile, err := filesystem.OpenRegularFileInRoot(instanceRoot, stateFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -1485,21 +1566,38 @@ func (d *qemu) start(ctx context.Context, stateful bool, op *operationlock.Insta
 
 		// Check if nvram path and its target exist.
 		nvramMissing := false
-		nvramPath := d.nvramPath()
-		nvramTarget, err := filepath.EvalSymlinks(nvramPath)
+		nvramTarget := ""
+
+		instanceRoot, err := d.OpenRoot()
+		if err != nil {
+			op.Done(err)
+			return err
+		}
+
+		// Stat follows the symlink inside the confined root, so a dangling link counts as missing.
+		_, err = instanceRoot.Stat(filepath.Base(d.nvramPath()))
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
+				_ = instanceRoot.Close()
 				op.Done(err)
 				return err
 			}
 
 			nvramMissing = true
+		} else {
+			nvramTarget, err = d.nvramTargetName(instanceRoot)
+			if err != nil {
+				_ = instanceRoot.Close()
+				op.Done(err)
+				return err
+			}
 		}
 
 		// Decide if nvram file needs to be setup/refreshed.
 		if nvramMissing || shared.IsTrue(d.localConfig["volatile.apply_nvram"]) || ovmfNeedsUpdate(nvramTarget) {
-			err = d.setupNvram()
+			err = d.setupNvram(instanceRoot)
 			if err != nil {
+				_ = instanceRoot.Close()
 				op.Done(err)
 				return err
 			}
@@ -1510,12 +1608,15 @@ func (d *qemu) start(ctx context.Context, stateful bool, op *operationlock.Insta
 			// Secure Boot keys, and other NVRAM state. renameNvram only proceeds
 			// when the preferred firmware actually exists in the snap, making it
 			// safe to deploy this LXD change before the snap is updated.
-			_, err = d.renameNvram(nvramTarget)
+			_, err = d.renameNvram(instanceRoot, nvramTarget)
 			if err != nil {
+				_ = instanceRoot.Close()
 				op.Done(err)
 				return err
 			}
 		}
+
+		_ = instanceRoot.Close()
 	}
 
 	// Clear volatile.apply_nvram if set.
@@ -1630,8 +1731,18 @@ func (d *qemu) start(ctx context.Context, stateful bool, op *operationlock.Insta
 
 	// Mount the config drive device as readonly. This way it will be readonly irrespective of whether its
 	// exported via 9p for virtio-fs.
-	configSrcPath := filepath.Join(d.Path(), "config")
-	err = device.DiskMount(configSrcPath, configMntPath, false, "", []string{"ro"}, "none")
+	// Open the config directory as confined root first, this fails if it is not a real directory
+	// (e.g. a symlink planted through an imported backup) and would otherwise expose arbitrary host paths.
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		err = fmt.Errorf("Failed opening config drive directory: %w", err)
+		op.Done(err)
+		return err
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	err = device.DiskMount(configRoot.Name(), configMntPath, false, "", []string{"ro"}, "none")
 	if err != nil {
 		err = fmt.Errorf("Failed mounting device mount path %q for config drive: %w", configMntPath, err)
 		op.Done(err)
@@ -1839,18 +1950,18 @@ func (d *qemu) start(ctx context.Context, stateful bool, op *operationlock.Insta
 	}
 
 	if supportsUEFI {
-		nvRAMPath := d.nvramPath()
 		// Ensure UEFI nvram file is writable by the QEMU process.
 		// This is needed when doing stateful snapshots because the QEMU process will reopen the
 		// file for writing.
-		err = os.Chown(nvRAMPath, int(d.state.OS.UnprivUID), -1)
-		if err != nil && !os.IsNotExist(err) {
+		nvramRoot, err := d.OpenRoot()
+		if err != nil {
 			op.Done(err)
 			return err
 		}
 
-		err = os.Chmod(nvRAMPath, 0600)
-		if err != nil && !os.IsNotExist(err) {
+		err = d.chownNvram(nvramRoot)
+		_ = nvramRoot.Close()
+		if err != nil {
 			op.Done(err)
 			return err
 		}
@@ -1863,19 +1974,13 @@ func (d *qemu) start(ctx context.Context, stateful bool, op *operationlock.Insta
 	// to the VM. In order to ensure that non-root users in the VM cannot access these
 	// files be sure to mount the 9P share in the VM with the "access=0" option to allow
 	// only root user in VM to access the mounted share.
-	err = filepath.Walk(configSrcPath,
-		func(path string, _ os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
+	err = fs.WalkDir(configRoot.FS(), ".", func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
 
-			err = os.Chown(path, int(d.state.OS.UnprivUID), -1)
-			if err != nil {
-				return err
-			}
-
-			return nil
-		})
+		return configRoot.Lchown(path, int(d.state.OS.UnprivUID), -1)
+	})
 	if err != nil {
 		op.Done(err)
 		return err
@@ -2275,8 +2380,26 @@ func (d *qemu) advertiseVsockAddress() error {
 
 // AgentCertificate returns the server certificate of the lxd-agent.
 func (d *qemu) AgentCertificate() *x509.Certificate {
-	agentCert := filepath.Join(d.Path(), "config", "agent.crt")
-	cert, err := shared.ReadCert(agentCert)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	configRoot, err := filesystem.OpenDirInRoot(instanceRoot, "config")
+	if err != nil {
+		return nil
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	agentCert, err := filesystem.ReadRegularFileInRoot(configRoot, "agent.crt")
+	if err != nil {
+		return nil
+	}
+
+	cert, err := shared.ParseCert(agentCert)
 	if err != nil {
 		return nil
 	}
@@ -2394,14 +2517,15 @@ func networkFamilyIncludes(networkFamily, pxeFamily string) bool {
 //   - OVMF-named arm64 EDK2 -> AAVMF rename (both are AArch64 EDK2 builds)
 //
 // Returns true if the rename was performed successfully.
-func (d *qemu) renameNvram(nvramTarget string) (bool, error) {
+func (d *qemu) renameNvram(instanceRoot *os.Root, nvramBasename string) (bool, error) {
 	if !shared.InSnap() {
 		return false, nil
 	}
 
+	nvramName := filepath.Base(d.nvramPath())
+
 	// Only applicable to OVMF 4MB variants: the 4MB size is the content-compatible
 	// baseline used across all renames handled here (x86_64 _4M and arm64 AAVMF).
-	nvramBasename := filepath.Base(nvramTarget)
 	if !strings.Contains(nvramBasename, "OVMF") || !strings.Contains(nvramBasename, "4MB") {
 		return false, nil
 	}
@@ -2427,18 +2551,16 @@ func (d *qemu) renameNvram(nvramTarget string) (bool, error) {
 		return false, nil
 	}
 
-	newVarsPath := filepath.Join(d.Path(), newVarsName)
-
 	// If the destination already exists the file was previously migrated (e.g. by an earlier
 	// LXD start that failed mid-way). Skip the rename to avoid overwriting current NVRAM state.
-	_, err := os.Stat(newVarsPath)
+	_, err := instanceRoot.Lstat(newVarsName)
 	if err == nil {
 		d.logger.Info("Skipping NVRAM vars file rename, destination already exists", logger.Ctx{"source": nvramBasename, "destination": newVarsName})
 		return false, nil
 	}
 
-	if !os.IsNotExist(err) {
-		return false, fmt.Errorf("Failed checking existing NVRAM vars file %q: %w", newVarsPath, err)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("Failed checking existing NVRAM vars file %q: %w", newVarsName, err)
 	}
 
 	// Rename the vars file and update the symlink atomically so that a failure mid-way
@@ -2446,26 +2568,25 @@ func (d *qemu) renameNvram(nvramTarget string) (bool, error) {
 	rev := revert.New()
 	defer rev.Fail()
 
-	err = os.Rename(nvramTarget, newVarsPath)
+	err = instanceRoot.Rename(nvramBasename, newVarsName)
 	if err != nil {
-		return false, fmt.Errorf("Failed renaming NVRAM vars file %q to %q: %w", nvramTarget, newVarsPath, err)
+		return false, fmt.Errorf("Failed renaming NVRAM vars file %q to %q: %w", nvramBasename, newVarsName, err)
 	}
 
-	rev.Add(func() { _ = os.Rename(newVarsPath, nvramTarget) })
+	rev.Add(func() { _ = instanceRoot.Rename(newVarsName, nvramBasename) })
 
 	// Update the symlink via a temporary name so the replacement is atomic.
-	nvramPath := d.nvramPath()
-	tmpNvramPath := nvramPath + ".tmp"
-	_ = os.Remove(tmpNvramPath)
+	tmpNvramName := nvramName + ".tmp"
+	_ = instanceRoot.Remove(tmpNvramName)
 
-	err = os.Symlink(newVarsName, tmpNvramPath)
+	err = instanceRoot.Symlink(newVarsName, tmpNvramName)
 	if err != nil {
 		return false, fmt.Errorf("Failed creating temporary NVRAM symlink to %q: %w", newVarsName, err)
 	}
 
-	err = os.Rename(tmpNvramPath, nvramPath)
+	err = instanceRoot.Rename(tmpNvramName, nvramName)
 	if err != nil {
-		_ = os.Remove(tmpNvramPath)
+		_ = instanceRoot.Remove(tmpNvramName)
 		return false, fmt.Errorf("Failed updating NVRAM symlink to %q: %w", newVarsName, err)
 	}
 
@@ -2475,15 +2596,12 @@ func (d *qemu) renameNvram(nvramTarget string) (bool, error) {
 	return true, nil
 }
 
-func (d *qemu) setupNvram() error {
-	var err error
-
+func (d *qemu) setupNvram(instanceRoot *os.Root) error {
 	d.logger.Debug("Generating NVRAM")
 
 	// Cleanup existing variables file.
-	instancePath := d.Path()
 	for _, varsName := range edk2.GetArchitectureFirmwareVarsCandidates(d.architecture) {
-		err := os.Remove(filepath.Join(instancePath, varsName))
+		err := instanceRoot.Remove(varsName)
 		if err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("Failed removing firmware vars file %q: %w", varsName, err)
 		}
@@ -2526,7 +2644,19 @@ func (d *qemu) setupNvram() error {
 	}
 
 	// Copy the template.
-	err = shared.FileCopy(vmFirmwarePath, filepath.Join(instancePath, vmFirmwareName))
+	varsFile, err := os.Open(vmFirmwarePath)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = varsFile.Close() }()
+
+	varsInfo, err := varsFile.Stat()
+	if err != nil {
+		return err
+	}
+
+	err = filesystem.CopyToRegularFileInRoot(instanceRoot, vmFirmwareName, varsFile, varsInfo.Mode().Perm())
 	if err != nil {
 		return err
 	}
@@ -2534,9 +2664,9 @@ func (d *qemu) setupNvram() error {
 	// Generate a symlink.
 	// This is so qemu.nvram can always be assumed to be the EDK2 vars file.
 	// The real file name is then used to determine what firmware must be selected.
-	nvramPath := d.nvramPath()
-	_ = os.Remove(nvramPath)
-	err = os.Symlink(vmFirmwareName, nvramPath)
+	nvramName := filepath.Base(d.nvramPath())
+	_ = instanceRoot.Remove(nvramName)
+	err = instanceRoot.Symlink(vmFirmwareName, nvramName)
 	if err != nil {
 		return err
 	}
@@ -2600,7 +2730,14 @@ func (d *qemu) RegisterDevices() {
 }
 
 func (d *qemu) saveConnectionInfo(connInfo *agentAPI.API10Put) error {
-	f, err := os.Create(filepath.Join(d.Path(), "config", "agent.conf"))
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	f, err := filesystem.OpenRegularFileInRoot(configRoot, "agent.conf", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 	if err != nil {
 		return err
 	}
@@ -3345,9 +3482,61 @@ func (d *qemu) monitorPath() string {
 	return filepath.Join(d.LogPath(), "qemu.monitor")
 }
 
+// openNvram opens the UEFI firmware variables file through the confined instance root.
+// The nvram path is a symlink to a file inside the instance directory, resolving any other target fails.
+// The caller must close the returned file.
+func (d *qemu) openNvram(root *os.Root, flag int) (*os.File, error) {
+	return filesystem.OpenRegularFileInRoot(root, filepath.Base(d.nvramPath()), flag, 0)
+}
+
+// chownNvram makes the UEFI firmware variables file writable by the unprivileged QEMU user.
+// The file is opened through the confined instance root (the nvram path is a symlink to a file next to it)
+// and the ownership and mode are changed through the file descriptor. A missing file is not an error.
+func (d *qemu) chownNvram(root *os.Root) error {
+	nvRAMFile, err := d.openNvram(root, os.O_RDONLY)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	defer func() { _ = nvRAMFile.Close() }()
+
+	err = nvRAMFile.Chown(int(d.state.OS.UnprivUID), -1)
+	if err != nil {
+		return err
+	}
+
+	return nvRAMFile.Chmod(0600)
+}
+
 // nvramPath returns the path to the UEFI firmware variables file.
 func (d *qemu) nvramPath() string {
 	return filepath.Join(d.Path(), "qemu.nvram")
+}
+
+// nvramTargetName returns the bare file name the NVRAM path resolves to, read through the confined root.
+// If the NVRAM path is a regular file (older LXD versions) its own name is returned.
+func (d *qemu) nvramTargetName(root *os.Root) (string, error) {
+	nvramName := filepath.Base(d.nvramPath())
+
+	target, err := root.Readlink(nvramName)
+	if err != nil {
+		// EINVAL means the path is not a symlink (older LXD copied the template directly).
+		if errors.Is(err, unix.EINVAL) {
+			return nvramName, nil
+		}
+
+		return "", fmt.Errorf("Failed reading NVRAM symlink: %w", err)
+	}
+
+	if target != filepath.Base(target) {
+		return "", fmt.Errorf("Invalid NVRAM symlink target %q", target)
+	}
+
+	return target, nil
 }
 
 // UEFIVars reads UEFI Variables for instance.
@@ -3371,10 +3560,22 @@ func (d *qemu) UEFIVars() (*api.InstanceUEFIVars, error) {
 		defer func() { _ = d.unmount() }()
 	}
 
-	uefiVarsPath := d.nvramPath()
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	nvramName := filepath.Base(d.nvramPath())
 
 	// Initialise the NVRAM file if it doesn't exist so we return the default variables.
-	if !shared.PathExists(uefiVarsPath) {
+	_, err = instanceRoot.Stat(nvramName)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("Failed checking NVRAM file: %w", err)
+		}
+
 		// Ensure that a VM start or update isn't in progress.
 		instOp, err := d.LockExclusive()
 		if err != nil {
@@ -3382,8 +3583,9 @@ func (d *qemu) UEFIVars() (*api.InstanceUEFIVars, error) {
 		}
 
 		// Re-check under lock to avoid racing with another goroutine.
-		if !shared.PathExists(uefiVarsPath) {
-			err = d.setupNvram()
+		_, err = instanceRoot.Stat(nvramName)
+		if errors.Is(err, fs.ErrNotExist) {
+			err = d.setupNvram(instanceRoot)
 			if err != nil {
 				instOp.Done(err)
 				return nil, fmt.Errorf("Failed setting up NVRAM: %w", err)
@@ -3393,7 +3595,15 @@ func (d *qemu) UEFIVars() (*api.InstanceUEFIVars, error) {
 		instOp.Done(nil)
 	}
 
-	instanceUEFI, err := uefi.UEFIVars(d.state.OS, uefiVarsPath)
+	// Open the NVRAM file through the confined instance root so a symlink cannot escape the instance path.
+	nvramFile, err := d.openNvram(instanceRoot, os.O_RDONLY)
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening NVRAM file: %w", err)
+	}
+
+	defer func() { _ = nvramFile.Close() }()
+
+	instanceUEFI, err := uefi.UEFIVars(d.state.OS, nvramFile)
 	if err != nil {
 		return nil, err
 	}
@@ -3424,9 +3634,22 @@ func (d *qemu) UEFIVarsUpdate(newUEFIVarsSet api.InstanceUEFIVars) error {
 
 	defer func() { _ = d.unmount() }()
 
-	uefiVarsPath := d.nvramPath()
+	// Open the NVRAM file through the confined instance root so a symlink cannot escape the instance path.
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return err
+	}
 
-	err = uefi.UEFIVarsUpdate(d.state.OS, newUEFIVarsSet, uefiVarsPath)
+	defer func() { _ = instanceRoot.Close() }()
+
+	nvramFile, err := d.openNvram(instanceRoot, os.O_WRONLY)
+	if err != nil {
+		return fmt.Errorf("Failed opening NVRAM file: %w", err)
+	}
+
+	defer func() { _ = nvramFile.Close() }()
+
+	err = uefi.UEFIVarsUpdate(d.state.OS, newUEFIVarsSet, nvramFile)
 	if err != nil {
 		return err
 	}
@@ -3462,14 +3685,22 @@ func (d *qemu) lxdAgentSourcePath() (string, error) {
 // inside the VM's config volume so that it can be restricted by quota.
 // Requires the instance be mounted before calling this function.
 func (d *qemu) generateConfigShare(lxdAgentSrcPath string) error {
-	configDrivePath := filepath.Join(d.Path(), "config")
-
-	// Create config drive dir if doesn't exist, if it does exist, leave it around so we don't regenerate all
-	// files causing unnecessary config drive snapshot usage.
-	err := os.MkdirAll(configDrivePath, 0500)
+	instanceRoot, err := d.OpenRoot()
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	// Create config drive dir if doesn't exist, if it does exist, leave it around so we don't regenerate all
+	// files causing unnecessary config drive snapshot usage.
+	// All following operations are confined to this directory, symlinks leaving the instance directory are rejected.
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return fmt.Errorf("Failed opening config drive directory: %w", err)
+	}
+
+	defer func() { _ = configRoot.Close() }()
 
 	// Keep only a placeholder here; the real binary is bind-mounted over it in start() so it
 	// never occupies the quota'd config volume. Only touch it when a host agent exists to mount
@@ -3478,10 +3709,9 @@ func (d *qemu) generateConfigShare(lxdAgentSrcPath string) error {
 		d.logger.Warn("lxd-agent not found, skipping its inclusion in the VM config drive")
 	} else {
 		// O_TRUNC reclaims the space used by a full binary copied by an older LXD version.
-		lxdAgentInstallPath := filepath.Join(configDrivePath, "lxd-agent")
-		f, err := os.OpenFile(lxdAgentInstallPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0500)
+		f, err := filesystem.OpenRegularFileInRoot(configRoot, "lxd-agent", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0500)
 		if err != nil {
-			return fmt.Errorf("Failed creating lxd-agent placeholder %q: %w", lxdAgentInstallPath, err)
+			return fmt.Errorf("Failed creating lxd-agent placeholder: %w", err)
 		}
 
 		_ = f.Close()
@@ -3492,27 +3722,28 @@ func (d *qemu) generateConfigShare(lxdAgentSrcPath string) error {
 		return err
 	}
 
-	err = os.WriteFile(filepath.Join(configDrivePath, "server.crt"), []byte(clientCert), 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "server.crt", []byte(clientCert), 0400)
 	if err != nil {
 		return err
 	}
 
-	err = os.WriteFile(filepath.Join(configDrivePath, "agent.crt"), []byte(agentCert), 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "agent.crt", []byte(agentCert), 0400)
 	if err != nil {
 		return err
 	}
 
-	err = os.WriteFile(filepath.Join(configDrivePath, "agent.key"), []byte(agentKey), 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "agent.key", []byte(agentKey), 0400)
 	if err != nil {
 		return err
 	}
 
 	// Systemd units.
-	systemdPath := filepath.Join(configDrivePath, "systemd")
-	err = os.MkdirAll(systemdPath, 0500)
+	systemdRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, "systemd", 0500)
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = systemdRoot.Close() }()
 
 	lxdAgentServiceUnit := `# Systemd unit for lxd-agent. It ensures the lxd-agent is copied from the shared filesystem before
 # it is started. The service is triggered dynamically when the lxd-agent-generator is run inside a
@@ -3546,7 +3777,7 @@ StartLimitBurst=10
 	// is ineffective as there are other means to access their content. This is
 	// not an issue as the lxd-agent.service unit doesn't contain any sensitive
 	// information.
-	err = os.WriteFile(filepath.Join(systemdPath, "lxd-agent.service"), []byte(lxdAgentServiceUnit), 0644)
+	err = filesystem.WriteRegularFileInRoot(systemdRoot, "lxd-agent.service", []byte(lxdAgentServiceUnit), 0644)
 	if err != nil {
 		return err
 	}
@@ -3595,7 +3826,7 @@ rmdir "${PREFIX}/.mnt"
 restorecon -R "${PREFIX}" >/dev/null 2>&1 || true
 `
 
-	err = os.WriteFile(filepath.Join(systemdPath, "lxd-agent-setup"), []byte(lxdAgentSetupScript), 0500)
+	err = filesystem.WriteRegularFileInRoot(systemdRoot, "lxd-agent-setup", []byte(lxdAgentSetupScript), 0500)
 	if err != nil {
 		return err
 	}
@@ -3607,11 +3838,12 @@ restorecon -R "${PREFIX}" >/dev/null 2>&1 || true
 	// (like s390x) do not support DMI, so udev rules are used to trigger
 	// the `lxd-agent.service` when either of the virtio ports is detected.
 	// Udev rules are deployed unconditionally as a fallback for all architectures.
-	udevPath := filepath.Join(configDrivePath, "udev")
-	err = os.MkdirAll(udevPath, 0500)
+	udevRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, "udev", 0500)
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = udevRoot.Close() }()
 
 	// udev conditions are evaluated sequentially so the order matters.
 	// The SUBSYSTEM is part of the event so it is the cheapest check to perform.
@@ -3627,7 +3859,7 @@ TAG+="systemd", \
 ENV{SYSTEMD_WANTS}+="lxd-agent.service"
 `
 
-	err = os.WriteFile(filepath.Join(udevPath, "99-lxd-agent.rules"), []byte(lxdAgentRules), 0400)
+	err = filesystem.WriteRegularFileInRoot(udevRoot, "99-lxd-agent.rules", []byte(lxdAgentRules), 0400)
 	if err != nil {
 		return err
 	}
@@ -3656,7 +3888,7 @@ fi
 `
 
 	// System generators need to be executable as they are executed directly by systemd to determine which units to enable.
-	err = os.WriteFile(filepath.Join(systemdPath, "lxd-agent-generator"), []byte(lxdAgentGenerator), 0500)
+	err = filesystem.WriteRegularFileInRoot(systemdRoot, "lxd-agent-generator", []byte(lxdAgentGenerator), 0500)
 	if err != nil {
 		return err
 	}
@@ -3731,26 +3963,30 @@ echo "LXD agent has been installed, reboot to confirm setup."
 echo "To start it now, unmount this filesystem and run: systemctl start lxd-agent"
 `
 
-	err = os.WriteFile(filepath.Join(configDrivePath, "install.sh"), []byte(lxdConfigShareInstall), 0700)
+	err = filesystem.WriteRegularFileInRoot(configRoot, "install.sh", []byte(lxdConfigShareInstall), 0700)
 	if err != nil {
 		return err
 	}
 
 	// Templated files.
-	templateFilesPath := filepath.Join(configDrivePath, "files")
-
 	// Clear path and recreate.
-	_ = os.RemoveAll(templateFilesPath)
-	err = os.MkdirAll(templateFilesPath, 0500)
+	err = configRoot.RemoveAll("files")
 	if err != nil {
 		return err
 	}
+
+	templateFilesRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, "files", 0500)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = templateFilesRoot.Close() }()
 
 	// Template anything that needs templating.
 	key := "volatile.apply_template"
 	if d.localConfig[key] != "" {
 		// Run any template that needs running.
-		err = d.templateApplyNow(instance.TemplateTrigger(d.localConfig[key]), templateFilesPath)
+		err = d.templateApplyNow(instance.TemplateTrigger(d.localConfig[key]), templateFilesRoot)
 		if err != nil {
 			return fmt.Errorf("Failed applying template: %w", err)
 		}
@@ -3764,22 +4000,31 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 		}
 	}
 
-	err = d.templateApplyNow("start", templateFilesPath)
+	err = d.templateApplyNow("start", templateFilesRoot)
 	if err != nil {
 		return fmt.Errorf("Failed applying template: %w", err)
 	}
 
 	// Copy the template metadata itself too.
-	metaPath := filepath.Join(d.Path(), "metadata.yaml")
-	err = shared.FileCopy(metaPath, filepath.Join(templateFilesPath, "metadata.yaml"))
-	if err != nil && !os.IsNotExist(err) {
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
+	if err == nil {
+		defer func() { _ = metadataFile.Close() }()
+
+		err = filesystem.CopyToRegularFileInRoot(templateFilesRoot, "metadata.yaml", metadataFile, 0644)
+		if err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 
 	// Clear NICConfigDir to ensure that no leftover configuration is erroneously applied by the agent.
-	nicConfigPath := filepath.Join(configDrivePath, deviceConfig.NICConfigDir)
-	_ = os.RemoveAll(nicConfigPath)
-	err = os.MkdirAll(nicConfigPath, 0500)
+	err = configRoot.RemoveAll(deviceConfig.NICConfigDir)
+	if err != nil {
+		return err
+	}
+
+	err = configRoot.Mkdir(deviceConfig.NICConfigDir, 0500)
 	if err != nil {
 		return err
 	}
@@ -3801,7 +4046,7 @@ echo "To start it now, unmount this filesystem and run: systemctl start lxd-agen
 	return nil
 }
 
-func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) error {
+func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, outputRoot *os.Root) error {
 	instanceRoot, err := d.OpenRoot()
 	if err != nil {
 		return err
@@ -3809,7 +4054,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
 		// If there's no metadata, just return.
 		if errors.Is(err, fs.ErrNotExist) {
@@ -3854,16 +4099,6 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 
 	defer func() { _ = templatesRoot.Close() }()
 
-	// Open the output directory as a confined *os.Root so that a template's
-	// attacker-influenced source name cannot be used to escape the config
-	// drive's files directory when computing the ".out" target path.
-	outputRoot, err := os.OpenRoot(path)
-	if err != nil {
-		return err
-	}
-
-	defer func() { _ = outputRoot.Close() }()
-
 	// Go through the templates.
 	for tplPath, tpl := range metadata.Templates {
 		err = func(tplPath string, tpl *api.ImageMetadataTemplate) error {
@@ -3880,7 +4115,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 			// path from escaping the output directory.
 			relPath := filepath.Clean(tpl.Template + ".out")
 
-			w, err = outputRoot.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+			w, err = filesystem.OpenRegularFileInRoot(outputRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 			if err != nil {
 				return fmt.Errorf("Failed creating template file %q: %w", tpl.Template, err)
 			}
@@ -3894,7 +4129,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
 			}
 
 			// Read the template.
-			tplString, err := templatesRoot.ReadFile(tpl.Template)
+			tplString, err := filesystem.ReadRegularFileNoFollowInRoot(templatesRoot, tpl.Template)
 			if err != nil {
 				return fmt.Errorf("Failed reading template file: %w", err)
 			}
@@ -4001,7 +4236,13 @@ func (d *qemu) generateQemuConfigFile(cpuInfo *cpuTopology, maxCPUs int, mountIn
 	} else if d.architectureSupportsUEFI(d.architecture) {
 		// Open the UEFI NVRAM file and pass it via file descriptor to QEMU.
 		// This is so the QEMU process can still read/write the file after it has dropped its user privs.
-		nvRAMFile, err := os.Open(d.nvramPath())
+		instanceRoot, err := d.OpenRoot()
+		if err != nil {
+			return "", nil, err
+		}
+
+		nvRAMFile, err := d.openNvram(instanceRoot, os.O_RDONLY)
+		_ = instanceRoot.Close()
 		if err != nil {
 			return "", nil, fmt.Errorf("Failed opening NVRAM file: %w", err)
 		}
@@ -4621,6 +4862,10 @@ func (d *qemu) addCPUMemoryConfig(cfg *[]cfgSection, cpuInfo *cpuTopology, maxCP
 	nodeMemory := memSizeMB
 	if d.architecture == osarch.ARCH_64BIT_INTEL_X86 {
 		// On x86_64 the memory is split across one backend per NUMA node.
+		if len(hostNodes) == 0 {
+			return errors.New("No NUMA nodes available for the requested CPUs")
+		}
+
 		nodeMemory = memSizeMB / int64(len(hostNodes))
 	}
 
@@ -5238,8 +5483,7 @@ func (d *qemu) addNetDevConfig(busName string, busAllocate busAllocator, bootInd
 	// configureQueues modifies qemuDev with the queue configuration based on vCPUs.
 	// Returns the number of queues to use with NIC.
 	configureQueues := func(cpuCount int) int {
-		// Number of queues is the same as number of vCPUs. Run with a minimum of two queues.
-		queueCount := max(cpuCount, 2)
+		queueCount := nicQueueCount(cpuCount)
 
 		// Number of vectors is number of vCPUs * 2 (RX/TX) + 2 (config/control MSI-X).
 		vectors := 2*queueCount + 2
@@ -5581,9 +5825,23 @@ func (d *qemu) writeNICDevConfig(mtuStr string, devName string, nicName string, 
 		return fmt.Errorf("Failed encoding NIC config: %w", err)
 	}
 
-	nicFile := filepath.Join(d.Path(), "config", deviceConfig.NICConfigDir, filesystem.PathNameEncode(nicConfig.DeviceName)+".json")
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return fmt.Errorf("Failed opening instance config directory: %w", err)
+	}
 
-	err = os.WriteFile(nicFile, nicConfigBytes, 0700)
+	defer func() { _ = configRoot.Close() }()
+
+	nicConfigRoot, err := filesystem.OpenOrCreateDirInRoot(configRoot, deviceConfig.NICConfigDir, 0500)
+	if err != nil {
+		return fmt.Errorf("Failed opening NIC config directory: %w", err)
+	}
+
+	defer func() { _ = nicConfigRoot.Close() }()
+
+	nicFile := filesystem.PathNameEncode(nicConfig.DeviceName) + ".json"
+
+	err = filesystem.WriteRegularFileInRoot(nicConfigRoot, nicFile, nicConfigBytes, 0700)
 	if err != nil {
 		return fmt.Errorf("Failed writing NIC config: %w", err)
 	}
@@ -6254,8 +6512,10 @@ func (d *qemu) Rename(ctx context.Context, newName string, applyTemplateTrigger 
 		return errors.New("Renaming of running instance not allowed")
 	}
 
-	// Clean things up.
-	d.cleanup()
+	// Clean things up. A snapshot's paths are nested in those of its instance, so leave them alone.
+	if !d.IsSnapshot() {
+		d.cleanup()
+	}
 
 	pool, err := storagePools.LoadByInstance(d.state, d)
 	if err != nil {
@@ -6370,13 +6630,15 @@ func (d *qemu) Rename(ctx context.Context, newName string, applyTemplateTrigger 
 		return err
 	}
 
-	// Rename the logging path.
-	newFullName := project.Instance(d.Project().Name, d.Name())
-	_ = os.RemoveAll(shared.LogPath(newFullName))
-	err = os.Rename(d.LogPath(), shared.LogPath(newFullName))
-	if err != nil && !os.IsNotExist(err) {
-		d.logger.Error("Failed renaming instance", ctxMap)
-		return err
+	// Rename the logging path. A snapshot has none of its own.
+	if !d.IsSnapshot() {
+		newFullName := project.Instance(d.Project().Name, d.Name())
+		_ = os.RemoveAll(shared.LogPath(newFullName))
+		err = os.Rename(d.LogPath(), shared.LogPath(newFullName))
+		if err != nil && !os.IsNotExist(err) {
+			d.logger.Error("Failed renaming instance", ctxMap)
+			return err
+		}
 	}
 
 	revert := revert.New()
@@ -6522,8 +6784,13 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 	}
 
 	if userRequested {
+		err := dbCluster.CheckGrowth(d.localConfig, args.Config, d.localDevices.CloneNative(), args.Devices.CloneNative())
+		if err != nil {
+			return err
+		}
+
 		// Validate the new config.
-		err := instance.ValidConfig(d.state.OS, args.Config, false, d.dbType)
+		err = instance.ValidConfig(d.state.OS, args.Config, false, d.dbType)
 		if err != nil {
 			return fmt.Errorf("Invalid config: %w", err)
 		}
@@ -6627,6 +6894,10 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 		d.expiryDate = oldExpiryDate
 	})
 
+	if userRequested {
+		internalConfigKeyPolicy.Apply(args.Config, oldLocalConfig)
+	}
+
 	// Apply the various changes to local vars.
 	d.description = args.Description
 	d.architecture = args.Architecture
@@ -6643,22 +6914,7 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 	}
 
 	// Diff the configurations.
-	changedConfig := []string{}
-	for key := range oldExpandedConfig {
-		if oldExpandedConfig[key] != d.expandedConfig[key] {
-			if !slices.Contains(changedConfig, key) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
-
-	for key := range d.expandedConfig {
-		if oldExpandedConfig[key] != d.expandedConfig[key] {
-			if !slices.Contains(changedConfig, key) {
-				changedConfig = append(changedConfig, key)
-			}
-		}
-	}
+	changedConfig := util.ChangedConfigKeys(oldExpandedConfig, d.expandedConfig)
 
 	// Diff the devices.
 	removeDevices, addDevices, updateDevices, allUpdatedDeviceKeys := oldExpandedDevices.Update(d.expandedDevices, func(oldDevice deviceConfig.Device, newDevice deviceConfig.Device) []string {
@@ -6708,7 +6964,7 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 	}
 
 	// Use the device interface to apply update changes.
-	devlxdEvents, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
+	devlxdEvents, rootDiskUpdate, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
 	if err != nil {
 		return err
 	}
@@ -6721,6 +6977,11 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 	}
 
 	cpuLimitWasChanged := false
+
+	// Raises of the vCPUs or memory are applied after every other live change, as they are only
+	// reverted if the guest gives the resources back. See the end of the update.
+	var cpuRaise func() error
+	var memoryRaise func() error
 
 	if isRunning {
 		// Re-generate the agent mounts file so that it reflects the current devices set.
@@ -6790,9 +7051,10 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 			switch key {
 			case "limits.cpu":
 				oldValue := oldExpandedConfig["limits.cpu"]
+				oldLimit := 1
 
 				if oldValue != "" {
-					_, err := strconv.Atoi(oldValue)
+					oldLimit, err = strconv.Atoi(oldValue)
 					if err != nil {
 						return fmt.Errorf("Cannot update key %q when using CPU pinning and the VM is running", key)
 					}
@@ -6808,19 +7070,66 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 					return errors.New("Cannot change CPU pinning when VM is running")
 				}
 
-				err = d.setCPUs(limit)
+				cpuLimitWasChanged = true
+
+				if limit <= oldLimit {
+					err = d.setCPUs(limit)
+					if err != nil {
+						return fmt.Errorf("Failed updating cpu limit: %w", err)
+					}
+
+					break
+				}
+
+				// Check the raise can be applied now, and apply it last.
+				err = d.checkCPUsAvailable(limit)
 				if err != nil {
 					return fmt.Errorf("Failed updating cpu limit: %w", err)
 				}
 
-				cpuLimitWasChanged = true
-			case "limits.memory":
-				err = d.updateMemoryLimit(value)
-				if err != nil {
+				cpuRaise = func() error {
+					// The vCPUs hotplugged before a failure are unplugged by setCPUs itself.
+					err := d.setCPUs(limit)
 					if err != nil {
-						return fmt.Errorf("Failed updating memory limit: %w", err)
+						return fmt.Errorf("Failed updating cpu limit: %w", err)
 					}
+
+					revert.Add(func() {
+						err := d.setCPUs(oldLimit)
+						if err != nil {
+							d.logger.Error("Failed reverting cpu limit", logger.Ctx{"limit": oldLimit, "err": err})
+						}
+					})
+
+					return nil
 				}
+
+			case "limits.memory":
+				apply, undo, raise, err := d.updateMemoryLimit(value)
+				if err != nil {
+					return fmt.Errorf("Failed updating memory limit: %w", err)
+				}
+
+				if apply == nil {
+					break
+				}
+
+				if raise {
+					memoryRaise = func() error {
+						// The balloon may have been resized even if waiting for the guest failed.
+						revert.Add(undo)
+
+						return apply()
+					}
+
+					break
+				}
+
+				err = apply()
+				if err != nil {
+					return fmt.Errorf("Failed updating memory limit: %w", err)
+				}
+
 			case "boot.mode":
 				// Defer rebuilding nvram until next start.
 				d.localConfig["volatile.apply_nvram"] = "true"
@@ -6848,7 +7157,14 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 		}
 
 		// Re-generate the NVRAM.
-		err = d.setupNvram()
+		instanceRoot, err := d.OpenRoot()
+		if err != nil {
+			return err
+		}
+
+		defer func() { _ = instanceRoot.Close() }()
+
+		err = d.setupNvram(instanceRoot)
 		if err != nil {
 			return err
 		}
@@ -6870,6 +7186,34 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 		}
 	}
 
+	// Apply the raised vCPUs and memory. Both depend on the guest, which can make them fail, so they
+	// must run before the root disk update below. On failure, they are reverted.
+	if cpuRaise != nil {
+		err = cpuRaise()
+		if err != nil {
+			return err
+		}
+	}
+
+	if memoryRaise != nil {
+		err = memoryRaise()
+		if err != nil {
+			return fmt.Errorf("Failed updating memory limit: %w", err)
+		}
+	}
+
+	// Update the root disk last, as a resize cannot be reverted. Only the database write may fail
+	// after this point: do not add any step here whose outcome the guest or the user controls.
+	err = rootDiskUpdate()
+	if err != nil {
+		return err
+	}
+
+	// A user change of the instance itself was checked against the project restrictions and limits before it
+	// was applied, but the project or its profiles may have changed since. An update that only applies changed
+	// profiles was checked by the profile update.
+	checkProject := userRequested && instanceOwnConfigChanged(oldLocalConfig, d.localConfig, oldLocalDevices, d.localDevices, oldProfiles, d.profiles)
+
 	// Finally, apply the changes to the database.
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Snapshots should update only their descriptions and expiry date.
@@ -6880,6 +7224,11 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 		object, err := dbCluster.GetInstance(ctx, tx.Tx(), d.project.Name, d.name)
 		if err != nil {
 			return err
+		}
+
+		// Do not write to another instance that took over the name.
+		if object.ID != d.id {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q in project %q was replaced by another instance", d.name, d.project.Name)
 		}
 
 		object.Description = d.description
@@ -6916,7 +7265,16 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 			profileNames = append(profileNames, profile.Name)
 		}
 
-		return dbCluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		err = dbCluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		if err != nil {
+			return err
+		}
+
+		if checkProject {
+			return limits.CheckProject(ctx, d.state.GlobalConfig, tx, d.project.Name)
+		}
+
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("Failed updating database: %w", err)
@@ -6974,20 +7332,22 @@ func (d *qemu) Update(ctx context.Context, args db.InstanceArgs, actionType inst
 	return nil
 }
 
-// updateMemoryLimit live updates the VM's memory limit by reszing the balloon device.
-func (d *qemu) updateMemoryLimit(newLimit string) error {
+// updateMemoryLimit checks that the memory limit of the running VM can be set to newLimit by resizing the balloon
+// device. It returns a function that resizes it, or nil if there is nothing to do, a function that sets the balloon
+// back to its current size, and whether this raises the memory.
+func (d *qemu) updateMemoryLimit(newLimit string) (apply func() error, undo func(), raise bool, err error) {
 	if newLimit == "" {
-		return nil
+		return nil, nil, false, nil
 	}
 
 	if shared.IsTrue(d.expandedConfig["limits.memory.hugepages"]) {
-		return errors.New("Cannot live update memory limit when using huge pages")
+		return nil, nil, false, errors.New("Cannot live update memory limit when using huge pages")
 	}
 
 	// Check new size string is valid and convert to bytes.
 	newSizeBytes, err := parseMemoryStr(newLimit)
 	if err != nil {
-		return fmt.Errorf("Invalid memory size: %w", err)
+		return nil, nil, false, fmt.Errorf("Invalid memory size: %w", err)
 	}
 
 	newSizeMB := newSizeBytes / 1024 / 1024
@@ -6995,60 +7355,72 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 	// Connect to the monitor.
 	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, d.getMonitorEventHandler())
 	if err != nil {
-		return err // The VM is not running as no monitor socket available.
+		return nil, nil, false, err // The VM is not running as no monitor socket available.
 	}
 
 	baseSizeBytes, err := monitor.GetMemorySizeBytes()
 	if err != nil {
-		return err
+		return nil, nil, false, err
 	}
 
 	baseSizeMB := baseSizeBytes / 1024 / 1024
 
 	curSizeBytes, err := monitor.GetMemoryBalloonSizeBytes()
 	if err != nil {
-		return err
+		return nil, nil, false, err
 	}
 
 	curSizeMB := curSizeBytes / 1024 / 1024
 
 	if curSizeMB == newSizeMB {
-		return nil
+		return nil, nil, false, nil
 	} else if baseSizeMB < newSizeMB {
-		return fmt.Errorf("Cannot increase memory size beyond boot time size when VM is running (Boot time size %dMiB, new size %dMiB)", baseSizeMB, newSizeMB)
+		return nil, nil, false, fmt.Errorf("Cannot increase memory size beyond boot time size when VM is running (Boot time size %dMiB, new size %dMiB)", baseSizeMB, newSizeMB)
 	}
 
-	// Set effective memory size.
-	err = monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
-	if err != nil {
-		return err
+	oldSizeBytes := curSizeBytes
+	undo = func() {
+		err := monitor.SetMemoryBalloonSizeBytes(oldSizeBytes)
+		if err != nil {
+			d.logger.Error("Failed reverting memory limit", logger.Ctx{"size": oldSizeBytes, "err": err})
+		}
 	}
 
-	// Changing the memory balloon can take time, so poll the effectice size to check it has shrunk within 1%
-	// of the target size, which we then take as success (it may still continue to shrink closer to target).
-	for range 10 {
-		curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
+	apply = func() error {
+		// Set effective memory size.
+		err := monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
 		if err != nil {
 			return err
 		}
 
-		curSizeMB = curSizeBytes / 1024 / 1024
+		// Changing the memory balloon can take time, so poll the effectice size to check it has shrunk within 1%
+		// of the target size, which we then take as success (it may still continue to shrink closer to target).
+		for range 10 {
+			curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
+			if err != nil {
+				return err
+			}
 
-		var diff int64
-		if curSizeMB < newSizeMB {
-			diff = newSizeMB - curSizeMB
-		} else {
-			diff = curSizeMB - newSizeMB
+			curSizeMB = curSizeBytes / 1024 / 1024
+
+			var diff int64
+			if curSizeMB < newSizeMB {
+				diff = newSizeMB - curSizeMB
+			} else {
+				diff = curSizeMB - newSizeMB
+			}
+
+			if diff <= (newSizeMB / 100) {
+				return nil // We reached to within 1% of our target size.
+			}
+
+			time.Sleep(500 * time.Millisecond)
 		}
 
-		if diff <= (newSizeMB / 100) {
-			return nil // We reached to within 1% of our target size.
-		}
-
-		time.Sleep(500 * time.Millisecond)
+		return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeMB)
 	}
 
-	return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeMB)
+	return apply, undo, newSizeMB > oldSizeBytes/1024/1024, nil
 }
 
 func (d *qemu) cleanup() {
@@ -7260,18 +7632,26 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 	cDir := d.Path()
 	offset := len(cDir) + 1
 
-	writeToTar := func(path string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
+	writeToTar := func(root *os.Root) filepath.WalkFunc {
+		rootName := root.Name()
+		return func(path string, _ os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
 
-		err = tarWriter.WriteFile(path[offset:], path, fi, false)
-		if err != nil {
-			d.logger.Debug("Error tarring up", logger.Ctx{"path": path, "err": err})
-			return err
-		}
+			relPath, err := filepath.Rel(rootName, path)
+			if err != nil {
+				return err
+			}
 
-		return nil
+			err = tarWriter.WriteFileInRoot(path[offset:], root, relPath, false)
+			if err != nil {
+				d.logger.Debug("Error tarring up", logger.Ctx{"path": path, "err": err})
+				return err
+			}
+
+			return nil
+		}
 	}
 
 	instanceRoot, err := d.OpenRoot()
@@ -7283,7 +7663,7 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		_ = tarWriter.Close()
 		d.logger.Error("Failed exporting instance", ctxMap)
@@ -7366,14 +7746,7 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 			return meta, err
 		}
 
-		fi, err := os.Lstat(fnam)
-		if err != nil {
-			_ = tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		err = tarWriter.WriteFile("metadata.yaml", fnam, fi, false)
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
 			_ = tarWriter.Close()
 			d.logger.Error("Failed exporting instance", ctxMap)
@@ -7418,23 +7791,8 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 			}
 		}
 
-		// Include metadata.yaml in the tarball.
-		var fi fs.FileInfo
-		if properties != nil || !expiration.IsZero() {
-			fi, err = os.Lstat(fnam)
-		} else {
-			fi, err = metadataFile.Stat()
-		}
-
-		if err != nil {
-			_ = tarWriter.Close()
-			d.logger.Debug("Error statting during export", logger.Ctx{"fileName": fnam})
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
 		// In both sub-cases the desired tar entry name is always "metadata.yaml".
-		err = tarWriter.WriteFile("metadata.yaml", fnam, fi, false)
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
 			_ = tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", logger.Ctx{"err": err})
@@ -7494,14 +7852,8 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 		return meta, fmt.Errorf("Failed converting instance to qcow2: %w", err)
 	}
 
-	// Read converted file info and write file to tarball.
-	fi, err := os.Lstat(fPath)
-	if err != nil {
-		return meta, err
-	}
-
 	imgOffset := len(tmpPath) + 1
-	err = tarWriter.WriteFile(fPath[imgOffset:], fPath, fi, false)
+	err = tarWriter.WriteFile(fPath[imgOffset:], fPath, false)
 	if err != nil {
 		return meta, err
 	}
@@ -7513,10 +7865,11 @@ func (d *qemu) Export(w io.Writer, properties map[string]string, expiration time
 		return meta, err
 	}
 
-	_ = templatesExportRoot.Close()
+	defer func() { _ = templatesExportRoot.Close() }()
+
 	fnam = templatesExportRoot.Name()
 
-	err = filepath.Walk(fnam, writeToTar)
+	err = filepath.Walk(fnam, writeToTar(templatesExportRoot))
 	if err != nil {
 		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err
@@ -7543,10 +7896,13 @@ func (d *qemu) MigrateSend(ctx context.Context, args instance.MigrateSendArgs, p
 		return errors.New("Stateful migration requires migration.stateful to be set to true")
 	}
 
-	// Setup a new operation.
-	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), operationlock.ActionMigrate, nil, false, true)
-	if err != nil {
-		return err
+	// Setup a new operation, unless the caller already holds the instance operation and releases it itself.
+	var op *operationlock.InstanceOperation
+	if args.InstanceOperation == nil {
+		op, err = operationlock.CreateWaitGet(d.Project().Name, d.Name(), operationlock.ActionMigrate, nil, false, true)
+		if err != nil {
+			return err
+		}
 	}
 
 	// An NBD export changes the volumes that the migration transfers.
@@ -7713,6 +8069,13 @@ func (d *qemu) MigrateSend(ctx context.Context, args instance.MigrateSendArgs, p
 		rootVol, err := volSourceArgs.Info.Config.RootVolume()
 		if err != nil {
 			return fmt.Errorf("Failed getting the root volume: %w", err)
+		}
+
+		err = migration.ValidateRequestedSnapshots(offerHeader.SnapshotNames, respHeader.GetSnapshotNames())
+		if err != nil {
+			err := fmt.Errorf("Failed validating snapshots requested by target: %w", err)
+			op.Done(err)
+			return err
 		}
 
 		volSourceArgs.Snapshots = respHeader.GetSnapshotNames()
@@ -8084,14 +8447,21 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		return err
 	}
 
-	defer func() {
-		_ = pipeRead.Close()
-		_ = pipeWrite.Close()
-	}()
+	defer func() { _ = pipeRead.Close() }()
 
-	go func() { _, _ = io.Copy(stateConn, pipeRead) }()
+	var stateTransfer errgroup.Group
+	stateTransfer.Go(func() error {
+		_, err := io.Copy(stateConn, pipeRead)
+		if err != nil {
+			_ = pipeRead.Close() // Let QEMU detect a broken state connection.
+			return err
+		}
+
+		return stateConn.Close()
+	})
 
 	err = d.saveStateHandle(monitor, pipeWrite)
+	_ = pipeWrite.Close() // Let the relay see EOF when QEMU closes its copy.
 	if err != nil {
 		return fmt.Errorf("Failed starting state transfer to target: %w", err)
 	}
@@ -8113,6 +8483,13 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			return fmt.Errorf("Failed cancelling block job: %w", err)
 		}
 
+		// Cancellation is asynchronous. Keep the guest paused and the NBD export available
+		// until QEMU has flushed the mirror and released its block nodes.
+		err = monitor.BlockJobWaitGone(rootSnapshotDiskName)
+		if err != nil {
+			return fmt.Errorf("Failed waiting for migration storage mirror to finish: %w", err)
+		}
+
 		d.logger.Debug("Migration storage snapshot transfer commit finished")
 
 		// Finalise the migration state transfer (the guest OS will remain paused).
@@ -8128,6 +8505,12 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	err = monitor.MigrateWait("completed")
 	if err != nil {
 		return fmt.Errorf("Failed waiting for state transfer to reach completed stage: %w", err)
+	}
+
+	// QEMU has finished writing to the pipe. The relay may still be sending the last bytes.
+	err = stateTransfer.Wait()
+	if err != nil {
+		return fmt.Errorf("Failed sending migration checkpoint to target: %w", err)
 	}
 
 	d.logger.Debug("Stateful migration checkpoint send finished")
@@ -8248,6 +8631,11 @@ func (d *qemu) MigrateReceive(ctx context.Context, args instance.MigrateReceiveA
 	metadataOnly := pool.ProjectVolumesAreReadonly(d.Project())
 	respHeader.MetadataOnly = &metadataOnly
 
+	// The target snapshots the source no longer has. They are collected here for the response header and
+	// deleted once the source's index header has passed the project check, so that a refresh the project
+	// refuses leaves them in place.
+	var deleteTargetSnapshots []instance.Instance
+
 	if args.Refresh {
 		// Get the remote snapshots on the source.
 		sourceSnapshots := offerHeader.GetSnapshots()
@@ -8278,12 +8666,8 @@ func (d *qemu) MigrateReceive(ctx context.Context, args instance.MigrateReceiveA
 		// Compare the two sets.
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable)
 
-		// Delete the extra local snapshots first.
 		for _, deleteTargetSnapshotIndex := range deleteTargetSnapshotIndexes {
-			err := targetSnapshots[deleteTargetSnapshotIndex].Delete(ctx, true, "", progressReporter)
-			if err != nil {
-				return err
-			}
+			deleteTargetSnapshots = append(deleteTargetSnapshots, targetSnapshots[deleteTargetSnapshotIndex])
 		}
 
 		// Only request to send the snapshots that need updating.
@@ -8458,18 +8842,58 @@ func (d *qemu) MigrateReceive(ctx context.Context, args instance.MigrateReceiveA
 
 		// A zero length Snapshots slice indicates volume only migration in
 		// VolumeTargetArgs. So if VolumeOnly was requested, do not populate them.
-		snapOps := []*operationlock.InstanceOperation{}
 		if args.Snapshots {
 			volTargetArgs.Snapshots = make([]string, 0, len(snapshots))
 			for _, snap := range snapshots {
 				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, *snap.Name)
+			}
+		}
 
-				// Only create snapshot instance DB records if not doing a cluster same-name move.
-				// As otherwise the DB records will already exist.
-				if args.ClusterMoveSourceName != d.name {
+		// The snapshots of the attached custom volumes are only listed in the source's index header, so the
+		// project check waits for it. The target snapshots are deleted after the checks, so that a refresh the
+		// project refuses leaves them in place, and before the snapshot records are created, as the source may
+		// have recreated a snapshot under the same name.
+		snapOps := []*operationlock.InstanceOperation{}
+		volTargetArgs.BeforeCreateSnapshots = func(srcInfo *migration.Info) error {
+			// A cluster move keeps the instance in its project, so its existing snapshots are kept even if
+			// the project has since blocked snapshot creation. The source writes the index header, so the
+			// custom volumes are checked again when they arrive.
+			if args.Snapshots && args.ClusterMoveSourceName == "" {
+				createsVolumeSnapshots, err := d.migrationCreatesCustomVolumeSnapshots(srcInfo)
+				if err != nil {
+					return err
+				}
+
+				if len(snapshots) > 0 || createsVolumeSnapshots {
+					err = limits.AllowSnapshotCreation(&d.project)
+					if err != nil {
+						return err
+					}
+				}
+			}
+
+			// Only create snapshot instance DB records if not doing a cluster same-name move.
+			// As otherwise the DB records will already exist.
+			var snapArgsList []db.InstanceArgs
+			if args.Snapshots && args.ClusterMoveSourceName != d.name && len(snapshots) > 0 {
+				// Validate received snapshots against the target project restrictions, fetched once.
+				snapChecker, err := newSnapshotImportChecker(ctx, d.state, d.project.Name)
+				if err != nil {
+					return err
+				}
+
+				snapArgsList = make([]db.InstanceArgs, 0, len(snapshots))
+				for _, snap := range snapshots {
 					snapArgs, err := instance.SnapshotProtobufToInstanceArgs(d.state, d, snap)
 					if err != nil {
 						return err
+					}
+
+					// The source writes the snapshot config, and a custom volume snapshot received with the
+					// instance gets a new UUID, so "volatile.attached_volumes" names none of them. A cluster
+					// move keeps the custom volume snapshots the key names.
+					if args.ClusterMoveSourceName == "" {
+						delete(snapArgs.Config, "volatile.attached_volumes")
 					}
 
 					// Ensure that snapshot and parent instance have the same storage pool in
@@ -8483,20 +8907,42 @@ func (d *qemu) MigrateReceive(ctx context.Context, args instance.MigrateReceiveA
 						}
 					}
 
-					// Create the snapshot instance.
-					_, snapInstOp, cleanup, err := instance.CreateInternal(ctx, d.state, *snapArgs, true)
-					if err != nil {
-						return fmt.Errorf("Failed creating instance snapshot record %q: %w", snapArgs.Name, err)
+					// Refuse a received snapshot that carries configuration or devices the
+					// target project forbids, rather than recording it unchecked.
+					if snapChecker != nil {
+						err = snapChecker.check(*snapArgs)
+						if err != nil {
+							return err
+						}
 					}
 
-					revert.Add(cleanup)
-					revert.Add(func() {
-						snapInstOp.Done(err)
-					})
-
-					snapOps = append(snapOps, snapInstOp)
+					snapArgsList = append(snapArgsList, *snapArgs)
 				}
 			}
+
+			for _, deleteTargetSnapshot := range deleteTargetSnapshots {
+				err := deleteTargetSnapshot.Delete(ctx, true, "", progressReporter)
+				if err != nil {
+					return err
+				}
+			}
+
+			for _, snapArgs := range snapArgsList {
+				// Create the snapshot instance.
+				_, snapInstOp, cleanup, err := instance.CreateInternal(ctx, d.state, snapArgs, true)
+				if err != nil {
+					return fmt.Errorf("Failed creating instance snapshot record %q: %w", snapArgs.Name, err)
+				}
+
+				revert.Add(cleanup)
+				revert.Add(func() {
+					snapInstOp.Done(err)
+				})
+
+				snapOps = append(snapOps, snapInstOp)
+			}
+
+			return nil
 		}
 
 		err = pool.CreateInstanceFromMigration(ctx, d, filesystemConn, volTargetArgs, progressReporter)
@@ -9267,7 +9713,10 @@ func (d *qemu) agentGetState() (*api.InstanceState, error) {
 
 // IsRunning returns whether or not the instance is running.
 func (d *qemu) IsRunning() bool {
-	return d.isRunningStatusCode(d.statusCode())
+	statusCode := d.statusCode()
+
+	// The QEMU process still exists in Error status, so it counts as running and only a forced stop removes it.
+	return d.isRunningStatusCode(statusCode) || statusCode == api.Error
 }
 
 // IsFrozen returns whether the instance frozen or not.
@@ -9652,6 +10101,16 @@ func (d *qemu) maxCPUs(cpuInfo *cpuTopology) (int, error) {
 	return maxCPUs, nil
 }
 
+// nicQueueMax is the maximum number of queues the kernel allows on a TAP device.
+const nicQueueMax = 256
+
+// nicQueueCount returns the number of NIC queues to use for the given number of vCPUs.
+// The number of queues is the same as the number of vCPUs, with a minimum of two queues
+// and capped at the maximum number of queues supported by the kernel.
+func nicQueueCount(cpuCount int) int {
+	return min(max(cpuCount, 2), nicQueueMax)
+}
+
 // cpuTopology takes the CPU limit and computes the QEMU CPU topology.
 func (d *qemu) cpuTopology(limit string) (*cpuTopology, error) {
 	topology := &cpuTopology{}
@@ -9664,6 +10123,11 @@ func (d *qemu) cpuTopology(limit string) (*cpuTopology, error) {
 	// Check if pinned or floating.
 	nrLimit, err := strconv.Atoi(limit)
 	if err == nil {
+		// Bound the vCPU count to avoid unbounded loops and allocations for stored configurations.
+		if nrLimit < 1 || nrLimit >= validate.MaxCPUSetValue {
+			return nil, fmt.Errorf("Invalid CPU limit %q (must be between 1 and %d)", limit, validate.MaxCPUSetValue-1)
+		}
+
 		// We're not dealing with a pinned setup.
 		topology.sockets = 1
 		topology.cores = nrLimit
@@ -9674,6 +10138,10 @@ func (d *qemu) cpuTopology(limit string) (*cpuTopology, error) {
 			numaNodeIDs, err := resources.ParseNumaNodeSet(d.expandedConfig["limits.cpu.nodes"])
 			if err != nil {
 				return nil, fmt.Errorf("Invalid NUMA node selection: %v", err)
+			}
+
+			if len(numaNodeIDs) == 0 {
+				return nil, fmt.Errorf("No NUMA nodes requested: %s", d.expandedConfig["limits.cpu.nodes"])
 			}
 
 			topology.vcpus = map[uint64]uint64{}
@@ -9702,14 +10170,19 @@ func (d *qemu) cpuTopology(limit string) (*cpuTopology, error) {
 		return topology, nil
 	}
 
-	// Get CPU topology.
-	cpus, err := resources.GetCPU()
+	// Expand the pins.
+	pins, err := resources.ParseCpuset(limit)
 	if err != nil {
 		return nil, err
 	}
 
-	// Expand the pins.
-	pins, err := resources.ParseCpuset(limit)
+	// An empty set (e.g. a reversed range such as "3-1") would result in an invalid topology.
+	if len(pins) == 0 {
+		return nil, fmt.Errorf("No CPUs requested: %s", limit)
+	}
+
+	// Get CPU topology.
+	cpus, err := resources.GetCPU()
 	if err != nil {
 		return nil, err
 	}
@@ -10278,6 +10751,25 @@ func (d *qemu) deviceDetachUSB(usbDev deviceConfig.USBDeviceItem) error {
 	return nil
 }
 
+// checkCPUsAvailable checks that the running VM can be given count vCPUs.
+func (d *qemu) checkCPUsAvailable(count int) error {
+	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, d.getMonitorEventHandler())
+	if err != nil {
+		return err
+	}
+
+	cpus, err := monitor.QueryHotpluggableCPUs()
+	if err != nil {
+		return fmt.Errorf("Failed querying hotpluggable CPUs: %w", err)
+	}
+
+	if count > len(cpus) {
+		return errors.New("Cannot allocate more CPUs than available")
+	}
+
+	return nil
+}
+
 func (d *qemu) setCPUs(count int) error {
 	if count == 0 {
 		return nil
@@ -10478,17 +10970,24 @@ func (d *qemu) generateAgentMountsFile() error {
 		return fmt.Errorf("Failed marshalling agent mounts to JSON: %w", err)
 	}
 
-	agentMountFile := filepath.Join(d.Path(), "config", "agent-mounts.json")
+	configRoot, err := d.OpenConfig()
+	if err != nil {
+		return fmt.Errorf("Failed opening instance config directory: %w", err)
+	}
+
+	defer func() { _ = configRoot.Close() }()
+
+	const agentMountFile = "agent-mounts.json"
 
 	// Check if agent mounts file already exists and if it matches the new one.
-	curAgentMountJSON, _ := os.ReadFile(agentMountFile)
+	curAgentMountJSON, _ := filesystem.ReadRegularFileInRoot(configRoot, agentMountFile)
 	if bytes.Equal(curAgentMountJSON, newAgentMountJSON) {
 		return nil // No change, nothing to do.
 	}
 
 	// Write the agent mount config.
 	d.logger.Debug("Writing agent mounts config", logger.Ctx{"file": agentMountFile})
-	err = os.WriteFile(agentMountFile, newAgentMountJSON, 0400)
+	err = filesystem.WriteRegularFileInRoot(configRoot, agentMountFile, newAgentMountJSON, 0400)
 	if err != nil {
 		return fmt.Errorf("Failed writing agent mounts file: %w", err)
 	}

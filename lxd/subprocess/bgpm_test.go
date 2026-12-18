@@ -3,135 +3,113 @@
 package subprocess
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v2"
 )
 
 func TestSignalHandling(t *testing.T) {
-	a := []string{"testscript/signal.sh"}
-	var file *os.File
-	p, err := NewProcess("sh", a, "testscript/signal_out.txt", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 
-	if err != nil {
-		t.Error("Failed process creation: ", err)
-	}
+	// Keep stdin open so the shell can block in read until a signal arrives.
+	input, keepOpen, err := os.Pipe()
+	require.NoError(t, err)
+	defer func() { _ = input.Close() }()
+	defer func() { _ = keepOpen.Close() }()
 
-	err = p.Start(context.Background())
-	if err != nil {
-		t.Error("Failed starting process ", err)
-	}
+	output, childOutput, err := os.Pipe()
+	require.NoError(t, err)
+	defer func() { _ = output.Close() }()
+	defer func() { _ = childOutput.Close() }()
 
-	time.Sleep(2 * time.Second)
+	p := NewProcessWithFds("sh", []string{"testscript/signal.sh"}, input, childOutput, nil)
+	err = p.Start(ctx)
+	require.NoError(t, err)
+	err = childOutput.Close()
+	require.NoError(t, err)
+
+	lines := bufio.NewScanner(output)
+	require.True(t, lines.Scan())
+	require.Equal(t, "Ready", lines.Text())
+
 	err = p.Reload()
-	if err != nil {
-		t.Error("Unable to Reload process: ", err)
-	}
+	require.NoError(t, err)
+	require.True(t, lines.Scan())
+	require.Equal(t, "Called with SIGHUP", lines.Text())
 
-	time.Sleep(2 * time.Second)
-	err = p.Signal(10)
-	if err != nil {
-		t.Error("Unable to Signal process: ", err)
-	}
+	err = p.Signal(int64(syscall.SIGUSR1))
+	require.NoError(t, err)
+	require.True(t, lines.Scan())
+	require.Equal(t, "Called with SIGUSR1", lines.Text())
 
-	ecode, err := p.Wait(context.Background())
-	if err == nil {
-		t.Error("Did not exit with an error")
-	} else if ecode != 1 {
-		t.Error("Exit code is not 1: ", ecode)
-	}
-
-	file, err = os.OpenFile("testscript/signal_out.txt", os.O_RDWR, 0644)
-	if err != nil {
-		t.Error("Could not open file ", err)
-	}
-
-	defer func() { _ = file.Close() }()
-
-	var text = make([]byte, 1024)
-	for {
-		_, err = file.Read(text)
-		// Break if finally arrived at end of file
-		if err == io.EOF {
-			break
-		}
-
-		// Break if error occurred
-		if err != nil && err != io.EOF {
-			t.Error("Error in reading file ", err)
-		}
-	}
-
-	if !strings.Contains(string(text), "Called with signal 1") {
-		t.Errorf("Reload failed. File output mismatch. Got %s", string(text))
-	}
-
-	if !strings.Contains(string(text), "Called with signal 10") {
-		t.Errorf("Signal failed. File output mismatch. Got %s", string(text))
-	}
-
-	err = os.Remove("testscript/signal_out.txt")
-	if err != nil {
-		t.Error("Could not delete file ", err)
-	}
+	code, err := p.Wait(ctx)
+	require.Error(t, err)
+	require.EqualValues(t, 1, code)
 }
 
 // tests newprocess, start, stop, save, import, restart, wait.
 func TestStopRestart(t *testing.T) {
-	a := []string{"testscript/stoprestart.sh"}
+	dir := t.TempDir()
+	done := filepath.Join(dir, "done")
+	saved := filepath.Join(dir, "process.yaml")
+	a := []string{"testscript/stoprestart.sh", done}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 
 	p, err := NewProcess("sh", a, "", "")
 	if err != nil {
-		t.Error("Failed process creation: ", err)
+		t.Fatal("Failed process creation: ", err)
 	}
 
-	err = p.Start(context.Background())
+	err = p.Start(ctx)
 	if err != nil {
-		t.Error("Failed starting process: ", err)
+		t.Fatal("Failed starting process: ", err)
 	}
 
 	err = p.Stop()
 	if err != nil {
-		t.Error("Failed stopping process: ", err)
+		t.Fatal("Failed stopping process: ", err)
 	}
 
-	err = p.Save("testscript/test2.yaml")
+	err = p.Save(saved)
 	if err != nil {
-		t.Error("Failed saving process: ", err)
+		t.Fatal("Failed saving process: ", err)
 	}
 
-	p, err = ImportProcess("testscript/test2.yaml")
+	p, err = ImportProcess(saved)
 	if err != nil {
-		t.Error("Failed importing process: ", err)
+		t.Fatal("Failed importing process: ", err)
 	}
 
-	err = p.Start(context.Background())
+	err = p.Start(ctx)
 	if err != nil {
-		t.Error("Failed starting process: ", err)
+		t.Fatal("Failed starting process: ", err)
 	}
 
-	err = p.Restart(context.Background())
+	err = p.Restart(ctx)
 	if err != nil {
-		t.Error("Failed restarting process: ", err)
+		t.Fatal("Failed restarting process: ", err)
 	}
 
-	exitcode, err := p.Wait(context.Background())
+	err = os.WriteFile(done, nil, 0600)
+	require.NoError(t, err)
+
+	exitcode, err := p.Wait(ctx)
 	if err != nil {
-		t.Error("Could not wait for process: ", err)
+		t.Fatal("Could not wait for process: ", err)
 	} else if exitcode != 0 {
 		t.Errorf("Exit code expected to be 0 but got %d", exitcode)
-	}
-
-	err = os.Remove("testscript/test2.yaml")
-	if err != nil {
-		t.Error("Could not delete file: ", err)
 	}
 }
 
@@ -164,7 +142,7 @@ func TestProcessStartWaitExit(t *testing.T) {
 
 	defer func() { _ = file.Close() }()
 
-	exp = "hello again\nwaiting now\n"
+	exp = "exiting with status 1\n"
 	// Read file, line by line
 	text = make([]byte, len(exp))
 	for {
@@ -180,7 +158,7 @@ func TestProcessStartWaitExit(t *testing.T) {
 	}
 
 	if string(text) != exp {
-		t.Errorf("File output mismatch Expected %s got %s", "hello again\nwaiting now\n", string(text))
+		t.Errorf("File output mismatch Expected %s got %s", exp, string(text))
 	}
 
 	// Cleanup
@@ -408,5 +386,64 @@ func TestImportOldFormat(t *testing.T) {
 	err = imp.Stop()
 	if err != nil {
 		t.Error("Failed stopping process imported from old-format file: ", err)
+	}
+}
+
+// TestNewProcessFromPID checks that a record of a process started outside of this package
+// only ever signals that process once imported.
+func TestNewProcessFromPID(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	err := cmd.Start()
+	if err != nil {
+		t.Fatal("Failed starting process: ", err)
+	}
+
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	record := NewProcessFromPID(cmd.Path, cmd.Args[1:], cmd.Process.Pid)
+	if record.StartTime == 0 || record.BootID == "" {
+		t.Fatal("Process identity was not recorded")
+	}
+
+	path := filepath.Join(t.TempDir(), "proc.yaml")
+	signal := func(record *Process) error {
+		err := record.Save(path)
+		if err != nil {
+			t.Fatal("Failed saving process: ", err)
+		}
+
+		imp, err := ImportProcess(path)
+		if err != nil {
+			t.Fatal("Failed importing process: ", err)
+		}
+
+		return imp.Signal(int64(syscall.SIGKILL))
+	}
+
+	// A record of an earlier process with the same PID must not reach the process.
+	record.StartTime--
+	err = signal(record)
+	if !errors.Is(err, ErrNotRunning) {
+		t.Fatal("Expected ErrNotRunning for a mismatched start time, got: ", err)
+	}
+
+	record.StartTime++
+	bootID := record.BootID
+	record.BootID = "00000000-dead-beef-0000-000000000000"
+	err = signal(record)
+	if !errors.Is(err, ErrNotRunning) {
+		t.Fatal("Expected ErrNotRunning for a mismatched boot ID, got: ", err)
+	}
+
+	// The record of the process itself must reach it.
+	record.BootID = bootID
+	err = signal(record)
+	if err != nil {
+		t.Fatal("Failed signaling process through its record: ", err)
+	}
+
+	err = cmd.Wait()
+	if err == nil {
+		t.Fatal("Expected process to have been killed")
 	}
 }

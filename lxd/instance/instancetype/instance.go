@@ -3,9 +3,11 @@ package instancetype
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -27,6 +29,44 @@ const (
 
 // ConfigVolatilePrefix indicates the prefix used for volatile config keys.
 const ConfigVolatilePrefix = "volatile."
+
+var seccompSyscallName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// IsSeccompSyscallList validates a `\n`-separated list of seccomp syscall rules as used by
+// security.syscalls.allow and security.syscalls.deny.
+// Each line must be a plain syscall rule. Section headers (e.g. "[all]") and the "notify" action are
+// rejected, as they would allow the list to alter the structure of the generated seccomp policy or
+// enable syscall interception that was not configured through the dedicated keys.
+func IsSeccompSyscallList(value string) error {
+	for line := range strings.SplitSeq(value, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		if strings.HasPrefix(line, "[") {
+			return fmt.Errorf("Section headers are not allowed in syscall lists: %q", line)
+		}
+
+		fields := strings.Fields(line)
+		if !seccompSyscallName.MatchString(fields[0]) {
+			return fmt.Errorf("Invalid syscall rule %q: must start with a syscall name", line)
+		}
+
+		switch strings.ToLower(fields[0]) {
+		case "allowlist", "denylist", "whitelist", "blacklist", "reject_force_umount":
+			return fmt.Errorf("Policy keywords are not allowed in syscall lists: %q", line)
+		}
+
+		for _, field := range fields[1:] {
+			if strings.EqualFold(field, "notify") {
+				return fmt.Errorf("The %q action is not allowed in syscall lists: %q", field, line)
+			}
+		}
+	}
+
+	return nil
+}
 
 // TargetClusterGroupPrefix indicates the prefix used for target cluster group names.
 const TargetClusterGroupPrefix = "@"
@@ -51,6 +91,36 @@ var ConfigKeyPrefixesAny = []string{"environment.", "user.", "image.", "cloud-in
 
 // ConfigKeyPrefixesContainer indicates valid prefixes for container configuration options.
 var ConfigKeyPrefixesContainer = []string{"linux.sysctl.", "limits.kernel."}
+
+// configKeyPrefixesLXC lists the configuration key prefixes whose suffix and value are written
+// directly into the LXC configuration file (as lxc.environment, lxc.sysctl.* and lxc.prlimit.*).
+var configKeyPrefixesLXC = []string{"environment.", "linux.sysctl.", "limits.kernel."}
+
+// validateLXCConfigValue checks that a value can be safely written into the LXC configuration file.
+// Control characters are refused because a line break would inject additional LXC configuration
+// and a NUL byte would truncate the value when passed to liblxc.
+func validateLXCConfigValue(value string) error {
+	if strings.ContainsFunc(value, unicode.IsControl) {
+		return errors.New("Value cannot contain control characters (including line breaks)")
+	}
+
+	return nil
+}
+
+// validateLXCConfigKeySuffix checks that a configuration key suffix can be safely written into the
+// LXC configuration file. In addition to control characters, "=" is refused because LXC splits each
+// configuration line on the first "=".
+func validateLXCConfigKeySuffix(suffix string) error {
+	if strings.ContainsFunc(suffix, unicode.IsControl) {
+		return errors.New("Key cannot contain control characters (including line breaks)")
+	}
+
+	if strings.Contains(suffix, "=") {
+		return errors.New(`Key cannot contain "="`)
+	}
+
+	return nil
+}
 
 // ValidName validates an instance name. There are different validation rules for instance snapshot names
 // so it takes an argument indicating whether the name is to be used for a snapshot or not.
@@ -787,7 +857,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: List of syscalls to allow
-	"security.syscalls.allow": validate.IsAny,
+	"security.syscalls.allow": IsSeccompSyscallList,
 
 	// lxdmeta:generate(entities=instance; group=security; key=security.syscalls.deny_default)
 	//
@@ -818,7 +888,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: List of syscalls to deny
-	"security.syscalls.deny": validate.IsAny,
+	"security.syscalls.deny": IsSeccompSyscallList,
 
 	// lxdmeta:generate(entities=instance; group=security; key=security.syscalls.intercept.bpf)
 	//
@@ -1303,7 +1373,9 @@ func ConfigKeyChecker(key string, instanceType Type) (func(value string) error, 
 		//  type: string
 		//  shortdesc: SR-IOV virtual function original MAC
 		if strings.HasSuffix(key, ".hwaddr") {
-			return validate.IsAny, nil
+			// Accept any hardware address format (Ethernet or InfiniBand) but require it to be
+			// a valid hardware address, as it may be written into config files (e.g. dnsmasq).
+			return validate.Optional(validate.IsNetworkHardwareAddress), nil
 		}
 
 		// lxdmeta:generate(entities=instance; group=volatile; key=volatile.<name>.last_state.vdpa.name)
@@ -1418,6 +1490,15 @@ func ConfigKeyChecker(key string, instanceType Type) (func(value string) error, 
 			return validate.IsAny, nil
 		}
 
+		// lxdmeta:generate(entities=instance; group=volatile; key=volatile.<name>.last_state.device)
+		// The sysfs path of the bus device behind a physical device that was moved into an instance.
+		// ---
+		//  type: string
+		//  shortdesc: Network device original bus device
+		if strings.HasSuffix(key, ".last_state.device") {
+			return validate.IsAny, nil
+		}
+
 		if strings.HasSuffix(key, ".uuid") {
 			return validate.IsAny, nil
 		}
@@ -1452,18 +1533,18 @@ func ConfigKeyChecker(key string, instanceType Type) (func(value string) error, 
 	//  type: string
 	//  liveupdate: yes
 	//  shortdesc: Free-form environment key/value
-	if strings.HasPrefix(key, "environment.") {
-		return func(val string) error {
-			if strings.Contains(val, "\n") {
-				return errors.New("Environment variables cannot contain line breaks")
-			}
+	for _, prefix := range configKeyPrefixesLXC {
+		suffix, found := strings.CutPrefix(key, prefix)
+		if !found {
+			continue
+		}
 
-			return nil
-		}, nil
-	}
+		err := validateLXCConfigKeySuffix(suffix)
+		if err != nil {
+			return nil, fmt.Errorf("Invalid configuration key %q: %w", key, err)
+		}
 
-	if (instanceType == Any || instanceType == Container) && strings.HasPrefix(key, "linux.sysctl.") {
-		return validate.IsAny, nil
+		return validateLXCConfigValue, nil
 	}
 
 	// lxdmeta:generate(entities=instance; group=miscellaneous; key=image.*)

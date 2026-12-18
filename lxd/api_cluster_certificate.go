@@ -219,6 +219,14 @@ func updateClusterCertificate(ctx context.Context, s *state.State, gateway *clus
 	s.Endpoints.NetworkUpdateCert(cert)
 	gateway.NetworkUpdateCert(cert)
 
+	// LoadClusterCert also reloads the CA and revocation list from disk. Refreshing the identity cache closes any
+	// connections whose certificate they no longer accept.
+	if r != nil {
+		authConnRelease(r.Context())
+	}
+
+	s.UpdateIdentityCache()
+
 	// Resolve warning of this type
 	_ = warnings.ResolveWarningsByLocalNodeAndType(s.DB.Cluster, warningtype.UnableToUpdateClusterCertificate)
 

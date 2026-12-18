@@ -40,3 +40,31 @@ func Test_CompareConfigs(t *testing.T) {
 	err := util.CompareConfigs(config1, config2, []string{"foo"})
 	assert.NoError(t, err)
 }
+
+func TestChangedConfigKeys(t *testing.T) {
+	tests := []struct {
+		name      string
+		oldConfig map[string]string
+		newConfig map[string]string
+		want      []string
+	}{
+		{
+			name:      "Changed, removed and added keys",
+			oldConfig: map[string]string{"same": "a", "changed": "a", "removed": "a"},
+			newConfig: map[string]string{"same": "a", "changed": "b", "added": "a"},
+			want:      []string{"changed", "removed", "added"},
+		},
+		{
+			name:      "A missing key equals an empty value",
+			oldConfig: map[string]string{"cleared": ""},
+			newConfig: map[string]string{"added": ""},
+			want:      []string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.ElementsMatch(t, tt.want, util.ChangedConfigKeys(tt.oldConfig, tt.newConfig))
+		})
+	}
+}

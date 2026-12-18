@@ -1,14 +1,27 @@
 name: Install LXD build dependencies
 description: Installs LXD build dependencies
 
+inputs:
+  unit-tests:
+    description: Install xdelta3 for the SimpleStreams unit tests
+    default: "false"
+    required: false
+
 runs:
   using: composite
   steps:
     - name: Installs LXD build dependencies
       shell: bash
+      env:
+        UNIT_TESTS: ${{ inputs.unit-tests }}
       run: |
         set -eux
         sudo timeout 10m apt-get update
+
+        extra_packages=()
+        if [ "${UNIT_TESTS}" = "true" ]; then
+          extra_packages+=(xdelta3)
+        fi
 
         sudo timeout 10m apt-get install --no-install-recommends -y \
           autoconf \
@@ -30,7 +43,8 @@ runs:
           ninja-build \
           pkg-config \
           python3-venv \
-          shellcheck
+          shellcheck \
+          "${extra_packages[@]}"
 
         # reclaim some space
         sudo apt-get clean

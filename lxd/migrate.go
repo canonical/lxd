@@ -16,11 +16,33 @@ import (
 	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/instance"
+	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
+	"github.com/canonical/lxd/lxd/project/limits"
+	"github.com/canonical/lxd/lxd/response"
+	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/shared/api"
 )
+
+// denyRestrictedPushModeMigration denies a push mode migration from a restricted project unless the target is a
+// configured cluster link, because push mode makes this server connect to the target URL. It returns nil when the
+// migration is allowed.
+func denyRestrictedPushModeMigration(r *http.Request, s *state.State, operationURL string, certificatePEM string, projectConfigs ...map[string]string) response.Response {
+	err := limits.AllowPushModeMigration(projectConfigs...)
+	if err == nil {
+		return nil
+	}
+
+	pushErr := cluster.AllowRestrictedPushMigration(r.Context(), s, operationURL, certificatePEM)
+	if pushErr != nil {
+		return response.Forbidden(fmt.Errorf("%w: %w", err, pushErr))
+	}
+
+	return nil
+}
 
 type migrationFields struct {
 	controlLock sync.Mutex
@@ -101,6 +123,14 @@ func (c *migrationFields) disconnect() {
 	}
 }
 
+// abort closes the migration connections without a control message, so that a cancelled migration stops without
+// first connecting to its peer.
+func (c *migrationFields) abort() {
+	for _, conn := range c.conns {
+		conn.Close()
+	}
+}
+
 func (c *migrationFields) sendControl(err error) {
 	c.controlLock.Lock()
 	conn, _ := c.conns[api.SecretNameControl].WebSocket(context.TODO())
@@ -138,6 +168,9 @@ type migrationSourceWs struct {
 
 	clusterMoveSourceName string
 	diskVolumesMode       string
+
+	// instOp is the instance operation already held by the caller, if any. The caller releases it.
+	instOp *operationlock.InstanceOperation
 
 	pushCertificate  string
 	pushOperationURL string

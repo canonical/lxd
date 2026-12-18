@@ -10,6 +10,7 @@ github.com/canonical/lxd/shared/simplestreams
 github.com/canonical/lxd/shared/tcp
 github.com/canonical/lxd/shared/termios
 github.com/canonical/lxd/shared/units
+github.com/canonical/lxd/shared/validate
 github.com/canonical/lxd/shared/version
 github.com/canonical/lxd/shared/ws
 github.com/cespare/xxhash/v2
@@ -25,6 +26,7 @@ github.com/golang-jwt/jwt/v5
 github.com/google/uuid
 github.com/gorilla/securecookie
 github.com/gorilla/websocket
+github.com/kballard/go-shellquote
 github.com/kr/fs
 github.com/muhlemmer/gu
 github.com/pkg/sftp
@@ -66,6 +68,7 @@ go.opentelemetry.io/otel/trace
 go.opentelemetry.io/otel/trace/embedded
 go.opentelemetry.io/otel/trace/internal/telemetry
 go.opentelemetry.io/otel/trace/noop
+go.yaml.in/yaml/v2
 golang.org/x/crypto/blowfish
 golang.org/x/crypto/chacha20
 golang.org/x/crypto/cryptobyte

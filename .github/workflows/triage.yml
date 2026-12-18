@@ -149,11 +149,11 @@ jobs:
           fi
 
           if [[ "${#embargo_labels[@]}" -ne 1 ]]; then
-            fail "The pull request must have exactly one embargo-YYYY-MM-DD or embargo-no-date label."
+            fail "The pull request must have exactly one embargo-YYYY-MM-DD label."
           fi
 
           if [[ "${embargo_labels[0]}" == "embargo-no-date" ]]; then
-            exit 0
+            fail "Pull requests labeled embargo-no-date cannot be merged until an embargo wave is scheduled."
           fi
 
           if [[ -z "${CURRENT_EMBARGO_WAVE}" ]]; then

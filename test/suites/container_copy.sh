@@ -81,19 +81,21 @@ do_copy() {
   [ "$(lxc config get c2 volatile.idmap.next)" = "${c2_idmap_next_before}" ]
   [ "$(lxc config get c2 volatile.last_state.power)" = "${c2_last_state_power_before}" ]
 
-  # This will create snapshot c1/snap0
+  # This will create snapshot c1/snap0 (with /root/testfile1 only) and c1/snap1 (with /root/testfile1 and /root/snap1file).
   lxc storage volume set "${source_pool}" container/c1 user.foo=snap0
   lxc snapshot c1
+  lxc exec c1 -- touch /root/snap1file
   lxc storage volume set "${source_pool}" container/c1 user.foo=snap1
   lxc snapshot c1
   lxc storage volume set "${source_pool}" container/c1 user.foo=main
 
-  # Remove the testfile from c1 and refresh again
-  lxc exec c1 -- rm /root/testfile1
+  # Remove the snapshot files from live c1 so its contents diverge from both snapshots, then refresh.
+  lxc exec c1 -- rm /root/testfile1 /root/snap1file
   # shellcheck disable=2086
   lxc copy c1 c2 --refresh --instance-only ${targetPoolFlag}
   lxc start c2
   ! lxc exec c2 -- test -f /root/testfile1 || false
+  ! lxc exec c2 -- test -f /root/snap1file || false
   lxc stop -f c1 c2
 
   # Check whether snapshot c2/snap0 has been created
@@ -117,7 +119,104 @@ do_copy() {
   ! lxc config show c2/snap2 || false
   ! lxc storage volume show "${target_pool}" container/c2/snap2 || false
 
-  lxc delete c1 c2
+  sub_test "Reject snapshot with disallowed metadata entry on copy and refresh"
+  lxc start c1
+  local c1_templates_dir
+  c1_templates_dir="$(realpath "${LXD_DIR}/containers/c1")/templates"
+  mkdir -p "${c1_templates_dir}"
+  ln -s /etc/shadow "${c1_templates_dir}/evil.tpl"
+  lxc snapshot c1 snap-bad
+  rm -f "${c1_templates_dir}/evil.tpl"
+  lxc stop -f c1
+
+  local copy_err
+  # shellcheck disable=2086
+  if copy_err="$(lxc copy c1 c-bad-copy ${targetPoolFlag} 2>&1)"; then
+    echo "ERROR: Copying an instance with a disallowed entry in snapshot metadata unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${copy_err}" | grep -qF "disallowed entries"
+  ! lxc info c-bad-copy || false
+  ! lxc storage volume show "${target_pool}" container/c-bad-copy || false
+  ! lxc storage volume show "${target_pool}" container/c-bad-copy/snap-bad || false
+  [ ! -e "${LXD_DIR}/storage-pools/${target_pool}/containers/c-bad-copy" ]
+  [ ! -e "${LXD_DIR}/storage-pools/${target_pool}/containers-snapshots/c-bad-copy/snap-bad" ]
+
+  # shellcheck disable=2086
+  if copy_err="$(lxc copy c1 c2 --refresh ${targetPoolFlag} 2>&1)"; then
+    echo "ERROR: Refreshing an instance with a disallowed entry in snapshot metadata unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${copy_err}" | grep -qF "disallowed entries"
+  lxc info c2
+  lxc storage volume show "${target_pool}" container/c2
+  lxc config show c2/snap0
+  lxc config show c2/snap1
+  lxc storage volume show "${target_pool}" container/c2/snap0
+  lxc storage volume show "${target_pool}" container/c2/snap1
+  ! lxc config show c2/snap-bad || false
+  ! lxc storage volume show "${target_pool}" container/c2/snap-bad || false
+  [ ! -e "${LXD_DIR}/storage-pools/${target_pool}/containers-snapshots/c2/snap-bad" ]
+  lxc delete c1/snap-bad
+
+  sub_test "Strip disallowed metadata entries left by a failed refresh"
+  # A tree whose path exceeds PATH_MAX, sorted before the disallowed entry, makes the refresh fail part way.
+  local deep_name c2_path
+  deep_name="$(printf 'a%.0s' {1..243})"
+  c2_path="$(realpath "${LXD_DIR}/containers/c2")"
+  lxc start c1
+  (
+    cd "${c1_templates_dir}/.." || exit 1
+    for _ in $(seq 17); do
+      mkdir "${deep_name}"
+      cd "${deep_name}" || exit 1
+    done
+  )
+  ln -s /etc/shadow "${c1_templates_dir}/evil.tpl"
+  lxc stop -f c1
+
+  # shellcheck disable=2086
+  if lxc copy c1 c2 --refresh --instance-only ${targetPoolFlag}; then
+    echo "ERROR: Refreshing an instance with an over-long path in its metadata unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  [ ! -L "${c2_path}/templates/evil.tpl" ]
+
+  lxc start c1
+  rm -rf "${c1_templates_dir:?}/../${deep_name}" "${c1_templates_dir}/evil.tpl"
+  lxc stop -f c1
+  rm -rf "${c2_path:?}/${deep_name}"
+
+  sub_test "Copied and refreshed snapshots preserve their own filesystem contents"
+  # Copy c1 with its snapshots into a fresh container c3 and check snapshot contents on both c3 (copy) and c2 (refresh).
+  # shellcheck disable=2086
+  lxc copy c1 c3 ${targetPoolFlag}
+
+  for target_inst in c3 c2; do
+    lxc start "${target_inst}"
+    ! lxc exec "${target_inst}" -- test -f /root/testfile1 || false
+    ! lxc exec "${target_inst}" -- test -f /root/snap1file || false
+    lxc stop -f "${target_inst}"
+
+    # Restore from newest to oldest and remove snap1 first so backends like ZFS can roll back to snap0.
+    lxc restore "${target_inst}" snap1
+    lxc start "${target_inst}"
+    lxc exec "${target_inst}" -- test -f /root/testfile1
+    lxc exec "${target_inst}" -- test -f /root/snap1file
+    lxc stop -f "${target_inst}"
+    lxc delete "${target_inst}/snap1"
+
+    lxc restore "${target_inst}" snap0
+    lxc start "${target_inst}"
+    lxc exec "${target_inst}" -- test -f /root/testfile1
+    ! lxc exec "${target_inst}" -- test -f /root/snap1file || false
+    lxc stop -f "${target_inst}"
+  done
+
+  lxc delete c1 c2 c3
 }
 
 test_container_copy_start() {
@@ -246,6 +345,9 @@ test_container_copy_start() {
   lxc copy c1 cls:c1 --target node1
   lxc snapshot cls:c1
 
+  # Keep a source on node1 for copies requested through node2 and placed on node3.
+  LXD_DIR="${LXD_ONE_DIR}" lxc copy c1 c-redirect-source --target node1
+
   # When the server decides to use copy instead of migration, the mode is ignored.
   # This is the case when using a remote pool.
   for mode in pull push relay; do
@@ -265,26 +367,21 @@ test_container_copy_start() {
 
     LXD_DIR="${LXD_ONE_DIR}" lxc delete -f c2
 
-    # Create an instance on the first cluster member.
-    # Then test if an instance copy triggered on another cluster gets redirected to the source cluster member.
-    # In addition force the placement on a third cluster member different than the source/trigger to also cause a move of the instance.
-    LXD_DIR="${LXD_ONE_DIR}" lxc copy c1 c2 --target node1
-
     echo "==> Check the instance copy can be triggered from any other member than the source with a final placement on a different member"
-    LXD_DIR="${LXD_TWO_DIR}" lxc copy c2 c3 --target node3 --mode "${mode}" --start
+    LXD_DIR="${LXD_TWO_DIR}" lxc copy c-redirect-source c3 --target node3 --mode "${mode}" --start
 
-    echo "==> Check the instance was placed on node2"
+    echo "==> Check the instance was placed on node3"
     LXD_DIR="${LXD_ONE_DIR}" lxc info c3 | grep -xF "Location: node3"
 
     echo "==> Check the copied container is running"
     [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c s c3)" = "RUNNING" ]
 
-    LXD_DIR="${LXD_ONE_DIR}" lxc delete -f c2 c3
+    LXD_DIR="${LXD_ONE_DIR}" lxc delete -f c3
   done
 
   # Cleanup
   lxc delete -f c1
-  lxc delete -f cls:c1
+  lxc delete -f cls:c1 cls:c-redirect-source
   lxc remote remove cls
   lxc config set core.https_address "${old_address}"
   lxc network delete foo

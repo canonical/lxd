@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"crypto/x509"
 	"net/http"
 	"slices"
@@ -56,6 +57,32 @@ func getCerts(mu *sync.RWMutex, m map[string]*x509.Certificate, fingerprints ...
 	}
 
 	return out
+}
+
+// HasClientOrMetricsCertWithKey reports whether a client or metrics certificate in the cache shares the given
+// DER-encoded SubjectPublicKeyInfo. It lets authentication detect that a presented certificate belongs to an existing
+// trust store entry even when its fingerprint differs (for example a re-encoded certificate with the same key), so a
+// restricted or metrics-only identity cannot be promoted to an unrestricted CA (PKI) client.
+func (c *Cache) HasClientOrMetricsCertWithKey(subjectPublicKeyInfo []byte) bool {
+	for _, pair := range []struct {
+		mu    *sync.RWMutex
+		certs map[string]*x509.Certificate
+	}{
+		{&c.clientCertificatesMu, c.clientCertificates},
+		{&c.metricsCertificatesMu, c.metricsCertificates},
+	} {
+		pair.mu.RLock()
+		for _, cert := range pair.certs {
+			if bytes.Equal(cert.RawSubjectPublicKeyInfo, subjectPublicKeyInfo) {
+				pair.mu.RUnlock()
+				return true
+			}
+		}
+
+		pair.mu.RUnlock()
+	}
+
+	return false
 }
 
 // GetSecret returns the secret of a bearer identity by their UUID.

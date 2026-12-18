@@ -231,7 +231,17 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	_, apiOperation := op.RenderFullWithoutProgress()
+	// Check if the caller is sufficiently privileged to view operation secrets. This is only for admins.
+	// We equate this to can_edit on server (which is also required for operation deletion if not the requestor).
+	var canViewSecrets bool
+	err = s.Authorizer.CheckPermission(r.Context(), entity.ServerURL(), auth.EntitlementCanEdit)
+	if err == nil {
+		canViewSecrets = true
+	} else if !auth.IsDeniedError(err) {
+		return response.SmartError(err)
+	}
+
+	_, apiOperation := op.RenderFullWithoutProgress(canViewSecrets)
 
 	// If recursion > 0 the child count will be set when rendering the operation.
 	// Otherwise we need to set it because we didn't load the children.
@@ -517,6 +527,16 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(fmt.Errorf("Failed checking caller access to server operations: %w", err))
 	}
 
+	// Check if the caller is sufficiently privileged to view operation secrets. This is only for admins.
+	// We equate this to can_edit on server (which is also required for operation deletion if not the requestor).
+	var canViewSecrets bool
+	err = s.Authorizer.CheckPermission(r.Context(), entity.ServerURL(), auth.EntitlementCanEdit)
+	if err == nil {
+		canViewSecrets = true
+	} else if !auth.IsDeniedError(err) {
+		return response.SmartError(err)
+	}
+
 	recursion, _ := util.IsRecursionRequest(r)
 
 	// Map of parent operations keyed by the operation ID.
@@ -587,10 +607,10 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 	for _, op := range ops {
 		var apiOp *api.OperationFull
 		if recursion >= 2 {
-			_, apiOp = op.RenderFullWithoutProgress()
+			_, apiOp = op.RenderFullWithoutProgress(canViewSecrets)
 		} else {
 			// If not recursive, set the child count.
-			_, retOp := op.RenderWithoutProgress()
+			_, retOp := op.RenderWithoutProgress(canViewSecrets)
 			retOp.ChildCount = childCounts[op.ID()]
 			apiOp = &api.OperationFull{Operation: *retOp}
 		}

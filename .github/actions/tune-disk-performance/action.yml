@@ -17,8 +17,16 @@ runs:
         # disable dpkg from calling sync()
         echo "force-unsafe-io" | sudo tee /etc/dpkg/dpkg.cfg.d/force-unsafe-io
 
-        # udisks2 makes various disk properties changable by non-root users via polkit.
-        # It also comes with udev rules that might interfere with some of our disk interactions.
+        # Prevent D-Bus activation of udisks2 and keep its udev probes away
+        # from the device-mapper devices created during storage tests.
         # See https://openzfs.github.io/openzfs-docs/Project%20and%20Community/FAQ.html#udisks2-creating-dev-mapper-entries-for-zvol-linux
-        # It's also known to sometimes crash when running on GHA runners.
-        sudo apt-get remove -y udisks2 || true
+        load_state="$(systemctl show --property=LoadState --value udisks2.service)"
+        if [ "${load_state}" != "not-found" ]; then
+          sudo systemctl mask --runtime --now udisks2.service
+          sudo mkdir -p /run/udev/rules.d
+          for rule in /usr/lib/udev/rules.d/*udisks*.rules; do
+            [ -f "${rule}" ] || continue
+            sudo ln -sf /dev/null "/run/udev/rules.d/${rule##*/}"
+          done
+          sudo udevadm control --reload
+        fi

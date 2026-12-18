@@ -2,9 +2,11 @@ package zone
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/miekg/dns"
 
@@ -42,8 +44,13 @@ func (d *zone) AddRecord(ctx context.Context, req api.NetworkZoneRecordsPost) er
 	//  required: no
 	//  shortdesc: User-provided free-form key/value pairs
 
+	err := validateZoneFileName(req.Name + "." + d.info.Name)
+	if err != nil {
+		return fmt.Errorf("Invalid record name %q: %w", req.Name, err)
+	}
+
 	// Validate.
-	err := d.validateRecordConfig(req.NetworkZoneRecordPut)
+	err = d.validateRecordConfig(req.NetworkZoneRecordPut)
 	if err != nil {
 		return err
 	}
@@ -215,9 +222,30 @@ func (d *zone) validateEntries(info api.NetworkZoneRecordPut) error {
 			return fmt.Errorf("TTL value %d exceeds the maximum allowed value of %d", entry.TTL, uint64(math.MaxUint32))
 		}
 
-		_, err := dns.NewRR(fmt.Sprintf("record %d IN %s %s", entry.TTL, entry.Type, entry.Value))
+		// The entry is written into the zone file as one line, which must hold exactly one record.
+		// A line break could add a directive such as "$ORIGIN", which the parser applies without returning a record.
+		if strings.ContainsAny(entry.Type+entry.Value, "\r\n") {
+			return errors.New("Bad zone record entry: Must not contain line breaks")
+		}
+
+		zp := dns.NewZoneParser(strings.NewReader(fmt.Sprintf("record %d IN %s %s\n", entry.TTL, entry.Type, entry.Value)), ".", "")
+		records := 0
+		for records < 2 {
+			_, ok := zp.Next()
+			if !ok {
+				break
+			}
+
+			records++
+		}
+
+		err := zp.Err()
 		if err != nil {
 			return fmt.Errorf("Bad zone record entry: %w", err)
+		}
+
+		if records != 1 {
+			return errors.New("Bad zone record entry: Must be exactly one record")
 		}
 
 		entryID := entry.Type + "/" + entry.Value

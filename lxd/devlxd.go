@@ -397,6 +397,15 @@ func devLXDEventsGetHandler(d *Daemon, r *http.Request) response.Response {
 		typeStr = "config,device"
 	}
 
+	// Keep each known event type once, as every event is matched against the whole list.
+	requestedTypes := strings.Split(typeStr, ",")
+	types := []string{}
+	for _, entry := range []string{"config", "device"} {
+		if slices.Contains(requestedTypes, entry) {
+			types = append(types, entry)
+		}
+	}
+
 	// Wrap into manual response because http writer is required to stream the event to the client.
 	return response.ManualResponse(func(w http.ResponseWriter) error {
 		var listenerConnection events.EventListenerConnection
@@ -435,7 +444,7 @@ func devLXDEventsGetHandler(d *Daemon, r *http.Request) response.Response {
 			resp = response.DevLXDResponse(http.StatusOK, "", "raw")
 		}
 
-		listener, err := d.State().DevlxdEvents.AddListener(inst.ID(), listenerConnection, strings.Split(typeStr, ","))
+		listener, err := d.State().DevlxdEvents.AddListener(inst.ID(), listenerConnection, types)
 		if err != nil {
 			return api.StatusErrorf(http.StatusInternalServerError, "internal server error")
 		}
@@ -543,6 +552,9 @@ func registerDevLXDEndpoint(d *Daemon, apiRouter *http.ServeMux, apiVersion stri
 
 		// Track request metrics
 		metrics.TrackStartedRequest(r, ep.MetricsType)
+
+		// Limit the request body size. No devLXD endpoint accepts large uploads.
+		limitRequestBody(w, r, nil)
 
 		// Indicate whether the devLXD is being accessed over vsock. This allows the handler
 		// to determine the correct response type. The responses over vsock are always
@@ -730,7 +742,7 @@ func allowDevLXDPermission(entityType entity.Type, entitlement auth.Entitlement,
 		}
 
 		// Validate whether the user has the needed permission.
-		err = s.Authorizer.CheckPermission(r.Context(), entityURL, entitlement)
+		err = checkRequestPermission(s, r, entityURL, entitlement)
 		if err != nil {
 			return response.DevLXDErrorResponse(err)
 		}

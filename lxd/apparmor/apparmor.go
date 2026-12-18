@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared"
@@ -27,13 +29,19 @@ const (
 
 var aaPath = shared.VarPath("security", "apparmor")
 
+// wrapCommand configures cmd to enter the named profile using the daemon's aa-exec executable.
+func wrapCommand(sysOS *sys.OS, cmd *exec.Cmd, profileName string) {
+	cmd.Args = append([]string{"aa-exec", "-p", profileName, "--"}, cmd.Args...)
+	cmd.Path = sysOS.AppArmorExecPath
+}
+
 // runApparmor runs the relevant AppArmor command.
 func runApparmor(sysOS *sys.OS, command string, name string) error {
 	if !sysOS.AppArmorAvailable {
 		return nil
 	}
 
-	_, err := shared.RunCommand(context.TODO(), "apparmor_parser", []string{
+	_, err := shared.RunCommand(context.TODO(), sysOS.AppArmorParserPath, []string{
 		command,
 		"--write-cache", "--cache-loc", sysOS.AppArmorCacheLoc,
 		filepath.Join(aaPath, "profiles", name),
@@ -54,6 +62,15 @@ func escapeRulePaths(paths []string) []string {
 	}
 
 	return escaped
+}
+
+// validateRulePath rejects control characters, so a rule never depends on how the parser reads them inside quotes.
+func validateRulePath(path string) error {
+	if strings.ContainsFunc(path, unicode.IsControl) {
+		return fmt.Errorf("Path %q contains control characters", path)
+	}
+
+	return nil
 }
 
 // originToken matches $ORIGIN like the dynamic loader, which ignores it when followed by an identifier character.
@@ -281,16 +298,59 @@ func deleteProfile(sysOS *sys.OS, fullName string, name string) error {
 		return err
 	}
 
-	cachePath := filepath.Join(sysOS.AppArmorCacheDir, name)
-	err = os.Remove(cachePath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("Failed removing %q: %w", cachePath, err)
+	err = removeFileInDir(sysOS.AppArmorCacheDir, name)
+	if err != nil {
+		return err
 	}
 
-	profilePath := filepath.Join(aaPath, "profiles", name)
-	err = os.Remove(profilePath)
+	return removeProfileFile(name)
+}
+
+// writeProfile writes content to the named file in the profiles directory, unless it already has that content.
+// The name can't lead outside of the profiles directory.
+func writeProfile(name string, content string) error {
+	root, err := os.OpenRoot(filepath.Join(aaPath, "profiles"))
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	current, err := root.ReadFile(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("Failed removing %q: %w", profilePath, err)
+		return err
+	}
+
+	// Rewriting an unchanged profile would update its mtime and invalidate AppArmor's binary policy cache.
+	if err == nil && string(current) == content {
+		return nil
+	}
+
+	return root.WriteFile(name, []byte(content), 0600)
+}
+
+// removeProfileFile removes the named file from the profiles directory.
+// The name can't lead outside of the profiles directory.
+func removeProfileFile(name string) error {
+	return removeFileInDir(filepath.Join(aaPath, "profiles"), name)
+}
+
+// removeFileInDir removes the named file from dir, if both exist. The name can't lead outside of dir.
+func removeFileInDir(dir string, name string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	err = root.Remove(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("Failed removing %q: %w", filepath.Join(dir, name), err)
 	}
 
 	return nil

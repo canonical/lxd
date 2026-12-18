@@ -37,14 +37,13 @@ test_database_no_disk_space() {
   local LXD_NOSPACE_DIR
   LXD_NOSPACE_DIR="$(mktemp -d -p "${TEST_DIR}" XXX)"
 
-  # Mount a tmpfs with limited space in the global database directory and create
-  # a very big file in it, which will eventually cause database transactions to
-  # fail.
+  # Mount a tmpfs with limited space in the global database directory. A big file
+  # takes the free space, so dqlite runs out of space when it grows its log and
+  # database transactions fail.
   GLOBAL_DB_DIR="${LXD_NOSPACE_DIR}/database/global"
   BIG_FILE="${GLOBAL_DB_DIR}/bigfile"
   mkdir -p "${GLOBAL_DB_DIR}"
   mount -t tmpfs -o size=16M tmpfs "${GLOBAL_DB_DIR}"
-  fallocate -l 2M "${BIG_FILE}"
 
   spawn_lxd "${LXD_NOSPACE_DIR}" true
 
@@ -55,25 +54,33 @@ test_database_no_disk_space() {
 
     lxc init --empty c
 
-    # Set a custom user property with a big value, so we eventually eat up all
-    # available disk space in the database directory.
+    # A 256KiB value keeps each request below the request body size limit but
+    # still fills a database log segment quickly.
     DATA="${LXD_NOSPACE_DIR}/data"
     head -c 262144 < /dev/zero | tr '\0' '\141' > "${DATA}"
-    for i in $(seq 20); do
-        if ! lxc config set c "user.prop${i}" - < "${DATA}"; then
+
+    # Take the free space in the database directory. cat stops with a non-zero
+    # status when the tmpfs is full.
+    ! cat /dev/zero > "${BIG_FILE}" || false
+
+    # Overwrite one key so the config stays small while dqlite appends every
+    # write to its log. A write fails once dqlite must grow the log and finds no
+    # free space. A unique prefix makes each value different.
+    for i in $(seq 200); do
+        if ! printf 'v%d' "${i}" | cat - "${DATA}" | lxc config set c user.prop -; then
             break
         fi
     done
 
-    # Ensure the for loop broke out early due to `lxc config set` failing.
-    [ "${i}" -lt 20 ]
+    # Make sure the loop stopped early because `lxc config set` failed.
+    [ "${i}" -lt 200 ]
 
-    # Commands that involve writing to the database keep failing.
-    ! lxc config set c "user.propY" - < "${DATA}" || false
+    # Commands that write to the database keep failing.
+    ! lxc config set c user.prop - < "${DATA}" || false
 
     # Removing the big file makes the database happy again.
     rm "${BIG_FILE}"
-    lxc config set c "user.propZ" - < "${DATA}"
+    lxc config set c user.prop - < "${DATA}"
     lxc delete c
   )
 

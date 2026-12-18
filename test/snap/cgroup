@@ -215,21 +215,16 @@ lxc exec c1 -- iperf3 -t 3 -R -c "${IP}" -J > iperf.json
 I1=$(($(jq .end.sum_sent.bits_per_second < iperf.json | cut -d. -f1)/1024/1024))
 echo "Throughput before limits: ${E1}Mbps / ${I1}Mbps"
 
-# linux-image-kvm doesn't support setting limits.egress/limits.ingress
-if uname -r | grep -- "-kvm$"; then
-    echo "The -kvm kernel flavor does not have the required extra modules to test limits.egress/limits.ingress"
-else
-    lxc config device override c1 eth0 limits.egress=50Mbit limits.ingress=200Mbit
-    lxc exec c1 -- iperf3 -t 3 -c "${IP}" -J > iperf.json
-    E2=$(($(jq .end.sum_sent.bits_per_second < iperf.json | cut -d. -f1)/1024/1024))
-    lxc exec c1 -- iperf3 -t 3 -R -c "${IP}" -J > iperf.json
-    I2=$(($(jq .end.sum_sent.bits_per_second < iperf.json | cut -d. -f1)/1024/1024))
-    echo "Throughput after limits: ${E2}Mbps / ${I2}Mbps"
-    [ "${E2}" -le "50" ]
-    [ "${I2}" -le "200" ]
+lxc config device override c1 eth0 limits.egress=50Mbit limits.ingress=200Mbit
+lxc exec c1 -- iperf3 -t 3 -c "${IP}" -J > iperf.json
+E2=$(($(jq .end.sum_sent.bits_per_second < iperf.json | cut -d. -f1)/1024/1024))
+lxc exec c1 -- iperf3 -t 3 -R -c "${IP}" -J > iperf.json
+I2=$(($(jq .end.sum_sent.bits_per_second < iperf.json | cut -d. -f1)/1024/1024))
+echo "Throughput after limits: ${E2}Mbps / ${I2}Mbps"
+[ "${E2}" -le "50" ]
+[ "${I2}" -le "200" ]
 
-    lxc config device set c1 eth0 limits.egress= limits.ingress=
-fi
+lxc config device set c1 eth0 limits.egress= limits.ingress=
 
 kill -9 "${iperf_pid}"
 wait "${iperf_pid}" 2>/dev/null || true

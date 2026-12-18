@@ -182,6 +182,22 @@ test_metrics() {
     lxc delete v4 --project foo2
   fi
 
+  echo "==> Guest controlled interface names cannot forge metrics"
+  c1_pid="$(lxc query /1.0/instances/c1/state | jq --exit-status '.pid')"
+  nsenter -n -t "${c1_pid}" -- ip link add 'a",forged="1' type dummy # An unescaped quote would close the label and forge another.
+  nsenter -n -t "${c1_pid}" -- ip link add "$(printf 'bad\xffname')" type dummy # Invalid names must be dropped before JSON encoding.
+  nsenter -n -t "${c1_pid}" -- ip link add "$(printf 'bad\xfename')" type dummy # Replacing the bad byte would collide with the name above.
+  lxd forknet info -- "${c1_pid}" -1 | jq --exit-status 'with_entries(select(.key | startswith("bad"))) | length == 0' # Check before adding the valid name so JSON key collisions cannot hide a failure.
+  nsenter -n -t "${c1_pid}" -- ip link add "$(printf 'bad\357\277\275name')" type dummy # A valid U+FFFD name must survive unchanged.
+  lxd forknet info -- "${c1_pid}" -1 | jq --exit-status --arg name "$(printf 'bad\357\277\275name')" 'with_entries(select(.key | startswith("bad"))) | keys == [$name]' # Exercise the JSON-backed fallback explicitly.
+  sleep 9 # Wait for the metric cache to expire (TTL=8s) so the new interfaces show up.
+  injection_metrics="$(lxc query /1.0/metrics)"
+  echo "${injection_metrics}" | grep -F 'device="a\",forged=\"1"'
+  ! echo "${injection_metrics}" | grep -F 'forged="1"' || false
+  [ "$(echo "${injection_metrics}" | grep '^lxd_network_receive_bytes_total{' | grep -F 'name="c1"' | grep -cF 'device="bad')" -eq 1 ]
+  echo "${injection_metrics}" | grep '^lxd_network_receive_bytes_total{' | grep -F "$(printf 'device="bad\357\277\275name"')" # Only the valid name remains.
+  echo "${injection_metrics}" | grep -F 'device="eth0"' # The rest of the scrape is unaffected.
+
   echo "==> Test an unusable metrics address is reported and does not disturb the daemon"
   # A TEST-NET-1 address is never assigned locally, so binding it fails. Keep
   # stderr so the failure can be checked to be the bind rather than the address

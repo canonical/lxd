@@ -136,25 +136,12 @@ func instanceProfileGenerate(sysOS *sys.OS, inst instance) error {
 	 * version out so that the new changes are reflected and we definitely
 	 * force a recompile.
 	 */
-	profile := filepath.Join(aaPath, "profiles", instanceProfileFilename(inst))
-	content, err := os.ReadFile(profile)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-
 	updated, err := instanceProfile(sysOS, inst)
 	if err != nil {
 		return err
 	}
 
-	if string(content) != string(updated) {
-		err = os.WriteFile(profile, []byte(updated), 0600)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return writeProfile(instanceProfileFilename(inst), updated)
 }
 
 // instanceProfile generates the AppArmor profile template from the given instance.

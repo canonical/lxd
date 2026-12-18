@@ -35,6 +35,7 @@ type Process struct {
 	stdin    io.ReadCloser
 	stdout   io.WriteCloser
 	stderr   io.WriteCloser
+	env      []string
 
 	UID       uint32 `yaml:"uid"`
 	GID       uint32 `yaml:"gid"`
@@ -61,6 +62,11 @@ func (p *Process) hasApparmor() bool {
 // SetApparmor allows setting the AppArmor profile.
 func (p *Process) SetApparmor(profile string) {
 	p.Apparmor = profile
+}
+
+// SetEnv sets the environment variables for the spawned process.
+func (p *Process) SetEnv(env []string) {
+	p.env = env
 }
 
 // SetCreds allows setting process credentials.
@@ -132,6 +138,10 @@ func (p *Process) start(ctx context.Context, fds []*os.File) error {
 	cmd.Stderr = p.stderr
 	cmd.Stdin = p.stdin
 	cmd.Dir = p.Dir
+	if p.env != nil {
+		cmd.Env = p.env
+	}
+
 	cmd.SysProcAttr = p.SysProcAttr
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
@@ -245,12 +255,21 @@ func (p *Process) Reload() error {
 
 // Save will save the given process object to a YAML file. Can be imported at a later point.
 func (p *Process) Save(path string) error {
+	return p.save(path, os.WriteFile)
+}
+
+// SaveInRoot is like Save but writes the file name beneath root.
+func (p *Process) SaveInRoot(root *os.Root, name string) error {
+	return p.save(name, root.WriteFile)
+}
+
+func (p *Process) save(path string, writeFile func(string, []byte, os.FileMode) error) error {
 	dat, err := yaml.Marshal(p)
 	if err != nil {
 		return fmt.Errorf("Cannot serialize process struct to YAML: %w", err)
 	}
 
-	err = os.WriteFile(path, dat, 0600)
+	err = writeFile(path, dat, 0600)
 	if err != nil {
 		return fmt.Errorf("Cannot write to file %q: %w", path, err)
 	}

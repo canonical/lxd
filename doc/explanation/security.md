@@ -167,6 +167,9 @@ lxc config device override <instance> <NIC> security.mac_filtering=true
 
 Used together, these features can prevent an instance connected to a bridge from spoofing MAC and IP addresses.
 These options are implemented using either `xtables` (`iptables`, `ip6tables` and `ebtables`) or `nftables`, depending on what is available on the host.
+Full support for MAC filtering, including when it is enabled by `security.ipv4_filtering` or `security.ipv6_filtering`, requires the `nftables` firewall driver.
+IP filtering requires a native Linux bridge, and a NIC using it cannot be started on an Open vSwitch bridge.
+On an Open vSwitch bridge, MAC filtering only enforces the source MAC address and requires the `nftables` firewall driver.
 
 It's worth noting that those options effectively prevent nested containers from using the parent network with a different MAC address (i.e using bridged or `macvlan` NICs).
 
@@ -208,6 +211,20 @@ For additional logging methods, consult the {ref}`Logging <howto-security-harden
 ## Cryptography
 
 LXD uses cryptographic technologies to authenticate, encrypt, and decrypt communication between servers, and to verify images copied from remote servers. For details, see {ref}`authentication` and {ref}`about-images`, as well as the guides to common operations related to {ref}`lxd-server` and {ref}`images`.
+
+The remote API, cluster connections, and VM agent use TLS 1.3 and inherit the Go toolchain's default key exchange groups.
+These defaults enable hybrid post-quantum key exchange with compatible peers, including `X25519` with `ML-KEM-768` (`X25519MLKEM768`) and `P-384` with `ML-KEM-1024` (`SecP384r1MLKEM1024`).
+Classical peers can still negotiate a classical group. The negotiated group and the certificate signature algorithm are independent.
+To verify which group a connection negotiated, check the handshake details reported by the TLS client.
+
+TLS 1.3 peers can also authenticate with `ML-DSA` certificates, such as `ML-DSA-65` and `ML-DSA-87`.
+Go currently advertises `ML-DSA` in `signature_algorithms` (for handshake signatures) while omitting it from `signature_algorithms_cert` (for certificate issuer signatures) for network compatibility.
+Go clients such as `lxc` can present `ML-DSA` client certificates signed by an `ML-DSA` CA, whereas TLS clients that enforce `signature_algorithms_cert` (such as OpenSSL) require the client certificate to be signed by a classical CA, such as ECDSA.
+
+Operations carried over an existing API connection inherit its transport security, while components that open separate connections negotiate their own.
+For outbound HTTPS requests to storage appliances, drivers such as PowerFlex and PowerStore construct their own TLS client configurations and inherit the Go toolchain's default minimum TLS version and key exchange groups.
+OVN database connections use the external OVN client's TLS stack.
+Instance file transfers over `/1.0/instances/{name}/sftp` upgrade an existing HTTPS or Unix socket API connection, while the local SSH SFTP listener started by `lxc file mount` negotiates SSH key exchange independently.
 
 ## Related topics
 

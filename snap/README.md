@@ -4,6 +4,8 @@ LXD is a modern, secure and powerful system container and virtual machine manage
 
 This directory contains the snap packaging used to build the [LXD snap](https://snapcraft.io/lxd). Additional snap resources are located in the [local](local) directory.
 
+The snap builds the UI from source using the `node/24/stable` build snap on amd64, arm64, ppc64el, and s390x. The armhf and riscv64 snaps temporarily omit the UI.
+
 ## Build the LXD snap locally
 
 Local builds require the LXD snap to be installed as `snapcraft` creates a container to use as build environment. Here's how to do a local build for the native architecture:

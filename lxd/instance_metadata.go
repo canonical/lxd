@@ -18,6 +18,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -92,7 +93,7 @@ func instanceMetadataGet(d *Daemon, r *http.Request) response.Response {
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return response.SyncResponse(true, api.ImageMetadata{})
@@ -178,7 +179,7 @@ func instanceMetadataPatch(d *Daemon, r *http.Request) response.Response {
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return response.SmartError(err)
 	}
@@ -296,8 +297,8 @@ func doInstanceMetadataUpdate(s *state.State, inst instance.Instance, metadata a
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	// Update the metadata.
-	err = instanceRoot.WriteFile("metadata.yaml", data, 0600)
+	// Update the metadata exclusively so writes never follow a planted hard link or symlink.
+	err = filesystem.WriteFileExclusiveInRoot(instanceRoot, "metadata.yaml", data, 0600)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -386,25 +387,10 @@ func instanceMetadataTemplatesGet(d *Daemon, r *http.Request) response.Response 
 	// Look at the request
 	templateName := r.FormValue("path")
 	if templateName == "" {
-		templates := []string{}
-
 		// List templates
-		templatesDir, err := templatesRoot.Open(".")
+		templates, err := instanceDirNames(templatesRoot, func(entry fs.DirEntry) bool { return !entry.IsDir() })
 		if err != nil {
-			return response.InternalError(err)
-		}
-
-		defer func() { _ = templatesDir.Close() }()
-
-		entries, err := templatesDir.ReadDir(-1)
-		if err != nil {
-			return response.InternalError(err)
-		}
-
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				templates = append(templates, entry.Name())
-			}
+			return response.SmartError(err)
 		}
 
 		return response.SyncResponse(true, templates)
@@ -416,7 +402,7 @@ func instanceMetadataTemplatesGet(d *Daemon, r *http.Request) response.Response 
 
 	// Create a temporary file with the template content (since the container
 	// storage might not be available when the file is read from FileResponse)
-	template, err := templatesRoot.Open(templateName)
+	template, err := filesystem.OpenRegularFileNoFollowInRoot(templatesRoot, templateName)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return response.NotFound(fmt.Errorf("Template %q not found", templateName))
@@ -527,15 +513,17 @@ func instanceMetadataTemplatesPost(d *Daemon, r *http.Request) response.Response
 
 	defer func() { _ = templatesRoot.Close() }()
 
-	// Write the new template
-	template, err := templatesRoot.OpenFile(templateName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	// Write the new template exclusively so writes never follow a planted hard link or symlink.
+	template, err := filesystem.CreateExclusiveInRoot(templatesRoot, templateName, 0600)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
 	_, err = io.Copy(template, r.Body)
 	if err != nil {
-		return response.InternalError(err)
+		_ = template.Close()
+		_ = templatesRoot.Remove(templateName)
+		return response.SmartError(err)
 	}
 
 	err = template.Close()

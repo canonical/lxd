@@ -201,7 +201,7 @@
 					{
 						"path": {
 							"condition": "container",
-							"longdesc": "This option specifies the path inside the container where the disk will be mounted.\nFor containers, this option allows mounting filesystem disk devices, as well as specific paths and individual files within those devices.\nFor VMs, this option allows mounting filesystem disk devices and paths within them. Mounting individual files is not supported.",
+							"longdesc": "This option specifies the path inside the container where the disk will be mounted.\nThe path must be an absolute path without quotes or control characters.\nFor containers, this option allows mounting filesystem disk devices, as well as specific paths and individual files within those devices.\nFor VMs, this option allows mounting filesystem disk devices and paths within them. Mounting individual files is not supported.",
 							"required": "yes",
 							"shortdesc": "Mount path",
 							"type": "string"
@@ -643,7 +643,7 @@
 					},
 					{
 						"ipv4.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv4 static routes for the NIC to add on the host",
 							"type": "string"
@@ -651,7 +651,7 @@
 					},
 					{
 						"ipv4.routes.external": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network (BGP).",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network (BGP).\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv4 static routes to route to NIC",
 							"type": "string"
@@ -667,7 +667,7 @@
 					},
 					{
 						"ipv6.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv6 static routes for the NIC to add on the host",
 							"type": "string"
@@ -675,7 +675,7 @@
 					},
 					{
 						"ipv6.routes.external": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network (BGP).",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network (BGP).\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv6 static routes to route to NIC",
 							"type": "string"
@@ -759,7 +759,7 @@
 					{
 						"security.ipv4_filtering": {
 							"defaultdesc": "`false`",
-							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s IPv4 address.\nThis option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.",
+							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s IPv4 address.\nThis option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.\nThe parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.",
 							"managed": "no",
 							"shortdesc": "Whether to prevent the instance from spoofing an IPv4 address",
 							"type": "bool"
@@ -768,7 +768,7 @@
 					{
 						"security.ipv6_filtering": {
 							"defaultdesc": "`false`",
-							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s IPv6 address.\nThis option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.",
+							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s IPv6 address.\nThis option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.\nThe parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.",
 							"managed": "no",
 							"shortdesc": "Whether to prevent the instance from spoofing an IPv6 address",
 							"type": "bool"
@@ -777,7 +777,7 @@
 					{
 						"security.mac_filtering": {
 							"defaultdesc": "`false`",
-							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s MAC address.",
+							"longdesc": "Set this option to `true` to prevent the instance from spoofing another instance’s MAC address.\nOn an Open vSwitch bridge, only the source MAC address is enforced and the `nftables` firewall driver is required.",
 							"managed": "no",
 							"shortdesc": "Whether to prevent the instance from spoofing a MAC address",
 							"type": "bool"
@@ -840,7 +840,7 @@
 					},
 					{
 						"ipv4.address": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static addresses to add to the instance.\nIn `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/24`.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static addresses to add to the instance.\nIn `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/24`.\nIn restricted projects, at most 256 addresses can be set.",
 							"shortdesc": "IPv4 static addresses to add to the instance",
 							"type": "string"
 						}
@@ -855,14 +855,14 @@
 					},
 					{
 						"ipv4.host_table": {
-							"longdesc": "The custom policy routing table is in addition to the main routing table.",
+							"longdesc": "The custom policy routing table is in addition to the main routing table.\nThe `unspec` (0) and `local` (255) routing tables cannot be used.",
 							"shortdesc": "Custom policy routing table ID to add IPv4 static routes to",
 							"type": "integer"
 						}
 					},
 					{
 						"ipv6.address": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static addresses to add to the instance.\nIn `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/64`.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static addresses to add to the instance.\nIn `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/64`.\nIn restricted projects, at most 256 addresses can be set.",
 							"shortdesc": "IPv6 static addresses to add to the instance",
 							"type": "string"
 						}
@@ -877,7 +877,7 @@
 					},
 					{
 						"ipv6.host_table": {
-							"longdesc": "The custom policy routing table is in addition to the main routing table.",
+							"longdesc": "The custom policy routing table is in addition to the main routing table.\nThe `unspec` (0) and `local` (255) routing tables cannot be used.",
 							"shortdesc": "Custom policy routing table ID to add IPv6 static routes to",
 							"type": "integer"
 						}
@@ -1071,7 +1071,7 @@
 					},
 					{
 						"ipv4.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route for this NIC.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route for this NIC.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv4 static routes to route for the NIC",
 							"type": "string"
@@ -1079,7 +1079,7 @@
 					},
 					{
 						"ipv4.routes.external": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv4 static routes to route to NIC",
 							"type": "string"
@@ -1095,7 +1095,7 @@
 					},
 					{
 						"ipv6.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv6 static routes to route to the NIC",
 							"type": "string"
@@ -1103,7 +1103,7 @@
 					},
 					{
 						"ipv6.routes.external": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network.\nIn restricted projects, at most 256 routes can be set.",
 							"managed": "no",
 							"shortdesc": "IPv6 static routes to route to NIC",
 							"type": "string"
@@ -1226,14 +1226,14 @@
 					},
 					{
 						"ipv4.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.\nIn restricted projects, at most 256 routes can be set.",
 							"shortdesc": "IPv4 static routes for the NIC to add on the host",
 							"type": "string"
 						}
 					},
 					{
 						"ipv6.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.\nIn restricted projects, at most 256 routes can be set.",
 							"shortdesc": "IPv6 static routes for the NIC to add on the host",
 							"type": "string"
 						}
@@ -1431,7 +1431,7 @@
 					},
 					{
 						"ipv4.address": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static addresses to add to the instance.",
+							"longdesc": "Specify a comma-delimited list of IPv4 static addresses to add to the instance.\nIn restricted projects, at most 256 addresses can be set.",
 							"shortdesc": "IPv4 static addresses to add to the instance",
 							"type": "string"
 						}
@@ -1454,7 +1454,7 @@
 					},
 					{
 						"ipv4.host_table": {
-							"longdesc": "The custom policy routing table is in addition to the main routing table.",
+							"longdesc": "The custom policy routing table is in addition to the main routing table.\nThe `unspec` (0) and `local` (255) routing tables cannot be used.",
 							"shortdesc": "Custom policy routing table ID to add IPv4 static routes to",
 							"type": "integer"
 						}
@@ -1469,14 +1469,14 @@
 					},
 					{
 						"ipv4.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).",
+							"longdesc": "Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).\nIn restricted projects, at most 256 routes can be set.",
 							"shortdesc": "IPv4 static routes for the NIC to add on the host",
 							"type": "string"
 						}
 					},
 					{
 						"ipv6.address": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static addresses to add to the instance.",
+							"longdesc": "Specify a comma-delimited list of IPv6 static addresses to add to the instance.\nIn restricted projects, at most 256 addresses can be set.",
 							"shortdesc": "IPv6 static addresses to add to the instance",
 							"type": "string"
 						}
@@ -1499,7 +1499,7 @@
 					},
 					{
 						"ipv6.host_table": {
-							"longdesc": "The custom policy routing table is in addition to the main routing table.",
+							"longdesc": "The custom policy routing table is in addition to the main routing table.\nThe `unspec` (0) and `local` (255) routing tables cannot be used.",
 							"shortdesc": "Custom policy routing table ID to add IPv6 static routes to",
 							"type": "integer"
 						}
@@ -1514,7 +1514,7 @@
 					},
 					{
 						"ipv6.routes": {
-							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).",
+							"longdesc": "Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).\nIn restricted projects, at most 256 routes can be set.",
 							"shortdesc": "IPv6 static routes for the NIC to add on the host",
 							"type": "string"
 						}
@@ -3137,6 +3137,13 @@
 						}
 					},
 					{
+						"volatile.\u003cname\u003e.last_state.device": {
+							"longdesc": "The sysfs path of the bus device behind a physical device that was moved into an instance.",
+							"shortdesc": "Network device original bus device",
+							"type": "string"
+						}
+					},
+					{
 						"volatile.\u003cname\u003e.last_state.hwaddr": {
 							"longdesc": "The original MAC that was used when moving a physical device into an instance.",
 							"shortdesc": "Network device original MAC",
@@ -4370,7 +4377,7 @@
 					},
 					{
 						"bridge.hwaddr": {
-							"longdesc": "",
+							"longdesc": "In a restricted project, the router port on the uplink network keeps its generated MAC address.",
 							"shortdesc": "MAC address for the bridge",
 							"type": "string"
 						}
@@ -5309,8 +5316,8 @@
 					},
 					{
 						"restricted.networks.subnets": {
-							"defaultdesc": "`block`",
-							"longdesc": "Specify a comma-delimited list of CIDR network routes from the uplink network's {config:option}`network-physical-network-conf:ipv4.routes` {config:option}`network-physical-network-conf:ipv6.routes` that are allowed for use in this project.\nUse the form `\u003cuplink\u003e:\u003csubnet\u003e`.\n\nExample value: `lxdbr0:192.0.168.0/24,lxdbr0:10.1.19.5/32`",
+							"defaultdesc": "all uplink routes",
+							"longdesc": "Specify a comma-delimited list of CIDR network routes from the uplink network's {config:option}`network-physical-network-conf:ipv4.routes` {config:option}`network-physical-network-conf:ipv6.routes` that are allowed for use in this project.\nUse the form `\u003cuplink\u003e:\u003csubnet\u003e`.\n\nIf not set, all routes defined on the uplink network are allowed.\n\nExample value: `lxdbr0:192.0.168.0/24,lxdbr0:10.1.19.5/32`",
 							"shortdesc": "Which network subnets are allocated for use in this project",
 							"type": "string"
 						}
@@ -6015,6 +6022,15 @@
 						}
 					},
 					{
+						"oidc.email.verification_claim": {
+							"defaultdesc": "`email_verified` (or `xms_edov` for Microsoft Entra ID).",
+							"longdesc": "The claim used to check that the email of the authenticating identity has been verified.\nLXD will assert that the value associated with this claim is `true`, or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.\n\nThe default value is `email_verified`, or `xms_edov` if using Microsoft Entra ID.\n\nSome identity providers do not set a claim that corresponds to email verification (or intentionally set `email_verified` to false).\nVerification of this claim can be disabled by setting the value to `none`.\nThis has security implications.\nAn attacker may spoof an email address to attempt to authenticate to the cluster.\nIf this happens, and an existing user exists with the same email address, the login is rejected.\nIf there are no existing identities with the spoofed email address, the login would be allowed, and login attempts from the email owner would be rejected.\nYou should not skip verification unless you have reviewed the email verification behavior of your configured identity provider and understand the implications.\n\nChanging this value from `none` to any other value revokes all OIDC sessions.\n",
+							"scope": "global",
+							"shortdesc": "Claim to inspect for email verification.",
+							"type": "string"
+						}
+					},
+					{
 						"oidc.groups.claim": {
 							"longdesc": "Specify a custom token claim to denote groups defined at the identity provider.\nThe contents of this claim can be mapped to LXD groups for managing access control.\nThe value of the claim is expected to be a JSON string array.",
 							"scope": "global",
@@ -6024,7 +6040,7 @@
 					},
 					{
 						"oidc.issuer": {
-							"longdesc": "",
+							"longdesc": "This value cannot be changed while OIDC identities exist.",
 							"scope": "global",
 							"shortdesc": "OpenID Connect Discovery URL for the provider",
 							"type": "string"

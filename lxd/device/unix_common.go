@@ -58,6 +58,12 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 				return nil
 			}
 
+			// The source is used as the path inside the container when "path" is not set.
+			err := validate.IsInstanceDevicePath(value)
+			if err != nil {
+				return err
+			}
+
 			prefixPath := d.state.DevMonitor.PrefixPath()
 			if strings.HasPrefix(value, prefixPath) {
 				return nil
@@ -72,7 +78,7 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 		//  type: string
 		//  required: either `source` or `path` must be set
 		//  shortdesc: Path inside the container
-		"path": validate.IsAny,
+		"path": validate.IsInstanceDevicePath,
 
 		// lxdmeta:generate(entities=device-unix-{char+block}; group=device-conf; key=major)
 		//
@@ -170,6 +176,12 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 		return errors.New("Unix device entry is missing the required \"source\" or \"path\" property")
 	}
 
+	destPath := unixDeviceDestPath(d.config)
+	err = unixValidDestPath(destPath)
+	if err != nil {
+		return fmt.Errorf("Invalid device path %q: %w", destPath, err)
+	}
+
 	return nil
 }
 
@@ -183,6 +195,8 @@ func (d *unixCommon) Register() error {
 	// Extract variables needed to run the event hook so that the reference to this device
 	// struct is not needed to be kept in memory.
 	devicesPath := d.inst.DevicesPath()
+	projectName := d.inst.Project().Name
+	instanceName := d.inst.Name()
 	devConfig := d.config
 	deviceName := d.name
 	state := d.state
@@ -195,7 +209,7 @@ func (d *unixCommon) Register() error {
 		}
 
 		// Derive the host side path for the instance device file.
-		ourPrefix := deviceJoinPath("unix", deviceName)
+		ourPrefix := unixDeviceFilePrefix("unix", deviceName)
 		relativeDestPath := strings.TrimPrefix(unixDeviceDestPath(devConfig), "/")
 		devName := filesystem.PathNameEncode(deviceJoinPath(ourPrefix, relativeDestPath))
 		devPath := filepath.Join(devicesPath, devName)
@@ -223,6 +237,11 @@ func (d *unixCommon) Register() error {
 
 			if !unixIsOurDeviceType(d.config, dType) {
 				return nil, fmt.Errorf("Path specified is not a %s device", d.config["type"])
+			}
+
+			err = instanceCheckDevice(state, projectName, instanceName, deviceName, devConfig)
+			if err != nil {
+				return nil, err
 			}
 
 			err = unixDeviceSetup(state, devicesPath, "unix", deviceName, devConfig, true, &runConf)

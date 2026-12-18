@@ -357,6 +357,10 @@ Snapshots created by replication accumulate over time. Use `snapshots.expiry` on
 profile to automatically prune them, or delete them manually with `lxc snapshot delete`.
 ```
 
+The secondary cluster receives these snapshots with the instance.
+If the project on the secondary cluster sets {config:option}`project-restricted:restricted` to `true`, also set {config:option}`project-restricted:restricted.snapshots` to `allow`.
+Otherwise, the secondary cluster rejects the replicated instances.
+
 ## Next steps
 
 Once replicators are running, see {ref}`howto-replicators-manage` to view, configure, or delete replicators, and {ref}`howto-replicators-dr` to fail over to the secondary cluster if the primary cluster becomes unavailable.

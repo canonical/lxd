@@ -1,5 +1,5 @@
 #!/bin/sh
-echo "hello again"
-echo "waiting now"
-
-sleep 5
+# The test releases the restarted process once it has exercised Stop and Restart.
+while [ ! -f "$1" ]; do
+    sleep 0.05
+done

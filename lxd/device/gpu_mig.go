@@ -248,8 +248,7 @@ func (d *gpuMIG) Stop() (*deviceConfig.RunConfig, error) {
 		PostHooks: []func() error{d.postStop},
 	}
 
-	configFilePath := cdiConfigDevicesFilePath(d.inst.DevicesPath(), d.name)
-	configDevices, err := cdi.ReloadConfigDevicesFromDisk(configFilePath)
+	configDevices, err := cdiReloadConfigDevices(&d.deviceCommon)
 	if err != nil {
 		// Instances started before the CDI migration have no config file on disk.
 		// Treat missing file as a no-op to allow a clean stop.

@@ -4,17 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"net"
 	"net/http"
 
 	"github.com/google/uuid"
 
+	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
+	"github.com/canonical/lxd/lxd/device/nictype"
 	"github.com/canonical/lxd/lxd/instance"
+	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/operations"
+	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
@@ -68,6 +74,13 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 		return resp
 	}
 
+	// Parse the request before locking and loading the instance, so it is not applied to an outdated copy.
+	configRaw := api.InstancePut{}
+	err := json.NewDecoder(r.Body).Decode(&configRaw)
+	if err != nil {
+		return response.BadRequest(err)
+	}
+
 	revert := revert.New()
 	defer revert.Fail()
 
@@ -90,12 +103,6 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 	err = util.EtagCheck(r, etag)
 	if err != nil {
 		return response.PreconditionFailed(err)
-	}
-
-	configRaw := api.InstancePut{}
-	err = json.NewDecoder(r.Body).Decode(&configRaw)
-	if err != nil {
-		return response.BadRequest(err)
 	}
 
 	architecture, err := osarch.ArchitectureId(configRaw.Architecture)
@@ -133,7 +140,7 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 				apiProfiles = append(apiProfiles, *apiProfile)
 			}
 
-			return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, projectName, name, configRaw, inst.LocalConfig(), false)
+			return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, projectName, name, inst.ID(), configRaw, false)
 		})
 		if err != nil {
 			return response.SmartError(err)
@@ -163,6 +170,20 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 
 		opType = operationtype.InstanceUpdate
 	} else {
+		// A project that does not own its custom volumes has none to restore, so only allow the root disk.
+		// This is the rule the storage layer applies, so an unset key counts as inheriting.
+		if shared.IsFalseOrEmpty(inst.Project().Config["features.storage.volumes"]) && configRaw.RestoreDiskVolumesMode == api.DiskVolumesModeAllExclusive {
+			return response.BadRequest(errors.New("Project does not have features.storage.volumes enabled"))
+		}
+
+		// An all-exclusive restore restores the custom volumes attached to the instance.
+		if configRaw.RestoreDiskVolumesMode == api.DiskVolumesModeAllExclusive {
+			err = instanceCheckAttachedVolumesAccess(r.Context(), s, inst, auth.EntitlementCanEdit)
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
+
 		// Snapshot Restore
 		do = func(ctx context.Context, op *operations.Operation) error {
 			defer unlock()
@@ -232,35 +253,24 @@ func instanceSnapRestore(ctx context.Context, s *state.State, projectName string
 		Profiles: snapProfileNames,
 	}
 
-	// Load the project to validate features.
-	var p *api.Project
 	err = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		project, err := cluster.GetProject(ctx, tx.Tx(), projectName)
-		if err != nil {
-			return err
-		}
-
-		p, err = project.ToAPI(ctx, tx.Tx())
-		if err != nil {
-			return err
-		}
-
 		// Check that restoring the snapshot does not violate the project's restrictions
 		// or limits. A snapshot can carry config that was permitted when it was taken but
 		// is forbidden in the instance's current project (for example low-level keys such
 		// as raw.lxc or raw.qemu after the instance was moved into a restricted project).
 		// Restoring re-applies the snapshot's config to the instance, so it must be
 		// validated the same way a direct instance update is.
-		return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, projectName, name, snapConfig, inst.LocalConfig(), true)
+		return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, projectName, name, inst.ID(), snapConfig, true)
 	})
 	if err != nil {
 		return err
 	}
 
-	// A project that does not own its custom volumes has none to restore, so only allow the root disk.
-	// This is the rule the storage layer applies, so an unset key counts as inheriting.
-	if shared.IsFalseOrEmpty(p.Config["features.storage.volumes"]) && req.RestoreDiskVolumesMode == api.DiskVolumesModeAllExclusive {
-		return errors.New("Project does not have features.storage.volumes enabled")
+	// Check the OVN external routes the restore brings back aren't used by another instance.
+	// The restore replaces all of the instance's NICs, so none of the current ones is a conflict.
+	err = validateOVNExternalRoutes(s, inst, inst.Project(), source.ExpandedDevices(), inst.ExpandedDevices(), true)
+	if err != nil {
+		return fmt.Errorf("Invalid devices: %w", err)
 	}
 
 	// Generate a new `volatile.uuid.generation` to differentiate this instance restored from a snapshot from the original instance.
@@ -269,6 +279,78 @@ func instanceSnapRestore(ctx context.Context, s *state.State, projectName string
 	err = inst.Restore(ctx, source, req.Stateful, req.RestoreDiskVolumesMode, op)
 	if err != nil {
 		return err
+	}
+
+	return nil
+}
+
+// validateOVNExternalRoutes checks that the external routes of the OVN NICs in devices that differ from
+// oldDevices aren't used elsewhere. Each NIC is left out of its own overlap check. If allOwnDevices is true,
+// all of the instance's current NICs are left out (used when all of them get replaced).
+func validateOVNExternalRoutes(s *state.State, inst instance.Instance, p api.Project, devices deviceConfig.Devices, oldDevices deviceConfig.Devices, allOwnDevices bool) error {
+	for name, dev := range devices {
+		if dev["type"] != "nic" {
+			continue
+		}
+
+		// A device left as is can't add a conflict.
+		if maps.Equal(oldDevices[name], dev) {
+			continue
+		}
+
+		nicType, err := nictype.NICType(s, p.Name, dev)
+		if err != nil || nicType != "ovn" {
+			continue
+		}
+
+		// Internal routes are installed on the network's router, so they are reserved to the network's own
+		// project (or unrestricted projects), as checked by the NIC's validation which is skipped here.
+		networkProjectName := project.NetworkProjectFromRecord(&p)
+		if shared.IsTrue(p.Config["restricted"]) && p.Name != networkProjectName {
+			for _, key := range []string{"ipv4.routes", "ipv6.routes"} {
+				if dev[key] != "" {
+					return fmt.Errorf("Device validation failed for %q: Cannot use %q in a restricted project on a network from another project", name, key)
+				}
+			}
+		}
+
+		var routes []*net.IPNet
+		for _, key := range []string{"ipv4.routes.external", "ipv6.routes.external"} {
+			if dev[key] == "" {
+				continue
+			}
+
+			routes, err = network.SubnetParseAppend(routes, shared.SplitNTrimSpace(dev[key], ",", -1, false)...)
+			if err != nil {
+				return fmt.Errorf("Device validation failed for %q: %w", name, err)
+			}
+		}
+
+		if len(routes) == 0 {
+			continue
+		}
+
+		n, err := network.LoadByName(s, networkProjectName, dev["network"])
+		if err != nil {
+			return fmt.Errorf("Failed loading network %q: %w", dev["network"], err)
+		}
+
+		ovnNet, ok := n.(interface {
+			InstanceDevicePortValidateExternalRoutes(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, externalRoutes []*net.IPNet) error
+		})
+		if !ok {
+			continue
+		}
+
+		deviceName := name
+		if allOwnDevices {
+			deviceName = ""
+		}
+
+		err = ovnNet.InstanceDevicePortValidateExternalRoutes(p, inst, deviceName, routes)
+		if err != nil {
+			return fmt.Errorf("Device validation failed for %q: %w", name, err)
+		}
 	}
 
 	return nil

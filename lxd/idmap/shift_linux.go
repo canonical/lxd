@@ -260,16 +260,24 @@ static void *posix_entry_next(void *value)
 static pid_t do_clone(int (*fn)(void *), void *arg, int flags)
 {
 	void *stack;
+	pid_t pid;
+
+	if (flags & CLONE_VM)
+		return -EINVAL;
 
 	stack = malloc(__STACK_SIZE);
 	if (!stack)
 		return -ENOMEM;
 
 #ifdef __ia64__
-	return __clone2(fn, stack, __STACK_SIZE, flags | SIGCHLD, arg, NULL);
+	pid = __clone2(fn, stack, __STACK_SIZE, flags | SIGCHLD, arg, NULL);
 #else
-	return clone(fn, stack + __STACK_SIZE, flags | SIGCHLD, arg, NULL);
+	pid = clone(fn, stack + __STACK_SIZE, flags | SIGCHLD, arg, NULL);
 #endif
+
+	// The child runs on its own copy of the address space.
+	free(stack);
+	return pid;
 }
 
 static int get_userns_fd_cb(void *data)
@@ -353,14 +361,9 @@ err:
 	return -1;
 }
 
-static int create_detached_idmapped_mount(const char *path, const char *fstype)
+static int open_detached_mount(const char *path, const char *fstype)
 {
-	__do_close int fs_fd = -EBADF, mnt_fd = -EBADF, fd_userns = -EBADF;
-	struct lxc_mount_attr attr = {
-	    .attr_set		= MOUNT_ATTR_IDMAP,
-	    .propagation	= MS_SLAVE,
-
-	};
+	__do_close int fs_fd = -EBADF;
 	int ret;
 
 	if (strcmp(fstype, "") && strcmp(fstype, "none")) {
@@ -368,38 +371,26 @@ static int create_detached_idmapped_mount(const char *path, const char *fstype)
 		if (fs_fd < 0)
 			return -errno;
 
-		ret = lxd_fsconfig(fs_fd, FSCONFIG_SET_STRING, "source", path, 0);
-		if (ret < 0)
-			return -errno;
+		if (strcmp(path, "") != 0) {
+			ret = lxd_fsconfig(fs_fd, FSCONFIG_SET_STRING, "source", path, 0);
+			if (ret < 0)
+				return -errno;
+		}
 
 		ret = lxd_fsconfig(fs_fd, FSCONFIG_CMD_CREATE, NULL, NULL, 0);
 		if (ret < 0)
 			return -errno;
 
-		mnt_fd = lxd_fsmount(fs_fd, FSMOUNT_CLOEXEC, 0);
-	} else {
-		mnt_fd = lxd_open_tree(-EBADF, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+		return lxd_fsmount(fs_fd, FSMOUNT_CLOEXEC, 0);
 	}
 
-	if (mnt_fd < 0)
-		return -errno;
-
-	fd_userns = get_userns_fd();
-	if (fd_userns < 0)
-		return -EBADF;
-
-	attr.userns_fd = fd_userns;
-
-	ret = lxd_mount_setattr(mnt_fd, "", AT_EMPTY_PATH, &attr, sizeof(attr));
-	if (ret < 0)
-		return -errno;
-
-	return 0;
+	return lxd_open_tree(-EBADF, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
 }
 */
 import "C"
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -429,19 +420,33 @@ func ShiftOwner(basepath string, path string, uid int, gid int) error {
 	return nil
 }
 
-// GetCaps extracts the list of capabilities effective on the file.
+// GetCaps extracts the list of capabilities effective on the file, following symlinks.
 func GetCaps(path string) ([]byte, error) {
-	xattrs, err := shared.GetAllXattr(path)
+	// Large enough for any revision of the capability xattr.
+	buf := make([]byte, 64)
+	n, err := unix.Getxattr(path, "security.capability", buf)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.EOPNOTSUPP) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("Failed getting file capabilities from %q: %w", path, err)
 	}
 
-	valueStr, ok := xattrs["security.capability"]
-	if !ok {
-		return nil, nil
+	return buf[:n], nil
+}
+
+// capsRootUID returns the root user ID that file capabilities are restricted to (0 prior to revision 3).
+func capsRootUID(caps []byte) int64 {
+	if len(caps) < C.sizeof_struct_vfs_ns_cap_data {
+		return 0
 	}
 
-	return []byte(valueStr), nil
+	if binary.LittleEndian.Uint32(caps)&C.VFS_CAP_REVISION_MASK != C.VFS_CAP_REVISION_3 {
+		return 0
+	}
+
+	return int64(binary.LittleEndian.Uint32(caps[C.sizeof_struct_vfs_ns_cap_data-4:]))
 }
 
 // SetCaps applies the caps for a particular root uid.
@@ -519,12 +524,16 @@ func shiftACLType(path string, aclType int, shiftIDs func(uid int64, gid int64) 
 			return fmt.Errorf("Failed getting current ACL value for %q", path)
 		}
 
+		// The qualifier is a copy allocated by libacl.
+		id := int64(*idp)
+		C.acl_free(unsafe.Pointer(idp))
+
 		// Shift the value
 		newID := int64(-1)
 		if tag == C.ACL_USER {
-			newID, _ = shiftIDs((int64)(*idp), -1)
+			newID, _ = shiftIDs(id, -1)
 		} else {
-			_, newID = shiftIDs(-1, (int64)(*idp))
+			_, newID = shiftIDs(-1, id)
 		}
 
 		// Update the new entry with the shifted value
@@ -554,15 +563,27 @@ func SupportsVFS3Fscaps(prefix string) bool {
 		return false
 	}
 
-	defer func() { _ = tmpfile.Close() }()
 	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
-	err = os.Chmod(tmpfile.Name(), 0001)
+	// Only go through file descriptors, as the file may get replaced in a tree that is in use.
+	err = tmpfile.Chmod(0001)
+	if err != nil {
+		_ = tmpfile.Close()
+		return false
+	}
+
+	// The file cannot be run while open for writing, so pin it with an O_PATH descriptor instead.
+	pathFd, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", tmpfile.Fd()), unix.O_PATH|unix.O_CLOEXEC, 0)
+	_ = tmpfile.Close()
 	if err != nil {
 		return false
 	}
 
-	cpath := C.CString(tmpfile.Name())
+	defer func() { _ = unix.Close(pathFd) }()
+
+	fdPath := fmt.Sprintf("/proc/self/fd/%d", pathFd)
+
+	cpath := C.CString(fdPath)
 	defer C.free(unsafe.Pointer(cpath))
 
 	r := C.spoof_fs_ns_caps(cpath)
@@ -570,7 +591,7 @@ func SupportsVFS3Fscaps(prefix string) bool {
 		return false
 	}
 
-	cmd := exec.Command(tmpfile.Name())
+	cmd := exec.Command(fdPath)
 	err = cmd.Run()
 	if err != nil {
 		errno, isErrno := shared.GetErrno(err)
@@ -692,10 +713,38 @@ const (
 
 // CanIdmapMount checks if (fstype) filesystem supports idmapped mounts.
 func CanIdmapMount(path string, fstype string) bool {
+	supported, _ := ProbeIdmapMount(path, fstype)
+	return supported
+}
+
+// ProbeIdmapMount checks if the (fstype) filesystem at path supports idmapped mounts.
+// It reports whether idmapped mounts are supported and whether the mount itself was
+// created and tested (false when mount setup failed before probing idmap support).
+func ProbeIdmapMount(path string, fstype string) (supported bool, probed bool) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	cfstype := C.CString(fstype)
 	defer C.free(unsafe.Pointer(cfstype))
 
-	return bool(C.create_detached_idmapped_mount(cpath, cfstype) == 0)
+	mountFD := int(C.open_detached_mount(cpath, cfstype))
+	if mountFD < 0 {
+		return false, false
+	}
+
+	defer func() { _ = unix.Close(mountFD) }()
+
+	usernsFD := getUsernsFD()
+	if usernsFD < 0 {
+		return false, false
+	}
+
+	defer func() { _ = unix.Close(usernsFD) }()
+
+	attr := unix.MountAttr{Attr_set: unix.MOUNT_ATTR_IDMAP, Propagation: unix.MS_SLAVE, Userns_fd: uint64(usernsFD)}
+	err := unix.MountSetattr(mountFD, "", unix.AT_EMPTY_PATH, &attr)
+	return err == nil, true
+}
+
+func getUsernsFD() int {
+	return int(C.get_userns_fd())
 }

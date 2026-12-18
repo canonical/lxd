@@ -1,9 +1,6 @@
 package apparmor
 
 import (
-	"os"
-	"path/filepath"
-
 	"github.com/canonical/lxd/lxd/sys"
 )
 
@@ -28,22 +25,14 @@ func NetworkLoad(sysOS *sys.OS, n network) error {
 	 */
 
 	// dnsmasq
-	profile := filepath.Join(aaPath, "profiles", dnsmasqProfileFilename(n))
-	content, err := os.ReadFile(profile)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-
 	updated, err := dnsmasqProfile(n)
 	if err != nil {
 		return err
 	}
 
-	if string(content) != string(updated) {
-		err = os.WriteFile(profile, []byte(updated), 0600)
-		if err != nil {
-			return err
-		}
+	err = writeProfile(dnsmasqProfileFilename(n), updated)
+	if err != nil {
+		return err
 	}
 
 	err = loadProfile(sysOS, dnsmasqProfileFilename(n))
@@ -53,22 +42,14 @@ func NetworkLoad(sysOS *sys.OS, n network) error {
 
 	// forkdns
 	if n.Config()["bridge.mode"] == "fan" {
-		profile := filepath.Join(aaPath, "profiles", forkdnsProfileFilename(n))
-		content, err := os.ReadFile(profile)
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-
 		updated, err := forkdnsProfile(n)
 		if err != nil {
 			return err
 		}
 
-		if string(content) != string(updated) {
-			err = os.WriteFile(profile, []byte(updated), 0600)
-			if err != nil {
-				return err
-			}
+		err = writeProfile(forkdnsProfileFilename(n), updated)
+		if err != nil {
+			return err
 		}
 
 		err = loadProfile(sysOS, forkdnsProfileFilename(n))

@@ -286,6 +286,7 @@ type instanceCreateAsCopyOpts struct {
 	applyTemplateTrigger     bool              // Apply deferred TemplateTriggerCopy.
 	allowInconsistent        bool              // Ignore some copy errors
 	overrideSnapshotProfiles bool              // Copy the target instance profiles to the instance snapshots
+	move                     bool              // Copy for a move, which keeps the custom volume snapshots "volatile.attached_volumes" names
 }
 
 // instanceRefreshRestoreHook returns a hook that restores the instance record as it is now. A refresh applies
@@ -328,20 +329,16 @@ func instanceCreateAsCopy(ctx context.Context, s *state.State, opts instanceCrea
 	defer revert.Fail()
 
 	if opts.refresh {
-		// Load the target instance.
+		// Load the target instance, as the caller only asks for a refresh of an existing one.
 		inst, err = instance.LoadByProjectAndName(s, opts.targetInstance.Project, opts.targetInstance.Name)
 		if err != nil {
-			if !api.StatusErrorCheck(err, http.StatusNotFound) {
-				return nil, err
-			}
+			return nil, err
+		}
 
-			opts.refresh = false // Instance doesn't exist, so switch to copy mode.
-		} else {
-			// Validate and apply refresh target config before the storage refresh.
-			err = inst.Update(ctx, opts.targetInstance, instance.UpdateActionUserRefresh)
-			if err != nil {
-				return nil, fmt.Errorf("Failed applying refresh target instance config: %w", err)
-			}
+		// Validate and apply refresh target config before the storage refresh.
+		err = inst.Update(ctx, opts.targetInstance, instance.UpdateActionUserRefresh)
+		if err != nil {
+			return nil, fmt.Errorf("Failed applying refresh target instance config: %w", err)
 		}
 	}
 
@@ -439,9 +436,17 @@ func instanceCreateAsCopy(ctx context.Context, s *state.State, opts instanceCrea
 
 			_, origSnapName, _ := strings.Cut(srcSnap.Name(), shared.SnapshotDelimiter)
 			newSnapName := inst.Name() + "/" + origSnapName
+
+			// A copy shares no custom volume snapshot with its source, so "volatile.attached_volumes" would name
+			// volume snapshots of the source. A move keeps them, so the key still names the right ones.
+			snapConfig := maps.Clone(srcSnap.LocalConfig())
+			if !opts.move {
+				delete(snapConfig, "volatile.attached_volumes")
+			}
+
 			snapInstArgs := db.InstanceArgs{
 				Architecture: srcSnap.Architecture(),
-				Config:       srcSnap.LocalConfig(),
+				Config:       snapConfig,
 				Type:         opts.sourceInstance.Type(),
 				Snapshot:     true,
 				Devices:      snapLocalDevices,
@@ -811,7 +816,7 @@ func pruneExpiredAndAutoCreateInstanceSnapshots(ctx context.Context, s *state.St
 // If an image is not found locally, this function returns `nil` instead of an image and no error.
 // If an image is found, but is in a different project and is private, a function is returned to perform an authorization check on the image.
 // This must be called by the caller if non-nil.
-func resolveSourceImageFromCache(r *http.Request, s *state.State, tx *db.ClusterTx, targetProjectName string, source api.InstanceSource, imageRef *string, instType string) (*api.Image, func(ctx context.Context) error, error) {
+func resolveSourceImageFromCache(r *http.Request, s *state.State, tx *db.ClusterTx, targetProjectName string, source api.InstanceSource, imageRef *string, instType string) (*api.Image, func() error, error) {
 	// Resolve the project used for local cache lookup to find the image.
 	localLookupProject := targetProjectName
 	if source.ImageRegistry == "" && source.Project != "" {
@@ -827,8 +832,8 @@ func resolveSourceImageFromCache(r *http.Request, s *state.State, tx *db.Cluster
 	}
 
 	// If the image is locally available, private, and from a different project, return an authorization checker function
-	// so that the caller can check access when the transaction has ended.
-	var authCheckFunc func(ctx context.Context) error
+	// so that the caller can check access, and record the check, when the transaction has ended.
+	var authCheckFunc func() error
 	if sourceImage != nil && localLookupProject != targetProjectName && !sourceImage.Public {
 		// Get the effective image project based on the "features.images" value.
 		effectiveImageProject, err := project.ImageProject(r.Context(), tx.Tx(), localLookupProject)
@@ -836,8 +841,8 @@ func resolveSourceImageFromCache(r *http.Request, s *state.State, tx *db.Cluster
 			return nil, nil, err
 		}
 
-		authCheckFunc = func(ctx context.Context) error {
-			return s.Authorizer.CheckPermission(ctx, entity.ImageURL(effectiveImageProject, sourceImage.Fingerprint), auth.EntitlementCanView)
+		authCheckFunc = func() error {
+			return checkRequestPermission(s, r, entity.ImageURL(effectiveImageProject, sourceImage.Fingerprint), auth.EntitlementCanView)
 		}
 	}
 

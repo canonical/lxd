@@ -1,10 +1,11 @@
 package apparmor
 
 import (
+	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -22,23 +23,37 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   # Allow processes to send us signals by default
   signal (receive),
 
-  capability chown,
   capability dac_override,
   capability dac_read_search,
+{{- if .dstPath }}
+  capability chown,
   capability fowner,
   capability fsetid,
-  capability mknod,
   capability setfcap,
-  # CAP_SYS_ADMIN is needed to set 'trusted.*' and 'security.*' extended attributes
+{{- end }}
+{{- if .allowMknod }}
+  capability mknod,
+{{- end }}
+{{- if .xattrs }}
+  # CAP_SYS_ADMIN is needed to access 'trusted.*' and 'security.*' extended attributes
   capability sys_admin,
+{{- end }}
 
   unix (connect, send, receive) type=stream,
+
+{{- if .socketPath }}
+  "{{ .socketPath }}" rw,
+  "{{ .logPath }}/*/netcat.log" rw,
+  "{{ .execPath }}" mixr,
+{{- end }}
+
+{{- if .rsyncPath }}
+  "{{ .rsyncPath }}" mrix,
+{{- end }}
 
   @{PROC}/@{pid}/cmdline r,
   @{PROC}/@{pid}/cpuset r,
   {{ .rootPath }}/{etc,lib,usr/lib}/os-release r,
-
-  {{ .logPath }}/*/netcat.log rw,
 
   {{ .rootPath }}/run/{resolvconf,NetworkManager,systemd/resolve,connman,netconfig}/resolv.conf r,
   {{ .rootPath }}/run/systemd/resolve/stub-resolv.conf r,
@@ -68,8 +83,6 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   /snap/lxd/*/lib/**.so* mr,
 {{- end }}
 
-  "{{ .execPath }}" mixr,
-
 {{if .libraryPath -}}
   # Shared libraries
 {{range $index, $element := .libraryPath}}
@@ -86,14 +99,17 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
 `))
 
 // RsyncWrapper is used as a RunWrapper in the rsync package.
+// The profile allows the command to connect to socketPath, if any, and scopes
+// capabilities to the transfer direction and whether extended attributes are enabled.
 // It returns a cleanup function that deletes the AppArmor profile that the command is running in.
-func RsyncWrapper(sysOS *sys.OS, cmd *exec.Cmd, sourcePath string, dstPath string) (func(), error) {
+func RsyncWrapper(sysOS *sys.OS, cmd *exec.Cmd, sourcePath string, dstPath string, socketPath string, xattrs bool) (func(), error) {
 	if !sysOS.AppArmorAvailable {
 		return func() {}, nil
 	}
 
-	revert := revert.New()
-	defer revert.Fail()
+	if !sysOS.AppArmorAdmin {
+		return nil, errors.New("Cannot load rsync AppArmor profile without policy administration privileges")
+	}
 
 	// Attempt to deref all paths.
 	if sourcePath != "" {
@@ -110,58 +126,47 @@ func RsyncWrapper(sysOS *sys.OS, cmd *exec.Cmd, sourcePath string, dstPath strin
 		}
 	}
 
+	rsyncPath := ""
+	if len(cmd.Args) > 0 {
+		lookedUp, err := exec.LookPath(cmd.Args[0])
+		if err == nil {
+			rsyncPath = lookedUp
+			fullRsyncPath, err := filepath.EvalSymlinks(rsyncPath)
+			if err == nil {
+				rsyncPath = fullRsyncPath
+			}
+		}
+	}
+
 	// Load the profile.
-	profileName, err := rsyncProfileLoad(sysOS, sourcePath, dstPath)
+	profileName, err := rsyncProfileLoad(sysOS, rsyncPath, sourcePath, dstPath, socketPath, xattrs)
 	if err != nil {
 		return nil, fmt.Errorf("Failed loading rsync profile: %w", err)
 	}
 
-	revert.Add(func() { _ = deleteProfile(sysOS, profileName, profileName) })
-
-	// Resolve aa-exec.
-	execPath, err := exec.LookPath("aa-exec")
-	if err != nil {
-		return nil, err
-	}
-
-	// Override the command.
-	newArgs := make([]string, 0, 3+len(cmd.Args))
-	newArgs = append(newArgs, "aa-exec", "-p", profileName)
-	newArgs = append(newArgs, cmd.Args...)
-	cmd.Args = newArgs
-	cmd.Path = execPath
-
-	// All done, setup a cleanup function and disarm reverter.
-	cleanup := func() {
-		_ = deleteProfile(sysOS, profileName, profileName)
-	}
-
-	revert.Success()
-
-	return cleanup, nil
+	wrapCommand(sysOS, cmd, profileName)
+	return func() { _ = deleteProfile(sysOS, profileName, profileName) }, nil
 }
 
-func rsyncProfileLoad(sysOS *sys.OS, sourcePath string, dstPath string) (string, error) {
+func rsyncProfileLoad(sysOS *sys.OS, rsyncPath string, sourcePath string, dstPath string, socketPath string, xattrs bool) (string, error) {
 	revert := revert.New()
 	defer revert.Fail()
 
 	// Generate a temporary profile name.
 	name := profileName("rsync", uuid.New().String())
-	profilePath := filepath.Join(aaPath, "profiles", name)
-
 	// Generate the profile
-	content, err := rsyncProfile(sysOS, name, sourcePath, dstPath)
+	content, err := rsyncProfile(sysOS, name, rsyncPath, sourcePath, dstPath, socketPath, xattrs)
 	if err != nil {
 		return "", err
 	}
 
 	// Write it to disk.
-	err = os.WriteFile(profilePath, []byte(content), 0600)
+	err = writeProfile(name, content)
 	if err != nil {
 		return "", err
 	}
 
-	revert.Add(func() { os.Remove(profilePath) })
+	revert.Add(func() { _ = removeProfileFile(name) })
 
 	// Load it.
 	err = loadProfile(sysOS, name)
@@ -173,8 +178,8 @@ func rsyncProfileLoad(sysOS *sys.OS, sourcePath string, dstPath string) (string,
 	return name, nil
 }
 
-// rsyncProfile generates the AppArmor profile template from the given destination path.
-func rsyncProfile(sysOS *sys.OS, name string, sourcePath string, dstPath string) (string, error) {
+// rsyncProfile generates the AppArmor profile template from the given source, destination and socket paths.
+func rsyncProfile(sysOS *sys.OS, name string, rsyncPath string, sourcePath string, dstPath string, socketPath string, xattrs bool) (string, error) {
 	// Render the profile.
 	rootPath := ""
 	if shared.InSnap() {
@@ -182,6 +187,10 @@ func rsyncProfile(sysOS *sys.OS, name string, sourcePath string, dstPath string)
 	}
 
 	logPath := shared.LogPath("")
+	fullLogPath, err := filepath.EvalSymlinks(logPath)
+	if err == nil {
+		logPath = fullLogPath
+	}
 
 	// Fully deref the executable path.
 	execPath := sysOS.ExecPath
@@ -190,16 +199,42 @@ func rsyncProfile(sysOS *sys.OS, name string, sourcePath string, dstPath string)
 		execPath = fullPath
 	}
 
+	for _, p := range []string{execPath, rsyncPath, sourcePath, dstPath, socketPath, logPath} {
+		err = validateRulePath(p)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	var libraryPaths []string
+	if socketPath != "" {
+		libraryPaths = profileLibraryPaths(execPath)
+	} else {
+		libraryPaths = ldLibraryPaths()
+	}
+
+	if rsyncPath != "" {
+		for _, entry := range execLibraryPaths(rsyncPath) {
+			if !slices.Contains(libraryPaths, entry) {
+				libraryPaths = append(libraryPaths, entry)
+			}
+		}
+	}
+
 	sb := &strings.Builder{}
 	err = rsyncProfileTpl.Execute(sb, map[string]any{
 		"name":        name,
 		"execPath":    rulePathEscaper.Replace(execPath),
+		"rsyncPath":   rulePathEscaper.Replace(rsyncPath),
 		"sourcePath":  rulePathEscaper.Replace(sourcePath),
 		"dstPath":     rulePathEscaper.Replace(dstPath),
+		"socketPath":  rulePathEscaper.Replace(socketPath),
+		"allowMknod":  sourcePath != "" && dstPath != "",
+		"xattrs":      xattrs,
 		"snap":        shared.InSnap(),
 		"rootPath":    rootPath,
-		"logPath":     logPath,
-		"libraryPath": escapeRulePaths(profileLibraryPaths(execPath)),
+		"logPath":     rulePathEscaper.Replace(logPath),
+		"libraryPath": escapeRulePaths(libraryPaths),
 		"goCoverDir":  goCoverDir(),
 	})
 	if err != nil {

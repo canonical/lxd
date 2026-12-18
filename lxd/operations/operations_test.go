@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/canonical/lxd/lxd/db/operationtype"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
 	"github.com/canonical/lxd/shared/entity"
@@ -146,4 +148,124 @@ func (s *operationsSuite) Test_deleteInternalParentWithChildren() {
 	s.ErrorIs(op1Child.finished.Err(), context.Canceled)
 	s.False(op2.readonly.Load())
 	s.NoError(op2.finished.Err())
+}
+
+// Test_RenderWebsocketSecrets checks that Render removes the websocket connection secrets of a websocket operation
+// and that RenderWithSecrets keeps them.
+func (s *operationsSuite) Test_RenderWebsocketSecrets() {
+	metadata := map[string]any{
+		api.SecretNameControl:    "control-secret",
+		api.SecretNameFilesystem: "fs-secret",
+		api.SecretNameState:      "state-secret",
+		api.MetadataFDs:          map[string]string{"0": "fd-secret"},
+		api.MetadataEntityURL:    "/1.0/instances/c1",
+		"fs_progress":            "rootfs: 10% (1.00MB/s)",
+	}
+
+	op := newTestOp(s.Require())
+	op.class = operationtype.OperationClassWebsocket
+	op.metadata.Store(&metadata)
+
+	_, rendered := op.Render()
+	for _, key := range api.WebsocketSecretKeys {
+		s.NotContains(rendered.Metadata, key)
+	}
+
+	s.Equal("/1.0/instances/c1", rendered.Metadata[api.MetadataEntityURL])
+	s.Equal("rootfs: 10% (1.00MB/s)", rendered.Metadata["fs_progress"])
+
+	_, rendered = op.RenderWithSecrets()
+	s.Equal(metadata, rendered.Metadata)
+
+	// The operation keeps its secrets for the connect hook.
+	s.Equal(metadata, op.Metadata())
+}
+
+// Test_RenderTaskOperationMetadata checks that Render keeps the metadata of a task operation regardless of metadata keys.
+func (s *operationsSuite) Test_RenderTaskOperationMetadata() {
+	metadata := map[string]any{
+		"secret":              "token-secret",
+		api.SecretNameControl: "not-a-connection-secret",
+	}
+
+	op := newTestOp(s.Require())
+	op.class = operationtype.OperationClassTask
+	op.metadata.Store(&metadata)
+
+	_, rendered := op.Render()
+	s.Equal(metadata, rendered.Metadata)
+}
+
+// Test_RenderTokenSecret checks that Render removes the "secret" from token operation metadata and that RenderWithSecrets keeps it.
+func (s *operationsSuite) Test_RenderTokenSecret() {
+	secret, err := shared.RandomCryptoString()
+	s.Require().NoError(err)
+
+	metadata := map[string]any{
+		"secret": secret,
+	}
+
+	op := newTestOp(s.Require())
+	op.class = operationtype.OperationClassToken
+	op.metadata.Store(&metadata)
+
+	_, rendered := op.Render()
+	s.NotContains(rendered.Metadata, "secret")
+
+	_, rendered = op.RenderWithSecrets()
+	s.Equal(metadata, rendered.Metadata)
+
+	// The operation keeps its secrets for token validation.
+	s.Equal(metadata, op.Metadata())
+}
+
+func (s *operationsSuite) Test_CancelKeepsFinalStatus() {
+	op := newTestOp(s.Require())
+	op.onRun = func(ctx context.Context, op *Operation) error { return nil }
+
+	// The run hook already ended and stored its final status, but has not cancelled the running context yet.
+	op.status.Store(int64(api.Success))
+
+	s.NoError(op.Cancel())
+	s.Equal(api.Success, op.Status())
+}
+
+func (s *operationsSuite) Test_CancelMarksRunningOperationCancelling() {
+	op := newTestOp(s.Require())
+	op.onRun = func(ctx context.Context, op *Operation) error { return nil }
+
+	s.NoError(op.Cancel())
+	s.Equal(api.Cancelling, op.Status())
+	s.ErrorIs(op.running.Err(), context.Canceled)
+}
+
+func (s *operationsSuite) Test_CancelImmediateKeepsFinalStatus() {
+	op := newTestOp(s.Require())
+
+	// The operation finished and its finalizer cleared the run hook, but the running context is not cancelled yet.
+	op.status.Store(int64(api.Success))
+
+	s.NoError(op.Cancel())
+	s.Equal(api.Success, op.Status())
+	s.Empty(op.Err())
+}
+
+func (s *operationsSuite) Test_CancelImmediateCancelsPendingOperation() {
+	op := newTestOp(s.Require())
+	op.status.Store(int64(api.Pending))
+
+	s.NoError(op.Cancel())
+	s.Equal(api.Cancelled, op.Status())
+	s.Equal(context.Canceled.Error(), op.Err())
+}
+
+func (s *operationsSuite) Test_ConnectAfterFinishReturnsError() {
+	op := newTestOp(s.Require())
+	op.class = operationtype.OperationClassWebsocket
+
+	// The finalizer cleared the connect hook, but the running context is not cancelled yet.
+	op.onConnect = nil
+
+	_, err := op.Connect(nil, nil)
+	s.ErrorContains(err, "Only running operations can be connected")
 }

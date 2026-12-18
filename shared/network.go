@@ -66,7 +66,9 @@ func InitTLSConfig() *tls.Config {
 
 func finalizeTLSConfig(tlsConfig *tls.Config, tlsRemoteCert *x509.Certificate) {
 	// Setup RootCA
-	if tlsConfig.RootCAs == nil {
+	// A pinned certificate must not be replaceable by one that the system pool trusts.
+	// On Windows the system pool is shared by the whole process, so the pin must not be added to it.
+	if tlsConfig.RootCAs == nil && tlsRemoteCert == nil {
 		tlsConfig.RootCAs, _ = systemCertPool()
 	}
 
@@ -104,7 +106,7 @@ func GetTLSConfigMem(tlsClientCert string, tlsClientKey string, tlsClientCA stri
 	tlsConfig := InitTLSConfig()
 
 	// Client authentication
-	if tlsClientCert != "" && tlsClientKey != "" {
+	if tlsClientCert != "" || tlsClientKey != "" {
 		cert, err := tls.X509KeyPair([]byte(tlsClientCert), []byte(tlsClientKey))
 		if err != nil {
 			return nil, err

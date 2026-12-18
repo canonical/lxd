@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -32,6 +33,10 @@ func (c *cmdNetcat) run(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		_ = cmd.Help()
 		return nil
+	}
+
+	if os.Geteuid() != 0 {
+		return errors.New("This must be run as root")
 	}
 
 	// Connect to the provided address

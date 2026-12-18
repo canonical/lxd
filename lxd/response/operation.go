@@ -16,6 +16,7 @@ import (
 // Operation is an interface for a lxd or lxd-agent operation allowing [OperationResponse] and [OperationWebSocket] to be used for both.
 type Operation interface {
 	Render() (string, *api.Operation)
+	RenderWithSecrets() (string, *api.Operation)
 	Connect(r *http.Request, w http.ResponseWriter) (chan error, error)
 }
 
@@ -30,8 +31,9 @@ func OperationResponse(op Operation) Response {
 }
 
 // Render builds operationResponse and writes it to http.ResponseWriter.
+// The response goes only to the creator of the operation, so it includes the connection secrets.
 func (r *operationResponse) Render(w http.ResponseWriter, req *http.Request) error {
-	url, md := r.op.Render()
+	url, md := r.op.RenderWithSecrets()
 	body := api.ResponseRaw{
 		Type:       api.AsyncResponse,
 		Status:     api.OperationCreated.String(),

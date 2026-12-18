@@ -60,6 +60,29 @@ func specDevToInstanceDev(configDevices *ConfigDevices, d specs.DeviceNode) erro
 	return nil
 }
 
+// nvidiaDeviceListAsVolumeMountsRoots are the directories in which the NVIDIA Container Runtime looks for
+// device requests passed as volume mounts (mirrors DeviceListAsVolumeMountsRoot in nvidia-container-toolkit).
+// The "/run" variant covers a future move away from the legacy "/var/run" location.
+var nvidiaDeviceListAsVolumeMountsRoots = []string{
+	"/var/run/nvidia-container-devices",
+	"/run/nvidia-container-devices",
+}
+
+// isNvidiaDeviceListVolumeMount reports whether containerPath is a device request marker for the NVIDIA Container Runtime.
+// The NVIDIA CDI spec generator adds such a mount ("/dev/null" onto "void") to prevent the NVIDIA Container Runtime
+// from injecting devices again. It is only meaningful to that runtime and, as "/var/run" is usually a symlink to "/run",
+// LXC cannot set it up safely.
+func isNvidiaDeviceListVolumeMount(containerPath string) bool {
+	cleanPath := filepath.Clean(containerPath)
+	for _, root := range nvidiaDeviceListAsVolumeMountsRoots {
+		if cleanPath == root || strings.HasPrefix(cleanPath, root+"/") {
+			return true
+		}
+	}
+
+	return false
+}
+
 // specMountToInstanceDev builds a list of disk mounts to be created from a CDI spec.
 func specMountToInstanceDev(configDevices *ConfigDevices, cdiID ID, mounts []*specs.Mount) ([]SymlinkEntry, error) {
 	indirectSymlinks := make([]SymlinkEntry, 0)
@@ -144,6 +167,10 @@ func specMountToInstanceDev(configDevices *ConfigDevices, cdiID ID, mounts []*sp
 	}
 
 	for _, mount := range mounts {
+		if cdiID.Vendor == NVIDIA && isNvidiaDeviceListVolumeMount(mount.ContainerPath) {
+			continue
+		}
+
 		err := addBindMount(mount.HostPath, mount.ContainerPath, mount.Options...)
 		if err != nil {
 			return nil, fmt.Errorf("Failed configuring spec instance device %q: %w", mount.HostPath, err)
@@ -389,13 +416,13 @@ func GenerateFromCDI(isCore bool, inst instance.Instance, cdiID ID) (*ConfigDevi
 	return configDevices, hooks, nil
 }
 
-// ReloadConfigDevicesFromDisk reads the paths to the CDI configuration devices file from the disk.
-// This is useful in order to cache the CDI configuration devices file so that wee don't have to re-generate a CDI spec whhen stopping the container.
-func ReloadConfigDevicesFromDisk(pathsToConfigDevicesFilePath string) (ConfigDevices, error) {
+// ReloadConfigDevicesFromDisk reads the CDI configuration devices file named configDevicesFileName beneath root.
+// This is useful in order to cache the CDI configuration devices file so that we don't have to re-generate a CDI spec when stopping the container.
+func ReloadConfigDevicesFromDisk(root *os.Root, configDevicesFileName string) (ConfigDevices, error) {
 	// Load the config devices file from the disk
-	pathsToCDIConfigDevicesFile, err := os.Open(pathsToConfigDevicesFilePath)
+	pathsToCDIConfigDevicesFile, err := root.Open(configDevicesFileName)
 	if err != nil {
-		return ConfigDevices{}, fmt.Errorf("Failed opening the paths to CDI conf file at %q: %w", pathsToConfigDevicesFilePath, err)
+		return ConfigDevices{}, fmt.Errorf("Failed opening the CDI config devices file %q: %w", configDevicesFileName, err)
 	}
 
 	defer pathsToCDIConfigDevicesFile.Close()
@@ -403,7 +430,7 @@ func ReloadConfigDevicesFromDisk(pathsToConfigDevicesFilePath string) (ConfigDev
 	configDevices := &ConfigDevices{}
 	err = json.NewDecoder(pathsToCDIConfigDevicesFile).Decode(configDevices)
 	if err != nil {
-		return ConfigDevices{}, fmt.Errorf("Failed decoding the paths to CDI conf file at %q: %w", pathsToConfigDevicesFilePath, err)
+		return ConfigDevices{}, fmt.Errorf("Failed decoding the CDI config devices file %q: %w", configDevicesFileName, err)
 	}
 
 	return *configDevices, nil

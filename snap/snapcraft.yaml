@@ -382,7 +382,7 @@ parts:
       - qemu
     source: https://git.launchpad.net/ubuntu/+source/edk2
     source-depth: 1
-    source-commit: 800a42cb9d85957e62dcca20bff243afc744bed5 # import/2025.11-3ubuntu7.3
+    source-commit: b545dfdb01cf30e9b70c3bd9463fef9ecbaaf832 # import/2025.11-3ubuntu7.4
     source-type: git
     plugin: nil
     build-packages:
@@ -941,7 +941,7 @@ parts:
       - spice-server
       - python-runtime
     source: https://git.launchpad.net/ubuntu/+source/qemu
-    source-commit: bb0b78fbc9cb23b9c6dfb53b6075637b75b56794 # import/1%10.2.1+ds-1ubuntu3.3
+    source-commit: 4dfeecf7950fd5b7f8e73240e8c58dcb380a5c48 # import/1%10.2.1+ds-1ubuntu3.4
     source-depth: 1
     source-type: git
     plugin: autotools
@@ -1216,7 +1216,7 @@ parts:
 
   zfs-2-2:
     source: https://github.com/openzfs/zfs
-    source-commit: f2d87f5c724ccdbb27a11fb84c4a185e0a917598 # zfs-2.2.11
+    source-commit: ec3073f2461155811d34945ffd5c1eca45507d67 # zfs-2.2.12
     source-depth: 1
     source-type: git
     plugin: autotools
@@ -1298,7 +1298,7 @@ parts:
 
   zfs-2-4:
     source: https://github.com/openzfs/zfs
-    source-commit: 71a9f9578616a90c3c14bb59629fb4d31bfd68d1 # zfs-2.4.4
+    source-commit: 443d76f01410fe4e9365039b6950292a6a1d6119 # zfs-2.4.5
     source-depth: 1
     source-type: git
     plugin: autotools
@@ -1683,22 +1683,28 @@ parts:
     source-depth: 1
     source-type: git
     plugin: nil
-    build-packages:
-      - nodejs
-      - npm
+    # The Node 24 snap is unavailable on armhf and riscv64.
+    build-snaps:
+      - on amd64: [node/24/stable]
+      - on arm64: [node/24/stable]
+      - on ppc64el: [node/24/stable]
+      - on s390x: [node/24/stable]
     override-prime: |-
       [ "${CRAFT_ARCH_BUILD_FOR}" = "armhf" ] && exit 0
+      [ "${CRAFT_ARCH_BUILD_FOR}" = "riscv64" ] && exit 0
       craftctl default
     override-pull: |-
       [ "${CRAFT_ARCH_BUILD_FOR}" = "armhf" ] && exit 0
+      [ "${CRAFT_ARCH_BUILD_FOR}" = "riscv64" ] && exit 0
 
       craftctl default
     override-build: |
       [ "${CRAFT_ARCH_BUILD_FOR}" = "armhf" ] && exit 0
+      [ "${CRAFT_ARCH_BUILD_FOR}" = "riscv64" ] && exit 0
 
       craftctl default
 
-      npm install yarn --global
+      export PATH="/snap/node/current/bin:${PATH}"
       yarn install --network-timeout 600000
       yarn build
 

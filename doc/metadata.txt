@@ -179,6 +179,7 @@ See also {ref}`storage-configure-io`.
 :shortdesc: "Mount path"
 :type: "string"
 This option specifies the path inside the container where the disk will be mounted.
+The path must be an absolute path without quotes or control characters.
 For containers, this option allows mounting filesystem disk devices, as well as specific paths and individual files within those devices.
 For VMs, this option allows mounting filesystem disk devices and paths within them. Mounting individual files is not supported.
 ```
@@ -572,6 +573,7 @@ Set this option to `none` to restrict all IPv4 traffic when {config:option}`devi
 :shortdesc: "IPv4 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv4.routes.external device-nic-bridged-device-conf
@@ -579,6 +581,7 @@ Specify a comma-delimited list of IPv4 static routes for this NIC to add on the 
 :shortdesc: "IPv4 static routes to route to NIC"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network (BGP).
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.address device-nic-bridged-device-conf
@@ -593,6 +596,7 @@ Set this option to `none` to restrict all IPv6 traffic when {config:option}`devi
 :shortdesc: "IPv6 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.routes.external device-nic-bridged-device-conf
@@ -600,6 +604,7 @@ Specify a comma-delimited list of IPv6 static routes for this NIC to add on the 
 :shortdesc: "IPv6 static routes to route to NIC"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network (BGP).
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} limits.egress device-nic-bridged-device-conf
@@ -681,6 +686,7 @@ You can specify this option instead of specifying the `nictype` directly.
 :type: "bool"
 Set this option to `true` to prevent the instance from spoofing another instance’s IPv4 address.
 This option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.
+The parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.
 ```
 
 ```{config:option} security.ipv6_filtering device-nic-bridged-device-conf
@@ -690,6 +696,7 @@ This option enables {config:option}`device-nic-bridged-device-conf:security.mac_
 :type: "bool"
 Set this option to `true` to prevent the instance from spoofing another instance’s IPv6 address.
 This option enables {config:option}`device-nic-bridged-device-conf:security.mac_filtering`.
+The parent must be a native Linux bridge. A NIC using this option cannot be started on an Open vSwitch bridge.
 ```
 
 ```{config:option} security.mac_filtering device-nic-bridged-device-conf
@@ -698,6 +705,7 @@ This option enables {config:option}`device-nic-bridged-device-conf:security.mac_
 :shortdesc: "Whether to prevent the instance from spoofing a MAC address"
 :type: "bool"
 Set this option to `true` to prevent the instance from spoofing another instance’s MAC address.
+On an Open vSwitch bridge, only the source MAC address is enforced and the `nftables` firewall driver is required.
 ```
 
 ```{config:option} security.port_isolation device-nic-bridged-device-conf
@@ -750,6 +758,7 @@ This option specifies whether to register the VLAN using the GARP VLAN Registrat
 :type: "string"
 Specify a comma-delimited list of IPv4 static addresses to add to the instance.
 In `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/24`.
+In restricted projects, at most 256 addresses can be set.
 ```
 
 ```{config:option} ipv4.gateway device-nic-ipvlan-device-conf
@@ -766,6 +775,7 @@ In `l2` mode, this option specifies the IPv4 address of the gateway.
 :shortdesc: "Custom policy routing table ID to add IPv4 static routes to"
 :type: "integer"
 The custom policy routing table is in addition to the main routing table.
+The `unspec` (0) and `local` (255) routing tables cannot be used.
 ```
 
 ```{config:option} ipv6.address device-nic-ipvlan-device-conf
@@ -773,6 +783,7 @@ The custom policy routing table is in addition to the main routing table.
 :type: "string"
 Specify a comma-delimited list of IPv6 static addresses to add to the instance.
 In `l2` mode, you can specify them as CIDR values or singular addresses using a subnet of `/64`.
+In restricted projects, at most 256 addresses can be set.
 ```
 
 ```{config:option} ipv6.gateway device-nic-ipvlan-device-conf
@@ -789,6 +800,7 @@ In `l2` mode, this option specifies the IPv6 address of the gateway.
 :shortdesc: "Custom policy routing table ID to add IPv6 static routes to"
 :type: "integer"
 The custom policy routing table is in addition to the main routing table.
+The `unspec` (0) and `local` (255) routing tables cannot be used.
 ```
 
 ```{config:option} mode device-nic-ipvlan-device-conf
@@ -958,6 +970,7 @@ A higher value for this option means that the VM boots first.
 :shortdesc: "IPv4 static routes to route for the NIC"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes to route for this NIC.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv4.routes.external device-nic-ovn-device-conf
@@ -965,6 +978,7 @@ Specify a comma-delimited list of IPv4 static routes to route for this NIC.
 :shortdesc: "IPv4 static routes to route to NIC"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes to route to the NIC and publish on the uplink network.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.address device-nic-ovn-device-conf
@@ -979,6 +993,7 @@ Specify a comma-delimited list of IPv4 static routes to route to the NIC and pub
 :shortdesc: "IPv6 static routes to route to the NIC"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes to route to the NIC.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.routes.external device-nic-ovn-device-conf
@@ -986,6 +1001,7 @@ Specify a comma-delimited list of IPv6 static routes to route to the NIC.
 :shortdesc: "IPv6 static routes to route to NIC"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes to route to the NIC and publish on the uplink network.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} name device-nic-ovn-device-conf
@@ -1090,12 +1106,14 @@ A higher value for this option means that the VM boots first.
 :shortdesc: "IPv4 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.routes device-nic-p2p-device-conf
 :shortdesc: "IPv6 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host.
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} limits.egress device-nic-p2p-device-conf
@@ -1277,6 +1295,7 @@ This option specifies whether to register the VLAN using the GARP VLAN Registrat
 :shortdesc: "IPv4 static addresses to add to the instance"
 :type: "string"
 Specify a comma-delimited list of IPv4 static addresses to add to the instance.
+In restricted projects, at most 256 addresses can be set.
 ```
 
 ```{config:option} ipv4.gateway device-nic-routed-device-conf
@@ -1297,6 +1316,7 @@ Possible values are `auto` and `none`.
 :shortdesc: "Custom policy routing table ID to add IPv4 static routes to"
 :type: "integer"
 The custom policy routing table is in addition to the main routing table.
+The `unspec` (0) and `local` (255) routing tables cannot be used.
 ```
 
 ```{config:option} ipv4.neighbor_probe device-nic-routed-device-conf
@@ -1310,12 +1330,14 @@ The custom policy routing table is in addition to the main routing table.
 :shortdesc: "IPv4 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv4 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} ipv6.address device-nic-routed-device-conf
 :shortdesc: "IPv6 static addresses to add to the instance"
 :type: "string"
 Specify a comma-delimited list of IPv6 static addresses to add to the instance.
+In restricted projects, at most 256 addresses can be set.
 ```
 
 ```{config:option} ipv6.gateway device-nic-routed-device-conf
@@ -1336,6 +1358,7 @@ Possible values are `auto` and `none`.
 :shortdesc: "Custom policy routing table ID to add IPv6 static routes to"
 :type: "integer"
 The custom policy routing table is in addition to the main routing table.
+The `unspec` (0) and `local` (255) routing tables cannot be used.
 ```
 
 ```{config:option} ipv6.neighbor_probe device-nic-routed-device-conf
@@ -1349,6 +1372,7 @@ The custom policy routing table is in addition to the main routing table.
 :shortdesc: "IPv6 static routes for the NIC to add on the host"
 :type: "string"
 Specify a comma-delimited list of IPv6 static routes for this NIC to add on the host (without L2 ARP/NDP proxy).
+In restricted projects, at most 256 routes can be set.
 ```
 
 ```{config:option} limits.egress device-nic-routed-device-conf
@@ -2839,6 +2863,12 @@ The network device MAC address is used when no `hwaddr` property is set on the d
 Possible values are `true` or `false`.
 ```
 
+```{config:option} volatile.<name>.last_state.device instance-volatile
+:shortdesc: "Network device original bus device"
+:type: "string"
+The sysfs path of the bus device behind a physical device that was moved into an instance.
+```
+
 ```{config:option} volatile.<name>.last_state.hwaddr instance-volatile
 :shortdesc: "Network device original MAC"
 :type: "string"
@@ -3922,7 +3952,7 @@ See {ref}`devices-nic-hw-acceleration` for more information.
 ```{config:option} bridge.hwaddr network-ovn-network-conf
 :shortdesc: "MAC address for the bridge"
 :type: "string"
-
+In a restricted project, the router port on the uplink network keeps its generated MAC address.
 ```
 
 ```{config:option} bridge.mtu network-ovn-network-conf
@@ -4778,11 +4808,13 @@ Note that this setting depends on the {config:option}`project-restricted:restric
 ```
 
 ```{config:option} restricted.networks.subnets project-restricted
-:defaultdesc: "`block`"
+:defaultdesc: "all uplink routes"
 :shortdesc: "Which network subnets are allocated for use in this project"
 :type: "string"
 Specify a comma-delimited list of CIDR network routes from the uplink network's {config:option}`network-physical-network-conf:ipv4.routes` {config:option}`network-physical-network-conf:ipv6.routes` that are allowed for use in this project.
 Use the form `<uplink>:<subnet>`.
+
+If not set, all routes defined on the uplink network are allowed.
 
 Example value: `lxdbr0:192.0.168.0/24,lxdbr0:10.1.19.5/32`
 ```
@@ -5414,6 +5446,28 @@ The OIDC client ID used by the LXD CLI. This configuration value overrides the c
 to the LXD CLI.
 ```
 
+```{config:option} oidc.email.verification_claim server-oidc
+:defaultdesc: "`email_verified` (or `xms_edov` for Microsoft Entra ID)."
+:scope: "global"
+:shortdesc: "Claim to inspect for email verification."
+:type: "string"
+The claim used to check that the email of the authenticating identity has been verified.
+LXD will assert that the value associated with this claim is `true`, or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.
+
+The default value is `email_verified`, or `xms_edov` if using Microsoft Entra ID.
+
+Some identity providers do not set a claim that corresponds to email verification (or intentionally set `email_verified` to false).
+Verification of this claim can be disabled by setting the value to `none`.
+This has security implications.
+An attacker may spoof an email address to attempt to authenticate to the cluster.
+If this happens, and an existing user exists with the same email address, the login is rejected.
+If there are no existing identities with the spoofed email address, the login would be allowed, and login attempts from the email owner would be rejected.
+You should not skip verification unless you have reviewed the email verification behavior of your configured identity provider and understand the implications.
+
+Changing this value from `none` to any other value revokes all OIDC sessions.
+
+```
+
 ```{config:option} oidc.groups.claim server-oidc
 :scope: "global"
 :shortdesc: "A claim used for mapping identity provider groups to LXD groups."
@@ -5427,7 +5481,7 @@ The value of the claim is expected to be a JSON string array.
 :scope: "global"
 :shortdesc: "OpenID Connect Discovery URL for the provider"
 :type: "string"
-
+This value cannot be changed while OIDC identities exist.
 ```
 
 ```{config:option} oidc.scopes server-oidc

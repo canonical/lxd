@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -298,6 +299,18 @@ func checkSourceAllowed(projectConfig map[string]string, sourceType api.SourceTy
 	return nil
 }
 
+// AllowPushModeMigration returns an error if any of the given project configs is restricted. Push mode
+// migration makes the server connect to a client-chosen target URL, so it is denied for restricted projects.
+func AllowPushModeMigration(projectConfigs ...map[string]string) error {
+	for _, projectConfig := range projectConfigs {
+		if shared.IsTrue(projectConfig["restricted"]) {
+			return errors.New("Restricted projects are not allowed to use push mode migration")
+		}
+	}
+
+	return nil
+}
+
 // AllowVolumeCreation returns an error if any project-specific limit or
 // restriction is violated when creating a new custom volume in a project.
 func AllowVolumeCreation(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName string, poolName string, req api.StorageVolumesPost) error {
@@ -389,11 +402,6 @@ func AllowVolumeMove(ctx context.Context, globalConfig *clusterConfig.Config, tx
 //
 // If no limit is in place, return -1.
 func GetImageSpaceBudget(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName string) (int64, error) {
-	var globalConfigDump map[string]string
-	if globalConfig != nil {
-		globalConfigDump = globalConfig.Dump()
-	}
-
 	info, err := FetchProject(ctx, tx, projectName, true)
 	if err != nil {
 		return -1, err
@@ -408,15 +416,78 @@ func GetImageSpaceBudget(ctx context.Context, globalConfig *clusterConfig.Config
 		return -1, nil
 	}
 
-	// If "limits.disk" is not set, the budget is unlimited.
-	if info.Project.Config["limits.disk"] == "" {
+	return getSpaceBudget(globalConfig, info, "")
+}
+
+// GetSpaceBudget returns how much disk space is left in the given project on the given
+// storage pool, taking both "limits.disk" and "limits.disk.pool.<pool>" into account.
+//
+// If no pool is given, the data may end up on any pool the project can use. In that case,
+// the pool limits only apply if every such pool has one, and the pool with the most space
+// left is used.
+//
+// If no limit is in place, return -1.
+func GetSpaceBudget(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName string, poolName string) (int64, error) {
+	info, err := FetchProject(ctx, tx, projectName, true)
+	if err != nil {
+		return -1, err
+	}
+
+	if info == nil {
 		return -1, nil
 	}
 
-	parser := aggregateLimitConfigValueParsers["limits.disk"]
-	quota, err := parser(info.Project.Config["limits.disk"])
-	if err != nil {
-		return -1, err
+	return getSpaceBudget(globalConfig, info, poolName)
+}
+
+func getSpaceBudget(globalConfig *clusterConfig.Config, info *ProjectInfo, poolName string) (int64, error) {
+	poolNames := []string{poolName}
+	if poolName == "" {
+		poolNames = slices.Collect(maps.Keys(info.StoragePoolDrivers))
+	} else {
+		// An unknown pool has no limit set, so it must not get an unlimited budget.
+		_, ok := info.StoragePoolDrivers[poolName]
+		if !ok {
+			return -1, api.StatusErrorf(http.StatusNotFound, "Storage pool %q not found", poolName)
+		}
+	}
+
+	// The pool limits only apply if all the pools the data can end up on have one.
+	poolLimited := len(poolNames) > 0
+	poolKeys := []string{}
+	for _, name := range poolNames {
+		key := projectLimitDiskPool + name
+		value := info.Project.Config[key]
+		if value == "" {
+			poolLimited = false
+			break
+		}
+
+		// Pools with a limit of "0" are hidden from the project.
+		if poolName == "" && value == "0" {
+			continue
+		}
+
+		poolKeys = append(poolKeys, key)
+	}
+
+	keys := []string{}
+	if info.Project.Config["limits.disk"] != "" {
+		keys = append(keys, "limits.disk")
+	}
+
+	if poolLimited {
+		keys = append(keys, poolKeys...)
+	}
+
+	// If neither "limits.disk" nor the pool limits apply, the budget is unlimited.
+	if len(keys) == 0 && !poolLimited {
+		return -1, nil
+	}
+
+	var globalConfigDump map[string]string
+	if globalConfig != nil {
+		globalConfigDump = globalConfig.Dump()
 	}
 
 	instances, err := expandInstancesConfigAndDevices(globalConfigDump, info.Instances, info.Profiles)
@@ -426,16 +497,49 @@ func GetImageSpaceBudget(ctx context.Context, globalConfig *clusterConfig.Config
 
 	info.Instances = instances
 
-	totals, err := getTotalsAcrossProjectEntities(info, []string{"limits.disk"}, false)
+	totals, err := getTotalsAcrossProjectEntities(info, keys, false)
 	if err != nil {
 		return -1, err
 	}
 
-	if totals["limits.disk"] < quota {
-		return quota - totals["limits.disk"], nil
+	parser := aggregateLimitConfigValueParsers["limits.disk"]
+	spaceLeft := func(key string) (int64, error) {
+		quota, err := parser(info.Project.Config[key])
+		if err != nil {
+			return -1, err
+		}
+
+		return max(quota-totals[key], 0), nil
 	}
 
-	return 0, nil
+	budget := int64(-1)
+	if info.Project.Config["limits.disk"] != "" {
+		budget, err = spaceLeft("limits.disk")
+		if err != nil {
+			return -1, err
+		}
+	}
+
+	if !poolLimited {
+		return budget, nil
+	}
+
+	// Use the pool with the most space left, unless "limits.disk" leaves less than that.
+	poolBudget := int64(0)
+	for _, key := range poolKeys {
+		left, err := spaceLeft(key)
+		if err != nil {
+			return -1, err
+		}
+
+		poolBudget = max(poolBudget, left)
+	}
+
+	if budget < 0 || poolBudget < budget {
+		budget = poolBudget
+	}
+
+	return budget, nil
 }
 
 // Check that we would not violate the project limits or restrictions if we
@@ -588,6 +692,9 @@ func parseHostIDMapRange(isUID bool, isGID bool, listValue string) ([]idmap.Idma
 	return idmaps, nil
 }
 
+// nicMaxListEntries is the maximum number of addresses or routes of a NIC in a restricted project.
+const nicMaxListEntries = 256
+
 // Check that the project's restrictions are not violated across the given
 // instances and profiles.
 func checkInstanceRestrictions(proj api.Project, instances []api.Instance, profiles []api.Profile) error {
@@ -600,11 +707,11 @@ func checkInstanceRestrictions(proj api.Project, instances []api.Instance, profi
 
 	for i := range allRestrictions {
 		// Check if this particular restriction is defined explicitly in the project config.
-		// If not, use the default value. Assign to local var so it doesn't change to the default value of
-		// another restriction by time check functions run.
+		// If not, or if its value is empty, use the default value. Assign to local var so it doesn't change to
+		// the default value of another restriction by time check functions run.
 		restrictionKey := i
-		restrictionValue, ok := proj.Config[restrictionKey]
-		if !ok {
+		restrictionValue := proj.Config[restrictionKey]
+		if restrictionValue == "" {
 			restrictionValue = allRestrictions[restrictionKey]
 		}
 
@@ -789,6 +896,21 @@ func checkInstanceRestrictions(proj api.Project, instances []api.Instance, profi
 					}
 				}
 
+				// Each address and route of a NIC is set up on the host or in OVN. The NIC type is not checked
+				// because it is inferred from the network when "network" is set.
+				for _, key := range []string{"ipv4.address", "ipv6.address", "ipv4.routes", "ipv6.routes", "ipv4.routes.external", "ipv6.routes.external"} {
+					count := 0
+					for entry := range strings.SplitSeq(device[key], ",") {
+						if strings.TrimSpace(entry) != "" {
+							count++
+						}
+					}
+
+					if count > nicMaxListEntries {
+						return fmt.Errorf("Too many entries in %q (%d), the limit is %d", key, count, nicMaxListEntries)
+					}
+				}
+
 				return nil
 			})
 
@@ -878,6 +1000,12 @@ func checkInstanceRestrictions(proj api.Project, instances []api.Instance, profi
 				for i, entry := range idmaps {
 					if !entry.HostIDsCoveredBy(allowedIDMapHostUIDs, allowedIDMapHostGIDs) {
 						return fmt.Errorf(`Use of low-level "raw.idmap" element %d on %s %q of project %q is forbidden`, i, entityTypeLabel, entityName, proj.Name)
+					}
+
+					// The container side of the entry must not include root, as that would make the
+					// allowed host ID own the instance's files on the host.
+					if entry.Nsid <= 0 && entry.Nsid+entry.Maprange > 0 {
+						return fmt.Errorf(`Use of low-level "raw.idmap" element %d mapping to container root on %s %q of project %q is forbidden`, i, entityTypeLabel, entityName, proj.Name)
 					}
 				}
 
@@ -1048,11 +1176,13 @@ func isVMLowLevelOptionForbidden(key string) bool {
 
 // AllowInstanceUpdate returns an error if any project-specific limit or
 // restriction is violated when updating an existing instance.
+// The check fails if instanceName no longer belongs to the instance with the given instanceID.
 //
 // allowVolatileRemoval indicates that the update is driven by LXD itself (for example a
 // snapshot restore) and may drop volatile keys that a user cannot set, change or remove.
-func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string, allowVolatileRemoval bool) error {
+func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, instanceName string, instanceID int, req api.InstancePut, allowVolatileRemoval bool) error {
 	var updatedInstance *api.Instance
+	var currentConfig map[string]string
 
 	info, err := FetchProject(ctx, tx, projectName, true)
 	if err != nil {
@@ -1063,16 +1193,34 @@ func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config
 		return nil
 	}
 
+	// The checks below use the type of the named instance, so it must be the instance being updated.
+	currentID, err := tx.GetInstanceID(ctx, projectName, instanceName)
+	if err != nil {
+		return err
+	}
+
+	if currentID != instanceID {
+		return api.StatusErrorf(http.StatusConflict, "Instance %q in project %q was replaced by another instance", instanceName, projectName)
+	}
+
 	// Change the instance being updated.
 	for i, instance := range info.Instances {
 		if instance.Name != instanceName {
 			continue
 		}
 
+		// Compare the volatile.* keys against the recorded config rather than a copy loaded earlier.
+		currentConfig = instance.Config
+
 		info.Instances[i].Profiles = req.Profiles
 		info.Instances[i].Config = req.Config
 		info.Instances[i].Devices = req.Devices
 		updatedInstance = &info.Instances[i]
+	}
+
+	// The instance may have been renamed or deleted concurrently.
+	if updatedInstance == nil {
+		return api.StatusErrorf(http.StatusNotFound, "Instance %q not found in project %q", instanceName, projectName)
 	}
 
 	instType, err := instancetype.New(updatedInstance.Type)
@@ -1098,7 +1246,7 @@ func AllowInstanceUpdate(ctx context.Context, globalConfig *clusterConfig.Config
 
 // AllowVolumeUpdate returns an error if any project-specific limit or
 // restriction is violated when updating an existing custom volume.
-func AllowVolumeUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, volumeName string, req api.StorageVolumePut, currentConfig map[string]string) error {
+func AllowVolumeUpdate(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName, poolName, volumeName string, req api.StorageVolumePut, currentConfig map[string]string) error {
 	info, err := FetchProject(ctx, tx, projectName, true)
 	if err != nil {
 		return err
@@ -1115,7 +1263,7 @@ func AllowVolumeUpdate(ctx context.Context, globalConfig *clusterConfig.Config, 
 
 	// Change the volume being updated.
 	for i, volume := range info.Volumes {
-		if volume.Name != volumeName {
+		if volume.PoolName != poolName || volume.Name != volumeName {
 			continue
 		}
 
@@ -1125,6 +1273,50 @@ func AllowVolumeUpdate(ctx context.Context, globalConfig *clusterConfig.Config, 
 	err = checkInstanceRestrictionsAndAggregateLimits(globalConfig, info)
 	if err != nil {
 		return fmt.Errorf("Failed checking if volume update allowed: %w", err)
+	}
+
+	return nil
+}
+
+// CheckProject returns an error if the project's current instances, profiles and volumes violate its restrictions
+// or aggregate limits. It is meant to run in the transaction that records a new or changed instance or volume, as
+// the project or its profiles may have changed since the request was checked.
+func CheckProject(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName string) error {
+	info, err := FetchProject(ctx, tx, projectName, true)
+	if err != nil {
+		return err
+	}
+
+	if info == nil {
+		return nil
+	}
+
+	return checkInstanceRestrictionsAndAggregateLimits(globalConfig, info)
+}
+
+// AllowProfileCreation checks that project limits and restrictions are not
+// violated when creating a profile.
+func AllowProfileCreation(ctx context.Context, globalConfig *clusterConfig.Config, tx *db.ClusterTx, projectName string, req api.ProfilesPost) error {
+	info, err := FetchProject(ctx, tx, projectName, true)
+	if err != nil {
+		return err
+	}
+
+	if info == nil {
+		return nil
+	}
+
+	// Add the profile being created.
+	info.Profiles = append(info.Profiles, api.Profile{
+		Name:    req.Name,
+		Project: projectName,
+		Config:  req.Config,
+		Devices: req.Devices,
+	})
+
+	err = checkInstanceRestrictionsAndAggregateLimits(globalConfig, info)
+	if err != nil {
+		return fmt.Errorf("Failed checking if profile creation allowed: %w", err)
 	}
 
 	return nil
@@ -1143,6 +1335,7 @@ func AllowProfileUpdate(ctx context.Context, globalConfig *clusterConfig.Config,
 	}
 
 	// Change the profile being updated.
+	found := false
 	for i, profile := range info.Profiles {
 		if profile.Name != profileName {
 			continue
@@ -1150,6 +1343,12 @@ func AllowProfileUpdate(ctx context.Context, globalConfig *clusterConfig.Config,
 
 		info.Profiles[i].Config = req.Config
 		info.Profiles[i].Devices = req.Devices
+		found = true
+	}
+
+	// Fail closed if the profile cannot be found, otherwise the new config would never be checked.
+	if !found {
+		return api.StatusErrorf(http.StatusNotFound, "Profile %q not found in project %q", profileName, projectName)
 	}
 
 	err = checkInstanceRestrictionsAndAggregateLimits(globalConfig, info)
@@ -1668,8 +1867,9 @@ func projectHasRestriction(project *api.Project, restrictionKey string, blockVal
 		return false
 	}
 
-	restrictionValue, ok := project.Config[restrictionKey]
-	if !ok {
+	// An empty value is the same as an unset key.
+	restrictionValue := project.Config[restrictionKey]
+	if restrictionValue == "" {
 		restrictionValue = allRestrictions[restrictionKey]
 	}
 
@@ -1724,6 +1924,27 @@ func AllowSnapshotCreation(p *api.Project) error {
 	}
 
 	return nil
+}
+
+// AllowSnapshotImport returns an error if a snapshot received from a migration or copy carries
+// configuration or devices that the project restrictions forbid. A snapshot does not count against
+// the project limits.
+func AllowSnapshotImport(globalConfig *clusterConfig.Config, info ProjectInfo, snapshot api.Instance) error {
+	if shared.IsFalseOrEmpty(info.Project.Config["restricted"]) {
+		return nil
+	}
+
+	var globalConfigDump map[string]string
+	if globalConfig != nil {
+		globalConfigDump = globalConfig.Dump()
+	}
+
+	snapshots, err := expandInstancesConfigAndDevices(globalConfigDump, []api.Instance{snapshot}, info.Profiles)
+	if err != nil {
+		return err
+	}
+
+	return checkInstanceRestrictions(info.Project, snapshots, nil)
 }
 
 // GetRestrictedClusterGroups returns a slice of restricted cluster groups for the given project.

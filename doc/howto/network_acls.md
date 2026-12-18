@@ -985,6 +985,7 @@ When one or more ACLs are assigned to a NIC—either directly or through its net
 This rule rejects all traffic that doesn't match any of the rules in the assigned ACLs.
 
 You can change this behavior with the network- and NIC-level `security.acls.default.ingress.action` and `security.acls.default.egress.action` settings. The NIC-level settings override the network-level settings.
+On OVN networks, the NIC-level default actions can't differ from those of a network that has ACLs of its own.
 
 `````{tabs}
 ````{group-tab} CLI

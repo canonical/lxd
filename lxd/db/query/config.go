@@ -4,9 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/canonical/lxd/shared/api"
 )
+
+// MaxConfigKeys is the maximum number of config keys stored for an object.
+const MaxConfigKeys = 1000
 
 // SelectConfig executes a query statement against a "config" table, which must
 // have 'key' and 'value' columns. By default this query returns all keys, but
@@ -121,18 +127,8 @@ type EntityConfigStore struct {
 
 // Set deletes any existing configuration for an entity and creates the given configuration.
 // Empty configuration keys are skipped.
+// A configuration with more than MaxConfigKeys keys is refused, unless the entity already stores as many.
 func (c *EntityConfigStore) Set(ctx context.Context, tx *sql.Tx, entityID int64, config map[string]string) error {
-	var b strings.Builder
-	b.WriteString("DELETE FROM ")
-	b.WriteString(c.ConfigTable)
-	b.WriteString(" WHERE ")
-	b.WriteString(c.ConfigTableEntityIDColumn)
-	b.WriteString(" = ?")
-	_, err := tx.ExecContext(ctx, b.String(), entityID)
-	if err != nil {
-		return fmt.Errorf("Failed resetting entity configuration: %w", err)
-	}
-
 	keys := make([]string, 0, len(config))
 	for k, v := range config {
 		// Ignore empty values.
@@ -141,6 +137,37 @@ func (c *EntityConfigStore) Set(ctx context.Context, tx *sql.Tx, entityID int64,
 		}
 
 		keys = append(keys, k)
+	}
+
+	var b strings.Builder
+	if len(keys) > MaxConfigKeys {
+		b.WriteString("SELECT COUNT(*) FROM ")
+		b.WriteString(c.ConfigTable)
+		b.WriteString(" WHERE ")
+		b.WriteString(c.ConfigTableEntityIDColumn)
+		b.WriteString(" = ?")
+
+		oldCount := 0
+		err := tx.QueryRowContext(ctx, b.String(), entityID).Scan(&oldCount)
+		if err != nil {
+			return fmt.Errorf("Failed counting entity configuration: %w", err)
+		}
+
+		if len(keys) > oldCount {
+			return api.StatusErrorf(http.StatusBadRequest, "Too many config keys (%d), the limit is %d", len(keys), MaxConfigKeys)
+		}
+
+		b.Reset()
+	}
+
+	b.WriteString("DELETE FROM ")
+	b.WriteString(c.ConfigTable)
+	b.WriteString(" WHERE ")
+	b.WriteString(c.ConfigTableEntityIDColumn)
+	b.WriteString(" = ?")
+	_, err := tx.ExecContext(ctx, b.String(), entityID)
+	if err != nil {
+		return fmt.Errorf("Failed resetting entity configuration: %w", err)
 	}
 
 	if len(keys) == 0 {

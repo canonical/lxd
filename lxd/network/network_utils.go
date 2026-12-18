@@ -1001,7 +1001,7 @@ func GetNeighbourIPs(interfaceName string, hwaddr net.HardwareAddr) ([]ip.Neigh,
 // GetLeaseAddresses returns the lease addresses for a network and hwaddr.
 func GetLeaseAddresses(networkName string, hwaddr string) ([]net.IP, error) {
 	leaseFile := shared.VarPath("networks", networkName, "dnsmasq.leases")
-	content, err := os.ReadFile(leaseFile)
+	file, err := os.Open(leaseFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("Leases file not found for network %q", networkName)
@@ -1010,9 +1010,15 @@ func GetLeaseAddresses(networkName string, hwaddr string) ([]net.IP, error) {
 		return nil, err
 	}
 
+	defer func() { _ = file.Close() }()
+
 	addresses := []net.IP{}
 
-	for lease := range strings.SplitSeq(string(content), "\n") {
+	for lease, err := range dnsmasq.LeaseLines(file) {
+		if err != nil {
+			return nil, err
+		}
+
 		fields := strings.Fields(lease)
 		if len(fields) < 5 {
 			continue
@@ -1168,6 +1174,11 @@ func InterfaceRemove(nic string) error {
 
 // InterfaceExists returns true if network interface exists.
 func InterfaceExists(nic string) bool {
+	// Path-like names would resolve outside of /sys/class/net/.
+	if nic == "." || nic == ".." || strings.Contains(nic, "/") {
+		return false
+	}
+
 	if nic != "" && shared.PathExists("/sys/class/net/"+nic) {
 		return true
 	}
@@ -1201,6 +1212,16 @@ func IPIsBroadcast(subnet *net.IPNet, address net.IP) bool {
 	return addrIPv4.Equal(broadcast)
 }
 
+// subnetMaskSize returns the mask size of a subnet, with an IPv4-mapped IPv6 subnet sized as the IPv4 subnet it is.
+func subnetMaskSize(subnet *net.IPNet) (ones int, bits int) {
+	ones, bits = subnet.Mask.Size()
+	if bits == 128 && ones >= 96 && subnet.IP.To4() != nil {
+		return ones - 96, 32
+	}
+
+	return ones, bits
+}
+
 // SubnetContains returns true if outerSubnet contains innerSubnet.
 func SubnetContains(outerSubnet *net.IPNet, innerSubnet *net.IPNet) bool {
 	if outerSubnet == nil || innerSubnet == nil {
@@ -1211,8 +1232,8 @@ func SubnetContains(outerSubnet *net.IPNet, innerSubnet *net.IPNet) bool {
 		return false
 	}
 
-	outerOnes, outerBits := outerSubnet.Mask.Size()
-	innerOnes, innerBits := innerSubnet.Mask.Size()
+	outerOnes, outerBits := subnetMaskSize(outerSubnet)
+	innerOnes, innerBits := subnetMaskSize(innerSubnet)
 
 	// Check number of bits in mask match.
 	if innerBits != outerBits {
@@ -1331,6 +1352,10 @@ func ParsePortRange(r string) (base int64, size int64, err error) {
 		return -1, -1, err
 	}
 
+	if base > 65535 {
+		return -1, -1, fmt.Errorf("Invalid port range %q, ports must be between 0 and 65535", r)
+	}
+
 	size = int64(1)
 	if found {
 		if strings.Contains(endStr, "-") {
@@ -1344,6 +1369,10 @@ func ParsePortRange(r string) (base int64, size int64, err error) {
 
 		if size <= base {
 			return -1, -1, errors.New("End port should be higher than start port")
+		}
+
+		if size > 65535 {
+			return -1, -1, fmt.Errorf("Invalid port range %q, ports must be between 0 and 65535", r)
 		}
 
 		size -= base

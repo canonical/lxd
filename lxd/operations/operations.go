@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/events"
 	"github.com/canonical/lxd/lxd/metrics"
@@ -126,13 +127,21 @@ type Operation struct {
 	description     string
 	dbOpType        operationtype.Type
 	requestor       *request.RequestorAuditor
+	accessChecks    []auth.AccessCheck
 	metricsCallback func(metrics.RequestResult)
 	logger          logger.Logger
 	location        string
 	stage           uint16
 
+	// credentialExpiresAt is when the credential that authenticated the requestor expires, if it expires.
+	credentialExpiresAt *time.Time
+
+	// requestorAuthenticatedAt is when the request that started the operation was authenticated.
+	requestorAuthenticatedAt time.Time
+
 	// Those functions are called at various points in the Operation lifecycle
 	onRun     RunHook
+	hooksMu   sync.Mutex // Protects onRun and onConnect, which are cleared when the operation finishes.
 	onConnect func(*Operation, *http.Request, http.ResponseWriter) error
 
 	// Operations which conflict with each other share the same conflict reference.
@@ -187,6 +196,16 @@ func ScheduleUserOperationFromRequest(s *state.State, r *http.Request, args Oper
 		return nil, fmt.Errorf("Cannot create user operation: %w", err)
 	}
 
+	// Keep the access checks of the request.
+	args.accessChecks, _ = request.GetContextValue[[]auth.AccessCheck](r.Context(), request.CtxAccessChecks)
+
+	// Keep the expiry of the credential that authenticated the requestor, and the time of the authentication.
+	requestor, err := request.GetRequestor(r.Context())
+	if err == nil {
+		args.credentialExpiresAt = requestor.ExpiresAt()
+		args.requestorAuthenticatedAt = requestor.AuthenticatedAt()
+	}
+
 	return scheduleOperation(s, args)
 }
 
@@ -199,6 +218,9 @@ func ScheduleUserOperationFromOperation(s *state.State, op *Operation, args Oper
 	}
 
 	args.requestor = requestor
+	args.accessChecks = op.accessChecks
+	args.credentialExpiresAt = op.credentialExpiresAt
+	args.requestorAuthenticatedAt = op.requestorAuthenticatedAt
 	return scheduleOperation(s, args)
 }
 
@@ -247,6 +269,9 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 		op.running = cancel.New()
 		op.state = s
 		op.requestor = args.requestor
+		op.accessChecks = args.accessChecks
+		op.credentialExpiresAt = args.credentialExpiresAt
+		op.requestorAuthenticatedAt = args.requestorAuthenticatedAt
 		op.metricsCallback = args.metricsCallback
 		op.logger = logger.AddContext(logger.Ctx{"operation": op.id, "project": op.projectName, "class": op.class.String(), "description": op.description})
 		op.conflictReference = args.ConflictReference
@@ -336,6 +361,9 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 			// Child operations inherit the requestor from the parent operation.
 			// metricsCallback is set only on the parent operation, so that it's called only once for the whole bulk operation.
 			childArgs.requestor = args.requestor
+			childArgs.accessChecks = args.accessChecks
+			childArgs.credentialExpiresAt = args.credentialExpiresAt
+			childArgs.requestorAuthenticatedAt = args.requestorAuthenticatedAt
 			childOp, err := initOperation(s, *childArgs)
 			if err != nil {
 				return nil, fmt.Errorf("Failed creating child operation: %w", err)
@@ -367,6 +395,17 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 			return nil, fmt.Errorf("Failed reconstructing durable operation: %w", err)
 		}
 
+		// The access checks and the credential expiry are not stored in the database, so keep them on the reloaded
+		// operation and its children.
+		reconstructedOp.accessChecks = op.accessChecks
+		reconstructedOp.credentialExpiresAt = op.credentialExpiresAt
+		reconstructedOp.requestorAuthenticatedAt = op.requestorAuthenticatedAt
+		for _, childOp := range reconstructedOp.children {
+			childOp.accessChecks = op.accessChecks
+			childOp.credentialExpiresAt = op.credentialExpiresAt
+			childOp.requestorAuthenticatedAt = op.requestorAuthenticatedAt
+		}
+
 		op = reconstructedOp
 	}
 
@@ -384,14 +423,24 @@ func scheduleOperation(s *state.State, args OperationArgs) (*Operation, error) {
 	return op, nil
 }
 
+// hooks returns the run and connect hooks of the operation. They are nil after the operation finishes.
+func (op *Operation) hooks() (RunHook, func(*Operation, *http.Request, http.ResponseWriter) error) {
+	op.hooksMu.Lock()
+	defer op.hooksMu.Unlock()
+
+	return op.onRun, op.onConnect
+}
+
 // setDoneFunc is used to set a [sync.OnceFunc] finalizer on the operation. This is used both when the operation is
 // initially scheduled and when an operation is reconstructed from the database.
 func setDoneFunc(op *Operation) {
 	op.done = sync.OnceFunc(func() {
 		finalStatus := op.Status()
 		op.readonly.Store(true)
+		op.hooksMu.Lock()
 		op.onRun = nil
 		op.onConnect = nil
+		op.hooksMu.Unlock()
 		op.finished.Cancel()
 
 		if op.metricsCallback != nil {
@@ -428,6 +477,23 @@ func (op *Operation) CheckRequestor(r *http.Request) error {
 // Requestor returns the initial requestor for this operation.
 func (op *Operation) Requestor() *request.RequestorAuditor {
 	return op.requestor
+}
+
+// AccessChecks returns the entitlements on entities that the requestor must keep while the operation runs.
+func (op *Operation) AccessChecks() []auth.AccessCheck {
+	return op.accessChecks
+}
+
+// CredentialExpiresAt returns when the credential that authenticated the requestor expires, or nil if it does not
+// expire or the operation has no requestor.
+func (op *Operation) CredentialExpiresAt() *time.Time {
+	return op.credentialExpiresAt
+}
+
+// RequestorAuthenticatedAt returns when the request that started the operation was authenticated, or the zero time if
+// the operation has no requestor.
+func (op *Operation) RequestorAuthenticatedAt() time.Time {
+	return op.requestorAuthenticatedAt
 }
 
 // EventLifecycleRequestor returns the [api.EventLifecycleRequestor] for the operation.
@@ -470,7 +536,8 @@ func (op *Operation) start() {
 
 	// If there's a run hook, we need to run it and get the final status from it.
 	// If there are child operations, we need to start and wait for them to finish before we can get the final status of the parent operation.
-	if op.onRun != nil || op.children != nil {
+	onRun, _ := op.hooks()
+	if onRun != nil || op.children != nil {
 		// The operation context is the "running" context plus the requestor.
 		// The requestor is available directly on the operation, but we should still put it in the context.
 		// This is so that, if an operation queries another cluster member, the requestor information will be set
@@ -484,9 +551,9 @@ func (op *Operation) start() {
 			var err error
 			if op.parent == nil && op.children != nil {
 				err = runBulkOperation(op)
-			} else if op.onRun != nil {
+			} else if onRun != nil {
 				// Single-task operation: just run the hook.
-				err = op.onRun(ctx, op)
+				err = onRun(ctx, op)
 			}
 
 			if err != nil {
@@ -664,7 +731,8 @@ func (op *Operation) Cancel() error {
 	// If an operation is not in stage zero, it's initial status is pending (which is then updated to running when it is
 	// started). While it is pending, the run hook has not yet been executed, and will never be executed because we have
 	// just cancelled the running context, so we need to cancel immediately.
-	isInProgress := (op.onRun != nil || len(op.children) > 0) && op.Status() != api.Pending
+	onRun, _ := op.hooks()
+	isInProgress := (onRun != nil || len(op.children) > 0) && op.Status() != api.Pending
 
 	if isInProgress {
 		// If the operation has a run hook, or this is a parent operation waiting for children, set the status to cancelling.
@@ -672,7 +740,8 @@ func (op *Operation) Cancel() error {
 		// The allows an operation to emit a cancelling status if it is in the middle of something that could take a while to clean up.
 		// If we're a parent operation with children, the start routine is waiting for the children to finish,
 		// and will set the final status, error and error code to cancelled.
-		op.persistWithNewStatus(api.Cancelling)
+		// The run hook can end and store the final status at the same time, so only replace a running status.
+		op.persistWithStatusTransition(api.Running, api.Cancelling, nil)
 
 		// Signal the child operations to stop as well.
 		for _, childOp := range op.children {
@@ -701,9 +770,18 @@ func (op *Operation) Cancel() error {
 // cancelImmediate sets the operation statuses to cancelled and persists the cancellation to the database.
 // This function should only be called under lock when the running context is cancelled and the run hook is not executing.
 func (op *Operation) cancelImmediate() {
-	op.err.Store(context.Canceled.Error())
-	op.errCode.Store(int64(http.StatusInternalServerError))
-	op.persistWithNewStatus(api.Cancelled)
+	setCancelError := func() {
+		op.err.Store(context.Canceled.Error())
+		op.errCode.Store(int64(http.StatusInternalServerError))
+	}
+
+	// The operation can finish at the same time, so never replace a final status.
+	for {
+		status := api.StatusCode(op.status.Load())
+		if status.IsFinal() || op.persistWithStatusTransition(status, api.Cancelled, setCancelError) {
+			return
+		}
+	}
 }
 
 // cancelInternal sets the Operation.internallyCancelled flag to true and cancels the run context for the operation and
@@ -757,7 +835,10 @@ func (op *Operation) Connect(r *http.Request, w http.ResponseWriter) (chan error
 		return nil, errors.New("Only websocket operations can be connected")
 	}
 
-	if op.running.Err() != nil {
+	// Take the hook first, because it is cleared when the operation finishes.
+	_, onConnect := op.hooks()
+
+	if op.running.Err() != nil || onConnect == nil {
 		opErr := op.Err()
 		if opErr != "" {
 			return nil, api.NewStatusError(int(op.errCode.Load()), "Failed connecting to operation: "+opErr)
@@ -769,7 +850,7 @@ func (op *Operation) Connect(r *http.Request, w http.ResponseWriter) (chan error
 	chanConnect := make(chan error, 1)
 
 	go func(op *Operation, chanConnect chan error) {
-		err := op.onConnect(op, r, w)
+		err := onConnect(op, r, w)
 		if err != nil {
 			chanConnect <- err
 
@@ -787,9 +868,41 @@ func (op *Operation) Connect(r *http.Request, w http.ResponseWriter) (chan error
 	return chanConnect, nil
 }
 
-// Render renders the operation structure.
+// Render renders the operation structure for events and operation queries.
+// Websocket connection secrets are removed from the rendered metadata.
 // Returns URL of operation and operation info.
 func (op *Operation) Render() (string, *api.Operation) {
+	return op.render(false)
+}
+
+// RenderWithSecrets renders the operation structure without redacting secrets.
+// The synchronous response to the request that created the operation uses it to return them to the caller.
+// Otherwise, this is used to return certificate add and cluster join tokens to sufficiently privileged callers when listing operations.
+// Returns URL of operation and operation info.
+func (op *Operation) RenderWithSecrets() (string, *api.Operation) {
+	return op.render(true)
+}
+
+// render renders the operation structure. Websocket connection secrets are kept only when withSecrets is true.
+func (op *Operation) render(withSecrets bool) (string, *api.Operation) {
+	metadata := op.Metadata()
+	if !withSecrets {
+		switch op.class {
+		case operationtype.OperationClassWebsocket:
+			for _, key := range api.WebsocketSecretKeys {
+				delete(metadata, key)
+			}
+
+		case operationtype.OperationClassToken:
+			delete(metadata, "secret")
+		}
+
+		// Image upload/download tokens are copied verbatim into image download tasks.
+		if op.dbOpType == operationtype.ImageDownload {
+			delete(metadata, "secret")
+		}
+	}
+
 	// Setup the resource URLs
 	renderedResources := make(map[string][]string)
 	resources := op.resources
@@ -817,7 +930,7 @@ func (op *Operation) Render() (string, *api.Operation) {
 		Status:      op.Status().String(),
 		StatusCode:  op.Status(),
 		Resources:   renderedResources,
-		Metadata:    op.Metadata(),
+		Metadata:    metadata,
 		MayCancel:   op.isCancellable(),
 		Location:    op.location,
 		Err:         op.Err(),
@@ -843,8 +956,11 @@ func (op *Operation) isCancellable() bool {
 // RenderWithoutProgress renders the operation structure without progress metadata.
 // This is used when operation constructed from the database is returned via API, as database likely contains stale progress metadata.
 // Progress should be consumed from the websocket events, so it doesn't need to be returned in the API response.
-func (op *Operation) RenderWithoutProgress() (string, *api.Operation) {
-	url, retOp := op.Render()
+func (op *Operation) RenderWithoutProgress(canViewOperationSecrets bool) (string, *api.Operation) {
+	// Secrets are only included in the response to allow for listing cluster join and certificate add tokens.
+	includeSecrets := canViewOperationSecrets && slices.Contains([]operationtype.Type{operationtype.ClusterJoinToken, operationtype.CertificateAddToken}, op.dbOpType)
+
+	url, retOp := op.render(includeSecrets)
 
 	for key := range retOp.Metadata {
 		if strings.HasSuffix(key, "progress") {
@@ -856,8 +972,8 @@ func (op *Operation) RenderWithoutProgress() (string, *api.Operation) {
 }
 
 // RenderFullWithoutProgress renders the operation structure, including child operations, without progress metadata.
-func (op *Operation) RenderFullWithoutProgress() (string, *api.OperationFull) {
-	url, baseOp := op.RenderWithoutProgress()
+func (op *Operation) RenderFullWithoutProgress(canViewOperationSecrets bool) (string, *api.OperationFull) {
+	url, baseOp := op.RenderWithoutProgress(canViewOperationSecrets)
 
 	retOp := &api.OperationFull{
 		Operation: *baseOp,
@@ -865,7 +981,7 @@ func (op *Operation) RenderFullWithoutProgress() (string, *api.OperationFull) {
 
 	retOp.Children = make([]api.Operation, 0, len(op.children))
 	for _, childOp := range op.children {
-		_, child := childOp.RenderWithoutProgress()
+		_, child := childOp.RenderWithoutProgress(canViewOperationSecrets)
 		retOp.Children = append(retOp.Children, *child)
 	}
 
@@ -941,6 +1057,33 @@ func (op *Operation) persistWithNewStatus(newStatus api.StatusCode) {
 			"newStatus": newStatus,
 		})
 	}
+}
+
+// persistWithStatusTransition sets and persists newStatus if the status is still oldStatus, calling onTransition (if
+// set) before it persists. It reports whether it did, so that a status that another goroutine changed in the meantime is
+// never replaced.
+func (op *Operation) persistWithStatusTransition(oldStatus api.StatusCode, newStatus api.StatusCode, onTransition func()) bool {
+	if !op.status.CompareAndSwap(int64(oldStatus), int64(newStatus)) {
+		return false
+	}
+
+	if onTransition != nil {
+		onTransition()
+	}
+
+	now := time.Now()
+	op.updatedAt.Store(&now)
+	err := persistOperation(op.finished, op)
+	if err != nil {
+		op.logger.Warn("Failed updating operation status", logger.Ctx{
+			"operation": op.id,
+			"err":       err,
+			"oldStatus": oldStatus,
+			"newStatus": newStatus,
+		})
+	}
+
+	return true
 }
 
 // UpdateMetadata updates the metadata of the operation. It returns an error if the operation has completed.

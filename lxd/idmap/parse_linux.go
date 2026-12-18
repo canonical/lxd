@@ -13,26 +13,29 @@ func ParseRawIdmap(value string) ([]IdmapEntry, error) {
 	getRange := func(r string) (int64, int64, error) {
 		baseStr, endStr, hasRange := strings.Cut(r, "-")
 
-		base, err := strconv.ParseInt(baseStr, 10, 64)
+		// The kernel uses 32-bit IDs, larger values would get truncated when the map is applied.
+		base, err := strconv.ParseUint(baseStr, 10, 32)
 		if err != nil {
 			return -1, -1, err
 		}
 
-		size := int64(1)
+		end := base
 		if hasRange {
 			if strings.Contains(endStr, "-") {
 				return -1, -1, fmt.Errorf("Invalid ID map range %q", r)
 			}
 
-			end, err := strconv.ParseInt(endStr, 10, 64)
+			end, err = strconv.ParseUint(endStr, 10, 32)
 			if err != nil {
 				return -1, -1, err
 			}
 
-			size = end - base + 1
+			if end < base {
+				return -1, -1, fmt.Errorf("Invalid ID map range %q", r)
+			}
 		}
 
-		return base, size, nil
+		return int64(base), int64(end-base) + 1, nil
 	}
 
 	ret := IdmapSet{}

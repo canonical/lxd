@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
-	"slices"
 	"strconv"
 
 	"github.com/oklog/ulid/v2"
@@ -79,9 +78,12 @@ func (e *embeddedOpenFGA) load(ctx context.Context, opts Opts) error {
 		// Enable context propagation to the datastore so that the OpenFGA cache
 		// created for each request can be accessed from our OpenFGA datastore implementation.
 		server.WithContextPropagationToDatastore(true),
-		// Do not limit the number of results returned by calls to ListObjects.
-		// This assumes that there are never more than 10000 of any LXD resource.
-		server.WithListObjectsMaxResults(10_000),
+		// Do not limit the number of results returned by calls to ListObjects, and do not set a ListObjects deadline.
+		// OpenFGA returns the objects found so far without an error when either is reached, so a permission
+		// checker would silently omit entities. The request context still bounds the call, and GetPermissionChecker
+		// returns an error when it ends.
+		server.WithListObjectsMaxResults(0),
+		server.WithListObjectsDeadline(0),
 		// The list objects pipeline is an optimisation internal to OpenFGA (see https://auth0.com/blog/openfga-improved-listobjects-algorithm/).
 		// As part of the pipeline implementation, the datastore receives slightly different queries that our datastore
 		// is not yet flexible enough to handle (to be removed when http://github.com/canonical/lxd/issues/17900 is addressed).
@@ -552,10 +554,20 @@ func (e *embeddedOpenFGA) GetPermissionChecker(ctx context.Context, entitlement 
 		return nil, fmt.Errorf("Failed listing OpenFGA objects of type %q with entitlement %q for user %q: %w", entityType.String(), entitlement, requestor.Username, err)
 	}
 
-	objects := resp.GetObjects()
+	// OpenFGA returns the objects found so far without an error when ctx ends.
+	err = ctx.Err()
+	if err != nil {
+		return nil, fmt.Errorf("Failed listing OpenFGA objects of type %q with entitlement %q for user %q: %w", entityType.String(), entitlement, requestor.Username, err)
+	}
+
+	// Build a set of the objects, so that checking every entity of a large listing does not compare against each object.
+	objects := make(map[string]struct{}, len(resp.GetObjects()))
+	for _, object := range resp.GetObjects() {
+		objects[object] = struct{}{}
+	}
 
 	// Return a permission checker that constructs an OpenFGA object from the given URL and returns true if the object is
-	// found in the list of objects in the response.
+	// in the set of objects in the response.
 	return func(entityURL *api.URL) bool {
 		parsedEntityType, projectName, location, pathArguments, err := entity.ParseURL(entityURL.URL)
 		if err != nil {
@@ -575,7 +587,8 @@ func (e *embeddedOpenFGA) GetPermissionChecker(ctx context.Context, entitlement 
 		}
 
 		object := fmt.Sprintf("%s:%s", entityType, standardisedEntityURL.String())
-		return slices.Contains(objects, object)
+		_, ok := objects[object]
+		return ok
 	}, nil
 }
 

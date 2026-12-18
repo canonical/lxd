@@ -4,6 +4,7 @@ test_container_devices_disk() {
   lxc init testimage foo
 
   _container_devices_disk_type_arg
+  _container_devices_disk_path_validation
   _container_devices_disk_shift
   _container_devices_disk_mount
   _container_devices_disk_recursive
@@ -17,6 +18,34 @@ test_container_devices_disk() {
   lxc delete foo
 }
 
+test_container_root_disk_update_revert() {
+  local lxd_backend
+  lxd_backend=$(storage_backend "$LXD_DIR")
+  if [ "${lxd_backend}" != "zfs" ] && [ "${lxd_backend}" != "lvm" ]; then
+    export TEST_UNMET_REQUIREMENT="Requires a storage driver whose root disk size is visible in df (zfs or lvm)"
+    return 0
+  fi
+
+  ensure_import_testimage
+  lxc launch testimage c1 -d "${SMALL_ROOT_DISK}"
+
+  local pool rootSize
+  pool="$(lxc config device get c1 root pool)"
+  rootSize="$(lxc exec c1 -- df -k / | awk 'NR == 2 {print $2}')"
+
+  sub_test "A failed update does not resize the root disk"
+  # Loading a missing kernel module fails after the devices are updated.
+  if lxc query -X PATCH /1.0/instances/c1 --data "{\"config\": {\"linux.kernel_modules\": \"lxd-test-missing-module\"}, \"devices\": {\"root\": {\"type\": \"disk\", \"path\": \"/\", \"pool\": \"${pool}\", \"size\": \"200MiB\"}}}"; then
+    echo "ERROR: Update with a missing kernel module succeeded"
+    exit 1
+  fi
+
+  [ "$(lxc config device get c1 root size)" = "${DEFAULT_VOLUME_SIZE}" ]
+  [ "$(lxc exec c1 -- df -k / | awk 'NR == 2 {print $2}')" = "${rootSize}" ]
+
+  lxc delete --force c1
+}
+
 _container_devices_disk_type_arg() {
   local err
 
@@ -28,6 +57,67 @@ _container_devices_disk_type_arg() {
   # Check that the device type cannot be specified as a key=value pair.
   err="$(! lxc config device add foo mnt-test disk source=/tmp path=/mnt type=disk 2>&1 || echo fail)"
   [ "$(tail -1 <<< "${err}")" = 'Error: The device type cannot be set as a key=value pair "type=disk", use the third positional argument instead' ]
+}
+
+_container_devices_disk_path_validation() {
+  local err
+
+  sub_test "Verify a disk device path with control characters or quotes is rejected"
+  # A path with a newline would otherwise break out of a quoted value in a
+  # server-generated host pathname and the generated QEMU configuration file.
+  err="$(! lxc config device add foo mnt-inject disk source=/tmp "path=$(printf '/mnt/x\n[mon]')" 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain quotes or control characters"
+
+  # A path with a double quote is rejected for the same reason.
+  err="$(! lxc config device add foo mnt-inject disk source=/tmp 'path=/mnt/x"foo' 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain quotes or control characters"
+
+  sub_test "Verify a disk or unix device path with a parent directory component is rejected"
+  err="$(! lxc config device add foo mnt-escape disk source=/tmp path=/mnt/../../etc 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  err="$(! lxc config device add foo unix-escape unix-char major=1 minor=3 path=/dev/../../etc/null 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  # The source is used as the path inside the container when path is not set.
+  err="$(! lxc config device add foo unix-escape unix-char major=1 minor=3 "source=${TEST_DIR}/dev/../../etc/null" 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  # A normal path is still accepted.
+  lxc config device add foo mnt-ok disk source=/tmp path=/mnt/ok
+  lxc config device remove foo mnt-ok
+
+  sub_test "Verify a pool-backed disk on a path that is no longer valid can still be stopped and removed"
+  # Attach a custom volume to the running instance, then rewrite its path in the database to a
+  # relative path that an older LXD accepted. The device fails validation but must still stop.
+  POOL="lxdtest-$(basename "${LXD_DIR}")"
+  lxc storage volume create "${POOL}" vol-legacy
+  lxc config device add foo mnt-legacy disk pool="${POOL}" source=vol-legacy path=/mnt/legacy
+  lxc start foo
+  lxd sql global "UPDATE instances_devices_config SET value='mnt/legacy' WHERE key='path' AND value='/mnt/legacy'"
+  [ "$(lxc config device get foo mnt-legacy path)" = "mnt/legacy" ]
+
+  # Stopping the instance runs the disk stop hooks for the invalid device.
+  lxc stop -f foo
+  [ "$(lxc list -f csv -c s foo)" = "STOPPED" ]
+
+  # The instance does not start until the user corrects the path.
+  err="$(! lxc start foo 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must be an absolute path"
+
+  # Removing the invalid device from a running instance runs the same stop hooks.
+  lxc config device set foo mnt-legacy path=/mnt/legacy
+  lxc start foo
+  lxd sql global "UPDATE instances_devices_config SET value='mnt/legacy' WHERE key='path' AND value='/mnt/legacy'"
+  lxc config device remove foo mnt-legacy
+  lxc stop -f foo
+  lxc storage volume delete "${POOL}" vol-legacy
 }
 
 _container_devices_idmapped_mounts_supported() {

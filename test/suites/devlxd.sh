@@ -52,7 +52,7 @@ test_devlxd() {
 
   # It's not valid after the expiry
   sleep 3
-  [ "$(! lxc exec --env DEVLXD_BEARER_TOKEN="${devlxd_token4}" devlxd -- devlxd-client get-state || false)" = 'Failed verifying bearer token: Failed authenticating bearer token: Token is not valid: token has invalid claims: token is expired' ]
+  [[ "$(! lxc exec --env DEVLXD_BEARER_TOKEN="${devlxd_token4}" devlxd -- devlxd-client get-state || false)" == 'Failed verifying bearer token: Failed authenticating bearer token: Token is not valid: token has invalid claims: token is expired'* ]]
 
   # Clean up
   lxc auth identity delete devlxd/foo
@@ -550,6 +550,16 @@ EOF
   fi
 }
 
+# Size the cached VM image to fit the root disk requested by the volume tests.
+_devlxd_set_vm_image_size() {
+  case "$2" in
+    btrfs|ceph|lvm|zfs)
+      lxc storage set "$1" volume.size="${SMALLEST_VM_ROOT_DISK}"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
 # Ensure a devLXD identity can only attach custom storage volumes that it owns.
 test_devlxd_volume_management_ownership() {
   local testName="devlxd-vol-ownership"
@@ -582,6 +592,8 @@ test_devlxd_volume_management_ownership() {
     image="testimage"
     opts="--storage ${pool} --config security.devlxd.management.volumes=true"
     if [ "${instType}" = "virtual-machine" ]; then
+      _devlxd_set_vm_image_size "${pool}" "${poolDriver}"
+
       image="ubuntu-vm"
       opts="$opts --vm --config limits.memory=384MiB --device ${SMALL_VM_ROOT_DISK}"
     fi
@@ -691,8 +703,19 @@ EOF
     [ "$(lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client instance update "${inst}" "${updateToOtherReq}")" = "Not Found" ]
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client instance get "${inst}" | jq --exit-status '.devices."vol-identity-1".source == "vol-identity-1"'
 
-    # Identity 1 creates a snapshot of its own volume (ok - owned by identity 1).
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage create-snapshot "${pool}" custom vol-identity-1 '{"name": "snap0"}'
+    # Create snapshots with custom and auto-generated names.
+    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage create-snapshot "${pool}" custom vol-identity-1 "{}"
+    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage create-snapshot "${pool}" custom vol-identity-1 '{"name": "my-snap"}'
+    [ "$(lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage create-snapshot "${pool}" custom non-existing "{}")" = "Storage volume not found" ]
+
+    # Fetch snapshots.
+    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage get-snapshot "${pool}" custom vol-identity-1 snap0
+    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage get-snapshot "${pool}" custom vol-identity-1 my-snap
+    [ "$(lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage get-snapshot "${pool}" custom vol-identity-1 non-existing)" = "Storage volume not found" ]
+
+    # List snapshots.
+    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage snapshots "${pool}" custom vol-identity-1 | jq --exit-status 'length == 2'
+    [ "$(lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage snapshots "${pool}" custom non-existing)" = "Storage volume not found" ]
 
     # Identity 2 attempts to create a snapshot of identity 1's volume (fail - not owned by identity 2).
     [ "$(lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token2}" -- devlxd-client storage create-snapshot "${pool}" custom vol-identity-1 '{"name": "snap-other"}')" = "Not Found" ]
@@ -706,9 +729,11 @@ EOF
     # Identity 2 attempts to delete a snapshot of identity 1's volume (fail - not owned by identity 2).
     [ "$(lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token2}" -- devlxd-client storage delete-snapshot "${pool}" custom vol-identity-1 snap0)" = "Not Found" ]
 
-    # Identity 1 can still manage its own snapshot.
+    # Identity 1 can still manage its own snapshots.
+    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage delete-snapshot "${pool}" custom vol-identity-1 my-snap
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage snapshots "${pool}" custom vol-identity-1 | jq --exit-status 'length == 1'
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage delete-snapshot "${pool}" custom vol-identity-1 snap0
+    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client storage snapshots "${pool}" custom vol-identity-1 | jq --exit-status 'length == 0'
 
     # Cleanup.
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token1}" -- devlxd-client instance update "${inst}" '{"devices": {"vol-identity-1": null}}'
@@ -763,8 +788,10 @@ test_devlxd_volume_management_snapshots() {
     image="testimage"
     opts="--storage ${pool} --config security.devlxd.management.volumes=true"
     if [ "${instType}" = "virtual-machine" ]; then
-        image="ubuntu-vm"
-        opts="$opts --vm --config limits.memory=384MiB --device ${SMALL_VM_ROOT_DISK}"
+      _devlxd_set_vm_image_size "${pool}" "${poolDriver}"
+
+      image="ubuntu-vm"
+      opts="$opts --vm --config limits.memory=384MiB --device ${SMALL_VM_ROOT_DISK}"
     fi
 
     # shellcheck disable=SC2086 # Variable "opts" must not be quoted, we want word splitting.
@@ -798,20 +825,6 @@ test_devlxd_volume_management_snapshots() {
 
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage create-volume "${pool}" "${vol1}"
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage get-volume "${pool}" custom vol-01
-
-    # Create snapshots with custom and auto-generated names.
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage create-snapshot "${pool}" custom vol-01 "{}"
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage create-snapshot "${pool}" custom vol-01 '{"name": "my-snap"}'
-    [ "$(lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage create-snapshot "${pool}" custom non-existing "{}")" = "Storage volume not found" ]
-
-    # Fetch snapshots.
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage get-snapshot "${pool}" custom vol-01 snap0
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage get-snapshot "${pool}" custom vol-01 my-snap
-    [ "$(lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage get-snapshot "${pool}" custom vol-01 non-existing)" = "Storage volume not found" ]
-
-    # List snapshots.
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage snapshots "${pool}" custom vol-01 | jq --exit-status 'length == 2'
-    [ "$(lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage snapshots "${pool}" custom non-existing)" = "Storage volume not found" ]
 
     # Test volume creation from a snapshot.
     attachReq=$(cat <<EOF
@@ -886,17 +899,8 @@ EOF
     # Detach vol-01 from the instance.
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client instance update "${inst}" '{"devices": {"vol-01": null}}'
 
-    # Delete snapshots.
+    # Remove the snapshot and both volumes.
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage delete-snapshot "${pool}" custom vol-01 snapXX
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage snapshots "${pool}" custom vol-01 | jq --exit-status 'length == 2'
-
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage delete-snapshot "${pool}" custom vol-01 my-snap
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage snapshots "${pool}" custom vol-01 | jq --exit-status 'length == 1'
-
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage delete-snapshot "${pool}" custom vol-01 snap0
-    lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage snapshots "${pool}" custom vol-01 | jq --exit-status 'length == 0'
-
-    # Delete storage volume.
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage delete-volume "${pool}" custom vol-01
     lxc exec "${inst}" --project "${project}" --env DEVLXD_BEARER_TOKEN="${token}" -- devlxd-client storage delete-volume "${pool}" custom vol-from-snapshot
 

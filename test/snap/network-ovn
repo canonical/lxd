@@ -37,6 +37,18 @@ can_test_ovn_forward_ping() {
     [ "${VERSION_ID}" != "22.04" ]
 }
 
+ensure_dnsmasq_template() {
+    if ! lxc info --project default dnsmasq-base >/dev/null 2>&1; then
+        lxc launch "${IMAGE}" dnsmasq-base --project default -n lxdbr0 -s default
+        waitInstanceBooted dnsmasq-base default
+        lxc exec --project default dnsmasq-base -- systemctl mask dnsmasq
+        lxc exec --project default dnsmasq-base -- apt-get update
+        lxc exec --project default dnsmasq-base -- apt-get install --no-install-recommends --yes dnsmasq
+        lxc stop -f --project default dnsmasq-base
+        lxc config device remove --project default dnsmasq-base eth0
+    fi
+}
+
 ovn_basic_tests() {
     echo "==> basic"
     lxc network create lxdbr0 \
@@ -779,8 +791,11 @@ ovn_forward_tests() {
     ! lxc network set ovn-virtual-network2 ipv6.address=2001:db8:1:3::1/64 || false
 
     echo "==> Create instance connected to ovn-virtual-network"
-    lxc launch "${IMAGE}" u1 -n ovn-virtual-network -s default
-    waitInstanceBooted u1
+    ensure_dnsmasq_template
+    lxc copy --project default --target-project testovn dnsmasq-base u1
+    lxc config device add u1 eth0 nic network=ovn-virtual-network name=eth0
+    lxc start u1
+    waitInstanceBooted u1 testovn
     lxc list
     U1_IPV4="$(lxc list u1 -c4 --format=csv | cut -d' ' -f1)"
     U1_IPV6="$(lxc list u1 -c6 --format=csv | cut -d' ' -f1)"
@@ -812,9 +827,6 @@ ovn_forward_tests() {
     fi
 
     echo "==> Check DNS TCP forwarding using default target rule"
-    lxc exec u1 -- systemctl mask dnsmasq
-    lxc exec u1 -- apt-get update
-    lxc exec u1 -- apt-get install --no-install-recommends --yes dnsmasq
     lxc exec u1 -- tee /etc/dnsmasq.d/lxd_test.conf << EOF
 interface=eth0
 bind-interfaces
@@ -838,15 +850,14 @@ EOF
     ! dig aaaa +tcp +timeout=1 @2001:db8:1:2::1 u1.lxd || false
 
     echo "==> Check TCP port forward of port 53 to a different host"
-    lxc launch "${IMAGE}" u2 -n ovn-virtual-network -s default
-    waitInstanceBooted u2
+    lxc copy --project default --target-project testovn dnsmasq-base u2
+    lxc config device add u2 eth0 nic network=ovn-virtual-network name=eth0
+    lxc start u2
+    waitInstanceBooted u2 testovn
     lxc list
     U2_IPV4="$(lxc list u2 -c4 --format=csv | cut -d' ' -f1)"
     U2_IPV6="$(lxc list u2 -c6 --format=csv | cut -d' ' -f1)"
 
-    lxc exec u2 -- systemctl mask dnsmasq
-    lxc exec u2 -- apt-get update
-    lxc exec u2 -- apt-get install --no-install-recommends --yes dnsmasq
     lxc exec u2 -- tee /etc/dnsmasq.d/lxd_test.conf << EOF
 interface=eth0
 bind-interfaces
@@ -1061,8 +1072,11 @@ ovn_load_balancer_tests() {
     ! ovn-nbctl list load_balancer | grep -F name || false
 
     echo "==> Create instance connected to ovn-virtual-network"
-    lxc launch "${IMAGE}" u1 -n ovn-virtual-network -s default
-    waitInstanceBooted u1
+    ensure_dnsmasq_template
+    lxc copy --project default --target-project testovn dnsmasq-base u1
+    lxc config device add u1 eth0 nic network=ovn-virtual-network name=eth0
+    lxc start u1
+    waitInstanceBooted u1 testovn
     lxc list
     U1_IPV4="$(lxc list u1 -c4 --format=csv | cut -d' ' -f1)"
     U1_IPV6="$(lxc list u1 -c6 --format=csv | cut -d' ' -f1)"
@@ -1116,9 +1130,6 @@ ovn_load_balancer_tests() {
 
     echo "==> Check DNS TCP forwarding towards u1"
     # Relies on static route (above) rather than neighbour adverts see https://github.com/ovn-org/ovn/issues/124
-    lxc exec u1 -- systemctl mask dnsmasq
-    lxc exec u1 -- apt-get update
-    lxc exec u1 -- apt-get install --no-install-recommends --yes dnsmasq
     lxc exec u1 -- tee /etc/dnsmasq.d/lxd_test.conf << EOF
 interface=eth0
 bind-interfaces
@@ -1145,8 +1156,10 @@ EOF
     ! lxc exec u1 -- dig aaaa +tcp +timeout=1 @2001:db8:1:2::1 lxd.localdomain +short || false
 
     echo "==> Check changing DNS TCP forwarding towards u2"
-    lxc launch "${IMAGE}" u2 -n ovn-virtual-network -s default
-    waitInstanceBooted u2
+    lxc copy --project default --target-project testovn dnsmasq-base u2
+    lxc config device add u2 eth0 nic network=ovn-virtual-network name=eth0
+    lxc start u2
+    waitInstanceBooted u2 testovn
     lxc list
     U2_IPV4="$(lxc list u2 -c4 --format=csv | cut -d' ' -f1)"
     U2_IPV6="$(lxc list u2 -c6 --format=csv | cut -d' ' -f1)"
@@ -1167,9 +1180,6 @@ EOF
     fi
 
     echo "==> Check DNS TCP forwarding towards u2"
-    lxc exec u2 -- systemctl mask dnsmasq
-    lxc exec u2 -- apt-get update
-    lxc exec u2 -- apt-get install --no-install-recommends --yes dnsmasq
     lxc exec u2 -- tee /etc/dnsmasq.d/lxd_test.conf << EOF
 interface=eth0
 bind-interfaces
@@ -1589,6 +1599,7 @@ ovn_peering_tests() {
     ! lxc exec ovn2 -T -n --project=ovn2 -- ping -nc1 -i0.1 -w2 -6 "${ovn1NICIPv6}" || false
 
     lxc network acl rule add ovn1 egress destination=@ovn1/ovn1foo action=allow --project=ovn1
+    ! lxc network peer delete ovn1 ovn1foo --project=ovn1 || false
     lxc exec ovn1 -T -n --project=ovn1 -- ping -nc1 -i0.1 -w2 -4 "${ovn2NICIPv4}"
     lxc exec ovn1 -T -n --project=ovn1 -- ping -nc1 -i0.1 -w2 -6 "${ovn2NICIPv6}"
     ! lxc exec ovn2 -T -n --project=ovn2 -- ping -nc1 -i0.1 -w2 -4 "${ovn1NICIPv4}" || false
@@ -1639,9 +1650,10 @@ ovn_peering_tests() {
       fi
     done
 
-    echo "==> Check cannot add an ACL to a network NIC that references a peer connection from another network"
+    echo "==> Check cannot add an ACL to a network or NIC that references a peer connection from another network"
     lxc network create ovn1b --type=ovn network=lxdbr0 --project=ovn1
     ! lxc network set ovn1b security.acls=ovn1 --project=ovn1 || false
+    ! lxc init "${IMAGE}" ovn1b-test -n ovn1b -d eth0,security.acls=ovn1 --project=ovn1 || false
     lxc network delete ovn1b --project=ovn1
 
     echo "==> Cleanup instances"
@@ -1829,6 +1841,13 @@ ovn_acl_tests() {
         ipv6.ovn.ranges=fd42:4242:4242:1010::200-fd42:4242:4242:1010::254 \
         raw.dnsmasq='host-record=lxdbr0.test,10.10.10.1,fd42:4242:4242:1010::1'
 
+    echo "==> Prepare container c1 with bind9-dnsutils"
+    lxc launch "${IMAGE}" c1 -n lxdbr0 -s default
+    waitInstanceBooted c1
+    lxc exec c1 -- apt-get update
+    lxc exec c1 -- apt-get install --no-install-recommends --yes bind9-dnsutils
+    lxc stop -f c1
+
     echo "==> Create an ACL that allows ICMPv4 and ICMPv6 ping to lxdbr0 IP"
     lxc network acl create lxdbr0-ping
     lxc network acl rule add lxdbr0-ping egress action=allow protocol=icmp4 destination=10.10.10.1/32
@@ -1869,8 +1888,9 @@ ovn_acl_tests() {
     [ "$(ovn-nbctl --bare --columns=name --format=csv find port_group | grep -c ^lxd_)" = "3" ]
 
     echo "==> Launch containers and check baseline services (DHCP, SLAAC, DNS) and lxdbr0-ping ACL"
-    lxc launch "${IMAGE}" c1 -n ovn0 -s default
-    lxc launch "${IMAGE}" c2 -n ovn0 -s default
+    lxc config device set c1 eth0 network=ovn0
+    lxc copy --start c1 c2
+    lxc start c1
 
     echo "==> Wait for addresses"
     waitInstanceBooted c1
@@ -1902,12 +1922,7 @@ ovn_acl_tests() {
     ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd || false
     ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -6 c2.lxd || false
 
-    echo "==> Check default rule action is reject (disable acl, install dig in c1, then re-enable acl)"
-    lxc network unset ovn0 security.acls
-    lxc exec c1 -- apt-get install --no-install-recommends --yes bind9-dnsutils
-    lxc network set ovn0 security.acls=lxdbr0-ping
-    sleep 2
-
+    echo "==> Check default rule action is reject"
     OUTPUT="$(! lxc exec c1 -- dig @10.10.11.3 +tcp +timeout=1 lxdbr0.test || false)"
     echo "${OUTPUT}" | grep -wF "refused"
     OUTPUT="$(! lxc exec c1 -- dig @fd42:4242:4242:1010::2 +tcp +timeout=1 lxdbr0.test || false)"
@@ -1987,7 +2002,6 @@ ovn_acl_tests() {
     ! ovn-nbctl list acl | grep 'name.*eth0-egress' || false
 
     echo "==> Test c1's default ingress rule defaults to reject by querying from c2 (which now has no ACLs applied)"
-    lxc exec c2 -- apt-get install --no-install-recommends --yes bind9-dnsutils
     OUTPUT="$(! lxc exec c2 -- dig @c1.lxd -4 +tcp +timeout=1 -p 5053 lxdbr0.test || false)"
     echo "${OUTPUT}" | grep -wF "refused"
     OUTPUT="$(! lxc exec c2 -- dig @c1.lxd -6 +tcp +timeout=1 -p 5053 lxdbr0.test || false)"
@@ -2053,6 +2067,13 @@ ovn_acl_tests() {
     lxc network acl create 0ingress-ping
     lxc network acl rule add 0ingress-ping ingress action=allow protocol=icmp4
     lxc network acl rule add 0ingress-ping ingress action=allow protocol=icmp6
+
+    echo "==> Allow egress ping within the network and check c1's default ingress rule still blocks it"
+    lxc network acl rule add lxdbr0-ping egress action=allow protocol=icmp4 destination=10.10.11.0/24
+    lxc network acl rule add lxdbr0-ping egress action=allow protocol=icmp6 destination=fd42:4242:4242:1011::/64
+    sleep 2
+    ! lxc exec c2 -- ping -nc1 -i0.1 -w2 -4 10.10.11.2 || false
+    ! lxc exec c2 -- ping -nc1 -i0.1 -w2 -6 fd42:4242:4242:1011::2 || false
 
     echo "==> Expect 3 LXD related port group to exist as new ACL not assigned to anything yet"
     [ "$(ovn-nbctl --bare --columns=name --format=csv find port_group | grep -c ^lxd_)" = "3" ]
@@ -2141,21 +2162,22 @@ ovn_acl_tests() {
     lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 10.10.10.1
     ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd || false
 
+    echo "==> Allow egress internal pings and test still blocked by c2's default ingress rule"
+    lxc network acl rule add icmp egress destination='@internal' action=allow protocol=icmp4
+    ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd || false
+
+    echo "==> Allow ingress internal pings too and test works"
+    lxc network acl rule add icmp ingress source='@internal' action=allow protocol=icmp4
+    lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd
+
+    echo "==> Test ingress rule alone is blocked by c1's default egress rule"
+    lxc network acl rule remove icmp egress destination='@internal' action=allow protocol=icmp4
+    ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd || false
+
     echo "==> Allow egress internal pings and test works (using deprecated subject)"
     lxc network acl rule add icmp egress destination='#internal' action=allow protocol=icmp4
     lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd
     lxc network acl rule remove icmp egress destination='#internal' action=allow protocol=icmp4
-
-    echo "==> Allow egress internal pings and test works (using current subject)"
-    lxc network acl rule add icmp egress destination='@internal' action=allow protocol=icmp4
-    lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd
-
-    lxc network acl rule remove icmp egress destination='@internal' action=allow protocol=icmp4
-    ! lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd || false
-
-    echo "==> Allow ingress internal pings and test works"
-    lxc network acl rule add icmp ingress source='@internal' action=allow protocol=icmp4
-    lxc exec c1 -- ping -nc1 -i0.1 -w2 -4 c2.lxd
 
     echo "==> Create new network with ingress ACL and check network port grpup and per-ACL-per-network are created"
     lxc network create ovn1 --type=ovn \
@@ -2168,6 +2190,12 @@ ovn_acl_tests() {
     echo "==> Check per-ACL-per-network is removed when unassigning ACL"
     lxc network unset ovn1 security.acls
     [ "$(ovn-nbctl --bare --columns=name --format=csv find port_group | grep -c ^lxd_)" = "4" ]
+
+    echo "==> Check egress ACL rules use from-lport with apply-after-lb=true"
+    [ "$(ovn-nbctl --bare --columns=direction find acl options:apply-after-lb=true | grep -c '^from-lport$')" -gt 0 ]
+
+    echo "==> Check per-NIC security.acls.default.egress.action cannot override network ACL default"
+    ! lxc config device set c1 eth0 security.acls=icmp security.acls.default.egress.action=allow || false
 
     echo "==> Connect c2 to ovn1 with icmp ACL and check its created"
     lxc stop -f c2
@@ -2425,14 +2453,18 @@ ovn_keepalived_ip_failover_tests() {
 
     echo "==> Set up containers c1, c2, c3"
     lxc launch "${IMAGE}" c1 -n ovn-net -s default
-    lxc launch "${IMAGE}" c2 -n ovn-net -s default
     lxc launch "${IMAGE}" c3 -n ovn-net -s default
 
-    echo "==> Install and configure Keepalived on c1 and c2"
+    echo "==> Install and configure Keepalived on c1 and copy to c2"
+    waitInstanceBooted c1
     lxc exec c1 -- apt-get update
     lxc exec c1 --env DEBIAN_FRONTEND=noninteractive -- apt-get install --no-install-recommends --yes keepalived
-    lxc exec c2 -- apt-get update
-    lxc exec c2 --env DEBIAN_FRONTEND=noninteractive -- apt-get install --no-install-recommends --yes keepalived
+    lxc stop -f c1
+    lxc copy --start c1 c2
+    lxc start c1
+    waitInstanceBooted c1
+    waitInstanceBooted c2
+    waitInstanceBooted c3
 
     vip4ForKeepalived="${ovnIP4AddressPrefix}.100"
     vip6ForKeepalived="${ovnIP6AddressPrefix}::100"
@@ -2549,6 +2581,10 @@ else
     ovn_vlan_uplink_tests
     ovn_leases_tests
     ovn_keepalived_ip_failover_tests
+fi
+
+if lxc info --project default dnsmasq-base >/dev/null 2>&1; then
+    lxc delete --project default dnsmasq-base
 fi
 
 lxc storage delete default

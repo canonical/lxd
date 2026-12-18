@@ -20,14 +20,55 @@ import (
 	"github.com/canonical/lxd/shared"
 )
 
+// cdiHooksFileName returns the name of the CDI hooks file for the named device.
+func cdiHooksFileName(devName string) string {
+	return deviceConfig.FileName(devName) + cdi.CDIHooksFileSuffix
+}
+
+// cdiConfigDevicesFileName returns the name of the CDI config devices file for the named device.
+func cdiConfigDevicesFileName(devName string) string {
+	return deviceConfig.FileName(devName) + cdi.CDIConfigDevicesFileSuffix
+}
+
 // cdiHooksFilePath returns the path to the CDI hooks file for the named device.
 func cdiHooksFilePath(devicesPath, devName string) string {
-	return filepath.Join(devicesPath, devName+cdi.CDIHooksFileSuffix)
+	return filepath.Join(devicesPath, cdiHooksFileName(devName))
 }
 
 // cdiConfigDevicesFilePath returns the path to the CDI config devices file for the named device.
 func cdiConfigDevicesFilePath(devicesPath, devName string) string {
-	return filepath.Join(devicesPath, devName+cdi.CDIConfigDevicesFileSuffix)
+	return filepath.Join(devicesPath, cdiConfigDevicesFileName(devName))
+}
+
+// cdiWriteFile writes v as JSON to the named file in the instance's devices directory.
+func cdiWriteFile(d *deviceCommon, name string, v any) error {
+	devices, err := d.inst.OpenDevices()
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = devices.Close() }()
+
+	f, err := devices.Create(name)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	return json.NewEncoder(f).Encode(v)
+}
+
+// cdiReloadConfigDevices reads the CDI config devices file of the device from the instance's devices directory.
+func cdiReloadConfigDevices(d *deviceCommon) (cdi.ConfigDevices, error) {
+	devices, err := d.inst.OpenDevices()
+	if err != nil {
+		return cdi.ConfigDevices{}, err
+	}
+
+	defer func() { _ = devices.Close() }()
+
+	return cdi.ReloadConfigDevicesFromDisk(devices, cdiConfigDevicesFileName(d.name))
 }
 
 // startCDIDevices starts all the devices given in a CDI specification:
@@ -41,9 +82,9 @@ func startCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *
 		}
 	}()
 
-	hooksFilePath := cdiHooksFilePath(d.inst.DevicesPath(), d.name)
-	deviceConfigFilePath := cdiConfigDevicesFilePath(d.inst.DevicesPath(), d.name)
 	devicesPath := d.inst.DevicesPath()
+	hooksFilePath := filepath.Join(devicesPath, cdiHooksFileName(d.name))
+	deviceConfigFilePath := filepath.Join(devicesPath, cdiConfigDevicesFileName(d.name))
 
 	// Check if there are any remaining CDI devices in the instance devices directory.
 	// If there are, we need to remove them. These can be present in the case where the device stop hook was not called
@@ -58,7 +99,7 @@ func startCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *
 		}
 
 		// Remove the CDI device files (both unix-char and disk devices as long as JSON CDI metadata files).
-		if strings.HasPrefix(e.Name(), filesystem.PathNameEncode(cdi.CDIUnixPrefix+"."+d.name+".")) ||
+		if unixDeviceIsOurFile(e.Name(), cdi.CDIUnixPrefix, d.name, "") ||
 			strings.HasPrefix(e.Name(), filesystem.PathNameEncode(cdi.CDIDiskPrefix+"."+d.name+".")) ||
 			path == hooksFilePath || path == deviceConfigFilePath {
 			err = os.Remove(path)
@@ -112,8 +153,8 @@ func startCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *
 	}
 
 	// Create the devices directory if missing.
-	err = os.Mkdir(devicesPath, 0711)
-	if err != nil && !errors.Is(err, fs.ErrExist) {
+	err = createDevicesDir(d.inst)
+	if err != nil {
 		return err
 	}
 
@@ -222,15 +263,9 @@ func startCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *
 	}
 
 	// Serialize the config devices inside the devices directory.
-	f, err := os.Create(cdiConfigDevicesFilePath(devicesPath, d.name))
+	err = cdiWriteFile(d, cdiConfigDevicesFileName(d.name), configDevices)
 	if err != nil {
-		return fmt.Errorf("Could not create the CDI config devices file: %w", err)
-	}
-
-	defer f.Close()
-	err = json.NewEncoder(f).Encode(configDevices)
-	if err != nil {
-		return fmt.Errorf("Could not write to the CDI config devices file: %w", err)
+		return fmt.Errorf("Could not write the CDI config devices file: %w", err)
 	}
 
 	return nil
@@ -272,8 +307,8 @@ func stopCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *d
 }
 
 // applyCDIDeviceToContainer runs the full CDI device setup for a container: it generates the CDI
-// spec from cdiID, sets up unix-char and disk devices, writes the hooks file, and registers a
-// PostHook to apply the hooks after the container starts.
+// spec from cdiID, sets up unix-char and disk devices, and registers a PostHook to apply the hooks
+// after the container starts.
 func applyCDIDeviceToContainer(d *deviceCommon, cdiID cdi.ID, runConf *deviceConfig.RunConfig) error {
 	c, ok := d.inst.(instance.Container)
 	if !ok {
@@ -290,27 +325,15 @@ func applyCDIDeviceToContainer(d *deviceCommon, cdiID cdi.ID, runConf *deviceCon
 		return err
 	}
 
-	hooksFile := cdiHooksFilePath(d.inst.DevicesPath(), d.name)
-	f, err := os.Create(hooksFile)
-	if err != nil {
-		return fmt.Errorf("Could not create the CDI hooks file: %w", err)
-	}
-
-	defer f.Close()
-	err = json.NewEncoder(f).Encode(hooks)
-	if err != nil {
-		return fmt.Errorf("Could not write to the CDI hooks file: %w", err)
-	}
-
 	runConf.PostHooks = append(runConf.PostHooks, func() error {
-		return cdi.ApplyHooksToContainer(hooksFile, c)
+		return cdi.ApplyHooksToContainer(hooks, c)
 	})
 
 	return nil
 }
 
 // postStopCDIDevice cleans up CDI device files after a device is stopped.
-// If allowMissingFiles is true, missing hooks and config files are silently ignored.
+// If allowMissingFiles is true, a missing config file is silently ignored.
 // This is needed for instances started before the CDI migration for gputype=mig.
 func postStopCDIDevice(d *deviceCommon, allowMissingFiles bool) error {
 	err := unixDeviceDeleteFiles(d.state, d.inst.DevicesPath(), cdi.CDIUnixPrefix, d.name, "")
@@ -318,14 +341,24 @@ func postStopCDIDevice(d *deviceCommon, allowMissingFiles bool) error {
 		return fmt.Errorf("Failed deleting files for CDI device %q: %w", d.name, err)
 	}
 
-	hooksFile := cdiHooksFilePath(d.inst.DevicesPath(), d.name)
-	err = os.Remove(hooksFile)
-	if err != nil && (!allowMissingFiles || !errors.Is(err, fs.ErrNotExist)) {
+	devices, err := d.inst.OpenDevices()
+	if err != nil {
+		if allowMissingFiles && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
+		return fmt.Errorf("Failed opening devices directory for CDI device %q: %w", d.name, err)
+	}
+
+	defer func() { _ = devices.Close() }()
+
+	// Only devices started by earlier LXD versions have a hooks file.
+	err = devices.Remove(cdiHooksFileName(d.name))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("Failed deleting CDI hooks file for device %q: %w", d.name, err)
 	}
 
-	configDevicesFile := cdiConfigDevicesFilePath(d.inst.DevicesPath(), d.name)
-	err = os.Remove(configDevicesFile)
+	err = devices.Remove(cdiConfigDevicesFileName(d.name))
 	if err != nil && (!allowMissingFiles || !errors.Is(err, fs.ErrNotExist)) {
 		return fmt.Errorf("Failed deleting CDI config devices file for device %q: %w", d.name, err)
 	}

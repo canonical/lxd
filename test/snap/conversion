@@ -29,6 +29,9 @@ snap set lxd lvm.external=true
 systemctl restart snap.lxd.daemon.service
 lxd waitready --timeout=300
 
+# shellcheck disable=SC2310 # Function intentionally used in a condition to branch on the result.
+ensureZFSSupport || true
+
 if ! command -v go; then
     # Install go from Snap.
     waitSnapdSeed
@@ -295,6 +298,11 @@ IMAGE_PATH="${tmpdir}/backup/virtual-machine.img"
 # conversion API extension, the conversion tool must fallback to migration
 # mode and successfully transfer the VM disk.
 for driver in btrfs ceph dir lvm zfs; do
+    # shellcheck disable=SC2310 # Function intentionally used in a condition to branch on the result.
+    if [ "${driver}" = "zfs" ] && ! hasSupportedStorageDriver zfs; then
+        echo "Skipping ${driver} storage driver, not supported by ${LXD_SNAP_CHANNEL} on this kernel"
+        continue
+    fi
     conversion_vm alpine-raw "${driver}" "${IMAGE_PATH}" "no"
 done
 
@@ -385,11 +393,18 @@ testImportedInstance vm-ni-custom-config
 rm -rf "${tmpdir}/backup"
 
 # Test VM conversion using non-raw disk formats.
+defaultDriver="zfs"
+# shellcheck disable=SC2310 # Function intentionally used in a condition to branch on the result.
+if ! hasSupportedStorageDriver "${defaultDriver}"; then
+    echo "${LXD_SNAP_CHANNEL} does not support ${defaultDriver} on this kernel, falling back to btrfs"
+    defaultDriver="btrfs"
+fi
+
 # Test QCOW2 images.
 IMAGE_PATH="${tmpdir}/image"
 
 lxc image export alpine-edge-vm "${IMAGE_PATH}" --vm
-conversion_vm alpine-qcow2 zfs "${IMAGE_PATH}.root" "no"
+conversion_vm alpine-qcow2 "${defaultDriver}" "${IMAGE_PATH}.root" "no"
 rm -f "${IMAGE_PATH}" "${IMAGE_PATH}.root"
 
 # Download and cache the image to avoid re-downloading it multiple times.
@@ -410,12 +425,12 @@ conversion_vm u24-vmdk lvm "${IMAGE_PATH}" "yes"
 conversion_vm u24-vmdk dir "${IMAGE_PATH}" "yes"
 
 # Use custom volume for backups. Images for conversion will be uploaded here.
-lxc storage create backups-pool zfs
+lxc storage create backups-pool "${defaultDriver}"
 lxc storage volume create backups-pool backups-vol
 lxc config set storage.backups_volume=backups-pool/backups-vol
 
 conversion_vm u24-vmdk-bupvol dir "${IMAGE_PATH}" "yes"
-conversion_vm u24-vmdk-bupvol zfs "${IMAGE_PATH}" "yes"
+conversion_vm u24-vmdk-bupvol "${defaultDriver}" "${IMAGE_PATH}" "yes"
 
 rm -f "${IMAGE_PATH}"
 lxc config unset storage.backups_volume
@@ -453,7 +468,7 @@ else
     lxc delete -f v1
 
     # Ensure that virtio conversion adds the needed virtio_scsi module back into the initramfs.
-    conversion_vm centos-missing-driver zfs "${tmpdir}/backup/virtual-machine.img" "no" "virtio"
+    conversion_vm centos-missing-driver "${defaultDriver}" "${tmpdir}/backup/virtual-machine.img" "no" "virtio"
     rm -rf "${tmpdir}/backup"
 fi
 

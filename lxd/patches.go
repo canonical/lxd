@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,10 +17,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/auth"
+	"github.com/canonical/lxd/lxd/auth/oidc"
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/certificate"
 	"github.com/canonical/lxd/lxd/cluster"
@@ -28,12 +32,15 @@ import (
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/lxd/db/warningtype"
+	"github.com/canonical/lxd/lxd/device"
 	"github.com/canonical/lxd/lxd/device/filters"
 	"github.com/canonical/lxd/lxd/idmap"
 	"github.com/canonical/lxd/lxd/instance"
 	instanceDrivers "github.com/canonical/lxd/lxd/instance/drivers"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/network"
+	"github.com/canonical/lxd/lxd/network/acl"
+	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
@@ -136,7 +143,15 @@ var patches = []patch{
 	{name: "config_remove_legacy_nvidia_keys", stage: patchPreLoadClusterConfig, run: patchRemoveLegacyNvidiaConfigKeys},
 	{name: "instance_reattach_shared_devlxd_shmounts", stage: patchPostInstancesLoaded, run: patchReattachSharedDevLXDMounts},
 	{name: "config_remove_cluster_healing_threshold", stage: patchPreLoadClusterConfig, run: patchRemoveClusterHealingThreshold},
+	{name: "oidc_entra_id_subject_and_clear_session_tokens", stage: patchPreLoadClusterConfig, run: patchOIDCEntraIDSubjectAndClearSessionTokens},
+	{name: "network_ovn_acl_rules", stage: patchPostDaemonStorage, run: patchGenericNetwork(patchNetworkOVNACLRules)},
+	{name: "instance_restrict_devices_access", stage: patchPostInstancesLoaded, run: patchRestrictInstanceDevicesAccess},
+	{name: "instance_migrate_legacy_swtpm_pid_files", stage: patchPostInstancesLoaded, run: patchMigrateLegacyTPMPIDFiles},
+	{name: "network_ovn_router_policy_uplink_spoofing", stage: patchPostNetworks, run: patchNetworkOVNRouterPolicy},
 }
+
+// errRetryNextTime can be returned by a patch to skip marking it applied so it runs again on next startup.
+var errRetryNextTime = errors.New("Retry patch on next startup")
 
 type patch struct {
 	name  string
@@ -146,6 +161,10 @@ type patch struct {
 
 func (p *patch) apply(d *Daemon) error {
 	err := p.run(p.name, d)
+	if errors.Is(err, errRetryNextTime) {
+		return nil
+	}
+
 	if err != nil {
 		return fmt.Errorf("Failed applying patch %q: %w", p.name, err)
 	}
@@ -1513,7 +1532,7 @@ func patchOIDCGroupsClaimScope(_ string, d *Daemon) error {
 		}
 
 		// Get the groups claim and scopes (these will just be the default values at the time of the patch)
-		_, _, _, scopes, _, groupsClaim, _ := globalConfig.OIDCServer()
+		_, _, _, scopes, _, groupsClaim, _, _ := globalConfig.OIDCServer()
 
 		// If the groups claim is not set, or this patch was already run on another member and the groups claim is
 		// already present in the list of scopes, then there is nothing to do.
@@ -2493,6 +2512,129 @@ func patchRemoveClusterHealingThreshold(_ string, d *Daemon) error {
 	})
 }
 
+// patchOIDCEntraIDSubjectAndClearSessionTokens updates the subject of OIDC identities when the configured issuer is
+// Entra ID. For Entra ID, the subject is now "{tid}/{oid}" (tenant ID and object ID), which is extracted from the ID
+// tokens of existing sessions. Afterwards, all tokens stored in OIDC sessions are cleared as they are no longer used.
+// The patch is idempotent: once tokens are cleared, subsequent runs on other members have no sessions to inspect.
+func patchOIDCEntraIDSubjectAndClearSessionTokens(_ string, d *Daemon) error {
+	return d.State().DB.Cluster.Transaction(d.shutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var issuer string
+		row := tx.Tx().QueryRowContext(ctx, `SELECT value FROM config WHERE key = 'oidc.issuer'`)
+		err := row.Scan(&issuer)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+
+		isEntraID, err := oidc.IssuerIsEntraID(issuer)
+		if err != nil {
+			return err
+		}
+
+		if isEntraID {
+			err = patchOIDCEntraIDSubjects(ctx, tx)
+			if err != nil {
+				return err
+			}
+		}
+
+		// We no longer attempt to refresh any tokens server-side, so we should delete any existing tokens to prevent credential leakage.
+		_, err = tx.Tx().ExecContext(ctx, `UPDATE oidc_sessions SET access_token = '', id_token = '', refresh_token = ''`)
+		if err != nil {
+			return fmt.Errorf("Failed clearing OIDC session tokens: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// patchOIDCEntraIDSubjects sets the subject of each OIDC identity to "{tid}/{oid}" using the claims found in the ID
+// tokens of its sessions. The "tid", "oid" claims can be missing if the profile scope was not requested.
+func patchOIDCEntraIDSubjects(ctx context.Context, tx *db.ClusterTx) error {
+	type identityInfo struct {
+		metadata string
+		idTokens []string
+	}
+
+	identities := make(map[int64]*identityInfo)
+	var identityIDs []int64
+	stmt := `
+SELECT identities.id, identities.metadata, oidc_sessions.id_token
+FROM identities
+JOIN oidc_sessions ON oidc_sessions.identity_id = identities.id
+WHERE identities.auth_method = ? AND oidc_sessions.id_token != ''
+ORDER BY identities.id, oidc_sessions.expiry_date DESC`
+
+	err := query.Scan(ctx, tx.Tx(), stmt, func(scan func(dest ...any) error) error {
+		var id int64
+		var metadata string
+		var idToken string
+		err := scan(&id, &metadata, &idToken)
+		if err != nil {
+			return err
+		}
+
+		info, ok := identities[id]
+		if !ok {
+			info = &identityInfo{metadata: metadata}
+			identities[id] = info
+			identityIDs = append(identityIDs, id)
+		}
+
+		info.idTokens = append(info.idTokens, idToken)
+		return nil
+	}, dbCluster.AuthMethod(api.AuthenticationMethodOIDC))
+	if err != nil {
+		return fmt.Errorf("Failed getting OIDC identity sessions: %w", err)
+	}
+
+	parser := jwt.NewParser()
+	for _, id := range identityIDs {
+		info := identities[id]
+		subject := ""
+		for _, idToken := range info.idTokens {
+			claims := jwt.MapClaims{}
+			// Note that it is safe to parse these tokens as unverified because they were verified at login time.
+			_, _, err := parser.ParseUnverified(idToken, claims)
+			if err != nil {
+				logger.Warn("Failed parsing OIDC session ID token", logger.Ctx{"identityID": id, "err": err})
+				continue
+			}
+
+			tenantID, _ := claims["tid"].(string)
+			objectID, _ := claims["oid"].(string)
+			if tenantID == "" || objectID == "" {
+				continue
+			}
+
+			subject = tenantID + "/" + objectID
+			break
+		}
+
+		if subject == "" {
+			continue
+		}
+
+		var metadata dbCluster.OIDCMetadata
+		err = json.Unmarshal([]byte(info.metadata), &metadata)
+		if err != nil {
+			return fmt.Errorf("Failed unmarshaling OIDC metadata for identity %d: %w", id, err)
+		}
+
+		metadata.Subject = subject
+		metadataJSON, err := json.Marshal(metadata)
+		if err != nil {
+			return fmt.Errorf("Failed marshaling OIDC metadata for identity %d: %w", id, err)
+		}
+
+		_, err = tx.Tx().ExecContext(ctx, `UPDATE identities SET metadata = ? WHERE id = ?`, string(metadataJSON), id)
+		if err != nil {
+			return fmt.Errorf("Failed updating OIDC metadata for identity %d: %w", id, err)
+		}
+	}
+
+	return nil
+}
+
 // patchRemoveLegacyNvidiaConfigKeys removes the legacy NVIDIA instance-level configuration keys
 // (nvidia.runtime, nvidia.driver.capabilities, nvidia.require.cuda, nvidia.require.driver) that
 // were used by the (now-removed) nvidia_runtime and nvidia_runtime_config API extensions. These
@@ -2645,6 +2787,411 @@ func patchReattachSharedDevLXDMounts(name string, d *Daemon) error {
 		logger.Warn("Patch finished re-attaching devLXD mounts with failures", logger.Ctx{"name": name, "attempted": attempted, "failedInstanceIDs": failedIDs})
 	} else {
 		logger.Info("Patch finished re-attaching devLXD mounts", logger.Ctx{"name": name, "attempted": attempted})
+	}
+
+	return nil
+}
+
+func patchNetworkOVNACLRules(_ string, d *Daemon) error {
+	s := d.State()
+
+	// Only run on a single cluster member to avoid concurrent OVN database updates.
+	isSelectedMember, err := selectedPatchClusterMember(s)
+	if err != nil {
+		return err
+	}
+
+	if !isSelectedMember {
+		return nil
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	// Get all created networks across all projects.
+	var networks map[string]map[int64]api.Network
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		networks, err = tx.GetCreatedNetworks(ctx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	hasOVNNetworks := false
+	for _, projectNetworks := range networks {
+		for _, netInfo := range projectNetworks {
+			if netInfo.Type == "ovn" {
+				hasOVNNetworks = true
+				break
+			}
+		}
+
+		if hasOVNNetworks {
+			break
+		}
+	}
+
+	if !hasOVNNetworks {
+		return nil
+	}
+
+	ovnnb, err := openvswitch.NewOVN(s.GlobalConfig.NetworkOVNNorthboundConnection(), s.GlobalConfig.NetworkOVNSSL)
+	if err != nil {
+		logger.Error("Failed connecting to OVN northbound database", logger.Ctx{"err": err})
+
+		return errRetryNextTime
+	}
+
+	// Update the baseline rules of the existing networks and find those with pre-split instance NIC default rules.
+	legacyNetworks := map[int64]string{}
+	for _, projectNetworks := range networks {
+		for netID, netInfo := range projectNetworks {
+			if netInfo.Type != "ovn" {
+				continue
+			}
+
+			intRouterIPs := []net.IP{}
+			for _, key := range []string{"ipv4.address", "ipv6.address"} {
+				intRouterIP, _, err := net.ParseCIDR(netInfo.Config[key])
+				if err == nil {
+					intRouterIPs = append(intRouterIPs, intRouterIP)
+				}
+			}
+
+			err = acl.OVNUpgradeNetworkBaselineRules(ovnnb, acl.OVNIntSwitchName(netID), acl.OVNIntSwitchRouterPortName(netID), intRouterIPs)
+			if api.StatusErrorCheck(err, http.StatusNotFound) {
+				continue
+			}
+
+			// The egress default rules can't be moved without the from-lport baseline rules.
+			if err != nil {
+				logger.Error("Failed updating OVN baseline ACL rules", logger.Ctx{"network": netInfo.Name, "err": err})
+
+				return errRetryNextTime
+			}
+
+			legacy, err := acl.OVNInstanceNICDefaultRulesNeedUpgrade(ovnnb, netID)
+			if api.StatusErrorCheck(err, http.StatusNotFound) {
+				continue
+			}
+
+			if err != nil {
+				logger.Error("Failed checking OVN instance NIC default ACL rules", logger.Ctx{"network": netInfo.Name, "err": err})
+
+				return errRetryNextTime
+			}
+
+			if legacy {
+				legacyNetworks[netID] = netInfo.Name
+			}
+		}
+	}
+
+	// Get the ACLs of all projects.
+	projectACLs := make(map[string]map[string]int64)
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		projectNames, err := dbCluster.GetProjectNames(ctx, tx.Tx())
+		if err != nil {
+			return fmt.Errorf("Failed loading projects: %w", err)
+		}
+
+		for _, projectName := range projectNames {
+			aclNameIDs, err := tx.GetNetworkACLIDsByNames(ctx, projectName)
+			if err != nil {
+				return fmt.Errorf("Failed loading network ACLs for project %q: %w", projectName, err)
+			}
+
+			if len(aclNameIDs) > 0 {
+				projectACLs[projectName] = aclNameIDs
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	var targets []ovnACLMigrationTarget
+	for projectName, aclNameIDs := range projectACLs {
+		for aclName, aclID := range aclNameIDs {
+			// Get networks using this ACL directly or via a NIC.
+			aclNets := map[string]acl.NetworkACLUsage{}
+			err = acl.NetworkUsage(context.TODO(), s, projectName, []string{aclName}, aclNets)
+			if err != nil {
+				return fmt.Errorf("Failed getting ACL network usage: %w", err)
+			}
+
+			aclOVNNets := map[string]acl.NetworkACLUsage{}
+			for k, v := range aclNets {
+				if v.Type != "ovn" {
+					continue
+				}
+
+				aclOVNNets[k] = v
+			}
+
+			if len(aclOVNNets) < 1 {
+				continue
+			}
+
+			targets = append(targets, ovnACLMigrationTarget{
+				projectName: projectName,
+				aclName:     aclName,
+				aclID:       aclID,
+				aclNameIDs:  aclNameIDs,
+				aclOVNNets:  aclOVNNets,
+			})
+		}
+	}
+
+	return runNetworkOVNACLMigration(reverter, targets, legacyNetworks, ovnACLMigrationOps{
+		ensureACL: func(target ovnACLMigrationTarget, transitional bool) (revert.Hook, error) {
+			if transitional {
+				return acl.OVNEnsureACLsTransitional(context.TODO(), s, logger.AddContext(logger.Ctx{}), ovnnb, target.projectName, target.aclNameIDs, target.aclOVNNets, []string{target.aclName})
+			}
+
+			return acl.OVNEnsureACLs(context.TODO(), s, logger.AddContext(logger.Ctx{}), ovnnb, target.projectName, target.aclNameIDs, target.aclOVNNets, []string{target.aclName}, true)
+		},
+		syncACLNetworkMembers: func(target ovnACLMigrationTarget, aclNet acl.NetworkACLUsage) error {
+			return acl.OVNSyncNetworkACLPortGroupMembers(ovnnb, target.aclID, aclNet.ID)
+		},
+		upgradeNICDefaultRules: func(netID int64, _ string) error {
+			return acl.OVNUpgradeInstanceNICDefaultRules(ovnnb, netID)
+		},
+	})
+}
+
+type ovnACLMigrationTarget struct {
+	projectName string
+	aclName     string
+	aclID       int64
+	aclNameIDs  map[string]int64
+	aclOVNNets  map[string]acl.NetworkACLUsage
+}
+
+type ovnACLMigrationOps struct {
+	ensureACL              func(target ovnACLMigrationTarget, transitional bool) (revert.Hook, error)
+	syncACLNetworkMembers  func(target ovnACLMigrationTarget, aclNet acl.NetworkACLUsage) error
+	upgradeNICDefaultRules func(netID int64, netName string) error
+}
+
+// runNetworkOVNACLMigration upgrades OVN ACLs and NIC default rules in phases so that all per-network
+// ACL port groups are created and populated before NIC defaults move or legacy to-lport rules are removed.
+func runNetworkOVNACLMigration(reverter *revert.Reverter, targets []ovnACLMigrationTarget, legacyNetworks map[int64]string, ops ovnACLMigrationOps) error {
+	reapplyACLs := func(transitional bool) {
+		for _, target := range targets {
+			cleanup, err := ops.ensureACL(target, transitional)
+			// An ACL that can't be applied mustn't prevent startup.
+			if err != nil {
+				logger.Warn("Failed ensuring ACL is configured in OVN", logger.Ctx{"project": target.projectName, "networkACL": target.aclName, "err": err})
+
+				continue
+			}
+
+			reverter.Add(cleanup)
+		}
+	}
+
+	// Egress rules and default rules used to be to-lport rules, they are now from-lport ones.
+	// To avoid NICs ever being left with a default rule in one direction and their egress rules in the other,
+	// or an ACL referencing another ACL's empty per-network destination port group, first apply the
+	// transitional rules in both directions, populate all per-network ACL port groups, move the NIC default
+	// rules, and only then drop the to-lport egress rules.
+	if len(targets) > 0 {
+		reapplyACLs(true)
+
+		for _, target := range targets {
+			for _, aclNet := range target.aclOVNNets {
+				err := ops.syncACLNetworkMembers(target, aclNet)
+				if err != nil {
+					logger.Error("Failed syncing NIC members into per-network ACL port group", logger.Ctx{"project": target.projectName, "networkACL": target.aclName, "network": aclNet.Name, "err": err})
+
+					// Keep completed updates and retry on the next startup.
+					reverter.Success()
+					return errRetryNextTime
+				}
+			}
+		}
+	}
+
+	for netID, netName := range legacyNetworks {
+		err := ops.upgradeNICDefaultRules(netID, netName)
+		if err != nil {
+			logger.Error("Failed moving OVN instance NIC default ACL rules", logger.Ctx{"network": netName, "err": err})
+
+			// Keep the egress rules in both directions until all NICs are moved.
+			reverter.Success()
+			return errRetryNextTime
+		}
+	}
+
+	// Re-apply the final ACL rules on all ACL port groups now that all per-network groups are populated.
+	reapplyACLs(false)
+
+	reverter.Success()
+	return nil
+}
+
+// patchRestrictInstanceDevicesAccess keeps other host users away from the disk mounts of existing instances.
+// It restricts the devices and shared mounts directories of containers to container root, and sets nosuid and
+// nodev on the mounted disk shares of VMs. New starts do the same, so this only covers instances that existed
+// before the upgrade.
+//
+// This is a soft patch: it never returns an error, so a failure cannot stop the daemon from starting.
+func patchRestrictInstanceDevicesAccess(name string, d *Daemon) error {
+	instances, err := instance.LoadNodeAll(d.State(), instancetype.Any)
+	if err != nil {
+		logger.Error("Failed loading instances, skipping devices access restriction", logger.Ctx{"name": name, "err": err})
+		return nil
+	}
+
+	for _, inst := range instances {
+		c, isContainer := inst.(instance.Container)
+		if isContainer {
+			idmapSet, err := c.CurrentIdmap()
+			if err != nil {
+				logger.Warn("Failed getting container ID map", logger.Ctx{"name": name, "project": inst.Project().Name, "instance": inst.Name(), "err": err})
+				continue
+			}
+
+			for _, dirPath := range []string{c.DevicesPath(), c.ShmountsPath()} {
+				if !shared.PathExists(dirPath) {
+					continue
+				}
+
+				err = instance.RestrictContainerHostDir(dirPath, idmapSet)
+				if err != nil {
+					logger.Warn("Failed restricting container directory", logger.Ctx{"name": name, "project": inst.Project().Name, "instance": inst.Name(), "path": dirPath, "err": err})
+				}
+			}
+
+			continue
+		}
+
+		// Check every VM, as one whose monitor is unreachable reports an error state while QEMU still runs.
+		// Only the mounted shares below are changed.
+		if inst.Type() != instancetype.VM {
+			continue
+		}
+
+		entries, err := os.ReadDir(inst.DevicesPath())
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				logger.Warn("Failed listing VM devices directory", logger.Ctx{"name": name, "project": inst.Project().Name, "instance": inst.Name(), "err": err})
+			}
+
+			continue
+		}
+
+		for _, entry := range entries {
+			// Disk shares are mounted at "disk.<device>.<path>".
+			if !strings.HasPrefix(entry.Name(), "disk.") {
+				continue
+			}
+
+			sharePath := filepath.Join(inst.DevicesPath(), entry.Name())
+			if !filesystem.IsMountPoint(sharePath) {
+				continue
+			}
+
+			err = filesystem.SetMountNoSuidNoDev(sharePath)
+			if err != nil {
+				logger.Warn("Failed restricting VM disk share mount", logger.Ctx{"name": name, "project": inst.Project().Name, "instance": inst.Name(), "path": sharePath, "err": err})
+			}
+		}
+	}
+
+	return nil
+}
+
+// patchMigrateLegacyTPMPIDFiles renames the legacy swtpm PID files of instances to the prefixed name.
+// An swtpm started before the name was prefixed keeps the old name, so a later Stop cannot find it and
+// leaves it running without its AppArmor profile. It checks every instance, as a VM whose monitor is
+// unreachable reports an error state while its swtpm still runs. A stale record of a stopped instance is
+// harmless, as importing a process checks its boot ID and start time.
+//
+// This is a soft patch: it never returns an error, so a failure cannot stop the daemon from starting.
+func patchMigrateLegacyTPMPIDFiles(name string, d *Daemon) error {
+	instances, err := instance.LoadNodeAll(d.State(), instancetype.Any)
+	if err != nil {
+		logger.Error("Failed loading instances, skipping swtpm PID file migration", logger.Ctx{"name": name, "err": err})
+		return nil
+	}
+
+	for _, inst := range instances {
+		for devName, devConfig := range inst.ExpandedDevices() {
+			if devConfig["type"] != "tpm" {
+				continue
+			}
+
+			err := device.MigrateLegacyTPMPIDFile(inst.DevicesPath(), devName)
+			if err != nil {
+				logger.Warn("Failed migrating legacy swtpm PID file", logger.Ctx{"name": name, "project": inst.Project().Name, "instance": inst.Name(), "device": devName, "err": err})
+			}
+		}
+	}
+
+	return nil
+}
+
+// patchNetworkOVNRouterPolicy re-applies the OVN logical router policies of all OVN networks.
+func patchNetworkOVNRouterPolicy(_ string, d *Daemon) error {
+	s := d.State()
+
+	// Only run on a single cluster member as the OVN northbound database is shared.
+	isSelectedMember, err := selectedPatchClusterMember(s)
+	if err != nil {
+		return err
+	}
+
+	if !isSelectedMember {
+		return nil
+	}
+
+	var projectNetworks map[string]map[int64]api.Network
+	err = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		projectNetworks, err = tx.GetCreatedNetworks(ctx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	// Networks whose router policy can't be applied (e.g. as OVN isn't reachable yet) are retried on the next
+	// startup, as normal startups don't re-apply router policies. This doesn't prevent the daemon from starting.
+	retry := false
+	for projectName, networks := range projectNetworks {
+		for _, netInfo := range networks {
+			if netInfo.Type != "ovn" {
+				continue
+			}
+
+			n, err := network.LoadByName(s, projectName, netInfo.Name)
+			if err != nil {
+				logger.Warn("Failed loading OVN network, skipping router policy update", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				continue
+			}
+
+			ovnNet, ok := n.(interface{ RouterPolicySetup() error })
+			if !ok {
+				continue
+			}
+
+			err = ovnNet.RouterPolicySetup()
+			if err != nil {
+				logger.Warn("Failed applying OVN router policy, retrying on next startup", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				retry = true
+				continue
+			}
+		}
+	}
+
+	if retry {
+		return errRetryNextTime
 	}
 
 	return nil

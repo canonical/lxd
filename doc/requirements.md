@@ -56,6 +56,8 @@ LXD requires LXC 5.0.0 or higher with the following build options:
 - `apparmor` (if using LXD's AppArmor support)
 - `seccomp`
 
+To enable AppArmor support, LXD also requires both `apparmor_parser` and `aa-exec` in the daemon's `PATH` at startup.
+
 To run recent versions of various distributions, including Ubuntu, LXCFS should also be installed.
 
 (requirements-qemu)=
@@ -102,7 +104,7 @@ LXD might require the following packages at runtime:
 - `iproute2`
 - `nftables` (or `iptables`)
 - `rsync`
-- `squashfs-tools`
+- `squashfs-tools` with support for the `unsquashfs -xattrs-exclude` option
 - `squashfs-tools-ng`
 - `tar`
 - `xz-utils`
@@ -117,7 +119,7 @@ For instructions on installing these dependencies on Ubuntu, see {ref}`installin
 (requirements-go)=
 ### Go
 
-LXD requires Go 1.27.4 or higher and is only tested with the Golang compiler.
+LXD requires Go 1.27.5 or higher and is only tested with the Golang compiler.
 
 We recommend having at least 2 GiB of RAM to allow the build to complete.
 

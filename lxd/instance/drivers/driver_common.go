@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,6 +40,7 @@ import (
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
@@ -98,9 +99,12 @@ type common struct {
 	volatileSetPersistDisable bool
 }
 
+// rebuildConfigResetPolicy lists the volatile keys reset by a rebuild.
+// The on-disk ID map is reset, but "volatile.idmap.next" is kept as the map allocated for the next start
+// still applies. Dropping it would make the next start fall back to "volatile.idmap.current", which may be
+// an older map that overlaps ranges since allocated to other containers.
 var rebuildConfigResetPolicy = api.ConfigKeyPolicy{
 	Remove: []string{
-		"volatile.idmap.next",
 		"volatile.last_state.idmap",
 	},
 }
@@ -399,62 +403,83 @@ func (d *common) Path() string {
 	return storagePools.InstancePath(d.dbType, d.project.Name, d.name, d.isSnapshot)
 }
 
-// openSubPath opens name as a confined [os.Root] beneath [common.Path], rejecting any attempt to
-// escape the instance path.
-func (d *common) openSubPath(name string) (*os.Root, error) {
-	parent, err := os.OpenRoot(d.Path())
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = parent.Close() }()
-
-	root, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, fmt.Errorf("Failed opening %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	return root, nil
-}
-
-// openOrCreateSubPath is like openSubPath but also creates the name if it does not exist.
-func (d *common) openOrCreateSubPath(name string, mode os.FileMode) (*os.Root, error) {
-	parent, err := os.OpenRoot(d.Path())
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = parent.Close() }()
-
-	err = parent.Mkdir(name, mode)
-	if err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("Failed creating %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	root, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, fmt.Errorf("Failed opening %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	return root, nil
-}
-
 // OpenRootfs opens the instance's rootfs directory as a confined *os.Root.
 // Caller must close the returned Root.
 func (d *common) OpenRootfs() (*os.Root, error) {
-	return d.openSubPath("rootfs")
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenDirInRoot(instanceRoot, "rootfs")
 }
 
 // OpenExecOutput opens the instance's exec-output directory as a confined *os.Root, creating it if absent.
 // Caller must close the returned Root.
 func (d *common) OpenExecOutput() (*os.Root, error) {
-	return d.openOrCreateSubPath("exec-output", 0700)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "exec-output", 0700)
 }
 
 // OpenTemplates opens the instance's templates directory as a confined *os.Root, creating it if absent.
 // Caller must close the returned Root.
 func (d *common) OpenTemplates() (*os.Root, error) {
-	return d.openOrCreateSubPath("templates", 0700)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "templates", 0700)
+}
+
+// OpenConfig opens the instance's config directory as a confined *os.Root, creating it if absent.
+// Caller must close the returned Root.
+func (d *common) OpenConfig() (*os.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "config", 0500)
+}
+
+// OpenBitmaps opens the instance's bitmaps directory as a confined *os.Root.
+// It fails with an error wrapping fs.ErrNotExist if the directory is absent.
+// Caller must close the returned Root.
+func (d *common) OpenBitmaps() (*os.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenDirInRoot(instanceRoot, qemuBitmapsDir)
+}
+
+// OpenOrCreateBitmaps is like OpenBitmaps but creates the directory if absent.
+// Caller must close the returned Root.
+func (d *common) OpenOrCreateBitmaps() (*os.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, qemuBitmapsDir, 0700)
 }
 
 // OpenRoot opens the instance's root directory as a confined *os.Root.
@@ -465,6 +490,18 @@ func (d *common) OpenRoot() (*os.Root, error) {
 	}
 
 	return root, nil
+}
+
+// OpenLogs opens the instance's log directory as a confined *os.Root.
+// Caller must close the returned Root.
+func (d *common) OpenLogs() (*os.Root, error) {
+	return os.OpenRoot(d.LogPath())
+}
+
+// OpenDevices opens the instance's devices directory as a confined *os.Root.
+// Caller must close the returned Root.
+func (d *common) OpenDevices() (*os.Root, error) {
+	return os.OpenRoot(d.DevicesPath())
 }
 
 // ShmountsPath returns the instance's shared mounts path.
@@ -735,6 +772,17 @@ func (d *common) rebuildCommon(ctx context.Context, inst instance.Instance, img 
 		return err
 	}
 
+	// Any saved runtime state was on the deleted volume, and the new volume must not be restored from a state
+	// file supplied by the image.
+	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return tx.UpdateInstanceStatefulFlag(ctx, d.id, false)
+	})
+	if err != nil {
+		return fmt.Errorf("Failed clearing instance stateful flag: %w", err)
+	}
+
+	d.stateful = false
+
 	// Rebuild as empty if there is no image provided.
 	if img == nil {
 		err = pool.CreateInstance(inst, nil)
@@ -773,7 +821,8 @@ func (d *common) rebuildCommon(ctx context.Context, inst instance.Instance, img 
 
 // deleteAttachedVolumeSnapshots deletes the attached volume snapshots for a snapshot instance.
 // When diskVolumesMode is "all-exclusive", it deletes the attached volume snapshots.
-func (d *common) deleteAttachedVolumeSnapshots(ctx context.Context, snapInst instance.Instance, diskVolumesMode string, progressReporter ioprogress.ProgressReporter) error {
+// Only snapshots of volumes attached to the parent instance are deleted.
+func (d *common) deleteAttachedVolumeSnapshots(ctx context.Context, snapInst instance.Instance, parent instance.Instance, diskVolumesMode string, progressReporter ioprogress.ProgressReporter) error {
 	// Get attached volume snapshot UUIDs from the snapshot instance.
 	attachedVolumeUUIDs, err := parseVolatileAttachedVolumes(snapInst)
 	if err != nil {
@@ -784,8 +833,18 @@ func (d *common) deleteAttachedVolumeSnapshots(ctx context.Context, snapInst ins
 		return nil
 	}
 
+	attachedVolumes, err := d.getAttachedVolumes(parent)
+	if err != nil {
+		return fmt.Errorf("Failed getting attached volumes: %w", err)
+	}
+
+	sharedVolumeNames, err := d.sharedAttachedVolumes(parent, attachedVolumes)
+	if err != nil {
+		return fmt.Errorf("Failed checking shared status of attached volumes: %w", err)
+	}
+
 	// Get attached volume snapshots.
-	toDelete, err := d.getAttachedVolumeSnapshots(snapInst, attachedVolumeUUIDs)
+	toDelete, err := d.getAttachedVolumeSnapshots(snapInst, attachedVolumeUUIDs, attachedVolumes)
 	if err != nil {
 		return fmt.Errorf("Failed getting attached volume snapshots: %w", err)
 	}
@@ -798,6 +857,15 @@ func (d *common) deleteAttachedVolumeSnapshots(ctx context.Context, snapInst ins
 	// Delete the attached volume snapshots.
 	storageCache := storagePools.NewStorageCache(pool) // Create storage cache for pool lookups.
 	for _, vol := range toDelete {
+		// A volume another instance also attaches is not exclusive to this one, so its snapshots are left alone,
+		// as an all-exclusive snapshot leaves the volume out and a restore refuses it.
+		volName, _, _ := api.GetParentAndSnapshotName(vol.Name)
+		_, isShared := sharedVolumeNames[vol.Pool+"/"+volName]
+		if isShared {
+			d.logger.Warn("Skipping volume snapshot of a volume attached to another instance", logger.Ctx{"pool": vol.Pool, "volume": vol.Name, "project": vol.Project})
+			continue
+		}
+
 		pool, err := storageCache.GetPool(vol.Pool)
 		if err != nil {
 			return fmt.Errorf("Failed loading storage pool %q: %w", vol.Pool, err)
@@ -911,7 +979,7 @@ func (d *common) deleteCommon(ctx context.Context, inst instance.Instance, force
 	if isSnapshot {
 		// Delete attached volume snapshots (if requested).
 		if diskVolumesMode == api.DiskVolumesModeAllExclusive {
-			err = d.deleteAttachedVolumeSnapshots(ctx, inst, diskVolumesMode, progressReporter)
+			err = d.deleteAttachedVolumeSnapshots(ctx, inst, parent, diskVolumesMode, progressReporter)
 			if err != nil {
 				return fmt.Errorf("Failed deleting attached volume snapshots: %w", err)
 			}
@@ -940,6 +1008,19 @@ func (d *common) runHooks(hooks []func() error) error {
 	return nil
 }
 
+// internalConfigKeyPolicy lists the config keys that only LXD writes. A user-requested instance update must not
+// set, change or clear them, so it is applied with the instance's current config as the source. A nil source
+// keeps the values of the request.
+//
+//   - "volatile.attached_volumes" records which volume snapshot each device maps to when an instance snapshot of
+//     attached custom volumes is created. An all-exclusive delete or restore of the instance snapshot acts on the
+//     volume snapshots it names (GHSA-38x5-q5r6-cc48).
+var internalConfigKeyPolicy = api.ConfigKeyPolicy{
+	Immutable: []string{
+		"volatile.attached_volumes",
+	},
+}
+
 // parseVolatileAttachedVolumes returns the device name to snapshot UUID map an all-exclusive snapshot records.
 // A snapshot of an instance with no snapshottable attached volumes records nothing, so an absent key means
 // the snapshot captured the root volume alone rather than that a record was lost.
@@ -958,9 +1039,10 @@ func parseVolatileAttachedVolumes(snapInst instance.Instance) (map[string]string
 	return attachedVolumeUUIDs, nil
 }
 
-// getAttachedVolumeSnapshots returns storage volume snapshots matching the snapshot UUIDs stored in "volatile.attached_volumes".
+// getAttachedVolumeSnapshots returns storage volume snapshots matching the snapshot UUIDs stored in "volatile.attached_volumes"
+// that are snapshots of a volume in attachedVolumes.
 // Used for multi-volume instance snapshot restores and deletes.
-func (d *common) getAttachedVolumeSnapshots(inst instance.Instance, volatileAttachedVolumes map[string]string) ([]*db.StorageVolume, error) {
+func (d *common) getAttachedVolumeSnapshots(inst instance.Instance, volatileAttachedVolumes map[string]string, attachedVolumes map[string]db.StorageVolume) ([]*db.StorageVolume, error) {
 	// An empty record means the snapshot captured the root volume alone. Querying with no UUIDs would filter
 	// nothing and return every custom volume in the project.
 	if len(volatileAttachedVolumes) == 0 {
@@ -987,28 +1069,63 @@ func (d *common) getAttachedVolumeSnapshots(inst instance.Instance, volatileAtta
 	err := d.state.DB.Cluster.Transaction(d.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 		volumes, err = tx.GetStorageVolumes(ctx, true, filter)
-		if err != nil {
-			return err
-		}
 
-		// Validate that all volumes are snapshots
-		for _, vol := range volumes {
-			_, _, isSnap := api.GetParentAndSnapshotName(vol.Name)
-			if !isSnap {
-				return fmt.Errorf("Volume %q with uuid %q is not a snapshot", vol.Name, vol.Config["volatile.uuid"])
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// A recorded UUID can also be the UUID of a volume that is not a snapshot. It is skipped, as an error naming
+	// it would disclose a volume the instance does not attach.
+	attached, others := volumeSnapshotsOfAttachedVolumes(volumes, attachedVolumes)
+	for _, vol := range others {
+		d.logger.Warn("Skipping volume that is not a snapshot of a volume attached to the instance", logger.Ctx{"pool": vol.Pool, "volume": vol.Name, "project": vol.Project})
+	}
+
+	return attached, nil
+}
+
+// volumeSnapshotsOfAttachedVolumes splits volSnapshots into the snapshots of a volume in attachedVolumes and
+// the others.
+// The "volatile.attached_volumes" of an instance snapshot made by an older LXD, or recovered from a storage pool,
+// can name a snapshot of any custom volume, and an all-exclusive delete or restore must only act on volumes the
+// instance attaches. The volume is matched rather than the device, whose name can change after the snapshot.
+// An ISO volume is never matched, as an all-exclusive snapshot leaves it out and the request handler does not
+// check entitlements on it.
+func volumeSnapshotsOfAttachedVolumes(volSnapshots []*db.StorageVolume, attachedVolumes map[string]db.StorageVolume) (attached []*db.StorageVolume, others []*db.StorageVolume) {
+	for _, volSnapshot := range volSnapshots {
+		isAttached := false
+		for _, vol := range attachedVolumes {
+			if vol.ContentType != dbCluster.StoragePoolVolumeContentTypeNameISO && isSnapshotOf(volSnapshot, vol) {
+				isAttached = true
+				break
 			}
 		}
 
-		return nil
-	})
+		if isAttached {
+			attached = append(attached, volSnapshot)
+		} else {
+			others = append(others, volSnapshot)
+		}
+	}
 
-	return volumes, err
+	return attached, others
+}
+
+// isSnapshotOf reports whether volSnapshot is a snapshot of vol.
+func isSnapshotOf(volSnapshot *db.StorageVolume, vol db.StorageVolume) bool {
+	parentName, _, isSnapshot := api.GetParentAndSnapshotName(volSnapshot.Name)
+
+	return isSnapshot && vol.Project == volSnapshot.Project && vol.Pool == volSnapshot.Pool && vol.Name == parentName
 }
 
 // getAttachedVolumes returns a map of device names to storage volumes that are attached to the instance.
 func (d *common) getAttachedVolumes(inst instance.Instance) (attachedVolumes map[string]db.StorageVolume, err error) {
+	devices := inst.ExpandedDevices()
+
 	// Retrieve the instance's root disk volume storage pool.
-	_, rootDiskDevice, err := d.getRootDiskDevice()
+	_, rootDiskDevice, err := api.GetRootDiskDevice(devices.CloneNative())
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting root disk: %w", err)
 	}
@@ -1034,7 +1151,7 @@ func (d *common) getAttachedVolumes(inst instance.Instance) (attachedVolumes map
 	// device's source resolves.
 	storageProject := project.StorageVolumeProjectFromRecord(&instanceProject, dbCluster.StoragePoolVolumeTypeCustom)
 
-	for name, dev := range d.expandedDevices.Filter(filters.IsCustomVolumeDisk) {
+	for name, dev := range devices.Filter(filters.IsCustomVolumeDisk) {
 		// Storage cache lookup.
 		pool, err := storageCache.GetPool(dev["pool"])
 		if err != nil {
@@ -1175,11 +1292,17 @@ func (d *common) snapshotCommon(ctx context.Context, inst instance.Instance, nam
 		snapshottableVolumes[deviceName] = volume
 	}
 
+	// "volatile.attached_volumes" is set below only from the volume snapshots this snapshot creates. A value on
+	// the instance, such as one stored by an older LXD, must not be inherited, as an all-exclusive delete of the
+	// snapshot deletes every volume snapshot the key references.
+	snapConfig := maps.Clone(inst.LocalConfig())
+	delete(snapConfig, "volatile.attached_volumes")
+
 	// Setup the arguments.
 	args := db.InstanceArgs{
 		Project:      inst.Project().Name,
 		Architecture: inst.Architecture(),
-		Config:       inst.LocalConfig(),
+		Config:       snapConfig,
 		Type:         inst.Type(),
 		Snapshot:     true,
 		Devices:      inst.LocalDevices(),
@@ -1424,6 +1547,13 @@ func (d *common) restoreCommon(ctx context.Context, inst instance.Instance, sour
 		return false, nil, err
 	}
 
+	// Check the root disk of the snapshot before stopping the instance, as the update below fails on an
+	// invalid root disk and would leave the instance stopped.
+	err = d.validateRestoreRootDisk(source)
+	if err != nil {
+		return false, nil, err
+	}
+
 	// Get attached volume snapshots.
 	var restoreVolumes []*db.StorageVolume
 	if diskVolumesMode == api.DiskVolumesModeAllExclusive {
@@ -1537,7 +1667,7 @@ func (d *common) restoreCommon(ctx context.Context, inst instance.Instance, sour
 					return err
 				}
 
-				return limits.AllowVolumeUpdate(ctx, d.state.GlobalConfig, tx, volume.Project, volName, api.StorageVolumePut{}, dbVolume.Config)
+				return limits.AllowVolumeUpdate(ctx, d.state.GlobalConfig, tx, volume.Project, volume.Pool, volName, api.StorageVolumePut{}, dbVolume.Config)
 			})
 			if err != nil {
 				return false, nil, fmt.Errorf("Failed checking if volume %q snapshot %q restore is allowed in storage pool %q: %w", volName, snapName, volume.Pool, err)
@@ -1560,6 +1690,23 @@ func (d *common) restoreCommon(ctx context.Context, inst instance.Instance, sour
 	return wasRunning, op, nil
 }
 
+// validateRestoreRootDisk validates the root disk of the snapshot to restore. Unlike other devices, devicesUpdate
+// does not skip an invalid root disk on internal updates.
+func (d *common) validateRestoreRootDisk(source instance.Instance) error {
+	for _, entry := range source.ExpandedDevices().Sorted() {
+		if !filters.IsRootDisk(entry.Config) {
+			continue
+		}
+
+		err := device.Validate(source, d.state, entry.Name, entry.Config.Clone())
+		if err != nil {
+			return fmt.Errorf("Failed validation for device %q: %w", entry.Name, err)
+		}
+	}
+
+	return nil
+}
+
 // resolveRestoreSnapshots returns a list of snapshot volumes to include in an instance restore.
 func (d *common) resolveRestoreSnapshots(inst instance.Instance, source instance.Instance) (restoreSnapshots []*db.StorageVolume, err error) {
 	attachedVolumeUUIDs, err := parseVolatileAttachedVolumes(source)
@@ -1568,13 +1715,13 @@ func (d *common) resolveRestoreSnapshots(inst instance.Instance, source instance
 	}
 
 	// Get attached volumes (map of device name -> volume).
-	attachedVolumes, err := d.getAttachedVolumes(source)
+	attachedVolumes, err := d.getAttachedVolumes(inst)
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting attached volumes: %w", err)
 	}
 
 	// Get attached volume snapshots.
-	attachedVolumeSnapshots, err := d.getAttachedVolumeSnapshots(source, attachedVolumeUUIDs)
+	attachedVolumeSnapshots, err := d.getAttachedVolumeSnapshots(source, attachedVolumeUUIDs, attachedVolumes)
 	if err != nil {
 		return nil, err
 	}
@@ -1611,15 +1758,25 @@ func (d *common) resolveRestoreSnapshots(inst instance.Instance, source instance
 	}
 
 	// Only the volumes the snapshot recorded are restored, so only those have to be exclusive now. A
-	// volume the snapshot skipped as shared is left alone either way.
-	for deviceName := range attachedVolumeUUIDs {
-		v, ok := attachedVolumes[deviceName]
-		if !ok {
+	// volume the snapshot skipped as shared is left alone either way. A volume is matched by the volume
+	// snapshots to restore rather than by the device it was recorded under, whose name can change after the
+	// snapshot.
+	for _, v := range attachedVolumes {
+		_, isShared := sharedVolumeNames[v.Pool+"/"+v.Name]
+		if !isShared {
 			continue
 		}
 
-		_, isShared := sharedVolumeNames[v.Pool+"/"+v.Name]
-		if isShared {
+		isRecorded := slices.ContainsFunc(restoreSnapshots, func(volSnapshot *db.StorageVolume) bool {
+			return isSnapshotOf(volSnapshot, v)
+		})
+
+		// A volume attached through more than one device is reported once.
+		isReported := slices.ContainsFunc(shared, func(sharedVol db.StorageVolume) bool {
+			return sharedVol.Pool == v.Pool && sharedVol.Name == v.Name
+		})
+
+		if isRecorded && !isReported {
 			shared = append(shared, v)
 		}
 	}
@@ -1704,6 +1861,40 @@ func (d *common) isUserRequested(actionType instance.UpdateAction) bool {
 	return actionType == instance.UpdateActionUser || actionType == instance.UpdateActionUserRefresh
 }
 
+// instanceOwnConfigChanged returns whether an update changes the config, devices or profile list of the instance
+// itself. The volatile keys LXD sets while applying an update are ignored, so an update that only applies changed
+// profiles does not count.
+func instanceOwnConfigChanged(oldConfig map[string]string, newConfig map[string]string, oldDevices deviceConfig.Devices, newDevices deviceConfig.Devices, oldProfiles []api.Profile, newProfiles []api.Profile) bool {
+	nonVolatile := func(config map[string]string) map[string]string {
+		filtered := make(map[string]string, len(config))
+		for key, value := range config {
+			if !strings.HasPrefix(key, instancetype.ConfigVolatilePrefix) {
+				filtered[key] = value
+			}
+		}
+
+		return filtered
+	}
+
+	if !maps.Equal(nonVolatile(oldConfig), nonVolatile(newConfig)) {
+		return true
+	}
+
+	deviceEqual := func(oldDevice deviceConfig.Device, newDevice deviceConfig.Device) bool {
+		return maps.Equal(oldDevice, newDevice)
+	}
+
+	if !maps.EqualFunc(oldDevices, newDevices, deviceEqual) {
+		return true
+	}
+
+	profileEqual := func(oldProfile api.Profile, newProfile api.Profile) bool {
+		return oldProfile.Name == newProfile.Name
+	}
+
+	return !slices.EqualFunc(oldProfiles, newProfiles, profileEqual)
+}
+
 // getStartupSnapNameAndExpiry returns the name and expiry for a snapshot to be taken at startup.
 func (d *common) getStartupSnapNameAndExpiry(inst instance.Instance) (string, *time.Time, error) {
 	schedule := strings.ToLower(d.expandedConfig["snapshots.schedule"])
@@ -1713,6 +1904,12 @@ func (d *common) getStartupSnapNameAndExpiry(inst instance.Instance) (string, *t
 
 	triggers := strings.Split(schedule, ", ")
 	if !slices.Contains(triggers, "@startup") {
+		return "", nil, nil
+	}
+
+	// Skip the startup snapshot when the project blocks snapshots, as the scheduled snapshot task does.
+	err := limits.AllowSnapshotCreation(&d.project)
+	if err != nil {
 		return "", nil, nil
 	}
 
@@ -1818,6 +2015,11 @@ func (d *common) onStopOperationSetup(target string) (*operationlock.InstanceOpe
 
 // warningsDelete deletes any persistent warnings for the instance.
 func (d *common) warningsDelete() error {
+	// Snapshot IDs come from a separate table and can match the ID of an unrelated instance.
+	if d.IsSnapshot() {
+		return nil
+	}
+
 	err := d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return dbCluster.DeleteWarnings(ctx, tx.Tx(), dbCluster.EntityType(entity.TypeInstance), d.ID())
 	})
@@ -1876,6 +2078,21 @@ func (d *common) canMigrate(inst instance.Instance) (migrate bool, live bool) {
 	}
 
 	return true, live
+}
+
+// recordStoppedState clears readiness and records the power state to restore on startup.
+func (d *common) recordStoppedState() error {
+	powerState := instance.PowerStateStopped
+	if d.state.InstanceStoppingForHostShutdown != nil && d.state.InstanceStoppingForHostShutdown(d.project.Name, d.name) {
+		// Autostart uses the pre-shutdown state when boot.autostart is unset.
+		// Save RUNNING here because the cluster may lose quorum before a later write.
+		powerState = instance.PowerStateRunning
+	}
+
+	return d.VolatileSet(map[string]string{
+		"volatile.last_state.power": powerState,
+		"volatile.last_state.ready": "false",
+	})
 }
 
 // recordLastState records last power and used time into local config and database config.
@@ -2186,14 +2403,18 @@ func (d *common) devicesRegister(inst instance.Instance) {
 }
 
 // devicesUpdate applies device changes to an instance.
-func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool) (devlxdEvents []map[string]any, err error) {
+// The root disk update is returned for the caller to run right before recording the changes, as a resize
+// cannot be reverted.
+func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool) (devlxdEvents []map[string]any, rootDiskUpdate func() error, err error) {
 	revert := revert.New()
 	defer revert.Fail()
 
 	dm, ok := inst.(deviceManager)
 	if !ok {
-		return nil, errors.New("Instance is not compatible with deviceManager interface")
+		return nil, nil, errors.New("Instance is not compatible with deviceManager interface")
 	}
+
+	var rootDisk device.Device
 
 	// Remove devices in reverse order to how they were added.
 	for _, entry := range removeDevices.Reversed() {
@@ -2228,14 +2449,14 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			if !skipPreRemoveCheck {
 				err = dev.PreRemoveCheck()
 				if err != nil {
-					return nil, fmt.Errorf("Failed pre-remove check for device %q: %w", dev.Name(), err)
+					return nil, nil, fmt.Errorf("Failed pre-remove check for device %q: %w", dev.Name(), err)
 				}
 			}
 
 			if instanceRunning {
 				err = dm.deviceStop(dev, instanceRunning, "")
 				if err != nil {
-					return nil, fmt.Errorf("Failed stopping device %q: %w", dev.Name(), err)
+					return nil, nil, fmt.Errorf("Failed stopping device %q: %w", dev.Name(), err)
 				}
 
 				devlxdEvents = append(devlxdEvents, map[string]any{
@@ -2247,7 +2468,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 			err = d.deviceRemove(dev, instanceRunning)
 			if err != nil && err != device.ErrUnsupportedDevType {
-				return nil, fmt.Errorf("Failed removing device %q: %w", dev.Name(), err)
+				return nil, nil, fmt.Errorf("Failed removing device %q: %w", dev.Name(), err)
 			}
 		}
 
@@ -2256,7 +2477,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		// this device (as its an actual removal or a device type change).
 		err = d.deviceVolatileReset(entry.Name, entry.Config, addDevices[entry.Name])
 		if err != nil {
-			return nil, fmt.Errorf("Failed resetting volatile data for device %q: %w", entry.Name, err)
+			return nil, nil, fmt.Errorf("Failed resetting volatile data for device %q: %w", entry.Name, err)
 		}
 	}
 
@@ -2269,8 +2490,10 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
-				return nil, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
+			// The root disk size is accounted for in the project limits, so its config must never be
+			// recorded without being applied.
+			if userRequested || filters.IsRootDisk(entry.Config) {
+				return nil, nil, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
@@ -2282,8 +2505,8 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 		err = d.deviceAdd(dev, instanceRunning)
 		if err != nil {
-			if userRequested {
-				return nil, fmt.Errorf("Failed adding device %q: %w", dev.Name(), err)
+			if userRequested || filters.IsRootDisk(entry.Config) {
+				return nil, nil, fmt.Errorf("Failed adding device %q: %w", dev.Name(), err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
@@ -2296,12 +2519,12 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		if instanceRunning {
 			err = dev.PreStartCheck()
 			if err != nil {
-				return nil, fmt.Errorf("Failed pre-start check for device %q: %w", dev.Name(), err)
+				return nil, nil, fmt.Errorf("Failed pre-start check for device %q: %w", dev.Name(), err)
 			}
 
 			runConf, err := dm.deviceStart(dev, instanceRunning)
 			if err != nil && err != device.ErrUnsupportedDevType {
-				return nil, fmt.Errorf("Failed starting device %q: %w", dev.Name(), err)
+				return nil, nil, fmt.Errorf("Failed starting device %q: %w", dev.Name(), err)
 			}
 
 			revert.Add(func() { _ = dm.deviceStop(dev, instanceRunning, "") })
@@ -2320,7 +2543,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 					}
 
 					if value == "" {
-						return nil, errors.New(`Empty "mountTag" on device's mount options`)
+						return nil, nil, errors.New(`Empty "mountTag" on device's mount options`)
 					}
 
 					agentMount := instancetype.VMAgentMount{
@@ -2348,8 +2571,8 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
-				return nil, fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
+			if userRequested || filters.IsRootDisk(entry.Config) {
+				return nil, nil, fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
@@ -2386,14 +2609,37 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			continue
 		}
 
+		// The root disk is updated last, by the caller, as a resize cannot be reverted.
+		if filters.IsRootDisk(entry.Config) {
+			rootDisk = dev
+			continue
+		}
+
 		err = dev.Update(oldExpandedDevices, instanceRunning)
 		if err != nil {
-			return nil, fmt.Errorf("Failed updating device %q: %w", dev.Name(), err)
+			return nil, nil, fmt.Errorf("Failed updating device %q: %w", dev.Name(), err)
 		}
 	}
 
+	// Keep the revert steps in case the root disk update fails.
+	cleanup := revert.Clone().Fail
 	revert.Success()
-	return devlxdEvents, nil
+
+	rootDiskUpdate = func() error {
+		if rootDisk == nil {
+			return nil
+		}
+
+		err := rootDisk.Update(oldExpandedDevices, instanceRunning)
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("Failed updating device %q: %w", rootDisk.Name(), err)
+		}
+
+		return nil
+	}
+
+	return devlxdEvents, rootDiskUpdate, nil
 }
 
 // devicesRemove runs device removal function for each device.
@@ -2547,7 +2793,7 @@ func (d *common) removeDiskDevices() error {
 		}
 
 		// Always try to unmount the host side
-		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH)
+		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
 
 		// Remove the entry
 		diskPath := filepath.Join(d.DevicesPath(), f.Name())
@@ -2663,12 +2909,63 @@ func (d *common) validateConfig(allUpdatedDeviceKeys []string, addDevices device
 	return nil
 }
 
+// migrationCreatesCustomVolumeSnapshots reports whether receiving the custom volumes listed in the source's index
+// header creates a snapshot on this target. A volume that does not exist here creates every snapshot listed for it,
+// an existing one only the listed snapshots it is missing.
+func (d *common) migrationCreatesCustomVolumeSnapshots(srcInfo *migration.Info) (bool, error) {
+	if srcInfo == nil || srcInfo.Config == nil {
+		return false, nil
+	}
+
+	storageProject := project.StorageVolumeProjectFromRecord(&d.project, dbCluster.StoragePoolVolumeTypeCustom)
+
+	for _, vol := range srcInfo.Config.Volumes {
+		if vol == nil || vol.Type != dbCluster.StoragePoolVolumeTypeNameCustom || len(vol.Snapshots) == 0 {
+			continue
+		}
+
+		sourceSnapshots := make([]*migration.Snapshot, 0, len(vol.Snapshots))
+		for i, snap := range vol.Snapshots {
+			if snap == nil {
+				return false, fmt.Errorf("Invalid snapshot at index %d of custom volume %q in the index header", i, vol.Name)
+			}
+
+			sourceSnapshots = append(sourceSnapshots, migration.VolumeSnapshotToProtobuf(snap))
+		}
+
+		volPool, err := storagePools.LoadByName(d.state, vol.Pool)
+		if err != nil {
+			return false, fmt.Errorf("Failed loading storage pool %q for custom volume %q: %w", vol.Pool, vol.Name, err)
+		}
+
+		_, err = storagePools.VolumeDBGet(volPool, storageProject, vol.Name, storageDrivers.VolumeTypeCustom)
+		if response.IsNotFoundError(err) {
+			return true, nil
+		}
+
+		if err != nil {
+			return false, fmt.Errorf("Failed checking for custom volume %q in pool %q: %w", vol.Name, vol.Pool, err)
+		}
+
+		syncSnapshots, _, _, err := storagePools.CustomVolumeSnapshotsCompare(volPool, storageProject, vol.Name, sourceSnapshots)
+		if err != nil {
+			return false, fmt.Errorf("Failed comparing snapshots of custom volume %q in pool %q: %w", vol.Name, vol.Pool, err)
+		}
+
+		if len(syncSnapshots) > 0 {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // migrateReceiveCustomVolumes receives the custom volumes attached to the instance from the migration source.
 // The index header frame is always sent by a source at index header version 3 or higher, even when the instance has
 // no attached custom volumes, so this never blocks waiting for a frame that is not coming. Snapshots follow the
 // same setting as the instance's own snapshots.
 func (d *common) migrateReceiveCustomVolumes(ctx context.Context, inst instance.Instance, conn io.ReadWriteCloser, indexHeaderVersion uint32, snapshots bool, attachedVolumes map[string]struct{}, reverter *revert.Reverter, progressReporter ioprogress.ProgressReporter) error {
-	buf, err := io.ReadAll(conn)
+	buf, err := migration.ReadFrame(conn)
 	if err != nil {
 		return fmt.Errorf("Failed reading custom volume index header: %w", err)
 	}
@@ -2784,12 +3081,30 @@ func (d *common) migrateReceiveCustomVolumes(ctx context.Context, inst instance.
 		respHeader.Snapshots = offer.Snapshots
 		respHeader.SnapshotNames = offer.SnapshotNames
 
-		// On a refresh only the snapshots the target is missing are requested, and target snapshots the
-		// source no longer has are deleted first, matching the root volume.
+		// On a refresh only the snapshots the target is missing are requested, and the target snapshots the
+		// source no longer has are deleted, matching the root volume.
+		var deleteTargetSnapshotNames []string
 		if exists && snapshots {
-			respHeader.Snapshots, respHeader.SnapshotNames, err = storagePools.CustomVolumeSnapshotsToSync(ctx, volPool, storageProject, vol.Name, offer.GetSnapshots(), progressReporter)
+			respHeader.Snapshots, respHeader.SnapshotNames, deleteTargetSnapshotNames, err = storagePools.CustomVolumeSnapshotsCompare(volPool, storageProject, vol.Name, offer.GetSnapshots())
 			if err != nil {
 				return fmt.Errorf("Failed comparing snapshots of custom volume %q in pool %q: %w", vol.Name, vol.Pool, err)
+			}
+		}
+
+		// The instance's BeforeCreateSnapshots hook checked the snapshots the index header listed, but the source
+		// writes both the index header and this offer, so the offer is checked as well, before anything is deleted.
+		// The snapshot records are created from the names, which a legacy offer sends without the snapshots.
+		if snapshots && len(respHeader.SnapshotNames) > 0 {
+			err = limits.AllowSnapshotCreation(&d.project)
+			if err != nil {
+				return err
+			}
+		}
+
+		for _, deleteTargetSnapshotName := range deleteTargetSnapshotNames {
+			err = volPool.DeleteCustomVolumeSnapshot(ctx, storageProject, deleteTargetSnapshotName, progressReporter)
+			if err != nil {
+				return fmt.Errorf("Failed deleting snapshot %q of custom volume %q in pool %q: %w", deleteTargetSnapshotName, vol.Name, vol.Pool, err)
 			}
 		}
 
@@ -2962,6 +3277,11 @@ func (d *common) migrateSendCustomVolumes(conn io.ReadWriteCloser, indexHeaderVe
 		snapshotNames := offer.SnapshotNames
 		volSnapshots := vol.Snapshots
 		if resp.GetRefresh() {
+			err = migration.ValidateRequestedSnapshots(offer.SnapshotNames, resp.GetSnapshotNames())
+			if err != nil {
+				return fmt.Errorf("Failed validating snapshots requested by target for custom volume %q: %w", vol.Name, err)
+			}
+
 			snapshotNames = resp.GetSnapshotNames()
 			volSnapshots = make([]*api.StorageVolumeSnapshot, 0, len(snapshotNames))
 			for _, snap := range vol.Snapshots {
@@ -2993,6 +3313,64 @@ func (d *common) migrateSendCustomVolumes(conn io.ReadWriteCloser, indexHeaderVe
 		if err != nil {
 			return fmt.Errorf("Failed sending custom volume %q from pool %q: %w", vol.Name, vol.Pool, err)
 		}
+	}
+
+	return nil
+}
+
+// snapshotImportChecker validates snapshots received during a migration or copy against a target
+// project's restrictions, so a forbidden snapshot is refused rather than recorded unchecked.
+type snapshotImportChecker struct {
+	state        *state.State
+	restrictions *limits.ProjectInfo
+}
+
+// newSnapshotImportChecker fetches the target project restrictions once. It returns a nil checker
+// when the project has no limits or restrictions.
+func newSnapshotImportChecker(ctx context.Context, s *state.State, projectName string) (*snapshotImportChecker, error) {
+	var restrictions *limits.ProjectInfo
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		restrictions, err = limits.FetchProject(ctx, tx, projectName, true)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if restrictions == nil {
+		return nil, nil
+	}
+
+	return &snapshotImportChecker{
+		state:        s,
+		restrictions: restrictions,
+	}, nil
+}
+
+// check returns an error if the received snapshot carries configuration or devices the target
+// project forbids.
+func (c *snapshotImportChecker) check(snapArgs db.InstanceArgs) error {
+	profiles := make([]string, 0, len(snapArgs.Profiles))
+	for _, profile := range snapArgs.Profiles {
+		profiles = append(profiles, profile.Name)
+	}
+
+	snapshot := api.Instance{
+		Name:    snapArgs.Name,
+		Project: c.restrictions.Project.Name,
+		Type:    snapArgs.Type.String(),
+	}
+
+	snapshot.SetWritable(api.InstancePut{
+		Config:   snapArgs.Config,
+		Devices:  snapArgs.Devices.CloneNative(),
+		Profiles: profiles,
+	})
+
+	err := limits.AllowSnapshotImport(c.state.GlobalConfig, *c.restrictions, snapshot)
+	if err != nil {
+		return fmt.Errorf("Snapshot %q cannot be placed in project %q: %w", snapArgs.Name, c.restrictions.Project.Name, err)
 	}
 
 	return nil

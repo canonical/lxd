@@ -105,9 +105,11 @@ with --project and the instance remote with --target-project (if different from 
 		return c.global.cmpRemotes(toComplete, ":", true, instanceServerRemoteCompletionFilters(*c.global.conf)...)
 	}
 
-	_ = cmd.RegisterFlagCompletionFunc("profile", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	profileCompletions := func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return c.global.cmpTopLevelResource("profile", toComplete)
-	})
+	}
+
+	_ = cmd.RegisterFlagCompletionFunc("profile", safeCompletionWrapper(profileCompletions))
 
 	return cmd
 }

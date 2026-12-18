@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -320,6 +321,37 @@ func (d *zfs) getDatasetProperty(dataset string, key string) (string, error) {
 	return strings.TrimSpace(output), nil
 }
 
+// checkReceivedVolumeSize checks that a received zvol is not larger than the configured size of the volume.
+func (d *zfs) checkReceivedVolumeSize(vol Volume) error {
+	sizeBytes, err := units.ParseByteSizeString(vol.ConfigSize())
+	if err != nil {
+		return err
+	}
+
+	dataset := d.dataset(vol, false)
+	props, err := d.getDatasetProperties(dataset, "volsize", "volblocksize")
+	if err != nil {
+		return err
+	}
+
+	volSize, err := strconv.ParseInt(props["volsize"], 10, 64)
+	if err != nil {
+		return fmt.Errorf("Failed parsing size of received dataset %q: %w", dataset, err)
+	}
+
+	blockSize, err := strconv.ParseInt(props["volblocksize"], 10, 64)
+	if err != nil || blockSize <= 0 {
+		return fmt.Errorf("Invalid block size of received dataset %q", dataset)
+	}
+
+	// The source rounded the size up to its own block size.
+	if volSize > roundAbove(blockSize, sizeBytes) {
+		return fmt.Errorf("Received dataset %q is larger than the volume size", dataset)
+	}
+
+	return nil
+}
+
 func (d *zfs) getDatasetProperties(dataset string, keys ...string) (map[string]string, error) {
 	output, err := shared.RunCommand(context.TODO(), "zfs", "get", "-H", "-p", "-o", "property,value", strings.Join(keys, ","), dataset)
 	if err != nil {
@@ -446,13 +478,44 @@ func (d *zfs) sendDataset(dataset string, parent string, volSrcArgs *migration.V
 	return nil
 }
 
+// zfsReceiveArgs returns the zfs arguments for receiving a stream from a backup or from another server.
+func zfsReceiveArgs(dataset string) []string {
+	// The stream is untrusted, do not mount the dataset and ignore the stream's mountpoint and holds.
+	return []string{"receive", "-u", "-h", "-x", "mountpoint", "-F", dataset}
+}
+
+// checkReceivedDataset checks that the dataset received for the volume has the type the volume needs.
+// A dataset of another type is deleted.
+func (d *zfs) checkReceivedDataset(vol Volume) error {
+	dataset, _, _ := strings.Cut(d.dataset(vol, false), "@")
+
+	// Same rule as in CreateVolume.
+	wantType := "volume"
+	if vol.contentType == ContentTypeFS && !d.isBlockBacked(vol) {
+		wantType = "filesystem"
+	}
+
+	gotType, err := d.getDatasetProperty(dataset, "type")
+	if err != nil {
+		return fmt.Errorf("Failed getting type of received dataset %q: %w", dataset, err)
+	}
+
+	if gotType == wantType {
+		return nil
+	}
+
+	// The sender chose the properties of this dataset, do not keep it.
+	_, err = shared.RunCommandRetry(context.TODO(), noKillRetryOpts, "zfs", "destroy", "-r", dataset)
+	if err != nil {
+		return fmt.Errorf("Failed deleting received dataset %q of unexpected type %q: %w", dataset, gotType, err)
+	}
+
+	return fmt.Errorf("Received dataset %q has type %q, expected %q", dataset, gotType, wantType)
+}
+
 func (d *zfs) receiveDataset(vol Volume, conn io.ReadWriteCloser, writeWrapper func(io.WriteCloser) io.WriteCloser) error {
 	// Assemble zfs receive command.
-	dataset := d.dataset(vol, false)
-	cmd := exec.Command("zfs", "receive", "-x", "mountpoint", "-F", "-u", dataset)
-	if vol.ContentType() == ContentTypeBlock || d.isBlockBacked(vol) {
-		cmd = exec.Command("zfs", "receive", "-F", "-u", dataset)
-	}
+	cmd := exec.Command("zfs", zfsReceiveArgs(d.dataset(vol, false))...)
 
 	// Prepare stdin/stderr.
 	stdin, err := cmd.StdinPipe()
@@ -499,7 +562,7 @@ func (d *zfs) receiveDataset(vol Volume, conn io.ReadWriteCloser, writeWrapper f
 		return fmt.Errorf("Problem with zfs receive: (%v) %s", errs, string(output))
 	}
 
-	return nil
+	return d.checkReceivedDataset(vol)
 }
 
 // ValidateZfsBlocksize validates blocksize property value on the pool.
@@ -526,6 +589,44 @@ type ZFSDataset struct {
 // ZFSMetaDataHeader is the meta data header about the datasets being sent/stored.
 type ZFSMetaDataHeader struct {
 	SnapshotDatasets []ZFSDataset `json:"snapshot_datasets" yaml:"snapshot_datasets"`
+}
+
+// validateDatasetHeader rejects a migration header received from the peer whose snapshot names
+// could escape the parent volume, or that lists a snapshot more than once.
+func (d *zfs) validateDatasetHeader(header ZFSMetaDataHeader) error {
+	seen := make(map[string]struct{}, len(header.SnapshotDatasets))
+	for _, dataset := range header.SnapshotDatasets {
+		err := instancetype.ValidSnapName(dataset.Name)
+		if err != nil {
+			return fmt.Errorf("Invalid dataset snapshot name %q: %w", dataset.Name, err)
+		}
+
+		// ValidSnapName accepts ".", which filepath.Clean collapses to the parent snapshot directory.
+		if dataset.Name == "." {
+			return fmt.Errorf("Invalid dataset snapshot name %q", dataset.Name)
+		}
+
+		_, found := seen[dataset.Name]
+		if found {
+			return fmt.Errorf("Dataset snapshot %q is listed more than once", dataset.Name)
+		}
+
+		seen[dataset.Name] = struct{}{}
+	}
+
+	return nil
+}
+
+// validateSnapshotsToSync rejects a refresh that would receive a snapshot which was neither
+// negotiated for the migration nor already present on the target.
+func (d *zfs) validateSnapshotsToSync(syncSnapshots []string, negotiatedSnapshots []string, localSnapshots []string) error {
+	for _, snapName := range syncSnapshots {
+		if !slices.Contains(negotiatedSnapshots, snapName) && !slices.Contains(localSnapshots, snapName) {
+			return fmt.Errorf("Dataset snapshot %q was not negotiated for this migration", snapName)
+		}
+	}
+
+	return nil
 }
 
 func (d *zfs) datasetHeader(vol Volume, snapshots []string) (*ZFSMetaDataHeader, error) {

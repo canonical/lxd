@@ -10,9 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
+	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
@@ -70,10 +72,13 @@ func newStorageMigrationSource(volumeOnly bool, pushTarget *api.StorageVolumePos
 // DoStorage handles the migration of a storage volume from the source to the target.
 // It waits for migration connections, negotiates migration types, and initiates
 // the volume transfer.
-func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, poolName string, volName string, migrateOp *operations.Operation) error {
+func (s *migrationSourceWs) DoStorage(ctx context.Context, state *state.State, projectName string, poolName string, volName string, migrateOp *operations.Operation) error {
 	l := logger.AddContext(logger.Ctx{"project": projectName, "pool": poolName, "volume": volName, "push": s.pushOperationURL != ""})
 
-	ctx, cancel := context.WithTimeout(state.ShutdownCtx, time.Second*10)
+	// Stop waiting for the websockets when the operation is cancelled or the daemon shuts down.
+	ctx, cancel := context.WithTimeout(ctx, time.Second*10)
+	stopOnShutdown := context.AfterFunc(state.ShutdownCtx, cancel)
+	defer stopOnShutdown()
 	defer cancel()
 
 	l.Info("Waiting for migration connections on source")
@@ -171,6 +176,13 @@ func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, po
 
 	// Only send the snapshots that the target requests when refreshing.
 	if respHeader.GetRefresh() {
+		err = migration.ValidateRequestedSnapshots(offerHeader.SnapshotNames, respHeader.GetSnapshotNames())
+		if err != nil {
+			logger.Errorf("Failed validating snapshots requested by target: %v", err)
+			s.sendControl(err)
+			return err
+		}
+
 		volSourceArgs.Refresh = true
 		volSourceArgs.Snapshots = respHeader.GetSnapshotNames()
 		allSnapshots := customVol.Snapshots
@@ -347,19 +359,60 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 		return pool.CreateCustomVolumeFromMigration(ctx, projectName, conn, volTargetArgs, op)
 	}
 
+	// The snapshots this receive creates. A new volume receives every offered snapshot, an existing one
+	// only the offered snapshots it is missing.
+	newSnapshots := offerHeader.GetSnapshots()
+
+	// The target snapshots to delete on a refresh. They are deleted once the project check below has
+	// passed, so that a refused refresh leaves the volume as it was.
+	var deleteTargetSnapshotNames []string
+
 	if c.refresh {
-		// Drop the target snapshots the source no longer has and only request the ones it still needs to
-		// send, the same comparison the instance sink runs for the custom volumes travelling with it.
-		syncSnapshots, syncSnapshotNames, err := storagePools.CustomVolumeSnapshotsToSync(ctx, pool, projectName, req.Name, offerHeader.GetSnapshots(), op)
+		var syncSnapshotNames []string
+		newSnapshots, syncSnapshotNames, deleteTargetSnapshotNames, err = storagePools.CustomVolumeSnapshotsCompare(pool, projectName, req.Name, offerHeader.GetSnapshots())
 		if err != nil {
 			c.sendControl(err)
 			return err
 		}
 
-		respHeader.Snapshots = syncSnapshots
+		// Only request the snapshots the target is missing.
+		respHeader.Snapshots = newSnapshots
 		respHeader.SnapshotNames = syncSnapshotNames
-		offerHeader.Snapshots = syncSnapshots
+		offerHeader.Snapshots = newSnapshots
 		offerHeader.SnapshotNames = syncSnapshotNames
+	}
+
+	// Ensure snapshots can be created in the target project.
+	if !c.volumeOnly && len(newSnapshots) > 0 {
+		var p *api.Project
+		err = state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			dbProject, err := cluster.GetProject(ctx, tx.Tx(), projectName)
+			if err != nil {
+				return err
+			}
+
+			p, err = dbProject.ToAPI(ctx, tx.Tx())
+
+			return err
+		})
+		if err != nil {
+			c.sendControl(err)
+			return err
+		}
+
+		err = limits.AllowSnapshotCreation(p)
+		if err != nil {
+			c.sendControl(err)
+			return err
+		}
+	}
+
+	for _, deleteTargetSnapshotName := range deleteTargetSnapshotNames {
+		err = pool.DeleteCustomVolumeSnapshot(ctx, projectName, deleteTargetSnapshotName, op)
+		if err != nil {
+			c.sendControl(err)
+			return err
+		}
 	}
 
 	err = c.send(respHeader)
@@ -369,7 +422,14 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 		return err
 	}
 
-	restore := make(chan error)
+	// The channel is buffered so that the worker can always end, also when the sink returns before it reads the result.
+	restore := make(chan error, 1)
+
+	// endTransfer closes the connections and waits for the worker, so that no filesystem write continues after return.
+	endTransfer := func() {
+		c.disconnect()
+		<-restore //nolint:errcheck // The transfer already failed, so the error of the worker is not needed.
+	}
 
 	go func(c *migrationSink) {
 		// We do the fs receive in parallel so we don't have to reason about when to receive
@@ -417,7 +477,8 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 		select {
 		case err = <-restore:
 			if err != nil {
-				c.disconnect()
+				// Tell the source why the transfer failed so that it can report it in push mode.
+				c.sendControl(err)
 				return err
 			}
 
@@ -427,13 +488,13 @@ func (c *migrationSink) DoStorage(ctx context.Context, state *state.State, proje
 			return nil
 		case msg := <-c.controlChannel():
 			if msg.Err != nil {
-				c.disconnect()
+				endTransfer()
 
 				return fmt.Errorf("Got error reading migration source: %w", msg.Err)
 			}
 
 			if !msg.GetSuccess() {
-				c.disconnect()
+				endTransfer()
 
 				return errors.New(msg.GetMessage())
 			}

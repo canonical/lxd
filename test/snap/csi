@@ -144,7 +144,18 @@ fi
 echo "==> Run e2e tests"
 
 export PATH
-export TEST_LXD_STORAGE_DRIVERS="${TEST_LXD_STORAGE_DRIVERS:-dir,btrfs,zfs,lvm}"
+if echo ",${TEST_LXD_STORAGE_DRIVERS:-dir,btrfs,zfs,lvm}," | grep -qF ",zfs,"; then
+    ensureZFSSupport || true
+fi
+if [ -z "${TEST_LXD_STORAGE_DRIVERS:-}" ]; then
+    if hasSupportedStorageDriver zfs; then
+        TEST_LXD_STORAGE_DRIVERS="dir,btrfs,zfs,lvm"
+    else
+        echo "Skipping zfs storage driver, not supported by ${LXD_SNAP_CHANNEL} on this kernel"
+        TEST_LXD_STORAGE_DRIVERS="dir,btrfs,lvm"
+    fi
+fi
+export TEST_LXD_STORAGE_DRIVERS
 
 (cd lxd-csi-driver/test/e2e && ginkgo -v --timeout 60m .)
 

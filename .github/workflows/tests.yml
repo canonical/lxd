@@ -81,6 +81,7 @@ jobs:
     outputs:
       fast-backend: ${{ steps.pick-fast-backend.outputs.fast-backend }}
     env:
+      GOFLAGS: -trimpath
       SUDO_PRESERVE_ENV: "CGO_CFLAGS,CGO_LDFLAGS,CGO_LDFLAGS_ALLOW,GOCOVERDIR,PKG_CONFIG_PATH,LD_LIBRARY_PATH,PATH"
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/lxd' }}
     name: Code
@@ -89,8 +90,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A non-shallow clone is needed for the Differential ShellCheck
-          fetch-depth: 0
+          # Public PRs need history for Differential ShellCheck. Outside PRs, dist-dir builds the docs.
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.repository == 'canonical/lxd-private' && 1 || 0 }}
           persist-credentials: false
 
       - name: Tune disk performance
@@ -100,8 +101,7 @@ jobs:
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         if: github.event_name == 'pull_request' && github.repository == 'canonical/lxd'
 
-      # XXX: `make static-analysis` also run shellcheck but this one provides
-      #      useful feedback in the PR through github-code-scanning bot
+      # Report ShellCheck findings on the PR through the github-code-scanning bot.
       - id: ShellCheck
         name: Differential ShellCheck
         uses: redhat-plumbers-in-action/differential-shellcheck@f51c7c0d32777d00de777131d25918617a246415 # v5.5.7
@@ -136,6 +136,81 @@ jobs:
 
       - name: Install build dependencies
         uses: $/.github/actions/install-lxd-builddeps
+        with:
+          unit-tests: ${{ github.event_name != 'workflow_dispatch' || inputs.unit-tests }}
+
+      - name: Resolve NVIDIA Container Toolkit CLI version
+        id: nvidia-ctk-version
+        run: |
+          set -eux
+          version="$(go list -m -f '{{.Version}}' github.com/NVIDIA/nvidia-container-toolkit)"
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            version="$(go list -m -f '{{.Version}}' github.com/NVIDIA/nvidia-container-toolkit@latest)"
+          fi
+
+          test -n "${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Selected nvidia-ctk ${version}"
+
+      - name: Resolve AMD Container Toolkit CLI version
+        id: amd-ctk-version
+        run: |
+          set -eux
+          version="$(sed -n '/^  amd-ctk:$/,/^  [^ ]/s/.*source-commit: \([0-9a-f]\{40\}\).*/\1/p' snap/snapcraft.yaml)"
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            version="$(go list -m -f '{{.Version}}' github.com/ROCm/container-toolkit@latest)"
+          fi
+
+          test -n "${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Selected amd-ctk ${version}"
+
+      - name: Resolve Container Toolkit cache key
+        id: container-toolkit-cache
+        env:
+          NVIDIA_VERSION: ${{ steps.nvidia-ctk-version.outputs.version }}
+          AMD_VERSION: ${{ steps.amd-ctk-version.outputs.version }}
+        run: |
+          set -eux
+          . /etc/os-release
+          cache_key="container-toolkit-clis-${ID}-${VERSION_ID}-$(dpkg --print-architecture)-$(go env GOVERSION)-nvidia-${NVIDIA_VERSION}-amd-${AMD_VERSION}"
+          echo "key=${cache_key}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Container Toolkit CLIs
+        id: cache-container-toolkit
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/go/bin/amd-ctk
+            /home/runner/go/bin/nvidia-ctk
+          key: ${{ steps.container-toolkit-cache.outputs.key }}
+
+      - name: Install Container Toolkit CLIs
+        if: steps.cache-container-toolkit.outputs.cache-hit != 'true'
+        run: |
+          set -eux
+          timeout 10m go install "github.com/NVIDIA/nvidia-container-toolkit/cmd/nvidia-ctk@${NVIDIA_VERSION}"
+          timeout 10m env CGO_ENABLED=0 go install "github.com/ROCm/container-toolkit/cmd/amd-ctk@${AMD_VERSION}"
+        env:
+          NVIDIA_VERSION: ${{ steps.nvidia-ctk-version.outputs.version }}
+          AMD_VERSION: ${{ steps.amd-ctk-version.outputs.version }}
+
+      - name: Save Container Toolkit CLIs
+        if: |
+          steps.cache-container-toolkit.outputs.cache-hit != 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/go/bin/amd-ctk
+            /home/runner/go/bin/nvidia-ctk
+          key: ${{ steps.container-toolkit-cache.outputs.key }}
+
+      - name: Verify Container Toolkit CLIs
+        run: |
+          set -eux
+          amd-ctk --help >/dev/null
+          nvidia-ctk --help >/dev/null
 
       - name: Download go dependencies
         run: |
@@ -159,29 +234,11 @@ jobs:
           echo "GOCOVERDIR=$(pwd)" >> "${GITHUB_ENV}"
         if: env.GOCOVERAGE == 'true'
 
-      - name: Prepare dist directory
-        env:
-          CUSTOM_VERSION: "test"
-        run: |
-          set -eux
-          make dist-dir
-
-          # Move the dist directory outside the workspace.
-          mv lxd-test ../
-
       # In code-tests, this action warms the cache for the system-tests job
       - name: Build or restore dqlite/liblxc dependencies
         uses: $/.github/actions/cache-dqlite-liblxc
         with:
           export-env: true
-
-      - name: Build binaries
-        run: |
-          set -eux
-
-          # Build from unpacked dist directory.
-          cd "${GITHUB_WORKSPACE}/../lxd-test"
-          make
 
       - name: Get pinned golangci-lint version
         id: golangci-lint-version
@@ -193,8 +250,28 @@ jobs:
         with:
           version: ${{ steps.golangci-lint-version.outputs.version }}
 
+      - name: Prepare dist directory
+        env:
+          CUSTOM_VERSION: "test"
+        run: |
+          set -eux
+          make dist-dir
+
+          # Move the dist directory outside the workspace.
+          mv lxd-test ../
+
+      - name: Build binaries
+        run: |
+          set -eux
+
+          # Build from unpacked dist directory.
+          cd "${GITHUB_WORKSPACE}/../lxd-test"
+          make
+
       - name: Run static analysis
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.static-analysis }}
+        env:
+          DIFFERENTIAL_SHELLCHECK_OUTCOME: ${{ steps.ShellCheck.outcome }}
         run: |
           set -eux
           # For `make update-api`
@@ -214,7 +291,6 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.unit-tests }}
         run: |
           set -eux
-          sudo timeout 10m apt-get install -y xdelta3 # Required for SimpleStreams client tests.
           chmod +x ~
           echo "root:1000000:1000000000" | sudo tee /etc/subuid /etc/subgid
           make check-unit
@@ -246,6 +322,7 @@ jobs:
         with:
           name: system-test-deps
           path: |
+            /home/runner/go/bin/amd-ctk
             /home/runner/go/bin/devlxd-client
             /home/runner/go/bin/fuidshift
             /home/runner/go/bin/lxc
@@ -258,7 +335,13 @@ jobs:
             /home/runner/go/bin/mini-acme
             /home/runner/go/bin/mini-loki
             /home/runner/go/bin/mini-oidc
+            /home/runner/go/bin/nvidia-ctk
+            /home/runner/go/bin/sched_setscheduler
             /home/runner/go/bin/sysinfo
+            /home/runner/go/bin/threadmknod
+            /home/runner/go/bin/setxattr
+            /home/runner/go/bin/syscallmount
+            /home/runner/go/bin/bpfload
           retention-days: 3
 
       - name: Pick fast backend for system tests
@@ -524,7 +607,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/lxd' }}
     needs: code-tests
     env:
-      BRANCH_NAME: ${{ github.ref_name }}
+      BRANCH_NAME: ${{ github.base_ref || github.ref_name }}
       SNAP_RISK: ${{ inputs.snap-risk || 'edge' }}
       SNAP_TRACK: "latest"
     name: Snap
@@ -636,7 +719,8 @@ jobs:
 
   tics:
     name: Tiobe TICS
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # ubuntu-slim is too constrained for LXD builds and Tiobe TICS analysis.
+    runs-on: ubuntu-26.04
     needs: [client, system-tests, snap-tests, ui-e2e-tests]
     if: ${{ ( github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ) && github.ref_name == 'main' && github.repository == 'canonical/lxd' }}
     steps:
@@ -734,7 +818,8 @@ jobs:
           - ubuntu-latest
           - macos-latest
           - windows-latest
-    runs-on: ${{ ((github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && matrix.os == 'ubuntu-latest') && 'lxd-private' || matrix.os }}
+    # ubuntu-slim lacks snapd (needed when go-snap-channel is set).
+    runs-on: ${{ matrix.os }}
     needs: code-tests
 
     steps:
@@ -860,7 +945,8 @@ jobs:
       ((github.event_name == 'workflow_dispatch' && inputs.coverage && github.ref_name == 'main') ||
        (github.event_name == 'schedule' && github.ref_name == 'main') ||
        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'canonical/lxd'))
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # ubuntu-slim lacks snapd (needed when go-snap-channel is set).
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       code-quality: write
@@ -915,7 +1001,8 @@ jobs:
 
   ui-e2e-tests:
     name: UI e2e tests
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # ubuntu-slim cannot run a full LXD daemon and Playwright E2E tests.
+    runs-on: ubuntu-26.04
     needs: [code-tests, documentation]
     if: ${{ ( github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.event_name == 'push' ) && github.ref_name == 'main' && github.repository == 'canonical/lxd' }}
     env:
@@ -955,10 +1042,10 @@ jobs:
           cd lxd-ui
           dotrun install
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         # zizmor: ignore[cache-poisoning]
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Install Playwright Browsers
         run: |
@@ -1125,7 +1212,8 @@ jobs:
 
   documentation:
     name: Documentation
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # ubuntu-slim lacks snapd (needed when go-snap-channel is set) and is too constrained for full Sphinx/lint builds.
+    runs-on: ubuntu-26.04
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/lxd' }}
     needs: code-tests
     steps:
@@ -1182,7 +1270,8 @@ jobs:
 
   documentation-linkcheck:
     name: Documentation link check
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # ubuntu-slim lacks snapd (needed when go-snap-channel is set) and has a 15-minute job limit.
+    runs-on: ubuntu-26.04
     needs: documentation
     # Run link checker manually anywhere or on scheduled CI runs on the main repo.
     if: ${{ github.event_name == 'workflow_dispatch' || ( github.event_name == 'schedule' && github.repository == 'canonical/lxd' ) }}
@@ -1225,7 +1314,8 @@ jobs:
 
   snap:
     name: Trigger snap build
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # Avoid container-based ubuntu-slim; use a full VM for stronger isolation when handling the Launchpad SSH key.
+    runs-on: ubuntu-26.04
     needs: [code-tests, system-tests, client, documentation]
     if: ${{ github.repository == 'canonical/lxd' && github.event_name == 'push' && github.actor != 'dependabot[bot]' }}
     env:

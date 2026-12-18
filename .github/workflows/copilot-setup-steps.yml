@@ -24,7 +24,8 @@ jobs:
   # The job MUST be called `copilot-setup-steps` or it will not be picked up by Copilot.
   copilot-setup-steps:
     if: github.repository_owner == 'canonical' || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
+    # ubuntu-slim is too constrained for installing LXD C build dependencies and building dqlite/liblxc.
+    runs-on: ubuntu-26.04
 
     steps:
       - name: Checkout

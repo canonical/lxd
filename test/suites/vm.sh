@@ -175,6 +175,18 @@ test_vm_empty() {
   [ "$(lxc list -f csv -c s v1)" = "FROZEN" ]
   lxc start v1
   [ "$(lxc list -f csv -c s v1)" = "RUNNING" ]
+
+  sub_test "Check a VM in error status is not deleted without force"
+  # A stopped QEMU process does not answer QMP, so the VM is in error status while QEMU still exists.
+  local qemu_pid
+  qemu_pid="$(lxc query /1.0/instances/v1/state | jq --exit-status .pid)"
+  kill -STOP "${qemu_pid}"
+  [ "$(lxc list -f csv -c s v1)" = "ERROR" ]
+  # The client refuses to delete an instance that is not stopped, so send the request directly.
+  ! lxc query --wait --request DELETE /1.0/instances/v1 || false
+  kill -CONT "${qemu_pid}"
+  [ "$(lxc list -f csv -c sS v1)" = "RUNNING,2" ]
+
   lxc stop -f v1
   [ "$(lxc list -f csv -c s v1)" = "STOPPED" ]
   lxc delete v1
@@ -194,7 +206,9 @@ test_vm_pcie_bus() {
 
   ensure_import_ubuntu_vm_image
 
-  lxc launch ubuntu-vm v1 --vm -c limits.memory=384MiB -d "${SMALL_VM_ROOT_DISK}"
+  # Disable Secure Boot (non-SMM OVMF) so the immediate force-restarts/stops below cannot
+  # interrupt first-boot Secure Boot NVRAM updates and trigger a >90s SMM flash reclaim.
+  lxc launch ubuntu-vm v1 --vm -c limits.memory=384MiB -c boot.mode=uefi-nosecureboot -d "${SMALL_VM_ROOT_DISK}"
 
   # Check initial boot bus allocation.
   [ "$(lxc config get v1 volatile.eth0.bus)" = "4" ]

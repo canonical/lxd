@@ -311,18 +311,17 @@ An inventory of `test/suites/*.sh` and `test/snap/*` combined with the CI timing
    - Takes **24.9 min on `ceph`** (29% of the entire `standalone_storage, ceph` critical-path job), **12.8 min on `zfs`**, **12.0 min on `lvm`**, and **10.1 min on `btrfs`**.
    - Splitting `storage_block_tracking_vm` into its own parallel matrix group (or trimming redundant VM reboot/full-disk NBD rewrite iterations on slower drivers) would immediately cut ~25 minutes off total CI wall-clock time.
 
-2. **Storage-agnostic restriction checks running across all 5 backends (`test_projects_restrictions` in `suites/projects.sh`)**
-   - Runs the entire `run_projects_restrictions` function **4 times** (Unix socket, unrestricted TLS, restricted TLS, fine-grained TLS) on **every backend** (`standalone_storage`), costing **268s on Ceph** (`6.4×` vs. `dir`), `77s` on LVM, `50s` on ZFS, `41s` on btrfs, `42s` on dir (~8 min cumulative runner time).
-   - Most of `run_projects_restrictions` validates network/profile/config authorization rules that are storage-driver agnostic; splitting the storage-volume restriction subset from the API/auth restriction checks (moving the latter to `standalone`) would save ~3.5+ minutes on the Ceph critical path.
+2. **Project restriction checks now run in `standalone` (`test_projects_restrictions` in `suites/projects.sh`)**
+   - In the run measured above, repeating the test on every driver cost **268s on Ceph**, `77s` on LVM, `50s` on ZFS, `41s` on Btrfs and `42s` on dir.
+   - The test still exercises all four authorization contexts. Its disk restrictions check which devices a project may attach, so one storage driver covers those assertions.
 
 3. **Unneeded `lxc init testimage` and `lxc launch testimage` in multi-backend storage tests**
    - Across `test/suites/*.sh`, `lxc init testimage` appears **141 times** without `SMALL_ROOT_DISK` and `lxc launch testimage` **150 times**. Several multi-backend tests unpack or boot `testimage` when `--empty` (or `init` instead of `launch`) would test the exact same code path:
      - `suites/container_move.sh` (**71.8s on Ceph**, `19.5×` vs. `dir`): creates 8 containers (`c1`–`c8`) with `lxc init testimage` and never starts or execs any of them—switching to `lxc init --empty` (and setting `volume.size="${DEFAULT_VOLUME_SIZE}"` on `pool2`) avoids 8 image-clone + 10 GiB pool-volume operations per backend.
-     - `suites/storage_profiles.sh` (**39.4s on Ceph**, `6.3×` vs. `dir`): launches 3 running `testimage` containers (`c1`–`c3`) to verify profile root-device restrictions without ever calling `lxc exec`; `lxc init --empty` would be **~2×–9× faster**.
      - `suites/storage.sh` (**87.8s on Ceph**, `17.5×` vs. `dir`): creates numerous secondary pools and 27 `init`/`launch` calls without `SMALL_ROOT_DISK` or `volume.size="${DEFAULT_VOLUME_SIZE}"`.
 
 4. **Secondary pools without `volume.size="${DEFAULT_VOLUME_SIZE}"`**
-   - Tests that create secondary `lvm`/`ceph` pools (e.g., `suites/container_move.sh`, `suites/storage_profiles.sh`, `suites/migration.sh`) without `volume.size="${DEFAULT_VOLUME_SIZE}"` inherit LXD's 10 GiB default volume size (`~4.4×` slower per volume on LVM). Passing `volume.size="${DEFAULT_VOLUME_SIZE}"` at pool creation time keeps them aligned with `SMALL_ROOT_DISK` (`24MiB`) and avoids both 10 GiB formatting and resize overhead.
+   - Tests that create secondary `lvm`/`ceph` pools (e.g., `suites/container_move.sh`, `suites/migration.sh`) without `volume.size="${DEFAULT_VOLUME_SIZE}"` inherit LXD's 10 GiB default volume size (`~4.4×` slower per volume on LVM). Passing `volume.size="${DEFAULT_VOLUME_SIZE}"` at pool creation time keeps them aligned with `SMALL_ROOT_DISK` (`24MiB`) and avoids both 10 GiB formatting and resize overhead.
 
 5. **Overuse of `waitInstanceBooted` and bare `lxc list` in `test/snap/`**
    - `test/snap/network-ovn` (**18.6 min** in CI) calls `waitInstanceBooted` **29 times** (and `waitInstanceReady` 0 times), plus bare `lxc list` **13 times**. Switching instances that only need networking/exec readiness to `waitInstanceReady` (as `test/snap/storage-vm` already does 21 times) can save `~1–2 min` per OVN matrix job.

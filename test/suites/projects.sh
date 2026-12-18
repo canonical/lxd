@@ -102,7 +102,6 @@ test_projects_containers() {
   lxc project switch foo
 
   ensure_import_testimage
-  fingerprint="$(lxc image list -f csv -c F testimage)"
 
   # Add a root device to the default profile of the project
   pool="lxdtest-$(basename "${LXD_DIR}")"
@@ -120,13 +119,6 @@ test_projects_containers() {
 
   # The root volume is reported through the instance, not as a storage volume, in the project used-by list.
   lxc query /1.0/projects/foo | jq --exit-status '.used_by | contains(["/1.0/instances/c1?project=foo"]) and (any(.[]; contains("/volumes/container/")) | not)'
-
-  # For backends with optimized storage, we can see the image volume inside the
-  # project.
-  driver="$(storage_backend "$LXD_DIR")"
-  if [ "${driver}" != "dir" ]; then
-      lxc storage volume list "${pool}" | grep -wF image | grep -F "${fingerprint}"
-  fi
 
   # Start the container
   lxc start c1
@@ -216,9 +208,32 @@ test_projects_copy() {
   lxc project unset bar limits.disk
   lxc --project foo --target-project bar storage volume move "${pool}"/vol2 "${pool}"/vol2
 
+  # A volume in use cannot move to another project, as devices only refer to volumes of their own project.
+  lxc --project foo storage volume create "${pool}" vol3 size=1MiB
+  lxc --project foo init testimage c2 -d "${SMALL_ROOT_DISK}"
+  lxc --project foo storage volume attach "${pool}" vol3 c2 /mnt
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" lxc --project foo --target-project bar storage volume move "${pool}"/vol3 "${pool}"/vol3 2>&1)" = "Error: The storage volume is still in use" ]
+  lxc --project foo storage volume show "${pool}" vol3 > /dev/null
+  lxc --project foo storage volume detach "${pool}" vol3 c2
+  lxc --project foo --target-project bar storage volume move "${pool}"/vol3 "${pool}"/vol3
+  lxc --project foo delete c2
+
+  # A volume used by a profile is in use too, also when the move goes through a project without its own volumes.
+  lxc project create baz -c features.storage.volumes=false -c features.profiles=false -c features.images=false
+  lxc storage volume create "${pool}" vol4 size=1MiB
+  lxc profile create vol4-user
+  lxc profile device add vol4-user vol4 disk pool="${pool}" source=vol4 path=/mnt
+  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" lxc --project baz --target-project bar storage volume move "${pool}"/vol4 "${pool}"/vol4 2>&1)" = "Error: The storage volume is still in use" ]
+  lxc storage volume show "${pool}" vol4 > /dev/null
+  lxc profile delete vol4-user
+  lxc --project baz --target-project bar storage volume move "${pool}"/vol4 "${pool}"/vol4
+  lxc project delete baz
+
   # Clean things up
   lxc --project bar storage volume delete "${pool}" vol1
   lxc --project bar storage volume delete "${pool}" vol2
+  lxc --project bar storage volume delete "${pool}" vol3
+  lxc --project bar storage volume delete "${pool}" vol4
   lxc project delete foo
   lxc project delete bar
 }
@@ -239,6 +254,14 @@ test_projects_snapshots() {
 
   echo "Create a container in the project"
   lxc init testimage c1 -d "${SMALL_ROOT_DISK}"
+
+  sub_test "Check the optimized image volume is visible in the project"
+  local fingerprint volumes
+  fingerprint="$(lxc config get c1 volatile.base_image)"
+  volumes="$(lxc storage volume list "${pool}" --format json)"
+  lxc query "/1.0/storage-pools/${pool}" | jq --exit-status --arg fingerprint "${fingerprint}" --argjson volumes "${volumes}" '
+    (.driver != "dir" and (.driver != "lvm" or (.config["lvm.thinpool_name"] // "") != "")) as $optimized |
+    any($volumes[]; .type == "image" and .name == $fingerprint) == $optimized'
 
   echo "Create, rename, restore and delete a snapshot"
   lxc snapshot c1
@@ -834,6 +857,22 @@ test_projects_limits() {
   lxc storage volume create limit2 foo size=10MiB
   ! lxc storage volume create limit2 bar size=10MiB || false
 
+  sub_test "Uploads are bounded by limits.disk.pool.<name>"
+  truncate -s 2MiB upload.iso
+  # The upload itself is refused, not only the volume created from it.
+  err="$(! lxc storage volume import limit1 ./upload.iso iso1 --type=iso 2>&1 || echo fail)"
+  [[ "${err}" == *"exceeding quota of 0"* ]]
+  ! lxc storage volume list limit1 -f csv -c n | grep -xF iso1 || false
+  rm upload.iso
+
+  sub_test "Volume PATCH is bounded by limits.disk.pool.<name>"
+  if lxc query --wait -X PATCH "/1.0/storage-pools/limit1/volumes/custom/foo?project=p1" --data '{"config": {"size": "20MiB"}}'; then
+    echo "ERROR: Volume PATCH exceeding limits.disk.pool.limit1 succeeded"
+    exit 1
+  fi
+
+  [ "$(lxc storage volume get limit1 foo size)" = "10MiB" ]
+
   # Moving a volume into a pool must respect that pool's
   # limits.disk.pool.<name> quota.
   lxc storage volume create "${pool}" bar size=10MiB
@@ -1235,6 +1274,67 @@ test_projects_restrictions() {
   rm -rf "${LXD_CONF1}" "${LXD_CONF2}"
 }
 
+test_projects_restrictions_profile_inheritance() {
+  # A restricted project that inherits the default project's profiles must not
+  # receive forbidden configuration through an update to a shared profile.
+
+  # Earlier tests in the shared daemon leave profiles in the default project. A
+  # project that inherits the default profiles sees all of them, so an inherited
+  # profile that carries forbidden low-level config would make instance creation
+  # in the restricted project fail. Delete every profile but the default one, so
+  # the restricted project inherits a known-clean set.
+  for profile in $(lxc profile list --format csv -c n); do
+    if [ "${profile}" != "default" ]; then
+      lxc profile delete "${profile}"
+    fi
+  done
+
+  # Create a restricted project that inherits the default project's profiles
+  # (features.profiles unset, so the project borrows the default profile).
+  # Allow unmanaged NICs, because the inherited default profile carries a p2p
+  # eth0 that the test harness adds, and a restricted project blocks it otherwise.
+  lxc project create proj-prop \
+    -c features.profiles= \
+    -c features.images=false \
+    -c restricted=true \
+    -c restricted.devices.nic=allow \
+    -c restricted.containers.privilege=unprivileged
+
+  # The inherited default profile is visible in the project.
+  lxc profile list --project proj-prop --format csv -c n | grep -xF default
+
+  # A container in the restricted project that uses the shared default profile.
+  lxc init --empty c1 --project proj-prop
+
+  # Setting a forbidden key directly on the instance is rejected.
+  ! lxc config set c1 security.privileged=true --project proj-prop || false
+
+  # Setting the same forbidden key on the shared default profile must also be
+  # rejected, because it would propagate to the restricted project's instance.
+  ! lxc profile set default security.privileged=true || false
+
+  # Low-level keys forbidden in the restricted project are rejected the same way.
+  ! lxc profile set default raw.lxc="lxc.hook.pre-start=" || false
+
+  # The forbidden configuration did not reach the instance.
+  [ -z "$(lxc config get c1 security.privileged --project proj-prop --expanded || echo fail)" ]
+
+  # An allowed key on the shared profile still updates and propagates.
+  lxc profile set default user.greeting=hello
+  [ "$(lxc config get c1 user.greeting --project proj-prop --expanded)" = "hello" ]
+  lxc profile unset default user.greeting
+
+  # Relaxing the restriction lets the previously forbidden update through.
+  lxc project set proj-prop restricted.containers.privilege=allow
+  lxc profile set default security.privileged=true
+  [ "$(lxc config get c1 security.privileged --project proj-prop --expanded)" = "true" ]
+  lxc profile unset default security.privileged
+
+  # Clean up.
+  lxc delete c1 --project proj-prop
+  lxc project delete proj-prop
+}
+
 # Set restrictions on projects.
 run_projects_restrictions() {
   # Switch to the given remote. The remote name tells us what kind of access we have. We'll use the local: remote when
@@ -1372,6 +1472,41 @@ run_projects_restrictions() {
   ! lxc profile device add default eth0 nic nictype=bridged parent="${netManaged}" || false
   ! lxc profile device add default eth0 nic nictype=bridged parent="${netUnmanaged}" || false
 
+  # Check that the foo network cannot be created via project p1, even though it is specified in the access list
+  ! lxc network create foo || false
+
+  # Check that once foo does exist, it can be viewed and accessed but cannot be modified via project p1
+  lxc network create local:foo --project default ipv4.address=none ipv6.address=none
+  lxc network list | grep -wF "foo"
+  lxc network show foo
+  lxc network info foo
+  lxc network get foo ipv4.address
+
+  # Cannot modify or delete the foo network via p1
+  ! lxc network set foo user.foo=bah || false
+  ! lxc network delete foo || false
+  ! lxc network rename foo bar || false
+
+  # Restricted and fine-grained identities also cannot modify the foo network via the default project
+  if [ "${remote}" = "restricted" ] || [ "${remote}" = "fine-grained" ]; then
+    ! lxc network set foo user.foo=bah --project default || false
+    ! lxc network delete foo --project default || false
+  fi
+
+  # Can use foo for instance devices
+  lxc profile device add default eth0 nic network=foo
+
+  if [ "${remote}" = "local" ] || [ "${remote}" = "localhost" ] || [ "${remote}" = "fine-grained" ]; then
+    # Can view when performing an --all-projects request because the network is actually defined in the default project,
+    # and the default project is not restricted.
+    lxc network list --all-projects | grep -wF "foo"
+  else
+    ! lxc network list --all-projects || false
+  fi
+
+  # Clean up
+  lxc profile device remove default eth0
+  lxc network delete local:foo --project default
   ip link delete "${netUnmanaged}"
 
   # Disable restrictions to allow devices to be added to profile.
@@ -1381,6 +1516,14 @@ run_projects_restrictions() {
   pool="lxdtest-$(basename "${LXD_DIR}")"
   lxc profile device add local:default root disk path="/" pool="${pool}"
 
+  # An empty restriction value is the same as an unset key, so enabling restrictions must still refuse the
+  # host path disk of an existing instance.
+  lxc init --empty local:c-disk --project p1
+  lxc config device add local:c-disk host-path disk source="${TEST_DIR}" path=/mnt --project p1
+  ! lxc query --request PATCH local:/1.0/projects/p1 --data '{"config": {"restricted": "true", "restricted.devices.disk": ""}}' || false
+  [ "$(lxc project get local:p1 restricted)" = "false" ]
+  lxc delete local:c-disk --project p1
+
   # Add a volume.
   lxc storage volume create "local:${pool}" "v-proj$$"
 
@@ -1389,6 +1532,7 @@ run_projects_restrictions() {
 
   # It's not possible to create nested containers.
   ! lxc profile set default security.nesting=true || false
+  ! lxc profile create nested <<< 'config: {security.nesting: "true"}' || false
   ! lxc init --empty c1 -c security.nesting=true || false
 
   # It's not possible to use forbidden low-level options

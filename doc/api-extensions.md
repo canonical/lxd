@@ -3940,3 +3940,18 @@ The value is the name of another `p2p` NIC on the same instance. The parent NIC 
 Up to seven nested NICs are supported per parent. Nested `p2p` NICs and parents with nested NICs cannot be hotplugged and are only supported on PCIe machine types. The guest is responsible for enabling the VFs; LXD does not write `sriov_numvfs`.
 
 Nested `p2p` NICs follow the same restricted-project rules as other `p2p` NICs: they are allowed when `peer` is set, and a parent without `peer` is refused in a `restricted.devices.nic=managed` project.
+
+(extension-oidc-email-verification-claim)=
+## `oidc_email_verification_claim`
+
+This adds support for the {config:option}`server-oidc:oidc.email.verification_claim` configuration key.
+
+The default value is `email_verified`, or `xms_edov` if the issuer is Microsoft Entra ID.
+On authentication, LXD will verify that this claim is `true` or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.
+Changing the value from `none` to any other value revokes all OIDC sessions.
+
+(extension-network-ovn-acl-egress-from-lport)=
+## `network_ovn_acl_egress_from_lport`
+
+OVN networks now apply the egress rules of network ACLs and the egress default rules of instance NICs as the traffic leaves the instance NIC, rather than as it reaches its destination.
+This extension does not change the API. In a cluster, it makes the upgraded members wait until all members are upgraded, as the members of a cluster running different versions would apply conflicting rules.

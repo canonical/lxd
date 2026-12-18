@@ -33,6 +33,7 @@ import (
 
 	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/apparmor"
+	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/config"
@@ -64,6 +65,10 @@ import (
 	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
 )
+
+// imageMaxAliases is the maximum number of aliases a request can apply to an image, as they are created in a
+// single transaction.
+const imageMaxAliases = 100
 
 var imagesCmd = APIEndpoint{
 	Path:            "images",
@@ -432,7 +437,7 @@ func imageAccessHandler(entitlement auth.Entitlement) func(d *Daemon, r *http.Re
 			return response.SmartError(err)
 		}
 
-		err = s.Authorizer.CheckPermission(r.Context(), entity.ImageURL(effectiveProjectName, details.image.Fingerprint), entitlement)
+		err = checkRequestPermission(s, r, entity.ImageURL(effectiveProjectName, details.image.Fingerprint), entitlement)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -466,7 +471,7 @@ func imageAliasAccessHandler(entitlement auth.Entitlement) func(d *Daemon, r *ht
 		}
 
 		request.SetContextValue(r, request.CtxEffectiveProjectName, effectiveProjectName)
-		err = s.Authorizer.CheckPermission(r.Context(), u, entitlement)
+		err = checkRequestPermission(s, r, u, entitlement)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -498,7 +503,7 @@ func compressFile(sysOS *sys.OS, compress string, infile io.Reader, outfile io.W
 		return err
 	}
 
-	err = validate.IsCompressionAlgorithm(fields[0])
+	err = validate.IsCompressionAlgorithm(compress)
 	if err != nil {
 		return err
 	}
@@ -579,7 +584,7 @@ func compressFile(sysOS *sys.OS, compress string, infile io.Reader, outfile io.W
  * This function takes a container or snapshot from the local image server and
  * exports it as an image.
  */
-func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Operation, instanceProject string, imageProject string, builddir string, budget int64) (*api.Image, error) {
+func imgPostInstanceInfo(ctx context.Context, s *state.State, req api.ImagesPost, op *operations.Operation, instanceProject string, imageProject string, builddir string, budget int64) (*api.Image, error) {
 	info := api.Image{}
 	info.Properties = map[string]string{}
 
@@ -687,9 +692,15 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	// Setup tar, optional compress and sha256 to happen in one pass.
 	wg := sync.WaitGroup{}
 	var compressErr error
+
+	// stopExport fails the remaining export writes.
+	var stopExport func()
 	if compress != "none" {
 		wg.Add(1)
 		tarReader, tarWriter := io.Pipe()
+
+		// Close the read end with the cancel error, so that the compressor fails instead of reading a clean end.
+		stopExport = func() { _ = tarReader.CloseWithError(ctx.Err()) }
 		imageProgressWriter = imageProgressWriterWrapper(tarWriter)
 		writer = imageProgressWriter
 		compressWriter := io.MultiWriter(imageFile, sha256)
@@ -705,9 +716,14 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	} else {
 		imageProgressWriter = imageProgressWriterWrapper(imageFile)
 		writer = io.MultiWriter(imageProgressWriter, sha256)
+		stopExport = func() { _ = imageProgressWriter.Close() }
 	}
 
 	tracker := ioprogress.NewProgressTracker(ioprogress.WithDescriptiveProgressReporter("create_image_from_instance_pack", "Exporting", op))
+
+	// Fail the remaining export writes when the operation is cancelled.
+	stopOnCancel := context.AfterFunc(ctx, stopExport)
+	defer stopOnCancel()
 
 	// Export instance to writer.
 	var meta api.ImageMetadata
@@ -726,6 +742,11 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	_ = imageProgressWriter.Close()
 	wg.Wait() // Wait until compression helper has finished if used.
 	_ = imageFile.Close()
+
+	// Never create the image after a cancel, also when the export finished just before it.
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 
 	// Check compression errors.
 	if compressErr != nil {
@@ -746,7 +767,7 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	info.Fingerprint = hex.EncodeToString(sha256.Sum(nil))
 	info.CreatedAt = time.Now().UTC()
 
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		_, _, err = tx.GetImage(ctx, info.Fingerprint, dbCluster.ImageFilter{Project: &imageProject})
 
 		return err
@@ -759,6 +780,11 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 		return &info, fmt.Errorf("The image already exists: %s", info.Fingerprint)
 	}
 
+	// Check for a cancel again, because the lookup above can take time.
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
 	/* rename the file to the expected name so our caller can use it */
 	finalName := filepath.Join(s.ImagesStoragePath(imageProject), info.Fingerprint)
 	err = shared.FileMove(imageFile.Name(), finalName)
@@ -769,11 +795,13 @@ func imgPostInstanceInfo(s *state.State, req api.ImagesPost, op *operations.Oper
 	info.Architecture, _ = osarch.ArchitectureName(c.Architecture())
 	info.Properties = meta.Properties
 
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		// Create the database entry
 		return tx.CreateImage(ctx, imageProject, info.Fingerprint, info.Filename, info.Size, info.Public, info.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, info.Type, nil)
 	})
 	if err != nil {
+		// Remove the file of this publish, which no image record refers to.
+		_ = os.Remove(finalName)
 		return nil, err
 	}
 
@@ -889,6 +917,10 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, req api.ImagesPost, 
 			}
 		}
 
+		if len(aliasesToApply) > imageMaxAliases {
+			return fmt.Errorf("Too many aliases (%d), the limit is %d", len(aliasesToApply), imageMaxAliases)
+		}
+
 		// Apply the aliases, reassigning any that already exist to the newly copied image. This mirrors
 		// the client-side "ensureImageAliases" behavior used for "lxc image copy --copy-aliases", where an
 		// existing alias is moved to the new image (e.g. copying both the container and VM variants of an
@@ -923,7 +955,7 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, req api.ImagesPost, 
 	return info, nil
 }
 
-func getImgPostInfo(s *state.State, r *http.Request, builddir string, project string, post *os.File, metadata map[string]any) (*api.Image, error) {
+func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, builddir string, project string, post *os.File, metadata map[string]any) (*api.Image, error) {
 	info := api.Image{}
 	var imageMeta *api.ImageMetadata
 	l := logger.AddContext(logger.Ctx{"function": "getImgPostInfo"})
@@ -1057,7 +1089,7 @@ func getImgPostInfo(s *state.State, r *http.Request, builddir string, project st
 
 	defer unlock()
 
-	imageMeta, imageType, err := getImageMetadata(imageTmpFilename)
+	imageMeta, imageType, err := getImageMetadata(ctx, s, imageTmpFilename)
 	if err != nil {
 		l.Error("Failed getting image metadata", logger.Ctx{"err": err})
 		return nil, err
@@ -1405,7 +1437,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 	// If the client is not authenticated, CheckPermission will return a http.StatusForbidden api.StatusError.
 	var userCanCreateImages bool
-	err = s.Authorizer.CheckPermission(r.Context(), entity.ProjectURL(imageProject), auth.EntitlementCanCreateImages)
+	err = checkRequestPermission(s, r, entity.ProjectURL(imageProject), auth.EntitlementCanCreateImages)
 	if err != nil && !auth.IsDeniedError(err) {
 		return response.SmartError(err)
 	} else if err == nil {
@@ -1458,6 +1490,13 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
+	// Revert handling. Registered before any further error return so the
+	// build directory and request body are always removed on failure.
+	revert := revert.New()
+	defer revert.Fail()
+
+	revert.Add(func() { cleanup(builddir, post) })
+
 	// Possibly set a quota on the amount of disk space this project is
 	// allowed to use.
 	var budget int64
@@ -1469,16 +1508,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	// Revert handling.
-	revert := revert.New()
-	defer revert.Fail()
-
-	revert.Add(func() { cleanup(builddir, post) })
-
 	_, err = io.Copy(shared.NewQuotaWriter(post, budget), r.Body)
 	if err != nil {
 		logger.Errorf("Store image POST data to disk: %v", err)
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	// Is this a container request?
@@ -1487,7 +1520,9 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
-	decoder := json.NewDecoder(post)
+	// Bound the JSON decode attempt. A binary upload fails this decode within the first bytes and
+	// falls back below, so the limit only rejects an oversized JSON control body.
+	decoder := json.NewDecoder(shared.MaxBytesReader(post, requestSizeLimit))
 	imageUpload := false
 
 	req := api.ImagesPost{}
@@ -1498,6 +1533,17 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		imageUpload = true
+	}
+
+	// The upload token metadata holds the aliases of the request that created it, so this also limits them.
+	if len(req.Aliases) > imageMaxAliases {
+		return response.BadRequest(fmt.Errorf("Too many aliases (%d), the limit is %d", len(req.Aliases), imageMaxAliases))
+	}
+
+	// Enforce that if the caller sent an image upload secret, then it must be an image upload
+	// request (i.e. they must send an image payload and not place an image source in the request body).
+	if op != nil && !userCanCreateImages && !imageUpload {
+		return response.Forbidden(errors.New("Image upload tokens may only be used to upload image data"))
 	}
 
 	if imageUpload {
@@ -1565,7 +1611,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	// instance from an image. Public images and same-project sources need no additional check.
 	// Cluster-internal requests (member-to-member replication) are already trusted and skipped.
 	if !imageUpload && req.Source.Type == api.SourceTypeImage && req.Source.ImageRegistry == "" && !isClusterNotification {
-		var imageAuthorizationChecker func(ctx context.Context) error
+		var imageAuthorizationChecker func() error
 		var sourceImageRef string
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 			instSource := api.InstanceSource{
@@ -1583,7 +1629,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		if imageAuthorizationChecker != nil {
-			err = imageAuthorizationChecker(r.Context())
+			err = imageAuthorizationChecker()
 			if err != nil {
 				return response.SmartError(err)
 			}
@@ -1594,6 +1640,23 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		err = validate.IsCompressionAlgorithm(req.CompressionAlgorithm)
 		if err != nil {
 			return response.BadRequest(err)
+		}
+	}
+
+	// Publishing reads the source instance from the requested project, while can_create_images was checked on
+	// the image project, which is the default project when the requested project has features.images disabled.
+	if !imageUpload && slices.Contains([]api.SourceType{"container", "instance", "virtual-machine", "snapshot"}, req.Source.Type) && req.Source.Name != "" {
+		var sourceURL *api.URL
+		instanceName, snapshotName, isSnapshot := api.GetParentAndSnapshotName(req.Source.Name)
+		if isSnapshot {
+			sourceURL = entity.InstanceSnapshotURL(dbProject.Name, instanceName, snapshotName)
+		} else {
+			sourceURL = entity.InstanceURL(dbProject.Name, req.Source.Name)
+		}
+
+		err = s.Authorizer.CheckPermission(r.Context(), sourceURL, auth.EntitlementCanView)
+		if err != nil {
+			return response.SmartError(err)
 		}
 	}
 
@@ -1630,7 +1693,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 		if imageUpload {
 			/* Processing image upload */
-			info, err = getImgPostInfo(s, r, builddir, dbProject.Name, post, imageMetadata)
+			info, err = getImgPostInfo(ctx, s, r, builddir, dbProject.Name, post, imageMetadata)
 		} else {
 			// Project to associate profiles with.
 			profileProject := dbProject.Name
@@ -1647,7 +1710,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			default:
 				/* Processing image creation from container */
 				imagePublishLock.Lock()
-				info, err = imgPostInstanceInfo(s, req, op, dbProject.Name, imageProject, builddir, budget)
+				info, err = imgPostInstanceInfo(ctx, s, req, op, dbProject.Name, imageProject, builddir, budget)
 				imagePublishLock.Unlock()
 			}
 		}
@@ -1764,8 +1827,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	return response.OperationResponse(imageOp)
 }
 
-func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
-	var tr *tar.Reader
+func getImageMetadata(ctx context.Context, s *state.State, fname string) (*api.ImageMetadata, string, error) {
 	var result api.ImageMetadata
 
 	// Open the file
@@ -1782,46 +1844,18 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 		return nil, "unknown", err
 	}
 
-	_, err = r.Seek(0, io.SeekStart)
+	inputPath := ""
+	if algo == ".squashfs" {
+		// sqfs2tar needs a named input file.
+		inputPath = fname
+	}
+
+	tr, cleanup, err := archive.CompressedTarReader(s, ctx, r, unpacker, inputPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "unknown", err
 	}
 
-	if unpacker == nil {
-		return nil, "unknown", errors.New("Unsupported backup compression")
-	}
-
-	// Open the tarball
-	if len(unpacker) > 0 {
-		if algo == ".squashfs" {
-			// sqfs2tar can only read from a file
-			unpacker = append(unpacker, fname)
-		}
-
-		cmd := exec.Command(unpacker[0], unpacker[1:]...)
-		cmd.Stdin = r
-
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, "unknown", err
-		}
-
-		defer func() { _ = stdout.Close() }()
-
-		err = cmd.Start()
-		if err != nil {
-			return nil, "unknown", err
-		}
-
-		defer func() { _ = cmd.Wait() }()
-
-		// Double close stdout, this is to avoid blocks in Wait()
-		defer func() { _ = stdout.Close() }()
-
-		tr = tar.NewReader(stdout)
-	} else {
-		tr = tar.NewReader(r)
-	}
+	defer cleanup()
 
 	// Parse the content
 	hasMeta := false
@@ -1847,7 +1881,12 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 				return nil, "unknown", fmt.Errorf("Cannot read non-regular file %q", hdr.Name)
 			}
 
-			err = yaml.NewDecoder(util.MaxBytesReader(tr, util.MaxYAMLFileBytes)).Decode(&result)
+			// The size limit is per file and decoding another metadata.yaml into result merges with the first one.
+			if hasMeta {
+				return nil, "unknown", errors.New("Metadata tarball has more than one metadata.yaml")
+			}
+
+			err = yaml.NewDecoder(shared.MaxBytesReader(tr, shared.MaxYAMLFileBytes)).Decode(&result)
 			if err != nil {
 				return nil, "unknown", err
 			}
@@ -3501,6 +3540,20 @@ func doImageGet(ctx context.Context, tx *db.ClusterTx, project, fingerprint stri
 // project that has a matching fingerprint and secret in its metadata. Any operations with a matching secret are cancelled.
 // Both the full image fingerprint and secret must match for an operation to be returned (a nil operation is not found).
 func imageValidSecret(s *state.State, r *http.Request, projectName string, fingerprint string, secret string, tokenType operationtype.Type) (*api.Operation, error) {
+	// Tokens are usually single use. If the operation is in a final state, check if reuse is allowed.
+	// Reuse is only allowed for image download tokens to get image metadata, because the same token is used for metadata and export.
+	// Once the token has been consumed for export, it is canceled.
+	var allowReuse bool
+	switch tokenType {
+	case operationtype.ImageUploadToken:
+		// Upload tokens may not be reused.
+	case operationtype.ImageDownloadToken:
+		// Download tokens can be reused to fetch metadata, but not to download the image.
+		allowReuse = !strings.HasSuffix(r.URL.Path, "/export")
+	default:
+		return nil, fmt.Errorf("Token type %q does not contain an image secret", tokenType.Description())
+	}
+
 	ops, err := operationsGetByType(r.Context(), s, projectName, tokenType, false)
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting image token operations: %w", err)
@@ -3510,6 +3563,10 @@ func imageValidSecret(s *state.State, r *http.Request, projectName string, finge
 	var multipleMatches bool
 	secretBytes := []byte(secret)
 	for _, op := range ops {
+		if op.StatusCode != api.Running {
+			continue
+		}
+
 		if op.Metadata == nil {
 			continue
 		}
@@ -3526,10 +3583,12 @@ func imageValidSecret(s *state.State, r *http.Request, projectName string, finge
 		}
 
 		if subtle.ConstantTimeCompare([]byte(opSecretStr), secretBytes) == 1 {
-			// Token is single-use, so cancel it now.
-			err = operationCancelToken(r.Context(), s, projectName, op)
-			if err != nil {
-				return nil, fmt.Errorf("Failed canceling operation %q: %w", op.ID, err)
+			if !allowReuse {
+				// If the token cannot be reused, cancel it now.
+				err = operationCancelToken(r.Context(), s, projectName, op)
+				if err != nil {
+					return nil, fmt.Errorf("Failed canceling operation %q: %w", op.ID, err)
+				}
 			}
 
 			if op.Metadata["fingerprint"] != fingerprint {
@@ -3951,7 +4010,7 @@ func imagePatch(d *Daemon, r *http.Request) response.Response {
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	rdr1 := io.NopCloser(bytes.NewBuffer(body))

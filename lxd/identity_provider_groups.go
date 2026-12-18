@@ -402,6 +402,9 @@ func renameIdentityProviderGroup(d *Daemon, r *http.Request) response.Response {
 	secEvt := security.AuthzAdmin.WithSuffix("idp_group_edit", idpGroupPost.Name).UserEvent(r.Context(), security.LevelInfo, "Identity provider group renamed from "+idpGroupName)
 	s.Events.SendSecurity(secEvt)
 
+	// Cancel any operations whose requestor lost access, because the groups of an identity provider map by name.
+	go d.operationAccess.sweep(d.shutdownCtx)
+
 	return response.SyncResponseLocation(true, nil, entity.IdentityProviderGroupURL(idpGroupPost.Name).String())
 }
 
@@ -470,6 +473,9 @@ func updateIdentityProviderGroup(d *Daemon, r *http.Request) response.Response {
 
 	secEvt := security.AuthzAdmin.WithSuffix("idp_group_edit", idpGroupName).UserEvent(r.Context(), security.LevelInfo, "Identity provider group updated")
 	s.Events.SendSecurity(secEvt)
+
+	// Cancel any operations whose requestor lost access with this change.
+	go d.operationAccess.sweep(d.shutdownCtx)
 
 	return response.EmptySyncResponse
 }
@@ -547,6 +553,9 @@ func patchIdentityProviderGroup(d *Daemon, r *http.Request) response.Response {
 	secEvt := security.AuthzAdmin.WithSuffix("idp_group_edit", idpGroupName).UserEvent(r.Context(), security.LevelInfo, "Identity provider group updated")
 	s.Events.SendSecurity(secEvt)
 
+	// Cancel any operations whose requestor lost access with this change.
+	go d.operationAccess.sweep(d.shutdownCtx)
+
 	return response.EmptySyncResponse
 }
 
@@ -581,6 +590,9 @@ func deleteIdentityProviderGroup(d *Daemon, r *http.Request) response.Response {
 
 	secEvt := security.AuthzAdmin.WithSuffix("idp_group_delete", idpGroupName).UserEvent(r.Context(), security.LevelInfo, "Identity provider group deleted")
 	s.Events.SendSecurity(secEvt)
+
+	// Cancel any operations whose requestor lost access with this change.
+	go d.operationAccess.sweep(d.shutdownCtx)
 
 	return response.EmptySyncResponse
 }

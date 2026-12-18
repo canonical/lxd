@@ -3,6 +3,7 @@ package response
 import (
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -52,4 +54,28 @@ func TestSyncResponseCompressed(t *testing.T) {
 	value, ok := metadata["key"].(string)
 	require.Truef(t, ok, "Expected metadata key %q to be a string, got %T", "key", metadata["key"])
 	assert.Equal(t, "value", value)
+}
+
+// TestSmartErrorMaxBytes checks that SmartError maps a request body size violation to HTTP 413, whether the
+// error is returned directly or wrapped.
+func TestSmartErrorMaxBytes(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "Direct", err: &http.MaxBytesError{Limit: 1024}},
+		{name: "Wrapped", err: fmt.Errorf("Decode request body: %w", &http.MaxBytesError{Limit: 1024})},
+		{name: "SharedDirect", err: &shared.MaxBytesError{Limit: 1024}},
+		{name: "SharedWrapped", err: fmt.Errorf("Read request body: %w", &shared.MaxBytesError{Limit: 1024})},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/1.0/test", nil)
+			rec := httptest.NewRecorder()
+
+			require.NoError(t, SmartError(tt.err).Render(rec, req))
+			assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Result().StatusCode)
+		})
+	}
 }

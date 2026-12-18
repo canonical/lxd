@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 )
@@ -23,6 +24,11 @@ func (c *ClusterTx) CreateNetworkLoadBalancer(ctx context.Context, networkID int
 	var err error
 	var loadBalancerID int64
 	var nodeID any
+
+	err = cluster.CheckLimits(ctx, c.tx, "networks_load_balancers", "network_load_balancer", -1, info.Config, nil)
+	if err != nil {
+		return -1, err
+	}
 
 	if memberSpecific {
 		nodeID = c.nodeID
@@ -99,6 +105,11 @@ func networkLoadBalancerConfigAdd(tx *sql.Tx, loadBalancerID int64, config map[s
 func (c *ClusterTx) UpdateNetworkLoadBalancer(ctx context.Context, networkID int64, loadBalancerID int64, info api.NetworkLoadBalancerPut) error {
 	var err error
 	var backendsJSON, portsJSON []byte
+
+	err = cluster.CheckLimits(ctx, c.tx, "networks_load_balancers", "network_load_balancer", loadBalancerID, info.Config, nil)
+	if err != nil {
+		return err
+	}
 
 	if info.Backends != nil {
 		backendsJSON, err = json.Marshal(info.Backends)
