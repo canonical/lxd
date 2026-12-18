@@ -196,6 +196,10 @@ type Daemon struct {
 
 	// Ubuntu Pro settings
 	ubuntuPro *ubuntupro.Client
+
+	// identityCacheMu serializes identity cache refreshes, so that a refresh that read the database earlier
+	// cannot replace the result of one that read it later.
+	identityCacheMu sync.Mutex
 }
 
 // DaemonConfig holds configuration values for Daemon.
