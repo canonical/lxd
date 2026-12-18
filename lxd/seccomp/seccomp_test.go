@@ -161,6 +161,16 @@ func TestProcFdReaders(t *testing.T) {
 	}
 }
 
+// openat2Supported reports whether the running kernel has openat2().
+func openat2Supported() bool {
+	fd, err := unix.Openat2(unix.AT_FDCWD, ".", &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC})
+	if err == nil {
+		_ = unix.Close(fd)
+	}
+
+	return !errors.Is(err, unix.ENOSYS)
+}
+
 func TestOpenMountSourceInDir(t *testing.T) {
 	base := t.TempDir()
 	outsideFile := filepath.Join(base, "outside")
@@ -218,6 +228,16 @@ func TestOpenMountSourceInDir(t *testing.T) {
 			t.Fatalf("got fd=%d err=%v, want -1, nil", fd, err)
 		}
 	})
+
+	// Without openat2 the lookup reports ENOSYS, and resolveMountSyscallShift falls back to an empty path.
+	if !openat2Supported() {
+		_, err := openMountSourceInDir(rootFd, cwdFd, "/dev/sda")
+		if !errors.Is(err, unix.ENOSYS) {
+			t.Fatalf("got err=%v, want ENOSYS without openat2", err)
+		}
+
+		t.Skip("The kernel has no openat2, so the confined lookup is not available")
+	}
 
 	t.Run("absolute path inside root succeeds", func(t *testing.T) {
 		fd, err := openMountSourceInDir(rootFd, cwdFd, "/dev/sda")
@@ -322,6 +342,16 @@ func TestResolveMountSyscallShift(t *testing.T) {
 
 	var s *Server
 
+	// Without openat2 the source cannot be resolved, so the probe runs once with an empty path.
+	hasOpenat2 := openat2Supported()
+	checkEmptyPathProbe := func(t *testing.T, m *mockInstance, got idmap.IdmapStorageType) {
+		t.Helper()
+
+		if got != idmap.IdmapStorageIdmapped || len(m.idmapCalls) != 1 || m.idmapCalls[0].path != "" {
+			t.Fatalf("got=%q calls=%v, want %q and one call with an empty path", got, m.idmapCalls, idmap.IdmapStorageIdmapped)
+		}
+	}
+
 	t.Run("shift disabled skips probe", func(t *testing.T) {
 		m := &mockInstance{
 			expandedConfig: map[string]string{"security.syscalls.intercept.mount": "true"},
@@ -383,6 +413,11 @@ func TestResolveMountSyscallShift(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
+		if !hasOpenat2 {
+			checkEmptyPathProbe(t, m, got)
+			return
+		}
+
 		if got != idmap.IdmapStorageIdmapped {
 			t.Fatalf("got=%q, want %q", got, idmap.IdmapStorageIdmapped)
 		}
@@ -406,6 +441,11 @@ func TestResolveMountSyscallShift(t *testing.T) {
 		got, err := s.resolveMountSyscallShift(m, procFd, func() error { return nil }, "/nonexistent-lxd-test-device", "ext4")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if !hasOpenat2 {
+			checkEmptyPathProbe(t, m, got)
+			return
 		}
 
 		if got != idmap.IdmapStorageNone || len(m.idmapCalls) != 0 {
@@ -446,6 +486,11 @@ func TestResolveMountSyscallShift(t *testing.T) {
 		got, err := s.resolveMountSyscallShift(m, procFd, func() error { return nil }, "nonexistent-bind-src", "none")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if !hasOpenat2 {
+			checkEmptyPathProbe(t, m, got)
+			return
 		}
 
 		if got != idmap.IdmapStorageNone || len(m.idmapCalls) != 0 {
