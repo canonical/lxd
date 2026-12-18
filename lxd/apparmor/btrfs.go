@@ -56,8 +56,12 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
 
 {{- if .poolMountPath }}
   # btrfs send/receive need broad read access across the whole pool when transferring snapshots.
+  {{ .poolMountPath }}/containers/** r,
   {{ .poolMountPath }}/containers-snapshots/** r,
+  {{ .poolMountPath }}/virtual-machines/** r,
   {{ .poolMountPath }}/virtual-machines-snapshots/** r,
+  {{ .poolMountPath }}/custom/** r,
+  {{ .poolMountPath }}/custom-snapshots/** r,
   {{ .poolMountPath }}/ r,
 {{- end }}
 }
