@@ -4492,14 +4492,21 @@ test_clustering_evacuation_restore_operations() {
 
 test_clustering_evacuation_restore_retry() {
   echo "Create cluster with 2 nodes"
+  setup_clustering_bridge
+  local prefix="lxd$$"
+  local bridge="${prefix}"
 
   # The dir driver stores the instance volumes under a path the test can block.
-  spawn_lxd_and_bootstrap_cluster dir
+  setup_clustering_netns 1
+  LXD_ONE_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)
+  spawn_lxd_and_bootstrap_cluster "${prefix}1" "${bridge}" "${LXD_ONE_DIR}" dir
 
   local cert
-  cert="$(cert_to_yaml "${LXD_ONE_DIR}/cluster.crt")"
+  cert=$(sed ':a;N;$!ba;s/\n/\n\n/g' "${LXD_ONE_DIR}/cluster.crt")
 
-  spawn_lxd_and_join_cluster "${cert}" 2 1 "${LXD_ONE_DIR}" dir
+  setup_clustering_netns 2
+  LXD_TWO_DIR=$(mktemp -d -p "${TEST_DIR}" XXX)
+  spawn_lxd_and_join_cluster "${prefix}2" "${bridge}" "${cert}" 2 1 "${LXD_TWO_DIR}" dir
 
   LXD_DIR="${LXD_ONE_DIR}" ensure_import_testimage
 
@@ -4513,8 +4520,7 @@ test_clustering_evacuation_restore_retry() {
   LXD_DIR="${LXD_ONE_DIR}" lxc config device add c3 data disk source="${source}" path=/mnt
   LXD_DIR="${LXD_ONE_DIR}" lxc start c3
 
-  # In a 2-node cluster node1 is the only raft voter, so bypass the pre-evacuation quorum guard.
-  LXD_DIR="${LXD_ONE_DIR}" lxc cluster evacuate node1 --yes --force
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster evacuate node1 --force
   for c in c1 c2; do
     [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L "${c}")" = "node2" ]
   done
