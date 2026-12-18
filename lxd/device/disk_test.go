@@ -263,3 +263,44 @@ func TestUpdateVolumeIdmapConfigKeepsConcurrentChanges(t *testing.T) {
 		"volatile.idmap.next": "[next]",
 	}, vol.Config)
 }
+
+// TestMigrateLegacyVirtfsProxyHelperPIDFile checks that the migration renames only a legacy virtfs-proxy-helper
+// PID file, and not the virtiofsd PID file of another disk that has the same legacy name.
+// Both cases need root so the PID file is owned by root.
+func TestMigrateLegacyVirtfsProxyHelperPIDFile(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root so the PID files are owned by root")
+	}
+
+	writePIDFile := func(t *testing.T, path string, command string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(path, []byte("name: "+command+"\npid: 123\n"), 0o600))
+	}
+
+	t.Run("renames a legacy virtfs-proxy-helper PID file", func(t *testing.T) {
+		dir := t.TempDir()
+		legacyPath := filepath.Join(dir, legacyVirtfsProxyHelperPIDFileName("share"))
+		currentPath := filepath.Join(dir, virtfsProxyHelperPIDFileName("share"))
+		writePIDFile(t, legacyPath, "/usr/lib/qemu/virtfs-proxy-helper")
+
+		require.NoError(t, MigrateLegacyVirtfsProxyHelperPIDFile(dir, "share"))
+		require.NoFileExists(t, legacyPath)
+		require.FileExists(t, currentPath)
+	})
+
+	t.Run("skips the virtiofsd PID file of another disk", func(t *testing.T) {
+		dir := t.TempDir()
+		d := &disk{deviceCommon: deviceCommon{name: "share", inst: tpmTestInstance{devicesPath: dir}}}
+		_, virtiofsdPIDPath := d.vmVirtiofsdPaths()
+
+		// The legacy virtfs-proxy-helper PID file name of disk "virtio/fs.share" is the virtiofsd one of "share".
+		devName := "virtio/fs.share"
+		require.Equal(t, filepath.Base(virtiofsdPIDPath), legacyVirtfsProxyHelperPIDFileName(devName))
+		require.NotEqual(t, filepath.Base(virtiofsdPIDPath), virtfsProxyHelperPIDFileName(devName))
+		writePIDFile(t, virtiofsdPIDPath, "/usr/libexec/virtiofsd")
+
+		require.NoError(t, MigrateLegacyVirtfsProxyHelperPIDFile(dir, devName))
+		require.FileExists(t, virtiofsdPIDPath)
+		require.NoFileExists(t, filepath.Join(dir, virtfsProxyHelperPIDFileName(devName)))
+	})
+}
