@@ -630,13 +630,14 @@ func (s *Storage) renewRefreshToken(currentRefreshToken string) (token string, r
 func (s *Storage) accessToken(applicationID, refreshTokenID, subject string, audience, scopes []string) (*token, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	// Outlast the slowest test suites, so that clients never fall back to a new device login mid-test.
 	token := &token{
 		ID:             uuid.NewString(),
 		ApplicationID:  applicationID,
 		RefreshTokenID: refreshTokenID,
 		Subject:        subject,
 		Audience:       audience,
-		Expiration:     time.Now().Add(5 * time.Minute),
+		Expiration:     time.Now().Add(time.Hour),
 		Scopes:         scopes,
 	}
 	s.tokens[token.ID] = token
