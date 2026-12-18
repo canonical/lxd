@@ -96,6 +96,7 @@ var patches = []patch{
 	{name: "network_ovn_router_policy_uplink_spoofing", stage: patchPostNetworks, run: patchNetworkOVNRouterPolicy},
 	{name: "instance_restrict_devices_access", stage: patchPostInstancesLoaded, run: patchRestrictInstanceDevicesAccess},
 	{name: "instance_migrate_legacy_swtpm_pid_files", stage: patchPostInstancesLoaded, run: patchMigrateLegacyTPMPIDFiles},
+	{name: "instance_migrate_legacy_virtfs_proxy_pid_files", stage: patchPostInstancesLoaded, run: patchMigrateLegacyVirtfsProxyHelperPIDFiles},
 }
 
 // errRetryNextTime can be returned by a patch to skip marking it applied so it runs again on next startup.
@@ -1591,6 +1592,35 @@ func patchMigrateLegacyTPMPIDFiles(name string, d *Daemon) error {
 			err := device.MigrateLegacyTPMPIDFile(inst.DevicesPath(), devName)
 			if err != nil {
 				logger.Warn("Failed migrating legacy swtpm PID file", logger.Ctx{"name": name, "project": inst.Project().Name, "instance": inst.Name(), "device": devName, "err": err})
+			}
+		}
+	}
+
+	return nil
+}
+
+// patchMigrateLegacyVirtfsProxyHelperPIDFiles renames the legacy virtfs-proxy-helper PID files of VM disks to
+// the prefixed name. A virtfs-proxy-helper started before the name was prefixed keeps the old name, so stopping
+// the disk could not find it and would leave it running. It checks every VM, as a VM whose monitor is
+// unreachable reports an error state while its virtfs-proxy-helper still runs.
+//
+// This is a soft patch: it never returns an error, so a failure cannot stop the daemon from starting.
+func patchMigrateLegacyVirtfsProxyHelperPIDFiles(name string, d *Daemon) error {
+	instances, err := instance.LoadNodeAll(d.State(), instancetype.VM)
+	if err != nil {
+		logger.Error("Failed loading instances, skipping virtfs-proxy-helper PID file migration", logger.Ctx{"name": name, "err": err})
+		return nil
+	}
+
+	for _, inst := range instances {
+		for devName, devConfig := range inst.ExpandedDevices() {
+			if devConfig["type"] != "disk" {
+				continue
+			}
+
+			err := device.MigrateLegacyVirtfsProxyHelperPIDFile(inst.DevicesPath(), devName)
+			if err != nil {
+				logger.Warn("Failed migrating legacy virtfs-proxy-helper PID file", logger.Ctx{"name": name, "project": inst.Project().Name, "instance": inst.Name(), "device": devName, "err": err})
 			}
 		}
 	}
