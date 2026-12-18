@@ -10,6 +10,7 @@ github.com/canonical/lxd/shared/simplestreams
 github.com/canonical/lxd/shared/tcp
 github.com/canonical/lxd/shared/termios
 github.com/canonical/lxd/shared/units
+github.com/canonical/lxd/shared/validate
 github.com/canonical/lxd/shared/ws
 github.com/flosch/pongo2
 github.com/go-macaroon-bakery/macaroon-bakery/v3/bakery
@@ -24,12 +25,14 @@ github.com/gorilla/securecookie
 github.com/gorilla/websocket
 github.com/juju/webbrowser
 github.com/julienschmidt/httprouter
+github.com/kballard/go-shellquote
 github.com/kr/fs
 github.com/muhlemmer/gu
 github.com/pkg/sftp
 github.com/pkg/sftp/internal/encoding/ssh/filexfer
 github.com/pkg/sftp/internal/encoding/ssh/filexfer/openssh
 github.com/pkg/xattr
+github.com/robfig/cron/v3
 github.com/rogpeppe/fastuuid
 github.com/sirupsen/logrus
 github.com/sirupsen/logrus/hooks/syslog
@@ -106,6 +109,7 @@ gopkg.in/go-jose/go-jose.v2/cipher
 gopkg.in/go-jose/go-jose.v2/json
 gopkg.in/httprequest.v1
 gopkg.in/macaroon.v2
+gopkg.in/yaml.v2
 vendor/golang.org/x/crypto/chacha20
 vendor/golang.org/x/crypto/chacha20poly1305
 vendor/golang.org/x/crypto/cryptobyte

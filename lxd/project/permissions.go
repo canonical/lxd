@@ -736,6 +736,12 @@ func checkRestrictions(project api.Project, instances []api.Instance, profiles [
 						if !idmap.HostIDsCoveredBy(allowedIDMapHostUIDs, allowedIDMapHostGIDs) {
 							return fmt.Errorf(`Use of low-level "raw.idmap" element %d on %s %q of project %q is forbidden`, idmapIndex, entityTypeLabel, entityName, project.Name)
 						}
+
+						// The container side of the entry must not include root, as that would make the
+						// allowed host ID own the instance's files on the host.
+						if idmap.Nsid <= 0 && idmap.Nsid+idmap.Maprange > 0 {
+							return fmt.Errorf(`Use of low-level "raw.idmap" element %d mapping to container root on %s %q of project %q is forbidden`, idmapIndex, entityTypeLabel, entityName, project.Name)
+						}
 					}
 				} else if (isContainerOrProfile && isContainerLowLevelOptionForbidden(key)) || (isVMOrProfile && isVMLowLevelOptionForbidden(key)) {
 					// Otherwise check if the key is a forbidden low-level one.
@@ -941,6 +947,11 @@ func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 		updatedInstance = &info.Instances[i]
 	}
 
+	// The instance may have been renamed or deleted concurrently.
+	if updatedInstance == nil {
+		return api.StatusErrorf(http.StatusNotFound, "Instance %q not found in project %q", instanceName, projectName)
+	}
+
 	instType, err := instancetype.New(updatedInstance.Type)
 	if err != nil {
 		return err
@@ -1014,6 +1025,7 @@ func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 	}
 
 	// Change the profile being updated.
+	found := false
 	for i, profile := range info.Profiles {
 		if profile.Name != profileName {
 			continue
@@ -1021,6 +1033,12 @@ func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 
 		info.Profiles[i].Config = req.Config
 		info.Profiles[i].Devices = req.Devices
+		found = true
+	}
+
+	// Fail closed if the profile cannot be found, otherwise the new config would never be checked.
+	if !found {
+		return api.StatusErrorf(http.StatusNotFound, "Profile %q not found in project %q", profileName, projectName)
 	}
 
 	err = checkRestrictionsAndAggregateLimits(info)
@@ -1585,6 +1603,22 @@ func AllowSnapshotCreation(p *api.Project) error {
 	}
 
 	return nil
+}
+
+// AllowSnapshotImport returns an error if a snapshot received from a migration or copy carries
+// configuration or devices that the project restrictions forbid. A snapshot does not count against
+// the project limits.
+func AllowSnapshotImport(info ProjectInfo, snapshot api.Instance) error {
+	if shared.IsFalseOrEmpty(info.Project.Config["restricted"]) {
+		return nil
+	}
+
+	snapshots, err := expandInstancesConfigAndDevices([]api.Instance{snapshot}, info.Profiles)
+	if err != nil {
+		return err
+	}
+
+	return checkRestrictions(info.Project, snapshots, nil)
 }
 
 // GetRestrictedClusterGroups returns a slice of restricted cluster groups for the given project.

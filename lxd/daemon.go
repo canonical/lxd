@@ -69,8 +69,30 @@ import (
 	"github.com/canonical/lxd/shared/version"
 )
 
-// secFetchSiteForbidden defines client Sec-Fetch-Site header values that will be forbidden access.
-var secFetchSiteForbidden = []string{"cross-site", "same-site"}
+var crossOriginProtection = http.NewCrossOriginProtection()
+
+// checkCrossOriginRequest rejects cross-origin unsafe HTTP requests.
+// In addition to Go's http.CrossOriginProtection checks (Sec-Fetch-Site and Origin),
+// it rejects Sec-Fetch-Site: none on unsafe methods and browser requests that omit
+// both Sec-Fetch-Site and Origin, because legitimate browser API calls from LXD-UI
+// always send Sec-Fetch-Site: same-origin and/or a matching Origin header.
+func checkCrossOriginRequest(r *http.Request) error {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return nil
+	}
+
+	secFetchSite := r.Header.Get("Sec-Fetch-Site")
+	if secFetchSite != "" && secFetchSite != "same-origin" {
+		return errors.New("Forbidden Sec-Fetch-Site header value")
+	}
+
+	if secFetchSite == "" && r.Header.Get("Origin") == "" && isBrowserClient(r) {
+		return errors.New("Forbidden Sec-Fetch-Site header value")
+	}
+
+	return crossOriginProtection.Check(r)
+}
 
 // A Daemon can respond to requests from a shared client.
 type Daemon struct {
@@ -272,13 +294,16 @@ func (d *Daemon) getTrustedCertificates() map[certificate.Type]map[string]x509.C
 	return d.clientCerts.GetCertificates()
 }
 
+// authProtocolPKI identifies requests authenticated by implicit CA trust.
+const authProtocolPKI = "pki"
+
 // Authenticate validates an incoming http Request
 // It will check over what protocol it came, what type of request it is and
 // will validate the TLS certificate or Macaroon.
 //
 // This does not perform authorization, only validates authentication.
 // Returns whether trusted or not, the username (or certificate fingerprint) of the trusted client, and the type of
-// client that has been authenticated (cluster, unix, candid or tls).
+// client that has been authenticated (cluster, unix, candid, tls, or pki).
 func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted bool, username string, method string, err error) {
 	peerCertificate, err := request.GetPeerCertificate(r)
 	if err != nil && errors.Is(err, request.ErrNoTLS) {
@@ -368,13 +393,14 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted b
 		trusted, _, fingerprint := util.CheckCASignature(*peerCertificate, d.endpoints.NetworkCert())
 		if !trusted {
 			return false, "", "", nil
-		} else if trustCACertificates {
-			// If trusted and `core.trust_ca_certificates` is true, don't continue to mTLS check.
-			return true, fingerprint, "tls", nil
 		}
 
-		// We are trusted by the CA. But because `core.trust_ca_certificates` is false, we also need to check that
-		// the client certificate is in the trust store.
+		// Use the same trust store snapshot for implicit CA trust and the enrolled certificate lookup.
+		if trustCACertificates && !certificate.HasClientOrMetricsCertWithKey(trustedCerts, peerCertificate.RawSubjectPublicKeyInfo) {
+			return true, fingerprint, authProtocolPKI, nil
+		}
+
+		// Enrolled certificates must authenticate through their trust store entry for this route.
 		var cert x509.Certificate
 		var found bool
 		for _, certType := range candidateCertificateTypes {
@@ -410,6 +436,44 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (trusted b
 
 	// Reject unauthorized.
 	return false, "", "", nil
+}
+
+// tlsUserAccess authorizes a TLS client using the current trust store and the trust source from authentication.
+func tlsUserAccess(certs map[certificate.Type]map[string]x509.Certificate, projects map[string][]string, fingerprint string, implicitCATrust bool) (*auth.UserAccess, error) {
+	_, isClient := certs[certificate.TypeClient][fingerprint]
+	_, isMetrics := certs[certificate.TypeMetrics][fingerprint]
+	if implicitCATrust {
+		if isClient || isMetrics {
+			return nil, fmt.Errorf("Certificate %q authenticated using implicit CA trust but is now in the trust store", fingerprint)
+		}
+
+		return &auth.UserAccess{Admin: true}, nil
+	}
+
+	if !isClient && !isMetrics {
+		return nil, fmt.Errorf("Certificate %q is not in the trust store", fingerprint)
+	}
+
+	// Check if we have restrictions on the key.
+	certProjects, ok := projects[fingerprint]
+	if !ok {
+		return &auth.UserAccess{Admin: true}, nil
+	}
+
+	ua := &auth.UserAccess{Projects: map[string][]string{}}
+	for _, projectName := range certProjects {
+		ua.Projects[projectName] = []string{
+			"view",
+			"manage-containers",
+			"manage-images",
+			"manage-networks",
+			"manage-profiles",
+			"manage-storage-volumes",
+			"operate-containers",
+		}
+	}
+
+	return ua, nil
 }
 
 // State creates a new State instance linked to our internal db and os.
@@ -505,7 +569,7 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 		// Reject internal queries to remote, non-cluster, clients
 		if version == "internal" && !shared.StringInSlice(protocol, []string{"unix", "cluster"}) {
 			// Except for the initial cluster accept request (done over trusted TLS)
-			if !trusted || c.Path != "cluster/accept" || protocol != "tls" {
+			if !trusted || c.Path != "cluster/accept" || (protocol != "tls" && protocol != authProtocolPKI) {
 				logger.Warn("Rejecting remote internal API request", logger.Ctx{"ip": r.RemoteAddr})
 				_ = response.Forbidden(nil).Render(w)
 				return
@@ -533,31 +597,10 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 					return ua, nil
 				}
 
-				// Regular TLS clients.
-				if protocol == "tls" {
-					certProjects := d.clientCerts.GetProjects()
-
-					// Check if we have restrictions on the key.
-					if certProjects != nil {
-						projects, ok := certProjects[username]
-						if ok {
-							ua.Admin = false
-							ua.Projects = map[string][]string{}
-							for _, projectName := range projects {
-								ua.Projects[projectName] = []string{
-									"view",
-									"manage-containers",
-									"manage-images",
-									"manage-networks",
-									"manage-profiles",
-									"manage-storage-volumes",
-									"operate-containers",
-								}
-							}
-						}
-					}
-
-					return ua, nil
+				// Use the trust source established by Authenticate when checking the current cache.
+				if protocol == "tls" || protocol == authProtocolPKI {
+					certs, projects := d.clientCerts.GetCertificatesAndProjects()
+					return tlsUserAccess(certs, projects, username, protocol == authProtocolPKI)
 				}
 
 				// If no external authentication configured, we're done now.
@@ -578,6 +621,11 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 				logger.Warn("Rejecting remote API request", logCtx)
 				_ = response.Forbidden(nil).Render(w)
 				return
+			}
+
+			// Keep the existing TLS protocol in the request context and forwarding metadata.
+			if protocol == authProtocolPKI {
+				protocol = "tls"
 			}
 
 			// Add authentication/authorization context data.
@@ -656,9 +704,8 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 				return response.NotImplemented(nil)
 			}
 
-			// Protect against CSRF when using LXD-UI with browser that supports Fetch metadata.
-			// Deny Sec-Fetch-Site when set to cross-site or same-site.
-			if shared.StringInSlice(r.Header.Get("Sec-Fetch-Site"), secFetchSiteForbidden) {
+			// Protect against CSRF for unsafe browser requests using Fetch metadata and Origin checks.
+			if checkCrossOriginRequest(r) != nil {
 				return response.ErrorResponse(http.StatusForbidden, "Forbidden Sec-Fetch-Site header value")
 			}
 
@@ -815,8 +862,8 @@ func (d *Daemon) init() error {
 	}
 
 	// Setup AppArmor wrapper.
-	rsync.RunWrapper = func(cmd *exec.Cmd, source string, destination string) (func(), error) {
-		return apparmor.RsyncWrapper(d.os, cmd, source, destination)
+	rsync.RunWrapper = func(cmd *exec.Cmd, source string, destination string, socket string, xattrs bool) (func(), error) {
+		return apparmor.RsyncWrapper(d.os, cmd, source, destination, socket, xattrs)
 	}
 
 	// Bump some kernel limits to avoid issues

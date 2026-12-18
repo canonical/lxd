@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -206,15 +207,62 @@ func (c *cmdRemoteAdd) runToken(addr string, server string, token string, rawTok
 	return nil
 }
 
+// tokenPinnedTransport implements lxd.HTTPTransporter for a transport pinned to a trust token fingerprint.
+type tokenPinnedTransport struct {
+	transport *http.Transport
+}
+
+// RoundTrip implements http.RoundTripper.
+func (t *tokenPinnedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	// The fingerprint is checked in the TLS handshake, so a redirect to plain HTTP would go unchecked.
+	if r.URL.Scheme != "https" {
+		return nil, fmt.Errorf(i18n.G("Trust token cannot be used with non-HTTPS address %q"), r.URL.Host)
+	}
+
+	return t.transport.RoundTrip(r)
+}
+
+// Transport returns the wrapped transport.
+func (t *tokenPinnedTransport) Transport() *http.Transport {
+	return t.transport
+}
+
+// tokenPinArgs returns connection arguments that reject any server not presenting the certificate with the given
+// fingerprint. The check runs on every TLS handshake, after the normal chain and hostname verification.
+func tokenPinArgs(fingerprint string) *lxd.ConnectionArgs {
+	return &lxd.ConnectionArgs{
+		TransportWrapper: func(t *http.Transport) lxd.HTTPTransporter {
+			t.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+				if len(state.PeerCertificates) == 0 || shared.CertFingerprint(state.PeerCertificates[0]) != fingerprint {
+					return errors.New(i18n.G("Server certificate does not match the trust token fingerprint"))
+				}
+
+				return nil
+			}
+
+			return &tokenPinnedTransport{transport: t}
+		},
+	}
+}
+
 func (c *cmdRemoteAdd) addRemoteFromToken(addr string, server string, token string, fingerprint string) error {
 	conf := c.global.conf
 
 	var certificate *x509.Certificate
 	var err error
 
+	// The token fingerprint can only be checked over TLS.
+	remoteURL, err := url.Parse(addr)
+	if err != nil || remoteURL.Scheme != "https" {
+		return fmt.Errorf(i18n.G("Trust token cannot be used with non-HTTPS address %q"), addr)
+	}
+
 	conf.Remotes[server] = config.Remote{Addr: addr, Protocol: c.flagProtocol, AuthType: c.flagAuthType, Domain: c.flagDomain}
 
-	_, err = conf.GetInstanceServer(server)
+	// A certificate trusted by the system CA must still be the one the token was issued for.
+	pin := tokenPinArgs(fingerprint)
+
+	_, err = conf.GetInstanceServerWithConnectionArgs(server, pin)
 	if err != nil {
 		certificate, err = shared.GetRemoteCertificate(addr, c.global.conf.UserAgent)
 		if err != nil {
@@ -250,7 +298,8 @@ func (c *cmdRemoteAdd) addRemoteFromToken(addr string, server string, token stri
 		}
 	}
 
-	d, err := conf.GetInstanceServer(server)
+	// Implicitly runs GetServer which updates the servers extensions.
+	d, err := conf.GetInstanceServerWithConnectionArgs(server, pin)
 	if err != nil {
 		return api.StatusErrorf(http.StatusServiceUnavailable, i18n.G("Unavailable remote server")+": %w", err)
 	}
@@ -592,6 +641,16 @@ func (c *cmdRemoteAdd) Run(cmd *cobra.Command, args []string) error {
 				}
 				fmt.Println("")
 				c.flagPassword = string(pwd)
+			}
+
+			// The password may be a trust token. A trust token is only sent to the server it was issued for,
+			// however its certificate was accepted.
+			rawToken, _ := shared.CertificateTokenDecode(c.flagPassword)
+			if rawToken != nil {
+				d, err = conf.GetInstanceServerWithConnectionArgs(server, tokenPinArgs(rawToken.Fingerprint))
+				if err != nil {
+					return err
+				}
 			}
 
 			// Add client certificate to trust store

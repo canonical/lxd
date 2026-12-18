@@ -16,8 +16,10 @@ lxd-benchmark/lxd-benchmark
 lxd-migrate/lxd-migrate
 lxd-user/lxd-user
 test/devlxd-client/devlxd-client
+test/lxd-client/lxd-client
 test/rbac/rbac
 test/syscall/sysinfo/sysinfo
+test/syscall/threadmknod/threadmknod
 
 # Sphinx
 doc/html/

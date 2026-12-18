@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 	"github.com/canonical/lxd/lxd/rsync"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/lxd/sys"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -438,22 +440,62 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, err
 		}
 
+		destRoot, err := os.OpenRoot(destPath)
+		if err != nil {
+			return -1, fmt.Errorf("Failed opening volume mount path %q: %w", destPath, err)
+		}
+
+		defer func() { _ = destRoot.Close() }()
+
 		// Check for separate root file.
-		if shared.PathExists(imageRootfsFile) {
-			err = os.MkdirAll(rootfsPath, 0755)
+		hasRootfsFile := shared.PathExists(imageRootfsFile)
+		if hasRootfsFile {
+			// Create the rootfs directory if missing and reject an existing "rootfs" entry from the
+			// metadata tarball that is not a directory (e.g. a symlink pointing outside the volume).
+			rootfsRoot, err := filesystem.OpenOrCreateDirInRoot(destRoot, "rootfs", 0755)
 			if err != nil {
-				return -1, fmt.Errorf("Error creating rootfs directory")
+				return -1, fmt.Errorf("Failed opening image rootfs directory: %w", err)
 			}
 
-			err = archive.Unpack(imageRootfsFile, rootfsPath, vol.IsBlockBacked(), sysOS, tracker)
+			_ = rootfsRoot.Close()
+
+			// Strip any other disallowed entries from the metadata area before unpacking rootfs.
+			err = stripImageMetadata(destPath)
+			if err != nil {
+				return -1, err
+			}
+
+			err = archive.UnpackImageRootfs(sysOS, imageRootfsFile, rootfsPath, vol.IsBlockBacked(), tracker)
 			if err != nil {
 				return -1, err
 			}
 		}
 
 		// Check that the container image unpack has resulted in a rootfs dir.
-		if !shared.PathExists(rootfsPath) {
-			return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
+		// This rejects a "rootfs" entry that is not a directory (e.g. a symlink pointing outside the volume).
+		rootfsRoot, err := filesystem.OpenDirInRoot(destRoot, "rootfs")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
+			}
+
+			return -1, fmt.Errorf("Failed opening image rootfs directory: %w", err)
+		}
+
+		_ = rootfsRoot.Close()
+
+		// Strip any other disallowed entries from the metadata area of a combined image tarball.
+		if !hasRootfsFile {
+			err = stripImageMetadata(destPath)
+			if err != nil {
+				return -1, err
+			}
+		}
+
+		// Never keep an image provided LXC config file at the root of the volume as liblxc would load it.
+		err = filesystem.RemoveLXCConfigFile(destPath)
+		if err != nil {
+			return -1, err
 		}
 
 		// Done with this.
@@ -487,25 +529,20 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, fmt.Errorf("Failed reading image info %q: %w", imgPath, err)
 		}
 
-		imgInfo := struct {
-			Format      string `json:"format"`
-			VirtualSize int64  `json:"virtual-size"`
-		}{}
-
-		err = json.Unmarshal([]byte(imgJSON), &imgInfo)
+		imgFormat, imgVirtualSize, err := parseQemuImageInfo(imgJSON)
 		if err != nil {
-			return -1, fmt.Errorf("Failed unmarshalling image info %q: %w (%q)", imgPath, err, imgJSON)
+			return -1, fmt.Errorf("Failed parsing image info %q: %w", imgPath, err)
 		}
 
 		// Belt and braces qcow2 check.
-		if imgInfo.Format != "qcow2" {
-			return -1, fmt.Errorf("Unexpected image format %q", imgInfo.Format)
+		if imgFormat != "qcow2" {
+			return -1, fmt.Errorf("Unexpected image format %q", imgFormat)
 		}
 
 		// Check whether image is allowed to be unpacked into pool volume. Create a partial image volume
 		// struct and then use it to check that target volume size can be set as needed.
 		imgVolConfig := map[string]string{
-			"volatile.rootfs.size": fmt.Sprintf("%d", imgInfo.VirtualSize),
+			"volatile.rootfs.size": fmt.Sprintf("%d", imgVirtualSize),
 		}
 
 		imgVol := drivers.NewVolume(nil, "", drivers.VolumeTypeImage, drivers.ContentTypeBlock, "", imgVolConfig, nil)
@@ -524,7 +561,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 
 			// If the target volume's size is smaller than the image unpack size, then we need to
 			// increase the target volume's size.
-			if volSizeBytes < imgInfo.VirtualSize {
+			if volSizeBytes < imgVirtualSize {
 				l.Debug("Increasing volume size", logger.Ctx{"imgPath": imgPath, "dstPath": dstPath, "oldSize": volSizeBytes, "newSize": newVolSize, "allowUnsafeResize": allowUnsafeResize})
 				err = vol.SetQuota(newVolSize, allowUnsafeResize, nil)
 				if err != nil {
@@ -567,7 +604,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, fmt.Errorf("Failed converting image to raw at %q: %w", dstPath, err)
 		}
 
-		return imgInfo.VirtualSize, nil
+		return imgVirtualSize, nil
 	}
 
 	var imgSize int64
@@ -575,6 +612,11 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 	if shared.PathExists(imageRootfsFile) {
 		// Unpack the main image file.
 		err := archive.Unpack(imageFile, destPath, vol.IsBlockBacked(), sysOS, tracker)
+		if err != nil {
+			return -1, err
+		}
+
+		err = stripImageMetadata(destPath)
 		if err != nil {
 			return -1, err
 		}
@@ -595,6 +637,11 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 
 		// Unpack the whole image.
 		err = archive.Unpack(imageFile, tempDir, vol.IsBlockBacked(), sysOS, tracker)
+		if err != nil {
+			return -1, err
+		}
+
+		err = stripImageMetadata(tempDir)
 		if err != nil {
 			return -1, err
 		}
@@ -622,6 +669,36 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 	}
 
 	return imgSize, nil
+}
+
+// parseQemuImageInfo parses the JSON output of qemu-img info and returns the format and virtual size.
+// Images referring to other files are rejected, as qemu-img would open them as root on the host.
+func parseQemuImageInfo(out string) (format string, bytes int64, err error) {
+	imgInfo := struct {
+		Format         string `json:"format"`
+		VirtualSize    int64  `json:"virtual-size"` // Image size after unpacking.
+		BackingFile    string `json:"backing-filename"`
+		FormatSpecific struct {
+			Data struct {
+				DataFile string `json:"data-file"`
+			} `json:"data"`
+		} `json:"format-specific"`
+	}{}
+
+	err = json.Unmarshal([]byte(out), &imgInfo)
+	if err != nil {
+		return "", -1, fmt.Errorf("Failed unmarshalling image info: %v", err)
+	}
+
+	if imgInfo.BackingFile != "" {
+		return "", -1, errors.New("Image with a backing file is not allowed")
+	}
+
+	if imgInfo.FormatSpecific.Data.DataFile != "" {
+		return "", -1, errors.New("Image with an external data file is not allowed")
+	}
+
+	return imgInfo.Format, imgInfo.VirtualSize, nil
 }
 
 // InstanceContentType returns the instance's content type.

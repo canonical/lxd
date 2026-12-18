@@ -50,13 +50,19 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 				return nil
 			}
 
+			// The source is used as the path inside the container when "path" is not set.
+			err := validate.IsNoParentPathComponent(value)
+			if err != nil {
+				return err
+			}
+
 			if strings.HasPrefix(value, d.state.DevMonitor.PrefixPath()) {
 				return nil
 			}
 
 			return &drivers.ErrInvalidPath{PrefixPath: d.state.DevMonitor.PrefixPath()}
 		},
-		"path":     validate.IsAny,
+		"path":     validate.IsNoParentPathComponent,
 		"major":    unixValidDeviceNum,
 		"minor":    unixValidDeviceNum,
 		"uid":      unixValidUserID,

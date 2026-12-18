@@ -375,8 +375,7 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 	unpackVolume := func(v Volume, r io.ReadSeeker, unpacker []string, srcFile string, target string) error {
 		d.Logger().Debug("Unpacking optimized volume", logger.Ctx{"source": srcFile, "target": target})
 
-		targetPath := fmt.Sprintf("%s/storage-pools/%s", shared.VarPath(""), target)
-		tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), r, unpacker, d.state.OS, targetPath)
+		tr, cancelFunc, err := archive.CompressedTarReader(d.state.OS, context.Background(), r, unpacker, "")
 		if err != nil {
 			return err
 		}
@@ -395,18 +394,13 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 
 			if hdr.Name == srcFile {
 				// Extract the backup.
-				if v.ContentType() == ContentTypeBlock || d.isBlockBacked(v) {
-					err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-F", target)
-				} else {
-					err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-x", "mountpoint", "-F", target)
-				}
-
+				err = shared.RunCommandWithFds(context.TODO(), tr, nil, "zfs", zfsReceiveArgs(target, d.needsVolumeDataset(v))...)
 				if err != nil {
 					return err
 				}
 
 				cancelFunc()
-				return nil
+				return d.checkReceivedDataset(v)
 			}
 		}
 
@@ -518,6 +512,25 @@ func (d *zfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, srcD
 
 			// Apply the blocksize.
 			err = d.setBlocksizeFromConfig(v)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			// Scan the received filesystem volume and its snapshots (including VM config volumes).
+			isImage := v.volType != VolumeTypeCustom
+			scan := func(mountPath string, _ *operations.Operation) error {
+				return filesystem.SecurityScan(mountPath, isImage)
+			}
+
+			for _, snapName := range srcBackup.Snapshots {
+				snapVol := NewVolume(d, d.name, v.volType, v.contentType, GetSnapshotVolumeName(v.name, snapName), v.config, v.poolConfig)
+				err = snapVol.MountTask(scan, op)
+				if err != nil {
+					return nil, nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+				}
+			}
+
+			err = v.MountTask(scan, op)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -901,7 +914,7 @@ func (d *zfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser,
 
 	if shared.StringInSlice(migration.ZFSFeatureMigrationHeader, volTargetArgs.MigrationType.Features) {
 		// The source will send all of its snapshots with their respective GUID.
-		buf, err := io.ReadAll(conn)
+		buf, err := migration.ReadFrame(conn)
 		if err != nil {
 			return fmt.Errorf("Failed reading ZFS migration header: %w", err)
 		}
@@ -2489,7 +2502,7 @@ func (d *zfs) MigrateVolume(vol VolumeCopy, conn io.ReadWriteCloser, volSrcArgs 
 	var migrationHeader ZFSMetaDataHeader
 
 	if volSrcArgs.Refresh && shared.StringInSlice(migration.ZFSFeatureMigrationHeader, volSrcArgs.MigrationType.Features) {
-		buf, err := io.ReadAll(conn)
+		buf, err := migration.ReadFrame(conn)
 		if err != nil {
 			return fmt.Errorf("Failed reading ZFS migration header: %w", err)
 		}
@@ -2763,13 +2776,7 @@ func (d *zfs) BackupVolume(vol VolumeCopy, tarWriter *instancewriter.InstanceTar
 			return err
 		}
 
-		// Get info (importantly size) of the generated file for tarball header.
-		tmpFileInfo, err := os.Lstat(tmpFile.Name())
-		if err != nil {
-			return err
-		}
-
-		err = tarWriter.WriteFile(fileName, tmpFile.Name(), tmpFileInfo, false)
+		err = tarWriter.WriteFile(fileName, tmpFile.Name(), false)
 		if err != nil {
 			return err
 		}

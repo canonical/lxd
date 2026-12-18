@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -54,6 +55,7 @@ const (
 	subnetUsageInstance
 	subnetUsageProxy
 	subnetUsageVolatileIP
+	subnetUsageGateway
 )
 
 // externalSubnetUsage represents usage of a subnet by a network or NIC.
@@ -151,6 +153,33 @@ func (n *common) validateZoneName(name string) error {
 	_, _, _, err := n.state.DB.Cluster.GetNetworkZone(name)
 	if err != nil {
 		return fmt.Errorf("Network zone %q doesn't exist", name)
+	}
+
+	var p *api.Project
+	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), n.project)
+		if err != nil {
+			return fmt.Errorf("Failed loading project %q: %w", n.project, err)
+		}
+
+		p, err = dbProject.ToAPI(ctx, tx.Tx())
+
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	// A restricted project can only use the zones allowed by restricted.networks.zones, as when creating a zone.
+	if shared.IsFalseOrEmpty(p.Config["restricted"]) {
+		return nil
+	}
+
+	zoneAllowed := slices.ContainsFunc(shared.SplitNTrimSpace(p.Config["restricted.networks.zones"], ",", -1, true), func(entry string) bool {
+		return name == entry || strings.HasSuffix(name, "."+entry)
+	})
+	if !zoneAllowed {
+		return fmt.Errorf("Project %q is not allowed to use network zone %q", n.project, name)
 	}
 
 	return nil

@@ -27,6 +27,8 @@ var zfsDirectIO bool
 var zfsTrim bool
 var zfsRaw bool
 var zfsDelegate bool
+var zfsRecvSkipHolds bool
+var zfsRecvExcludeVolumeMountpoint bool
 
 var zfsDefaultSettings = map[string]string{
 	"relatime":   "on",
@@ -93,11 +95,22 @@ func (d *zfs) load() error {
 		return err
 	}
 
-	// If running 0.8.0 or newer, we can use direct I/O, trim and raw.
+	// If running 0.8.0 or newer, we can use direct I/O, trim, raw and skip holds on receive.
 	if ourVer.Compare(ver080) >= 0 {
 		zfsDirectIO = true
 		zfsTrim = true
 		zfsRaw = true
+		zfsRecvSkipHolds = true
+	}
+
+	// Since 2.1.0 excluding a property not applicable to a received volume is only a warning.
+	ver210, err := version.Parse("2.1.0")
+	if err != nil {
+		return err
+	}
+
+	if ourVer.Compare(ver210) >= 0 {
+		zfsRecvExcludeVolumeMountpoint = true
 	}
 
 	// Detect support for ZFS delegation.

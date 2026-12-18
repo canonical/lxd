@@ -2,12 +2,18 @@ package drivers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
 	"github.com/canonical/lxd/lxd/archive"
 	"github.com/canonical/lxd/lxd/instancewriter"
@@ -294,9 +300,46 @@ func genericVFSMigrateVolume(d Driver, s *state.State, vol VolumeCopy, conn io.R
 	}, op)
 }
 
+// protectRsyncRefresh saves the destination before an in-place receive. Call finish after
+// unmounting the volume and reverting any snapshots created from the incoming stream.
+func protectRsyncRefresh(d Driver, vol Volume, incomingSnapshots []string, op *operations.Operation) (func(error) error, error) {
+	id := uuid.NewString()
+	name, err := d.rsyncRefreshSnapshotName(vol, incomingSnapshots, id)
+	if err != nil {
+		return nil, err
+	}
+
+	snapshot, err := vol.NewSnapshot(name)
+	if err != nil {
+		return nil, err
+	}
+
+	err = d.CreateVolumeSnapshot(snapshot, op)
+	if err != nil {
+		return nil, fmt.Errorf("Failed saving volume before refresh: %w", err)
+	}
+
+	return func(receiveErr error) error {
+		if receiveErr != nil {
+			err := d.RestoreVolume(vol, snapshot, op)
+			if err != nil {
+				// Keep the snapshot for recovery if the driver could not restore it.
+				return errors.Join(receiveErr, fmt.Errorf("Failed restoring pre-refresh snapshot %q: %w", snapshot.name, err))
+			}
+		}
+
+		err := d.DeleteVolumeSnapshot(snapshot, op)
+		if err != nil {
+			d.Logger().Warn("Failed deleting pre-refresh snapshot", logger.Ctx{"snapshot": snapshot.name, "err": err})
+		}
+
+		return receiveErr
+	}, nil
+}
+
 // genericVFSCreateVolumeFromMigration receives a volume and its snapshots over a non-optimized method.
 // initVolume is run against the main volume (not the snapshots) and is often used for quota initialization.
-func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (revert.Hook, error), vol VolumeCopy, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) (revert.Hook, error) {
+func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (revert.Hook, error), vol VolumeCopy, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) (cleanup revert.Hook, retErr error) {
 	// Check migration transport type matches volume type.
 	if IsContentBlock(vol.contentType) {
 		if volTargetArgs.MigrationType.FSType != migration.MigrationFSType_BLOCK_AND_RSYNC {
@@ -304,6 +347,15 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		}
 	} else if volTargetArgs.MigrationType.FSType != migration.MigrationFSType_RSYNC && volTargetArgs.MigrationType.FSType != migration.MigrationFSType_RBD_AND_RSYNC {
 		return nil, ErrNotSupported
+	}
+
+	if volTargetArgs.Refresh && (vol.contentType == ContentTypeFS || vol.IsVMBlock()) {
+		finish, err := protectRsyncRefresh(d, vol.Volume, volTargetArgs.Snapshots, op)
+		if err != nil {
+			return nil, err
+		}
+
+		defer func() { retErr = finish(retErr) }()
 	}
 
 	revert := revert.New()
@@ -319,7 +371,8 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		revert.Add(func() { _ = d.DeleteVolume(vol.Volume, op) })
 	}
 
-	recvFSVol := func(volName string, conn io.ReadWriteCloser, path string) error {
+	recvFSVol := func(volName string, conn io.ReadWriteCloser, mountPath string) error {
+		path := shared.AddSlash(mountPath)
 		var wrapper *ioprogress.ProgressTracker
 		if volTargetArgs.TrackProgress {
 			wrapper = migration.ProgressTracker(op, "fs_progress", volName)
@@ -328,18 +381,39 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		d.Logger().Debug("Receiving filesystem volume started", logger.Ctx{"volName": volName, "path": path, "features": volTargetArgs.MigrationType.Features})
 		defer d.Logger().Debug("Receiving filesystem volume stopped", logger.Ctx{"volName": volName, "path": path})
 
-		return rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+		err := rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+		if err != nil {
+			return err
+		}
+
+		return filesystem.SanitizeReceivedVolume(mountPath, vol.Type().IsInstance(), vol.Type() == VolumeTypeVM)
 	}
 
-	recvBlockVol := func(volName string, conn io.ReadWriteCloser, path string) error {
+	recvBlockVol := func(volName string, conn io.ReadWriteCloser, path string, diskIsImageFile bool) error {
 		var wrapper *ioprogress.ProgressTracker
 		if volTargetArgs.TrackProgress {
 			wrapper = migration.ProgressTracker(op, "block_progress", volName)
 		}
 
-		to, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-		if err != nil {
-			return fmt.Errorf("Error opening file for writing %q: %w", path, err)
+		var to *os.File
+		var err error
+
+		if !diskIsImageFile {
+			to, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+			if err != nil {
+				return fmt.Errorf("Error opening file for writing %q: %w", path, err)
+			}
+		} else {
+			root, err := os.OpenRoot(vol.MountPath())
+			if err != nil {
+				return fmt.Errorf("Error opening file for writing %q: %w", path, err)
+			}
+
+			to, err = filesystem.OpenRegularFileInRoot(root, filepath.Base(path), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW, 0644)
+			_ = root.Close()
+			if err != nil {
+				return fmt.Errorf("Error opening file for writing %q: %w", path, err)
+			}
 		}
 
 		defer func() { _ = to.Close() }()
@@ -370,13 +444,18 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 		// Setup paths to the main volume. We will receive each snapshot to these paths and then create
 		// a snapshot of the main volume for each one.
-		path := shared.AddSlash(mountPath)
 		pathBlock := ""
+		diskIsImageFile := false
 
 		if vol.IsVMBlock() || (IsContentBlock(vol.contentType) && vol.volType == VolumeTypeCustom) {
 			pathBlock, err = d.GetVolumeDiskPath(vol.Volume)
 			if err != nil {
 				return fmt.Errorf("Error getting VM block volume disk path: %w", err)
+			}
+
+			diskIsImageFile, err = volumeDiskIsImageFile(d, vol.Volume)
+			if err != nil {
+				return fmt.Errorf("Failed checking disk format: %w", err)
 			}
 		}
 
@@ -398,7 +477,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 			}
 
 			if snapVol.contentType != ContentTypeBlock || snapVol.volType != VolumeTypeCustom { // Receive the filesystem snapshot first (as it is sent first).
-				err = recvFSVol(snapVol.name, conn, path)
+				err = recvFSVol(snapVol.name, conn, mountPath)
 				if err != nil {
 					return err
 				}
@@ -406,7 +485,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 			// Receive the block snapshot next (if needed).
 			if vol.IsVMBlock() || (vol.contentType == ContentTypeBlock && vol.volType == VolumeTypeCustom) {
-				err = recvBlockVol(snapVol.name, conn, pathBlock)
+				err = recvBlockVol(snapVol.name, conn, pathBlock, diskIsImageFile)
 				if err != nil {
 					return err
 				}
@@ -435,7 +514,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 		if !IsContentBlock(vol.contentType) || vol.volType != VolumeTypeCustom {
 			// Receive main volume.
-			err = recvFSVol(vol.name, conn, path)
+			err = recvFSVol(vol.name, conn, mountPath)
 			if err != nil {
 				return err
 			}
@@ -443,8 +522,8 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 		// Receive the final main volume sync if needed.
 		if volTargetArgs.Live && (!IsContentBlock(vol.contentType) || vol.volType != VolumeTypeCustom) {
-			d.Logger().Debug("Starting main volume final sync", logger.Ctx{"volName": vol.name, "path": path})
-			err = recvFSVol(vol.name, conn, path)
+			d.Logger().Debug("Starting main volume final sync", logger.Ctx{"volName": vol.name, "path": shared.AddSlash(mountPath)})
+			err = recvFSVol(vol.name, conn, mountPath)
 			if err != nil {
 				return err
 			}
@@ -459,7 +538,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 
 		// Receive the block volume next (if needed).
 		if vol.IsVMBlock() || (IsContentBlock(vol.contentType) && vol.volType == VolumeTypeCustom) {
-			err = recvBlockVol(vol.name, conn, pathBlock)
+			err = recvBlockVol(vol.name, conn, pathBlock, diskIsImageFile)
 			if err != nil {
 				return err
 			}
@@ -471,7 +550,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 		return nil, err
 	}
 
-	cleanup := revert.Clone().Fail
+	cleanup = revert.Clone().Fail
 	revert.Success()
 	return cleanup, nil
 }
@@ -539,6 +618,13 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 					}
 				}
 
+				volRoot, err := os.OpenRoot(mountPath)
+				if err != nil {
+					return err
+				}
+
+				defer func() { _ = volRoot.Close() }()
+
 				return filepath.Walk(mountPath, func(srcPath string, fi os.FileInfo, err error) error {
 					if err != nil {
 						if os.IsNotExist(err) {
@@ -554,12 +640,17 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 						return nil
 					}
 
+					relPath, err := filepath.Rel(mountPath, srcPath)
+					if err != nil {
+						return err
+					}
+
 					name := filepath.Join(prefix, strings.TrimPrefix(srcPath, mountPath))
 
 					// Write the file to the tarball with ignoreGrowth enabled so that if the
 					// source file grows during copy we only copy up to the original size.
 					// This means that the file in the tarball may be inconsistent.
-					err = tarWriter.WriteFile(name, srcPath, fi, true)
+					err = tarWriter.WriteFileInRoot(name, volRoot, relPath, true)
 					if err != nil {
 						return fmt.Errorf("Error adding %q as %q to tarball: %w", srcPath, name, err)
 					}
@@ -578,23 +669,62 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 				return fmt.Errorf(errMsg+": %w", err)
 			}
 
-			// Get size of disk block device for tarball header.
-			blockDiskSize, err := BlockDiskSizeBytes(blockPath)
-			if err != nil {
-				return fmt.Errorf("Error getting block device size %q: %w", blockPath, err)
-			}
-
+			var from *os.File
+			var blockDiskSize int64
 			var exclude []string // Files to exclude from filesystem volume backup.
-			if !shared.IsBlockdevPath(blockPath) {
+
+			if filepath.Dir(blockPath) != mountPath {
+				// Driver-provided device path (e.g. /dev/vg/lv), not derived from volume content.
+				// Get size of disk block device for tarball header.
+				blockDiskSize, err = BlockDiskSizeBytes(blockPath)
+				if err != nil {
+					return fmt.Errorf("Error getting block device size %q: %w", blockPath, err)
+				}
+
+				from, err = os.Open(blockPath)
+				if err != nil {
+					return fmt.Errorf("Error opening file for reading %q: %w", blockPath, err)
+				}
+			} else {
+				// Image file inside the volume, which may contain untrusted content.
+				// Open confined to the volume mount path and ensure it is a regular file.
+				root, err := os.OpenRoot(mountPath)
+				if err != nil {
+					return fmt.Errorf("Error opening file for reading %q: %w", blockPath, err)
+				}
+
+				from, err = filesystem.OpenRegularFileInRoot(root, filepath.Base(blockPath), os.O_RDONLY|unix.O_NOFOLLOW, 0)
+				_ = root.Close()
+				if err != nil {
+					return fmt.Errorf("Error opening file for reading %q: %w", blockPath, err)
+				}
+
+				fileInfo, err := from.Stat()
+				if err != nil {
+					_ = from.Close()
+					return fmt.Errorf("Error getting file size %q: %w", blockPath, err)
+				}
+
+				blockDiskSize = fileInfo.Size()
+
 				// Exclude the volume root disk file from the filesystem volume backup.
-				// We will read it as a block device later instead.
+				// We will read it as a block file later instead.
 				exclude = append(exclude, blockPath)
 			}
+
+			defer func() { _ = from.Close() }()
 
 			if v.IsVMBlock() {
 				logMsg := "Copying virtual machine config volume"
 
 				combinedExcludedPaths := append(exclude, alwaysExcludedPaths...)
+
+				volRoot, err := os.OpenRoot(mountPath)
+				if err != nil {
+					return err
+				}
+
+				defer func() { _ = volRoot.Close() }()
 
 				d.Logger().Debug(logMsg, logger.Ctx{"sourcePath": mountPath, "prefix": prefix})
 				err = filepath.Walk(mountPath, func(srcPath string, fi os.FileInfo, err error) error {
@@ -607,8 +737,13 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 						return nil
 					}
 
+					relPath, err := filepath.Rel(mountPath, srcPath)
+					if err != nil {
+						return err
+					}
+
 					name := filepath.Join(prefix, strings.TrimPrefix(srcPath, mountPath))
-					err = tarWriter.WriteFile(name, srcPath, fi, false)
+					err = tarWriter.WriteFileInRoot(name, volRoot, relPath, false)
 					if err != nil {
 						return fmt.Errorf("Error adding %q as %q to tarball: %w", srcPath, name, err)
 					}
@@ -628,12 +763,6 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 			}
 
 			d.Logger().Debug(logMsg, logger.Ctx{"sourcePath": blockPath, "file": name, "size": blockDiskSize})
-			from, err := os.Open(blockPath)
-			if err != nil {
-				return fmt.Errorf("Error opening file for reading %q: %w", blockPath, err)
-			}
-
-			defer func() { _ = from.Close() }()
 
 			fi := instancewriter.FileInfo{
 				FileName:    name,
@@ -705,14 +834,21 @@ func genericVFSBackupVolume(d Driver, vol VolumeCopy, tarWriter *instancewriter.
 	return nil
 }
 
+// customVolumeTarTransformArg builds a GNU tar --transform option that rewrites srcPrefix to "."
+// for archive member names and hardlink targets without altering symlink targets.
+func customVolumeTarTransformArg(srcPrefix string) string {
+	escapedPrefix := strings.ReplaceAll(regexp.QuoteMeta(srcPrefix), "/", `\/`)
+	return "--transform=s/^" + escapedPrefix + `($|\/)/.\1/xS`
+}
+
 // genericVFSBackupUnpack unpacks a non-optimized backup tarball through a storage driver.
 // Returns a post hook function that should be called once the database entries for the restored backup have been
 // created and a revert function that can be used to undo the actions this function performs should something
 // subsequently fail. For VolumeTypeCustom volumes, a nil post hook is returned as it is expected that the DB
 // record be created before the volume is unpacked due to differences in the archive format that allows this.
 func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots []string, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
-	// Define function to unpack a volume from a backup tarball file.
-	unpackVolume := func(r io.ReadSeeker, tarArgs []string, unpacker []string, srcPrefix string, mountPath string) error {
+	// Define function to extract a volume from a backup tarball file.
+	extractVolume := func(r io.ReadSeeker, tarArgs []string, unpacker []string, srcPrefix string, mountPath string, diskIsImageFile bool) error {
 		volTypeName := "container"
 		if vol.IsVMBlock() {
 			volTypeName = "virtual machine"
@@ -732,29 +868,24 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 		if !vol.IsCustomBlock() {
 			// Prepare tar arguments.
 			srcParts := strings.Split(srcPrefix, string(os.PathSeparator))
-			args := append(tarArgs, []string{
-				"-",
-				"--xattrs-include=*",
-				"--restrict",
-				"--force-local",
-				"--numeric-owner",
-				"-C", mountPath,
-			}...)
+			args := append(slices.Clone(tarArgs), "-")
+			args = append(args, archive.CommonTarExtractArgs(mountPath)...)
+			args = append(args, "--no-unquote")
 
 			if vol.Type() == VolumeTypeCustom {
 				// If the volume type is custom, then we need to ensure that we restore the top level
 				// directory's ownership from the backup. We cannot use --strip-components flag because it
 				// removes the top level directory from the unpack list. Instead we use the --transform
 				// flag to remove the prefix path and transform it into the "." current unpack directory.
-				args = append(args, fmt.Sprintf("--transform=s/^%s/./", strings.ReplaceAll(srcPrefix, "/", `\/`)))
+				args = append(args, customVolumeTarTransformArg(srcPrefix))
 			} else {
 				// For instance volumes, the user created files are stored in the rootfs sub-directory
 				// and so strip-components flag works fine.
-				args = append(args, fmt.Sprintf("--strip-components=%d", len(srcParts)))
+				args = append(args, "--no-overwrite-dir", fmt.Sprintf("--strip-components=%d", len(srcParts)))
 			}
 
-			// Directory to unpack comes after other options.
-			args = append(args, srcPrefix)
+			// Pass the directory to unpack after the end-of-options marker.
+			args = append(args, "--", srcPrefix)
 
 			// Extract filesystem volume.
 			d.Logger().Debug(fmt.Sprintf("Unpacking %s filesystem volume", volTypeName), logger.Ctx{"source": srcPrefix, "target": mountPath, "args": fmt.Sprintf("%+v", args)})
@@ -775,15 +906,15 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 				allowedCmds = append(allowedCmds, unpacker[0])
 			}
 
-			err = archive.ExtractWithFds("tar", args, allowedCmds, io.NopCloser(r), sysOS, f)
+			err = archive.ExtractWithFds(sysOS, "tar", args, allowedCmds, "", io.NopCloser(r), f)
 			if err != nil {
 				return fmt.Errorf("Error starting unpack: %w", err)
 			}
 
 			if vol.Type() != VolumeTypeCustom {
-				// Check if none of the metadata files are symlinks.
-				// This blocks using backups which reference external files.
-				err = archive.CheckMetadataFilesAreRegular(mountPath)
+				// Never keep a backup provided LXC config file at the root of the volume as liblxc
+				// would load it.
+				err = filesystem.RemoveLXCConfigFile(mountPath)
 				if err != nil {
 					return err
 				}
@@ -799,7 +930,7 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 
 			srcFile := fmt.Sprintf("%s.%s", srcPrefix, genericVolumeBlockExtension)
 
-			tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), r, unpacker, sysOS, mountPath)
+			tr, cancelFunc, err := archive.CompressedTarReader(sysOS, context.Background(), r, unpacker, "")
 			if err != nil {
 				return err
 			}
@@ -810,12 +941,32 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 				var allowUnsafeResize bool
 
 				// Open block file (use O_CREATE to support drivers that use image files).
-				to, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0644)
-				if err != nil {
-					return fmt.Errorf("Error opening file for writing %q: %w", targetPath, err)
-				}
+				var to *os.File
 
-				defer to.Close()
+				if !diskIsImageFile {
+					// Driver-provided device path (e.g. /dev/vg/lv), not derived from volume content.
+					to, err = os.OpenFile(targetPath, os.O_WRONLY, 0)
+					if err != nil {
+						return fmt.Errorf("Error opening file for writing %q: %w", targetPath, err)
+					}
+
+					defer to.Close()
+				} else {
+					// Image file inside the volume, which may contain untrusted unpacked content.
+					// Open confined to the volume mount path. Truncation happens after the file type check.
+					root, err := os.OpenRoot(vol.MountPath())
+					if err != nil {
+						return fmt.Errorf("Error opening file for writing %q: %w", targetPath, err)
+					}
+
+					to, err = filesystem.OpenRegularFileInRoot(root, filepath.Base(targetPath), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW, 0644)
+					_ = root.Close()
+					if err != nil {
+						return fmt.Errorf("Error opening file for writing %q: %w", targetPath, err)
+					}
+
+					defer to.Close()
+				}
 
 				// Restore original size of volume from raw block backup file size.
 				d.Logger().Debug("Setting volume size from source", logger.Ctx{"source": srcFile, "target": targetPath, "size": size})
@@ -862,6 +1013,35 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 		}
 
 		return nil
+	}
+
+	// Define function to unpack and then scan a volume from a backup tarball file.
+	// This must be called while the volume is mounted, as some drivers (e.g. ZFS) only expose the
+	// volume's disk device while it is active.
+	unpackVolume := func(r io.ReadSeeker, tarArgs []string, unpacker []string, srcPrefix string, mountPath string) error {
+		var diskIsImageFile, allowUntrustedContent bool
+		if vol.contentType == ContentTypeBlock {
+			var err error
+			diskIsImageFile, err = volumeDiskIsImageFile(d, vol.Volume)
+			if err != nil {
+				return fmt.Errorf("Failed checking disk format: %w", err)
+			}
+
+			// Trust content if it is a custom volume that is never mounted.
+			allowUntrustedContent = vol.IsCustomBlock() && !diskIsImageFile
+		}
+
+		err := extractVolume(r, tarArgs, unpacker, srcPrefix, mountPath, diskIsImageFile)
+		if err != nil {
+			return err
+		}
+
+		if allowUntrustedContent {
+			return nil
+		}
+
+		// Perform security scan on unpacked content.
+		return filesystem.SecurityScan(mountPath, vol.Type() != VolumeTypeCustom)
 	}
 
 	revert := revert.New()
@@ -997,6 +1177,23 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol VolumeCopy, snapshots [
 	return postHook, cleanup, nil
 }
 
+// volumeDiskIsImageFile returns true if the volume's block disk is an image file located directly in the
+// volume's mount path (e.g. root.img on dir/btrfs), rather than a driver-provided block device (e.g. /dev/vg/lv).
+// Returns false if the driver does not support disk paths for the volume (e.g. filesystem volumes).
+// Returns an error if the volume is not a block volume, or if there is a failure getting the volume disk path.
+func volumeDiskIsImageFile(d Driver, vol Volume) (bool, error) {
+	if !IsContentBlock(vol.contentType) {
+		return false, fmt.Errorf("Cannot check disk format of non-block volume %q", vol.name)
+	}
+
+	diskPath, err := d.GetVolumeDiskPath(vol)
+	if err != nil {
+		return false, fmt.Errorf("Failed getting volume disk path: %w", err)
+	}
+
+	return filepath.Dir(diskPath) == vol.MountPath(), nil
+}
+
 // genericVFSCopyVolume copies a volume and its snapshots using a non-optimized method.
 // initVolume is run against the main volume (not the snapshots) and is often used for quota initialization.
 func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, error), vol VolumeCopy, srcVol VolumeCopy, refreshSnapshots []string, refresh bool, allowInconsistent bool, op *operations.Operation) (revert.Hook, error) {
@@ -1064,20 +1261,35 @@ func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, er
 		// If copying snapshots is indicated, check the source isn't itself a snapshot.
 		if len(refreshSnapshots) > 0 && !srcVol.IsSnapshot() {
 			for _, refreshSnapshot := range refreshSnapshots {
+				found := false
+				var srcSnapVol Volume
+				for _, snapshot := range srcVol.Snapshots {
+					_, snapshotName, _ := api.GetParentAndSnapshotName(snapshot.name)
+					if snapshotName == refreshSnapshot {
+						srcSnapVol = snapshot
+						found = true
+						break
+					}
+				}
+
+				if !found {
+					return fmt.Errorf("Source snapshot %q missing in volume's list", refreshSnapshot)
+				}
+
 				// Mount the source snapshot and copy it to the target main volume.
 				// A snapshot will then be taken next so it is stored in the correct volume and
 				// subsequent filesystem rsync transfers benefit from only transferring the files
 				// that changed between snapshots.
-				err := srcVol.MountTask(func(srcMountPath string, op *operations.Operation) error {
-					if srcVol.contentType != ContentTypeBlock || srcVol.volType != VolumeTypeCustom {
+				err := srcSnapVol.MountTask(func(srcMountPath string, op *operations.Operation) error {
+					if srcSnapVol.contentType != ContentTypeBlock || srcSnapVol.volType != VolumeTypeCustom {
 						err := sendFSVol(srcMountPath, targetMountPath)
 						if err != nil {
 							return err
 						}
 					}
 
-					if srcVol.IsVMBlock() || srcVol.contentType == ContentTypeBlock && srcVol.volType == VolumeTypeCustom {
-						err := sendBlockVol(srcVol.Volume, vol.Volume)
+					if srcSnapVol.IsVMBlock() || srcSnapVol.contentType == ContentTypeBlock && srcSnapVol.volType == VolumeTypeCustom {
+						err := sendBlockVol(srcSnapVol, vol.Volume)
 						if err != nil {
 							return err
 						}
@@ -1089,7 +1301,7 @@ func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, er
 					return err
 				}
 
-				found := false
+				found = false
 				var snapVol Volume
 				for _, snapshot := range vol.Snapshots {
 					_, snapshotName, _ := api.GetParentAndSnapshotName(snapshot.name)

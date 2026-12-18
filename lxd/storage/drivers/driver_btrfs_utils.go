@@ -641,7 +641,7 @@ func (d *btrfs) validateSubVolumeHeader(header BTRFSMetaDataHeader, expectedSnap
 }
 
 // validateReturnedSubvolumes rejects a migration refresh reply whose subvolume entries were not
-// among those the source offered.
+// among those the source offered, or occur more than once.
 func (d *btrfs) validateReturnedSubvolumes(sent []BTRFSSubVolume, returned []BTRFSSubVolume) error {
 	type subVolKey struct {
 		Snapshot string
@@ -654,11 +654,21 @@ func (d *btrfs) validateReturnedSubvolumes(sent []BTRFSSubVolume, returned []BTR
 		offered[subVolKey{Snapshot: subVol.Snapshot, Path: subVol.Path, UUID: subVol.UUID}] = struct{}{}
 	}
 
+	seen := make(map[subVolKey]struct{}, len(returned))
 	for _, subVol := range returned {
-		_, ok := offered[subVolKey{Snapshot: subVol.Snapshot, Path: subVol.Path, UUID: subVol.UUID}]
+		key := subVolKey{Snapshot: subVol.Snapshot, Path: subVol.Path, UUID: subVol.UUID}
+
+		_, ok := offered[key]
 		if !ok {
 			return fmt.Errorf("Returned subvolume path %q (snapshot %q) was not offered by the source", subVol.Path, subVol.Snapshot)
 		}
+
+		_, found := seen[key]
+		if found {
+			return fmt.Errorf("Returned subvolume path %q (snapshot %q) more than once", subVol.Path, subVol.Snapshot)
+		}
+
+		seen[key] = struct{}{}
 	}
 
 	return nil
@@ -697,11 +707,11 @@ func (d *btrfs) resolveSubvolumeDest(volRoot string, subVolPath string) (dest st
 
 // loadOptimizedBackupHeader extracts optimized backup header from a given ReadSeeker.
 // Snapshot names in the header are validated against expectedSnapshots.
-func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, mountPath string, expectedSnapshots []string) (*BTRFSMetaDataHeader, error) {
+func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, expectedSnapshots []string) (*BTRFSMetaDataHeader, error) {
 	header := BTRFSMetaDataHeader{}
 
 	// Extract.
-	tr, cancelFunc, err := backup.TarReader(r, d.state.OS, mountPath)
+	tr, cancelFunc, err := backup.TarReader(r, d.state.OS)
 	if err != nil {
 		return nil, err
 	}

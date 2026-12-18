@@ -905,7 +905,12 @@ parts:
     autotools-configure-parameters:
       - --prefix=
     build-packages:
+      - liblz4-dev
       - liblzma-dev
+      - liblzo2-dev
+      - libzstd-dev
+      - pkg-config
+      - zlib1g-dev
     prime:
       - bin/sqfs2tar
       - bin/tar2sqfs
@@ -1177,7 +1182,7 @@ parts:
 
   zfs-2-2:
     source: https://github.com/openzfs/zfs
-    source-commit: f2d87f5c724ccdbb27a11fb84c4a185e0a917598 # zfs-2.2.11
+    source-commit: ec3073f2461155811d34945ffd5c1eca45507d67 # zfs-2.2.12
     source-depth: 1
     source-type: git
     plugin: autotools

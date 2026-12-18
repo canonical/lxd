@@ -483,7 +483,7 @@ func ImageDownload(r *http.Request, s *state.State, op *operations.Operation, ar
 		}
 
 		// Parse the image
-		imageMeta, imageType, err := getImageMetadata(destFile.Name())
+		imageMeta, imageType, err := getImageMetadata(s.ShutdownCtx, s.OS, destFile.Name())
 		if err != nil {
 			return nil, err
 		}

@@ -50,7 +50,7 @@ spawn_lxd() {
     echo "==> Spawned LXD (PID is ${LXD_PID})"
 
     echo "==> Confirming lxd is responsive (PID is ${LXD_PID})"
-    LXD_DIR="${lxddir}" lxd waitready --timeout=300 || (echo "Killing PID ${LXD_PID}" ; kill -9 "${LXD_PID}" ; false)
+    LXD_DIR="${lxddir}" lxd waitready --timeout=300 || { kill_hung_go_proc "${LXD_PID}" ; false; }
 
     if [ "${LXD_NETNS}" = "" ]; then
         echo "==> Binding to network"
@@ -108,7 +108,7 @@ respawn_lxd() {
 
     if [ "${wait}" = true ]; then
         echo "==> Confirming lxd is responsive (PID is ${LXD_PID})"
-        LXD_DIR="${lxddir}" lxd waitready --timeout=300 || (echo "Killing PID ${LXD_PID}" ; kill -9 "${LXD_PID}" ; false)
+        LXD_DIR="${lxddir}" lxd waitready --timeout=300 || { kill_hung_go_proc "${LXD_PID}" ; false; }
     fi
 
     if [ -n "${DEBUG:-}" ]; then
@@ -184,7 +184,7 @@ kill_lxd() {
         done
 
         # Kill the daemon
-        timeout -k 30 30 lxd shutdown || kill -9 "${daemon_pid}" 2>/dev/null || true
+        timeout -k 30 30 lxd shutdown || kill_hung_go_proc "${daemon_pid}" || true
 
         sleep 2
 
@@ -277,7 +277,7 @@ shutdown_lxd() {
     echo "==> Shutting down LXD at ${daemon_dir} (${daemon_pid})"
 
     # Shutting down the daemon
-    lxd shutdown || kill -9 "${daemon_pid}" 2>/dev/null || true
+    timeout -k 30 30 lxd shutdown || kill_hung_go_proc "${daemon_pid}" || true
 
     # Wait for any cleanup activity that might be happening right
     # after the websocket is closed.
@@ -359,4 +359,53 @@ cleanup_lxds() {
     wipe "$test_dir"
 
     umount_loops "$test_dir"
+}
+
+# Ends a Go process that did not exit when asked to, keeping a record of where it was stuck.
+# The Go runtime exits with a stack dump on a SIGABRT that the program does not handle itself.
+# SIGQUIT would do the same, but LXD handles it as a shutdown request (lxd/main_daemon.go).
+# GOTRACEBACK=all or crash, as set in CI, prints every goroutine. With crash the runtime also
+# aborts, and the core_pattern set by test/main.sh writes the core dump to /var/crash, which
+# fails the next test through check_coredumps. Writing that core takes about 10 seconds.
+# A process still alive 30 seconds later is killed with SIGKILL.
+kill_hung_go_proc() {
+  # shellcheck disable=2039,3043
+  local pid="${1}"
+  if [ ! -d "/proc/${pid}" ]; then
+    return 0
+  fi
+
+  echo "==> Process ${pid} did not exit, sending SIGABRT to dump its goroutines"
+  if ! kill -ABRT "${pid}" 2>/dev/null; then
+    [ -d "/proc/${pid}" ] || return 0
+    kill -9 "${pid}"
+    return 1
+  fi
+
+  for _ in $(seq 300); do
+    [ -d "/proc/${pid}" ] || return 0
+    sleep 0.1
+  done
+
+  kill -9 "${pid}" 2>/dev/null || true
+}
+
+# secrets_check_operation makes sure that the operation queries and the operation events of a websocket operation
+# do not carry the given secret keys.
+# Usage: secrets_check_operation <op_id> <monfile> <keys>, where <keys> is a jq array literal such as '["fds"]'.
+secrets_check_operation() {
+  local op_id="${1}" monfile="${2}" keys="${3}"
+  local no_secrets="(.metadata // {}) as \$m | any(${keys}[]; . as \$k | \$m | has(\$k)) | not"
+  # shellcheck disable=SC2016
+  local op_events='map(select(.metadata.id == $id))'
+
+  lxc query "/1.0/operations/${op_id}" | jq --exit-status ".class == \"websocket\" and (${no_secrets})"
+  lxc query "/1.0/operations?recursion=1" | jq --exit-status --arg id "${op_id}" "[.[][] | select(.id == \$id)] | length == 1 and all(${no_secrets})"
+
+  for _ in $(seq 50); do
+    jq --exit-status --slurp --arg id "${op_id}" "${op_events} | length >= 1" "${monfile}" >/dev/null 2>&1 && break
+    sleep 0.1
+  done
+
+  jq --exit-status --slurp --arg id "${op_id}" "${op_events} | length >= 1 and all(.metadata | ${no_secrets})" "${monfile}"
 }

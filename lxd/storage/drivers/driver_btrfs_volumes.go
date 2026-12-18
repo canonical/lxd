@@ -194,7 +194,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 	// Load optimized backup header file if specified.
 	var optimizedHeader *BTRFSMetaDataHeader
 	if *srcBackup.OptimizedHeader {
-		optimizedHeader, err = d.loadOptimizedBackupHeader(srcData, GetVolumeMountPath(d.name, vol.volType, ""), srcBackup.Snapshots)
+		optimizedHeader, err = d.loadOptimizedBackupHeader(srcData, srcBackup.Snapshots)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -234,7 +234,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 
 	// unpackSubVolume unpacks a subvolume file from a backup tarball file.
 	unpackSubVolume := func(r io.ReadSeeker, unpacker []string, srcFile string, targetPath string) (string, error) {
-		tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), r, unpacker, d.state.OS, targetPath)
+		tr, cancelFunc, err := archive.CompressedTarReader(d.state.OS, context.Background(), r, unpacker, "")
 		if err != nil {
 			return "", err
 		}
@@ -405,6 +405,22 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		}
 	}
 
+	// Scan the received volume and its snapshots regardless of volume type.
+	// For VMs this is the config volume, and for custom block volumes it is the subvolume containing the disk image.
+	isImage := vol.volType != VolumeTypeCustom
+	for _, snapName := range srcBackup.Snapshots {
+		snapVol, _ := vol.NewSnapshot(snapName)
+		err = filesystem.SecurityScan(snapVol.MountPath(), isImage)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+		}
+	}
+
+	err = filesystem.SecurityScan(vol.MountPath(), isImage)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	revert.Success()
 	return nil, revertHook, nil
 }
@@ -560,7 +576,7 @@ func (d *btrfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteClose
 
 	// Inspect negotiated features to see if we are expecting to get a metadata migration header frame.
 	if shared.StringInSlice(migration.BTRFSFeatureMigrationHeader, volTargetArgs.MigrationType.Features) {
-		buf, err := io.ReadAll(conn)
+		buf, err := migration.ReadFrame(conn)
 		if err != nil {
 			return fmt.Errorf("Failed reading BTRFS migration header: %w", err)
 		}
@@ -1277,7 +1293,7 @@ func (d *btrfs) MigrateVolume(vol VolumeCopy, conn io.ReadWriteCloser, volSrcArg
 
 		migrationHeader = &BTRFSMetaDataHeader{}
 
-		buf, err := io.ReadAll(conn)
+		buf, err := migration.ReadFrame(conn)
 		if err != nil {
 			return fmt.Errorf("Failed reading BTRFS migration header: %w", err)
 		}
@@ -1542,13 +1558,7 @@ func (d *btrfs) BackupVolume(vol VolumeCopy, tarWriter *instancewriter.InstanceT
 			return err
 		}
 
-		// Get info (importantly size) of the generated file for tarball header.
-		tmpFileInfo, err := os.Lstat(tmpFile.Name())
-		if err != nil {
-			return err
-		}
-
-		err = tarWriter.WriteFile(fileName, tmpFile.Name(), tmpFileInfo, false)
+		err = tarWriter.WriteFile(fileName, tmpFile.Name(), false)
 		if err != nil {
 			return err
 		}

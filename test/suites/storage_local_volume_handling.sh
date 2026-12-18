@@ -2,7 +2,7 @@ test_storage_local_volume_handling() {
   ensure_import_testimage
 
   # shellcheck disable=2039,3043
-  local LXD_STORAGE_DIR lxd_backend
+  local LXD_STORAGE_DIR lxd_backend out
   lxd_backend=$(storage_backend "$LXD_DIR")
   LXD_STORAGE_DIR=$(mktemp -d -p "${TEST_DIR}" XXXXXXXXX)
   chmod +x "${LXD_STORAGE_DIR}"
@@ -254,6 +254,16 @@ test_storage_local_volume_handling() {
           lxc storage volume get "${target_pool}" vol5/snap1 user.foo | grep -Fx "snap1vol5"
           lxc storage volume get "${target_pool}" vol5/snap2 user.foo | grep -Fx "snap2vol6"
           ! lxc storage volume get "${target_pool}" vol5/snapremove user.foo || false
+
+          # check refreshing a filesystem volume from a block volume is rejected
+          lxc storage volume create "${source_pool}" volfs
+          if out="$(lxc storage volume copy --refresh "${source_pool}/vol6" "${source_pool}/volfs" 2>&1)"; then
+            echo "ERROR: refresh of a filesystem volume from a block volume was accepted"
+            exit 1
+          fi
+
+          echo "${out}" | grep -F 'Custom volume "volfs" has content type "filesystem" on the target but "block" on the source'
+          lxc storage volume delete "${source_pool}" volfs
 
           # clean up
           lxc storage volume delete "${source_pool}" vol1

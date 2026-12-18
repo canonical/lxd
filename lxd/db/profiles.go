@@ -113,6 +113,23 @@ func (c *Cluster) GetProfiles(projectName string, profileNames []string) ([]api.
 // GetInstancesWithProfile gets the names of the instance associated with the
 // profile with the given name in the given project.
 func (c *Cluster) GetInstancesWithProfile(project, profile string) (map[string][]string, error) {
+	var results map[string][]string
+
+	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
+		var err error
+		results, err = tx.GetInstancesWithProfile(ctx, project, profile)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return results, nil
+}
+
+// GetInstancesWithProfile gets the names of the instance associated with the
+// profile with the given name in the given project, keyed by instance project.
+func (c *ClusterTx) GetInstancesWithProfile(ctx context.Context, project, profile string) (map[string][]string, error) {
 	q := `SELECT instances.name, projects.name FROM instances
 		JOIN instances_profiles ON instances.id == instances_profiles.instance_id
 		JOIN projects ON projects.id == instances.project_id
@@ -121,34 +138,25 @@ func (c *Cluster) GetInstancesWithProfile(project, profile string) (map[string][
 		   JOIN projects ON projects.id == profiles.project_id
 		   WHERE profiles.name=? AND projects.name=?)`
 
-	results := map[string][]string{}
-	var output [][]any
+	enabled, err := cluster.ProjectHasProfiles(ctx, c.tx, project)
+	if err != nil {
+		return nil, fmt.Errorf("Check if project has profiles: %w", err)
+	}
 
-	err := c.Transaction(context.TODO(), func(ctx context.Context, tx *ClusterTx) error {
-		enabled, err := cluster.ProjectHasProfiles(context.Background(), tx.tx, project)
-		if err != nil {
-			return fmt.Errorf("Check if project has profiles: %w", err)
-		}
+	if !enabled {
+		project = "default"
+	}
 
-		if !enabled {
-			project = "default"
-		}
+	inargs := []any{profile, project}
+	var name string
+	outfmt := []any{name, name}
 
-		inargs := []any{profile, project}
-		var name string
-		outfmt := []any{name, name}
-
-		output, err = queryScan(ctx, tx, q, inargs, outfmt)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
+	output, err := queryScan(ctx, c, q, inargs, outfmt)
 	if err != nil {
 		return nil, err
 	}
 
+	results := map[string][]string{}
 	for _, r := range output {
 		if results[r[1].(string)] == nil {
 			results[r[1].(string)] = []string{}

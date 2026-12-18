@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	cli "github.com/canonical/lxd/shared/cmd"
 	"github.com/canonical/lxd/shared/i18n"
 	"github.com/canonical/lxd/shared/termios"
+	"github.com/canonical/lxd/shared/validate"
 )
 
 type imageColumn struct {
@@ -535,6 +537,12 @@ func (c *cmdImageExport) Run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// The fingerprint is used as a local file name, so it must be a plain SHA-256 digest.
+	err = validate.ValidateSHA256Hex(image.Fingerprint)
+	if err != nil {
+		return fmt.Errorf("Invalid image fingerprint %q: %w", image.Fingerprint, err)
+	}
+
 	// Default target is current directory
 	target := "."
 	targetMeta := image.Fingerprint
@@ -579,6 +587,8 @@ func (c *cmdImageExport) Run(cmd *cobra.Command, args []string) error {
 	// Download the image
 	resp, err := remoteServer.GetImageFile(image.Fingerprint, req)
 	if err != nil {
+		_ = dest.Close()
+		_ = destRootfs.Close()
 		_ = os.Remove(targetMeta)
 		_ = os.Remove(targetRootfs)
 		progress.Done("")
@@ -594,6 +604,17 @@ func (c *cmdImageExport) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	err = dest.Truncate(resp.MetaSize)
+	if err != nil {
+		return err
+	}
+
+	// Close files before removing or renaming them (required on Windows).
+	err = dest.Close()
+	if err != nil {
+		return err
+	}
+
+	err = destRootfs.Close()
 	if err != nil {
 		return err
 	}
@@ -687,8 +708,9 @@ func (c *cmdImageImport) packImageDir(path string) (string, error) {
 	defer func() { _ = outFile.Close() }()
 
 	outFileName := outFile.Name()
-	_, err = shared.RunCommand("tar", "-C", path, "--numeric-owner", "--restrict", "--force-local", "--xattrs", "-cJf", outFileName, "rootfs", "templates", "metadata.yaml")
+	_, _, err = shared.RunCommandSplit(context.TODO(), shared.CleanTarEnv(os.Environ()), nil, "tar", "-C", path, "--numeric-owner", "--restrict", "--force-local", "--no-selinux", "--xattrs", "--xattrs-exclude=security.selinux", "-cJf", outFileName, "--", "rootfs", "templates", "metadata.yaml")
 	if err != nil {
+		_ = os.Remove(outFileName)
 		return "", err
 	}
 

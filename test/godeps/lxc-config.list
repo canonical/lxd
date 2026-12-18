@@ -11,6 +11,7 @@ github.com/canonical/lxd/shared/simplestreams
 github.com/canonical/lxd/shared/tcp
 github.com/canonical/lxd/shared/termios
 github.com/canonical/lxd/shared/units
+github.com/canonical/lxd/shared/validate
 github.com/canonical/lxd/shared/ws
 github.com/flosch/pongo2
 github.com/go-macaroon-bakery/macaroon-bakery/v3/bakery
@@ -29,12 +30,14 @@ github.com/juju/persistent-cookiejar
 github.com/juju/schema
 github.com/juju/webbrowser
 github.com/julienschmidt/httprouter
+github.com/kballard/go-shellquote
 github.com/kr/fs
 github.com/muhlemmer/gu
 github.com/pkg/sftp
 github.com/pkg/sftp/internal/encoding/ssh/filexfer
 github.com/pkg/sftp/internal/encoding/ssh/filexfer/openssh
 github.com/pkg/xattr
+github.com/robfig/cron/v3
 github.com/rogpeppe/fastuuid
 github.com/sirupsen/logrus
 github.com/sirupsen/logrus/hooks/syslog

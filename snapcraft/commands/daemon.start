@@ -16,7 +16,9 @@ export SNAP_CURRENT="$(realpath "${SNAP}/..")/current"
 LIB_ARCH="$(readlink -f "${SNAP_CURRENT}"/lib/*-linux-gnu*/)"
 export ARCH="${LIB_ARCH##*/}"
 
-export HOME="/tmp/"
+# Root tools load configuration from HOME, so only root may write to it.
+export HOME="${SNAP_COMMON}/home"
+install -d -m 0700 "${HOME}"
 export LXD_DIR="${SNAP_COMMON}/lxd/"
 export LXD_LXC_TEMPLATE_CONFIG="${SNAP_CURRENT}/lxc/config/"
 export LXD_LXC_HOOK="${SNAP_CURRENT}/lxc/hooks/"
@@ -26,6 +28,8 @@ export PATH="${PATH}:${SNAP_CURRENT}/bin"
 export LXD_CLUSTER_UPDATE="${SNAP_CURRENT}/commands/refresh"
 export LXD_OVMF_PATH="${SNAP_CURRENT}/share/qemu"
 export PYTHONPATH=/snap/lxd/current/lib/python3/dist-packages/
+# Only load Python modules from system paths.
+export PYTHONNOUSERSITE=1
 
 # Detect LXD appliance
 LXD_APPLIANCE="false"

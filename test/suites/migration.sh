@@ -19,6 +19,11 @@ test_migration() {
 
   migration "$LXD2_DIR"
 
+  # The secrets check does not depend on the storage driver, so run it once.
+  if [ "${lxd_backend}" = "dir" ]; then
+    migration_secrets
+  fi
+
   # This should only run on lvm and when the backend is not random. Otherwise
   # we might perform existence checks for files or dirs that won't be available
   # since the logical volume is not mounted when the container is not running.
@@ -73,6 +78,63 @@ test_migration() {
   lxc_remote remote remove l1
   lxc_remote remote remove l2
   kill_lxd "$LXD2_DIR"
+}
+
+test_migration_rsync_refresh() {
+  # shellcheck disable=2039,3043
+  local srcRoot dstRoot out
+  ensure_import_testimage
+  lxc storage create rsync-source dir
+  lxc storage create rsync-target dir
+  lxc init testimage rsync-source -s rsync-source
+  lxc init testimage rsync-target -s rsync-target
+  srcRoot="${LXD_DIR}/storage-pools/rsync-source/containers/rsync-source"
+  dstRoot="${LXD_DIR}/storage-pools/rsync-target/containers/rsync-target"
+
+  echo before > "${dstRoot}/rootfs/marker"
+  echo from-snapshot > "${srcRoot}/rootfs/marker"
+  lxc snapshot rsync-source first
+  echo after > "${srcRoot}/rootfs/marker"
+
+  # The snapshot transfers successfully before the main volume fails validation.
+  mv "${srcRoot}/metadata.yaml" "${TEST_DIR}/rsync-metadata.yaml"
+  mkdir "${srcRoot}/metadata.yaml"
+  if out="$(lxc copy rsync-source rsync-target --refresh -s rsync-target 2>&1)"; then
+    echo "Refresh with invalid image metadata succeeded" >&2
+    return 1
+  fi
+
+  echo "${out}" | grep -F 'Metadata file "metadata.yaml" is not a regular file'
+  [ "$(cat "${dstRoot}/rootfs/marker")" = before ]
+  [ -f "${dstRoot}/metadata.yaml" ]
+  [ ! -e "${LXD_DIR}/storage-pools/rsync-target/containers-snapshots/rsync-target" ]
+
+  rmdir "${srcRoot}/metadata.yaml"
+  mv "${TEST_DIR}/rsync-metadata.yaml" "${srcRoot}/metadata.yaml"
+
+  # Disallowed entries elsewhere in the metadata area must also trigger rollback before the recovery snapshot is removed.
+  mkdir -p "${dstRoot}/templates" "${srcRoot}/templates"
+  echo before-tpl > "${dstRoot}/templates/keep.tpl"
+  ln -s /etc/shadow "${srcRoot}/templates/evil.tpl"
+  if out="$(lxc copy rsync-source rsync-target --refresh -s rsync-target 2>&1)"; then
+    echo "Refresh with disallowed instance metadata succeeded" >&2
+    return 1
+  fi
+
+  echo "${out}" | grep -F 'Instance metadata contained disallowed entries'
+  [ "$(cat "${dstRoot}/rootfs/marker")" = before ]
+  [ "$(cat "${dstRoot}/templates/keep.tpl")" = before-tpl ]
+  [ ! -L "${dstRoot}/templates/evil.tpl" ]
+  [ ! -e "${LXD_DIR}/storage-pools/rsync-target/containers-snapshots/rsync-target" ]
+
+  rm "${srcRoot}/templates/evil.tpl"
+  lxc copy rsync-source rsync-target --refresh -s rsync-target
+  [ "$(cat "${dstRoot}/rootfs/marker")" = after ]
+  [ "$(cat "${LXD_DIR}/storage-pools/rsync-target/containers-snapshots/rsync-target/first/rootfs/marker")" = from-snapshot ]
+
+  lxc delete rsync-source rsync-target
+  lxc storage delete rsync-source
+  lxc storage delete rsync-target
 }
 
 migration() {
@@ -427,6 +489,18 @@ migration() {
   lxc_remote storage volume get l2:"$remote_pool2" vol2/snap2 user.foo | grep -Fx "snap2vol3"
   ! lxc_remote storage volume show l2:"$remote_pool2" vol2/snapremove || false
 
+  # check refreshing a filesystem volume from a block volume is rejected
+  lxc_remote storage volume create l1:"$remote_pool1" vol3 --type=block size=4MiB
+  # shellcheck disable=2039,3043
+  local out
+  if out="$(lxc_remote storage volume copy l1:"$remote_pool1/vol3" l2:"$remote_pool2/vol2" --refresh 2>&1)"; then
+    echo "ERROR: refresh of a filesystem volume from a block volume was accepted"
+    exit 1
+  fi
+
+  echo "${out}" | grep -F 'Custom volume "vol2" has content type "filesystem" on the target but "block" on the source'
+  lxc_remote storage volume show l2:"$remote_pool2" vol2/snap0
+  lxc_remote storage volume delete l1:"$remote_pool1" vol3
   lxc_remote storage volume delete l2:"$remote_pool2" vol2
 
   # remote storage volume migration in "push" mode
@@ -446,6 +520,31 @@ migration() {
   lxc_remote storage volume delete l2:"$remote_pool2" vol4
   lxc_remote storage volume delete l2:"$remote_pool2" vol5
   lxc_remote storage volume delete l2:"$remote_pool2" vol6
+
+  sub_test "Custom volume migration refuses an invalid snapshot name from the source"
+
+  # The CLI never creates such a name, so the source record is renamed in place to put it on the wire.
+  lxc_remote storage volume create l1:"$remote_pool1" badsnap
+  lxc_remote storage volume snapshot l1:"$remote_pool1" badsnap
+  lxd sql global "UPDATE storage_volumes_snapshots SET name = '..' WHERE storage_volume_id = (SELECT id FROM storage_volumes WHERE name = 'badsnap')" | grep -xF "Rows affected: 1"
+
+  # In pull mode the client waits on the target operation and reports its reason.
+  if out="$(lxc_remote storage volume copy l1:"$remote_pool1/badsnap" l2:"$remote_pool2/badsnap" --mode=pull 2>&1)"; then
+    echo "ERROR: pull migration accepted snapshot name '..'"
+    exit 1
+  fi
+
+  echo "${out}" | grep -F 'Invalid snapshot name "..": Cannot be ".."'
+
+  # The target refused before creating any record.
+  if lxc_remote storage volume show l2:"$remote_pool2" badsnap; then
+    echo "ERROR: target created volume badsnap after refusing its snapshot name"
+    exit 1
+  fi
+
+  # Restore the record so the volume deletes normally.
+  lxd sql global "UPDATE storage_volumes_snapshots SET name = 'snap0' WHERE storage_volume_id = (SELECT id FROM storage_volumes WHERE name = 'badsnap')" | grep -xF "Rows affected: 1"
+  lxc_remote storage volume delete l1:"$remote_pool1" badsnap
 
   # remote storage volume migration in "relay" mode
   lxc_remote storage volume create l1:"$remote_pool1" vol1
@@ -505,6 +604,58 @@ migration() {
   lxc_remote project switch l1:default
   lxc_remote project delete l1:proj
 
+  # Wait for running migration operations on a remote to finish after a failed copy or refresh.
+  # In push/relay mode, the CLI can return the source error before the target finishes unwinding
+  # its server-side operation lock (or vice versa for relay sources).
+  wait_for_migration_ops() {
+    # shellcheck disable=2039,3043
+    local remote="$1"
+    # shellcheck disable=2039,3043
+    local description="$2"
+    # shellcheck disable=2039,3043
+    local op_ids op_id
+
+    read -r -a op_ids <<< "$(lxc_remote query "${remote}:/1.0/operations?recursion=1&all-projects=true" | jq --exit-status --raw-output --arg desc "${description}" '[.running[]? | select(.description == $desc) | .id] | join(" ")')"
+    for op_id in "${op_ids[@]}"; do
+      lxc_remote query "${remote}:/1.0/operations/${op_id}/wait?timeout=30" > /dev/null || true
+    done
+  }
+
+  # The snapshot check does not depend on the storage driver, so run it once.
+  if [ "${lxd_backend}" = "dir" ]; then
+    sub_test "Restricted project refuses a received snapshot with forbidden config"
+    # Create a restricted project
+    lxc_remote project create l1:restricted -c restricted=true -c restricted.devices.nic=allow
+    lxc_remote profile show l1:default --project default | lxc_remote profile edit l1:default --project restricted
+
+    # Snapshot a privileged instance, then clear the live config so only the snapshot carries it.
+    lxc_remote init --empty l2:snap-source
+    lxc_remote config set l2:snap-source security.privileged=true
+    lxc_remote snapshot l2:snap-source snap0
+    lxc_remote config unset l2:snap-source security.privileged
+
+    # The live instance is now unprivileged, but snap0 still carries "security.privileged".
+    # Pulling into the restricted project must refuse the snapshot, not record it unchecked.
+    # In pull mode the client shows the error of the target.
+    ! OUTPUT="$(lxc_remote copy l2:snap-source l1:snap-target --target-project restricted 2>&1)" || false
+    echo "${OUTPUT}" | grep -F 'Snapshot "snap-target/snap0" cannot be placed in project "restricted": Invalid value "true" for config "security.privileged" on container "snap-target/snap0" of project "restricted": Privileged containers are forbidden'
+    ! lxc_remote info l1:snap-target --project restricted || false
+
+    # Pushing into the restricted project must refuse the snapshot too.
+    ! lxc_remote copy l2:snap-source l1:snap-target --target-project restricted --mode=push || false
+    wait_for_migration_ops l1 "Creating instance"
+    ! lxc_remote info l1:snap-target --project restricted || false
+
+    # A snapshot with permitted config does not count against the instance limit of the project.
+    lxc_remote delete l2:snap-source/snap0
+    lxc_remote snapshot l2:snap-source snap0
+    lxc_remote project set l1:restricted limits.containers=1
+    lxc_remote copy l2:snap-source l1:snap-target --target-project restricted --mode=push
+    lxc_remote info l1:snap-target --project restricted | grep -wF snap0
+    lxc_remote delete l1:snap-target --project restricted
+    lxc_remote delete l2:snap-source
+    lxc_remote project delete l1:restricted
+  fi
 
   # Check migration with invalid snapshot config (disks attached with missing source pool and source path).
   lxc_remote init testimage l1:c1
@@ -523,6 +674,70 @@ migration() {
   lxc_remote delete l2:c1 -f
   lxc_remote storage volume delete l1:dir vol1
   lxc_remote storage delete l1:dir
+
+  sub_test "Reject rsync migration of device nodes while allowing whiteouts and FIFOs"
+  lxc_remote storage create l1:dir dir
+  lxc_remote storage create l2:dir dir
+  lxc_remote storage volume create l1:dir vol-dev
+  lxc_remote init testimage l1:c-dev -s dir -c security.privileged=true
+  lxc_remote storage volume attach l1:dir vol-dev c-dev /mnt
+  lxc_remote start l1:c-dev
+  lxc_remote exec l1:c-dev -- mknod /root/devnode c 1 3
+  lxc_remote exec l1:c-dev -- mknod /mnt/devnode c 1 3
+  lxc_remote stop -f l1:c-dev
+
+  if lxc_remote storage volume copy l1:dir/vol-dev l2:dir/vol-dev; then
+    echo "ERROR: Rsync custom volume migration with a device node unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if lxc_remote storage volume show l2:dir vol-dev > /dev/null 2>&1; then
+    echo "ERROR: Target custom volume vol-dev unexpectedly exists after rejected migration" >&2
+    exit 1
+  fi
+
+  lxc_remote storage volume detach l1:dir vol-dev c-dev
+  if lxc_remote copy l1:c-dev l2:c-dev -s dir; then
+    echo "ERROR: Rsync instance migration with a device node unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if lxc_remote info l2:c-dev > /dev/null 2>&1; then
+    echo "ERROR: Target instance c-dev unexpectedly exists after rejected migration" >&2
+    exit 1
+  fi
+
+  lxc_remote storage volume attach l1:dir vol-dev c-dev /mnt
+  lxc_remote start l1:c-dev
+  lxc_remote exec l1:c-dev -- rm /root/devnode /mnt/devnode
+  lxc_remote exec l1:c-dev -- mknod /root/whiteout c 0 0
+  lxc_remote exec l1:c-dev -- mkfifo /root/pipe
+  lxc_remote exec l1:c-dev -- ln -s /proc/self/mounts /root/abs-sym
+  lxc_remote exec l1:c-dev -- mknod /mnt/whiteout c 0 0
+  lxc_remote exec l1:c-dev -- mkfifo /mnt/pipe
+  lxc_remote exec l1:c-dev -- ln -s /proc/self/mounts /mnt/abs-sym
+  lxc_remote stop -f l1:c-dev
+  lxc_remote storage volume detach l1:dir vol-dev c-dev
+
+  # Also verify a non-root owner on the source instance volume directory is reset to 0:0 (mode 0100) on receive.
+  chown 1000:1000 "${LXD_DIR}/storage-pools/dir/containers/c-dev"
+
+  lxc_remote storage volume copy l1:dir/vol-dev l2:dir/vol-dev
+  lxc_remote copy l1:c-dev l2:c-dev -s dir
+  [ "$(stat -c '%u:%g %a' "${lxd2_dir}/storage-pools/dir/containers/c-dev")" = "0:0 100" ]
+  lxc_remote query "l2:/1.0/instances/c-dev/files?path=/root" | jq --exit-status 'any(. == "whiteout") and any(. == "pipe") and any(. == "abs-sym")'
+
+  lxc_remote storage volume attach l2:dir vol-dev c-dev /mnt
+  lxc_remote start l2:c-dev
+  [ "$(lxc_remote exec l2:c-dev -- stat -c '%F %t:%T' /mnt/whiteout)" = "character special file 0:0" ]
+  [ "$(lxc_remote exec l2:c-dev -- stat -c '%F' /mnt/pipe)" = "fifo" ]
+  [ "$(lxc_remote exec l2:c-dev -- readlink /mnt/abs-sym)" = "/proc/self/mounts" ]
+  [ "$(lxc_remote exec l2:c-dev -- readlink /root/abs-sym)" = "/proc/self/mounts" ]
+  lxc_remote delete -f l1:c-dev l2:c-dev
+  lxc_remote storage volume delete l1:dir vol-dev
+  lxc_remote storage volume delete l2:dir vol-dev
+  lxc_remote storage delete l1:dir
+  lxc_remote storage delete l2:dir
 
   # Test optimized refresh
   lxc_remote init testimage l1:c1
@@ -599,6 +814,23 @@ migration() {
   lxc_remote rm -f l1:c1
   lxc_remote rm -f l2:c1
 
+  sub_test "Migration refuses an oversized control message"
+
+  (
+    cd lxd-client || return
+    # Use -buildvcs=false here to prevent git complaining about untrusted directory when tests are run as root.
+    go build -v -buildvcs=false ./...
+  )
+
+  # The peer sends one control message larger than the migration read limit. The
+  # source daemon must refuse it instead of reading it whole, and stay healthy.
+  lxc init testimage oversized
+  ./lxd-client/lxd-client migrate-oversized oversized | grep -xF "Oversized migration message rejected by the size limit; daemon healthy"
+
+  # The daemon still serves the API after the refusal.
+  lxc info oversized >/dev/null
+  lxc delete oversized
+
   if ! command -v criu >/dev/null 2>&1; then
     echo "==> SKIP: live migration with CRIU (missing binary)"
     return
@@ -640,4 +872,34 @@ migration() {
   lxc_remote delete --force l1:migratee
   lxc_remote delete --force l2:migratee
   lxc_remote delete --force l1:migratee-new-name
+}
+
+# migration_secrets checks that the websocket secrets of a migration operation reach only the creator of the operation.
+migration_secrets() {
+  sub_test "Migration websocket secrets stay out of events and operation queries"
+
+  lxc_remote init testimage l1:secrets
+
+  local monfile="${TEST_DIR}/migration-secrets.jsonl"
+  lxc monitor --type=operation --format=json > "${monfile}" &
+  local mon_pid=$!
+  # Give the monitor a moment to connect.
+  sleep 1
+
+  # The create response carries the connection secrets to the creator.
+  local created op_id
+  created="$(lxc query -X POST /1.0/instances/secrets -d '{\"migration\": true}')"
+  op_id="$(echo "${created}" | jq --exit-status -r '.id')"
+  echo "${created}" | jq --exit-status '.class == "websocket" and (.metadata.control | type == "string") and (.metadata.fs | type == "string")'
+
+  # Operation queries and operation events do not carry the secrets.
+  secrets_check_operation "${op_id}" "${monfile}" '["control","fs","criu"]'
+
+  # The source waits 10 seconds for a control connection that never comes. Cancel the operation when it still runs,
+  # then wait for it to end.
+  lxc query -X DELETE "/1.0/operations/${op_id}" || true
+  lxc query "/1.0/operations/${op_id}/wait?timeout=30" > /dev/null || true
+  kill -9 "${mon_pid}" || true
+  rm -f "${monfile}"
+  lxc_remote delete l1:secrets
 }

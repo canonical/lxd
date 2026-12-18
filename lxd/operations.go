@@ -176,10 +176,14 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 
 	var body *api.Operation
 
+	// Check if the caller is sufficiently privileged to view operation secrets. This is only for admins
+	// (unrestricted clients), which is the equivalent of can_edit on server.
+	canViewSecrets := s.Authorizer.UserIsAdmin(r)
+
 	// First check if the query is for a local operation from this node
 	op, err := operations.OperationGetInternal(id)
 	if err == nil {
-		_, body, err = op.Render()
+		_, body, err = op.RenderForCaller(canViewSecrets)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -189,6 +193,7 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 
 	// Then check if the query is from an operation on another node, and, if so, forward it
 	var address string
+	var opType operationtype.Type
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		filter := dbCluster.OperationFilter{UUID: &id}
 		ops, err := dbCluster.GetOperations(ctx, tx.Tx(), filter)
@@ -207,6 +212,7 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 		operation := ops[0]
 
 		address = operation.NodeAddress
+		opType = operation.Type
 		return nil
 	})
 	if err != nil {
@@ -218,7 +224,16 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	return response.ForwardedResponse(client, r)
+	// The forwarded request is handled by the other member as a request from an admin (the cluster certificate is
+	// used), and older members may not redact secrets at all. Apply the same redaction as for local operations.
+	body, _, err = client.GetOperation(id)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	operations.RedactSecrets(body, opType, canViewSecrets)
+
+	return response.SyncResponse(true, body)
 }
 
 // swagger:operation DELETE /1.0/operations/{id} operations operation_delete
@@ -480,6 +495,10 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 		projectName = api.ProjectDefaultName
 	}
 
+	// Check if the caller is sufficiently privileged to view operation secrets. This is only for admins
+	// (unrestricted clients), which is the equivalent of can_edit on server.
+	canViewSecrets := s.Authorizer.UserIsAdmin(r)
+
 	localOperationURLs := func() (shared.Jmap, error) {
 		// Get all the operations.
 		localOps := operations.Clone()
@@ -504,7 +523,10 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 		return body, nil
 	}
 
-	localOperations := func() (shared.Jmap, error) {
+	// When withTokenSecrets is true, the secrets of token operations are kept so that other cluster members can validate
+	// tokens that were created on this member. This must only be used for cluster notifications, as the receiving member
+	// is responsible for redacting secrets before returning operations to the caller.
+	localOperations := func(withTokenSecrets bool) (shared.Jmap, error) {
 		// Get all the operations.
 		localOps := operations.Clone()
 
@@ -522,7 +544,14 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 				body[status] = make([]*api.Operation, 0)
 			}
 
-			_, op, err := v.Render()
+			var op *api.Operation
+			var err error
+			if withTokenSecrets {
+				_, op, err = v.RenderWithTokenSecrets()
+			} else {
+				_, op, err = v.RenderForCaller(canViewSecrets)
+			}
+
 			if err != nil {
 				return nil, err
 			}
@@ -538,7 +567,7 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 		// Only return the local data.
 		if recursion {
 			// Recursive queries.
-			body, err := localOperations()
+			body, err := localOperations(true)
 			if err != nil {
 				return response.InternalError(err)
 			}
@@ -560,7 +589,7 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 	var err error
 
 	if recursion {
-		md, err = localOperations()
+		md, err = localOperations(false)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -579,6 +608,9 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 	// Get all nodes with running operations in this project.
 	var membersWithOps []string
 	var members []db.NodeInfo
+
+	// Map of operation UUID to operation type, used to redact secrets from operations of other members.
+	opTypes := make(map[string]operationtype.Type)
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 
@@ -595,6 +627,17 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 		members, err = tx.GetNodes(ctx)
 		if err != nil {
 			return fmt.Errorf("Failed getting cluster members: %w", err)
+		}
+
+		if recursion {
+			dbOps, err := dbCluster.GetOperations(ctx, tx.Tx())
+			if err != nil {
+				return fmt.Errorf("Failed getting operations: %w", err)
+			}
+
+			for _, dbOp := range dbOps {
+				opTypes[dbOp.UUID] = dbOp.Type
+			}
 		}
 
 		return nil
@@ -656,6 +699,11 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 			op := o // Local var for pointer.
 			status := strings.ToLower(op.Status)
 
+			// Other members return token secrets in response to cluster notifications, and older members may
+			// not redact secrets at all. Apply the same redaction as for local operations.
+			// Operations that are not found in the database have an unknown type, so their secrets are removed.
+			operations.RedactSecrets(&op, opTypes[op.ID], canViewSecrets)
+
 			_, ok := md[status]
 			if !ok {
 				if recursion {
@@ -677,6 +725,8 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 }
 
 // operationsGetByType gets all operations for a project and type.
+// The secrets of token operations are included for token validation, so the returned operations must not be returned
+// to API callers.
 func operationsGetByType(s *state.State, r *http.Request, projectName string, opType operationtype.Type) ([]*api.Operation, error) {
 	ops := make([]*api.Operation, 0)
 
@@ -686,7 +736,8 @@ func operationsGetByType(s *state.State, r *http.Request, projectName string, op
 			continue
 		}
 
-		_, apiOp, err := op.Render()
+		// Token secrets are required for token validation.
+		_, apiOp, err := op.RenderWithTokenSecrets()
 		if err != nil {
 			return nil, fmt.Errorf("Failed converting local operation %q to API representation: %w", op.ID(), err)
 		}

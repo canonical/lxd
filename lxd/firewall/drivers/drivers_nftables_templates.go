@@ -181,13 +181,22 @@ table {{.family}} {{.namespace}} {
 // Nftables doesn't support the equivalent of "arp saddr" and "arp saddr ether" at this time so in order to filter
 // NDP advertisements that come from the genuine Ethernet MAC address but have a spoofed NDP source MAC/IP address
 // we need to use manual header offset extraction. This also drops IPv6 router advertisements from instance.
+// A DHCP client packet whose BOOTP chaddr is not the instance MAC is also dropped, so an instance
+// cannot release or alter another instance's DHCP lease or DNS name by forging the chaddr.
 // If IP filtering is enabled, this also drops unwanted ethernet frames.
+// Drop spoofed Ethernet source MACs in prerouting before the bridge FDB can learn them.
 var nftablesInstanceBridgeFilter = template.Must(template.New("nftablesInstanceBridgeFilter").Parse(`
+chain prert{{.chainSeparator}}{{.deviceLabel}} {
+	type filter hook prerouting priority -300; policy accept;
+	iifname "{{.hostName}}" ether saddr != {{.hwAddr}} drop
+}
+
 chain in{{.chainSeparator}}{{.deviceLabel}} {
 	type filter hook input priority -200; policy accept;
 	iifname "{{.hostName}}" ether saddr != {{.hwAddr}} drop
 	iifname "{{.hostName}}" ether type arp arp saddr ether != {{.hwAddr}} drop
 	iifname "{{.hostName}}" ether type ip6 icmpv6 type 136 @nh,528,48 != {{.hwAddrHex}} drop
+	iifname "{{.hostName}}" ether type ip udp dport 67 @th,288,48 != {{.hwAddrHex}} drop
 	{{if .ipv4Nets -}}
 	iifname "{{.hostName}}" ether type ip ip saddr 0.0.0.0 ip daddr 255.255.255.255 udp dport 67 accept
 	{{range .ipv4Nets -}}
@@ -221,9 +230,9 @@ chain in{{.chainSeparator}}{{.deviceLabel}} {
 
 chain fwd{{.chainSeparator}}{{.deviceLabel}} {
 	type filter hook forward priority -200; policy accept;
-	iifname "{{.hostName}}" ether saddr != {{.hwAddr}} drop
 	iifname "{{.hostName}}" ether type arp arp saddr ether != {{.hwAddr}} drop
 	iifname "{{.hostName}}" ether type ip6 icmpv6 type 136 @nh,528,48 != {{.hwAddrHex}} drop
+	iifname "{{.hostName}}" ether type ip udp dport 67 @th,288,48 != {{.hwAddrHex}} drop
 	{{if .ipv4Nets -}}
 	{{range .ipv4Nets -}}
 	iifname "{{$.hostName}}" ether type arp arp saddr ip {{.}} accept
@@ -251,6 +260,16 @@ chain fwd{{.chainSeparator}}{{.deviceLabel}} {
 	iifname "{{.hostName}}" ether type != {arp, ip, ip6} drop
 	{{- end}}
 }
+`))
+
+// nftablesInstanceBridgeFilterIngress drops spoofed Ethernet source MACs on ingress to the host interface.
+// This runs before the bridge, so also covers link-local frames that the bridge learns from without passing
+// them through its prerouting hook. The chain is flushed so that applying it again does not add a duplicate rule.
+var nftablesInstanceBridgeFilterIngress = template.Must(template.New("nftablesInstanceBridgeFilterIngress").Parse(`
+add table netdev {{.namespace}}
+add chain netdev {{.namespace}} {{.chainName}} { type filter hook ingress device "{{.hostName}}" priority -300 ; policy accept ; }
+flush chain netdev {{.namespace}} {{.chainName}}
+add rule netdev {{.namespace}} {{.chainName}} ether saddr != {{.hwAddr}} drop
 `))
 
 // nftablesInstanceRPFilter defines the rules to perform reverse path filtering.

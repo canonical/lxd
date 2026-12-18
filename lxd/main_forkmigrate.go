@@ -62,6 +62,9 @@ func (c *cmdForkmigrate) Run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// Discard any config liblxc loaded from the (untrusted) instance volume.
+	d.ClearConfig()
+
 	err = d.LoadConfigFile(configPath)
 	if err != nil {
 		return fmt.Errorf("Failed loading config file %q: %w", configPath, err)

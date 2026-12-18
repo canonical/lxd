@@ -31,11 +31,22 @@ test_exec() {
   sleep 1
   lxc query  /1.0/operations/"${opID}" | jq .metadata.return | grep -F "127"
 
+  sub_test "Non-recorded exec output does not reach host log files"
+  opID="$(lxc query -X POST -d '{\"command\":[\"sh\",\"-c\",\"echo EXEC_STDOUT_LEAK; echo EXEC_STDERR_LEAK >&2\"],\"record-output\":false}' /1.0/instances/x1/exec | jq --raw-output --exit-status .id)"
+  lxc query "/1.0/operations/${opID}/wait" | jq --exit-status '.metadata.return == 0'
+  if grep -rF -e EXEC_STDOUT_LEAK -e EXEC_STDERR_LEAK "${LXD_DIR}/logs/x1/"; then
+    echo "ERROR: Non-recorded exec output was written to the instance log files"
+    exit 1
+  fi
+
   echo "hello" | lxc exec x1 -- tee /root/foo1
   opID=$(lxc query -X POST -d '{\"command\":[\"cat\",\"/root/foo1\"],\"record-output\":true}' /1.0/instances/x1/exec | jq -r .id)
   sleep 1
   stdOutURL=$(lxc query  /1.0/operations/"${opID}" | jq '.metadata.output["1"]')
   lxc query "${stdOutURL}" | grep -F "hello"
+
+  exec_secrets
+  exec_args
 
   lxc stop "${name}" --force
   lxc delete "${name}"
@@ -114,4 +125,121 @@ test_exec_exit_code() {
   wait $!
 
   lxc delete --force x1
+}
+
+# exec_args checks that forkexec arguments reach the instance intact and stay off the host command line.
+exec_args() {
+  # Call the lxc binary directly as the lxc shell wrapper evaluates its arguments, which expands variables, strips
+  # quotes and rewrites every "--" argument.
+  local lxc_bin
+  lxc_bin="$(unset -f lxc; command -v lxc)"
+
+  sub_test "Exec environment values with special characters round-trip"
+  local value
+  value="$(printf 'a=b;c#d [e]\n  f  ')"
+  # shellcheck disable=SC2016
+  [ "$("${lxc_bin}" exec x1 --env "FOO=${value}" -- sh -c 'printf %s "${FOO}"')" = "${value}" ]
+
+  sub_test "Exec command arguments containing -- and empty strings are preserved"
+  [ "$("${lxc_bin}" exec x1 -- printf '%s|' a -- '' b)" = "a|--||b|" ]
+
+  sub_test "Exec cwd, user and group are honored"
+  [ "$("${lxc_bin}" exec x1 --cwd /root -- pwd)" = "/root" ]
+  [ "$("${lxc_bin}" exec x1 --user 1234 --group 5678 -- id -u)" = "1234" ]
+  [ "$("${lxc_bin}" exec x1 --user 1234 --group 5678 -- id -g)" = "5678" ]
+
+  sub_test "Exec handles large multi-page argument payloads"
+  # The payload must stay within the kernel execve limits that still apply inside the instance.
+  # Build the payload and run `lxc exec` in a subshell with xtrace disabled so the 1 MiB arguments
+  # are not dumped to test logs while keeping tracing intact in the parent shell.
+  local total_len
+  total_len="$(
+    { set +x; } 2>/dev/null
+    chunk="$(head -c 65536 /dev/zero | tr '\0' 'x')"
+    env_args=()
+    for i in $(seq 16); do
+      env_args+=(--env "BIG${i}=${chunk}")
+    done
+
+    # shellcheck disable=SC2016
+    "${lxc_bin}" exec x1 "${env_args[@]}" -- sh -c 'n=0; for i in $(seq 16); do eval "n=\$((n + \${#BIG${i}}))"; done; printf %s "${n}"'
+  )"
+  [ "${total_len}" = "1048576" ]
+
+  sub_test "Exec environment and command are not exposed in the forkexec command line"
+  local secret
+  secret="secret-$(< /proc/sys/kernel/random/uuid)"
+  "${lxc_bin}" exec x1 --env "SECRET=${secret}" -- sh -c 'sleep 10' "${secret}" &
+  local exec_pid=$!
+
+  local lxd_pid
+  lxd_pid="$(cat "${LXD_DIR}/lxd.pid")"
+
+  local forkexec_pids=""
+  for _ in $(seq 50); do
+    forkexec_pids="$(pgrep -P "${lxd_pid}" -f '(^|/)lxd forkexec x1 ' || true)"
+    [ -n "${forkexec_pids}" ] && break
+    sleep 0.1
+  done
+
+  if [ -z "${forkexec_pids}" ]; then
+    echo "ERROR: forkexec process not found"
+    exit 1
+  fi
+
+  local pid
+  for pid in ${forkexec_pids}; do
+    # Only "forkexec" and its seven positional arguments may follow argv[0].
+    [ "$(tr -cd '\0' < "/proc/${pid}/cmdline" | wc -c)" = "9" ]
+    [ "$(tr '\0' '\n' < "/proc/${pid}/cmdline" | sed -n 2p)" = "forkexec" ]
+    if tr '\0' '\n' < "/proc/${pid}/cmdline" | grep -xF -e "--" -e "env" -e "cmd" >/dev/null; then
+      echo "ERROR: env or cmd section found in forkexec command line"
+      exit 1
+    fi
+
+    if tr '\0' '\n' < "/proc/${pid}/cmdline" | grep -F "${secret}" >/dev/null; then
+      echo "ERROR: secret found in forkexec command line"
+      exit 1
+    fi
+  done
+
+  wait "${exec_pid}"
+
+  sub_test "Exec rejects arguments containing NUL bytes"
+  ! "${lxc_bin}" query -X POST --wait /1.0/instances/x1/exec -d '{"command":["echo","foo\u0000bar"]}' || false
+  ! "${lxc_bin}" query -X POST --wait /1.0/instances/x1/exec -d '{"command":["echo","ok"],"environment":{"FOO":"bar\u0000baz"}}' || false
+
+  sub_test "Exec arguments are passed intact to privileged containers"
+  # Privileged containers use LXC_MEMFD_REXEC, so forkexec is re-executed before parsing its arguments.
+  lxc config set x1 security.privileged=true
+  lxc restart x1 --force
+  # shellcheck disable=SC2016
+  [ "$("${lxc_bin}" exec x1 --env "FOO=${value}" -- sh -c 'printf %s "${FOO}"')" = "${value}" ]
+  [ "$("${lxc_bin}" exec x1 -- printf '%s|' a -- '' b)" = "a|--||b|" ]
+  lxc config unset x1 security.privileged
+  lxc restart x1 --force
+}
+# exec_secrets checks that the websocket secrets of an exec operation reach only the creator of the operation.
+exec_secrets() {
+  sub_test "Exec websocket secrets stay out of events and operation queries"
+
+  local monfile="${TEST_DIR}/exec-secrets.jsonl"
+  lxc monitor --type=operation --format=json > "${monfile}" &
+  local mon_pid=$!
+  # Give the monitor a moment to connect.
+  sleep 1
+
+  # The create response carries the connection secrets to the creator.
+  local created op_id
+  created="$(lxc query -X POST /1.0/instances/x1/exec -d '{\"command\":[\"true\"],\"wait-for-websocket\":true,\"interactive\":false}')"
+  op_id="$(echo "${created}" | jq --exit-status -r '.id')"
+  echo "${created}" | jq --exit-status '.class == "websocket" and (.metadata.fds.control | type == "string") and (.metadata.fds["0"] | type == "string")'
+
+  # Operation queries and operation events do not carry the secrets.
+  secrets_check_operation "${op_id}" "${monfile}" '["fds"]'
+
+  # The exec waits 5 seconds for websocket connections that never come, then it ends.
+  lxc query "/1.0/operations/${op_id}/wait?timeout=30" > /dev/null || true
+  kill -9 "${mon_pid}" || true
+  rm -f "${monfile}"
 }

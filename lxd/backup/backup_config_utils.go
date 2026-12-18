@@ -13,6 +13,7 @@ import (
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/osarch"
 )
@@ -70,7 +71,8 @@ func ConfigToInstanceDBArgs(state *state.State, c *config.Config, projectName st
 
 // ParseConfigYamlFile reads and decodes the backup.yaml file within root into a Config.
 func ParseConfigYamlFile(root *os.Root) (*config.Config, error) {
-	data, err := root.ReadFile("backup.yaml")
+	// The file may come from an untrusted source. It must be a regular file (no symlink, FIFO or device).
+	data, err := filesystem.ReadRegularFileNoFollowInRoot(root, "backup.yaml")
 	if err != nil {
 		return nil, err
 	}

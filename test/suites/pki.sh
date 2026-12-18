@@ -30,8 +30,10 @@ EOF
         echo "lxd" | ./easyrsa build-ca nopass
         ./easyrsa gen-crl
         ./easyrsa build-client-full restricted nopass
+        ./easyrsa build-client-full restricted-new nopass
         ./easyrsa build-client-full unrestricted nopass
         ./easyrsa build-client-full ca-trusted nopass
+        ./easyrsa build-client-full metrics-ca nopass
         ./easyrsa build-client-full prior-revoked nopass
         mkdir keys
         cp pki/private/* keys/
@@ -40,6 +42,19 @@ EOF
         echo "yes" | ./easyrsa revoke prior-revoked
         ./easyrsa gen-crl
         cp pki/crl.pem keys/
+
+        # easy-rsa cannot issue a CRL that is already expired, so use openssl directly.
+        cat << EOF > crl.cnf
+[ca]
+default_ca = lxd
+[lxd]
+database = ${TEST_DIR}/pki/pki/index.txt
+default_md = sha256
+crl_extensions = crl_ext
+[crl_ext]
+authorityKeyIdentifier = keyid:always
+EOF
+        openssl ca -config crl.cnf -gencrl -keyfile pki/private/ca.key -cert pki/ca.crt -crl_lastupdate 20200101000000Z -crl_nextupdate 20200102000000Z -out keys/crl-expired.pem
     fi
   )
 
@@ -92,6 +107,29 @@ EOF
     lxc_remote info pki-lxd: | grep -F 'core.https_address'
     curl -s --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0" | jq -e '.metadata.config."core.https_address"'
 
+    sub_test "Verify an expired CRL rejects a trusted client certificate that it does not list"
+
+    # Restart LXD with the expired CRL.
+    shutdown_lxd "${LXD5_DIR}"
+    cp "${TEST_DIR}/pki/keys/crl-expired.pem" "${LXD5_DIR}/ca.crl"
+    respawn_lxd "${LXD5_DIR}" true
+
+    lxc_remote info pki-lxd: | grep -F 'auth: untrusted'
+    ! lxc_remote ls pki-lxd: || false
+    curl -s --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0/instances" | jq --exit-status '.error == "not authorized"'
+
+    # The warning is not repeated for every rejected request.
+    [ "$(grep -cF 'certificate revocation list is outside of its validity period' "${LXD5_DIR}/lxd.log")" = 1 ]
+
+    # The local unix socket is not affected.
+    LXD_DIR="${LXD5_DIR}" lxc query /1.0 | jq --exit-status '.auth == "trusted"'
+
+    # Restart LXD with the current CRL to restore access.
+    shutdown_lxd "${LXD5_DIR}"
+    cp "${TEST_DIR}/pki/keys/crl.pem" "${LXD5_DIR}/ca.crl"
+    respawn_lxd "${LXD5_DIR}" true
+    [ "$(lxc_remote config get pki-lxd: core.https_address)" = "${LXD5_ADDR}" ]
+
     # Revoke the client certificate
     cd "${TEST_DIR}/pki" && "${TEST_DIR}/pki/easyrsa" --batch revoke unrestricted keyCompromise && "${TEST_DIR}/pki/easyrsa" gen-crl && cd -
 
@@ -140,6 +178,22 @@ EOF
     # The certificate was restricted, so should not be able to view server config even though `core.trust_ca_certificates` is now enabled.
     ! lxc_remote info pki-lxd: | grep -F 'core.https_address' || false
     ! curl -s --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0" | jq -e '.metadata.config."core.https_address"' || false
+
+    # A restricted CA-signed client must not delete its own trust store entry to escape its restrictions and be
+    # re-authenticated as an unrestricted client via `core.trust_ca_certificates` (GHSA-q3xj-r9qq-p638).
+    fingerprint="$(cert_fingerprint "${LXD_CONF}/client.crt")"
+    ! lxc_remote config trust remove "pki-lxd:${fingerprint}" || false
+    LXD_DIR="${LXD5_DIR}" lxc config trust list --format csv | grep -F "client,foo,restricted,$(printf '%.12s' "${fingerprint}")"
+    # Presenting the same certificate directly must still not grant unrestricted access.
+    ! curl -s --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0" | jq --exit-status '.metadata.config."core.https_address"' || false
+
+    # Nor must it replace the certificate of its own trust store entry with another CA-signed certificate, which would
+    # remove the current certificate from the trust store the same as deleting the entry (GHSA-q3xj-r9qq-p638).
+    ! lxc_remote query -X PATCH "pki-lxd:/1.0/certificates/${fingerprint}" --data "$(jq --exit-status --null-input --arg cert "$(< "${TEST_DIR}/pki/keys/restricted-new.crt")" '{certificate: $cert}')" || false
+    LXD_DIR="${LXD5_DIR}" lxc config trust list --format csv | grep -F "client,foo,restricted,$(printf '%.12s' "${fingerprint}")"
+    ! curl -s --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0" | jq --exit-status '.metadata.config."core.https_address"' || false
+    # An update that keeps the current certificate is still allowed.
+    lxc_remote query -X PATCH "pki-lxd:/1.0/certificates/${fingerprint}" --data '{}'
 
     # Revoke the client certificate
     cd "${TEST_DIR}/pki" && "${TEST_DIR}/pki/easyrsa" --batch revoke restricted keyCompromise && "${TEST_DIR}/pki/easyrsa" gen-crl && cd -
@@ -222,6 +276,31 @@ EOF
 
     # Remove remote.
     lxc remote remove pki-lxd
+
+    ### CA signed metrics certificate with `core.trust_ca_certificates` enabled (GHSA-q3xj-r9qq-p638).
+
+    # A metrics certificate is only allowed to reach the `/1.0/metrics` route. With `core.trust_ca_certificates`
+    # enabled, the CA signature must not promote it to an unrestricted client on other routes.
+
+    # Set up the client config.
+    cp "${TEST_DIR}/pki/keys/metrics-ca.crt" "${LXD_CONF}/client.crt"
+    cp "${TEST_DIR}/pki/keys/metrics-ca.key" "${LXD_CONF}/client.key"
+    cat "${LXD_CONF}/client.crt" "${LXD_CONF}/client.key" > "${LXD_CONF}/client.pem"
+    fingerprint="$(cert_fingerprint "${LXD_CONF}/client.crt")"
+
+    # Add the CA-signed certificate to the trust store as a metrics certificate.
+    LXD_DIR="${LXD5_DIR}" lxc config trust add "${LXD_CONF}/client.crt" --type=metrics
+    LXD_DIR="${LXD5_DIR}" lxc config trust list --format csv | grep -E "^metrics,.*,$(printf '%.12s' "${fingerprint}"),"
+
+    # The metrics certificate can reach the metrics endpoint.
+    [ "$(curl -s -o /dev/null -w "%{http_code}" --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0/metrics")" = "200" ]
+
+    # But it must not be authenticated as an unrestricted client on a non-metrics route, despite the CA signature and
+    # `core.trust_ca_certificates` being enabled. It is untrusted there.
+    curl -s --cert "${LXD_CONF}/client.pem" --cacert "${LXD5_DIR}/server.crt" "https://${LXD5_ADDR}/1.0" | jq --exit-status '.metadata.auth == "untrusted"'
+
+    # Cleanup.
+    LXD_DIR="${LXD5_DIR}" lxc config trust remove "${fingerprint}"
 
     ### CA signed certificate that has been revoked prior to connecting to LXD.
     # `core.trust_ca_certificates` is currently enabled.

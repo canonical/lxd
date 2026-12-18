@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
@@ -15,16 +16,8 @@ import (
 )
 
 func doProfileUpdate(s *state.State, p api.Project, profileName string, id int64, profile *api.Profile, req api.ProfilePut) error {
-	// Check project limits.
-	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowProfileUpdate(tx, p.Name, profileName, req)
-	})
-	if err != nil {
-		return err
-	}
-
 	// Quick checks.
-	err = instance.ValidConfig(s.OS, req.Config, false, instancetype.Any)
+	err := instance.ValidConfig(s.OS, req.Config, false, instancetype.Any)
 	if err != nil {
 		return err
 	}
@@ -79,6 +72,33 @@ func doProfileUpdate(s *state.State, p api.Project, profileName string, id int64
 
 	// Update the database.
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// Check project limits and restrictions for the profile's own project and for every
+		// project whose instances inherit the profile. A profile can be shared by instances
+		// across projects with different restrictions, so the proposed configuration must satisfy
+		// each affected project's restrictions, not just those of the profile's own project. The
+		// validation and the write stay in one transaction, so a concurrent profile attachment or
+		// project restriction change cannot bypass the check.
+		projectInstNames, err := tx.GetInstancesWithProfile(ctx, p.Name, profileName)
+		if err != nil {
+			return err
+		}
+
+		affectedProjects := []string{p.Name}
+		for instProject := range projectInstNames {
+			if instProject != p.Name {
+				affectedProjects = append(affectedProjects, instProject)
+			}
+		}
+
+		slices.Sort(affectedProjects)
+
+		for _, projectName := range affectedProjects {
+			err = project.AllowProfileUpdate(tx, projectName, profileName, req)
+			if err != nil {
+				return err
+			}
+		}
+
 		devices, err := cluster.APIToDevices(req.Devices)
 		if err != nil {
 			return err
@@ -206,6 +226,33 @@ func doProfileUpdateInstance(s *state.State, args db.InstanceArgs, p api.Project
 	profiles, err := s.DB.Cluster.GetProfiles(args.Project, profileNames)
 	if err != nil {
 		return err
+	}
+
+	// The instance data was queried some time ago. Refresh the instance's own settings so that concurrent
+	// changes are not reverted, while keeping the old profile config for detecting the profile changes.
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		dbInst, err := cluster.GetInstance(ctx, tx.Tx(), args.Project, args.Name)
+		if err != nil {
+			return err
+		}
+
+		freshArgs, err := tx.InstancesToInstanceArgs(ctx, false, *dbInst)
+		if err != nil {
+			return err
+		}
+
+		fresh := freshArgs[dbInst.ID]
+		args.ID = fresh.ID
+		args.Architecture = fresh.Architecture
+		args.Config = fresh.Config
+		args.Description = fresh.Description
+		args.Devices = fresh.Devices
+		args.Ephemeral = fresh.Ephemeral
+
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("Failed refreshing instance %q in project %q: %w", args.Name, args.Project, err)
 	}
 
 	// Load the instance using the old profile config.

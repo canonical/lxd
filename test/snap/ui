@@ -97,7 +97,12 @@ sed -i '/trace:/a\
     ],
 ' playwright.config.ts
 # configure lxd for test suite that expects these settings
-lxc storage create default zfs
+poolDriver="zfs"
+if ! hasSupportedStorageDriver "${poolDriver}"; then
+  echo "${LXD_SNAP_CHANNEL} does not support ${poolDriver} on this kernel, falling back to btrfs"
+  poolDriver="btrfs"
+fi
+lxc storage create default "${poolDriver}"
 lxc profile device add default root disk path=/ pool=default
 lxc network create local-network
 lxc profile device add default eth0 nic network=local-network

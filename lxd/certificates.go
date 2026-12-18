@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rsa"
 	"crypto/x509"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -372,8 +374,9 @@ func clusterMemberJoinTokenValid(s *state.State, r *http.Request, projectName st
 }
 
 // certificateTokenValid searches for certificate token that matches the add token provided.
-// Returns matching operation if found and cancels the operation, otherwise returns nil.
-func certificateTokenValid(s *state.State, r *http.Request, addToken *api.CertificateAddToken) (*api.Operation, error) {
+// If an operation is found it is cancelled and the request metadata is returned. If no operation is found then a nil value
+// is returned. An error is only returned if an internal error occurs, or if a token is found but is not valid.
+func certificateTokenValid(s *state.State, r *http.Request, addToken *api.CertificateAddToken) (*api.CertificatesPost, error) {
 	ops, err := operationsGetByType(s, r, api.ProjectDefaultName, operationtype.CertificateAddToken)
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting certificate token operations: %w", err)
@@ -413,7 +416,32 @@ func certificateTokenValid(s *state.State, r *http.Request, addToken *api.Certif
 			}
 		}
 
-		return foundOp, nil
+		// Certificate add tokens must have a request field in the metadata.
+		tokenReqAny, ok := foundOp.Metadata["request"]
+		if !ok {
+			return nil, fmt.Errorf(`Missing "request" key in certificate add operation data`)
+		}
+
+		tokenReq, ok := tokenReqAny.(api.CertificatesPost)
+		if !ok {
+			// If the operation is running on another member, the returned metadata will have been unmarshalled
+			// into a map[string]any. Rather than wrangling type assertions, just marshal and unmarshal the data into
+			// the correct type.
+			buf := bytes.NewBuffer(nil)
+			err := json.NewEncoder(buf).Encode(tokenReqAny)
+			if err != nil {
+				return nil, fmt.Errorf("Bad certificate add operation data: %w", err)
+			}
+
+			err = json.NewDecoder(buf).Decode(&tokenReq)
+			if err != nil {
+				return nil, fmt.Errorf("Bad certificate add operation data: %w", err)
+			}
+
+			foundOp.Metadata["request"] = tokenReq
+		}
+
+		return &tokenReq, nil
 	}
 
 	// No operation found.
@@ -568,18 +596,13 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 			joinToken, err := shared.CertificateTokenDecode(req.Password)
 			if err == nil {
 				// If so then check there is a matching join operation.
-				joinOp, err := certificateTokenValid(s, r, joinToken)
+				tokenReq, err := certificateTokenValid(s, r, joinToken)
 				if err != nil {
 					return response.InternalError(fmt.Errorf("Failed during search for certificate add token operation: %w", err))
 				}
 
-				if joinOp == nil {
+				if tokenReq == nil {
 					return response.Forbidden(fmt.Errorf("No matching certificate add operation found"))
-				}
-
-				tokenReq, ok := joinOp.Metadata["request"].(api.CertificatesPost)
-				if !ok {
-					return response.InternalError(fmt.Errorf("Bad certificate add operation data"))
 				}
 
 				// Create a new request from the token data as the user isn't allowed to override anything.
@@ -994,7 +1017,8 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 		// In order to prevent possible future security issues, the certificate information is
 		// reset in case a non-admin user is performing the update.
 		certProjects := req.Projects
-		if !s.Authorizer.UserIsAdmin(r) {
+		userIsAdmin := s.Authorizer.UserIsAdmin(r)
+		if !userIsAdmin {
 			if r.TLS == nil {
 				response.Forbidden(fmt.Errorf("Cannot update certificate information"))
 			}
@@ -1063,10 +1087,50 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 			if err != nil {
 				return response.BadRequest(err)
 			}
+
+			if dbCert.Fingerprint != dbInfo.Fingerprint {
+				err = certificateValidateRemoval(s, r)
+				if err != nil {
+					return response.SmartError(err)
+				}
+			}
 		}
 
 		// Update the database record.
-		err = s.DB.UpdateCertificate(context.Background(), dbInfo.Fingerprint, dbCert, certProjects)
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			// A caller that is not an administrator writes back the restricted flag, name and projects that were
+			// read in an earlier transaction. An administrator could have changed them in the meantime, and writing
+			// back the stale copy would silently revert that change and let a restricted client escape its
+			// restriction. Re-read the record inside this transaction and reject the request if any of them
+			// changed, rather than reverting the administrator's change.
+			if !userIsAdmin {
+				current, err := dbCluster.GetCertificate(ctx, tx.Tx(), dbInfo.Fingerprint)
+				if err != nil {
+					return err
+				}
+
+				currentInfo, err := current.ToAPI(ctx, tx.Tx())
+				if err != nil {
+					return err
+				}
+
+				if currentInfo.Restricted != dbInfo.Restricted || currentInfo.Name != dbInfo.Name || !slices.Equal(currentInfo.Projects, dbInfo.Projects) {
+					return api.StatusErrorf(http.StatusConflict, "Certificate was modified concurrently, please retry")
+				}
+			}
+
+			id, err := dbCluster.GetCertificateID(ctx, tx.Tx(), dbInfo.Fingerprint)
+			if err != nil {
+				return err
+			}
+
+			err = dbCluster.UpdateCertificate(ctx, tx.Tx(), dbInfo.Fingerprint, dbCert)
+			if err != nil {
+				return err
+			}
+
+			return dbCluster.UpdateCertificateProjects(ctx, tx.Tx(), int(id), certProjects)
+		})
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -1164,6 +1228,11 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 			}
 		}
 
+		err = certificateValidateRemoval(s, r)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			// Perform the delete with the expanded fingerprint.
 			return dbCluster.DeleteCertificate(ctx, tx.Tx(), certInfo.Fingerprint)
@@ -1213,6 +1282,22 @@ func certificateValidate(cert *x509.Certificate) error {
 		if pubKey.Size()*8 < 2048 {
 			return fmt.Errorf("RSA key is too weak (minimum of 2048bit)")
 		}
+	}
+
+	return nil
+}
+
+// certificateValidateRemoval checks whether the caller may delete a certificate, or replace it with another one.
+// While core.trust_ca_certificates is enabled, a CA-signed certificate that is not in the trust store authenticates as
+// an unrestricted client, so removing one grants its holder admin access. That requires permission to edit the server
+// configuration, the same permission that enables core.trust_ca_certificates.
+func certificateValidateRemoval(s *state.State, r *http.Request) error {
+	if !s.GlobalConfig.TrustCACertificates() {
+		return nil
+	}
+
+	if !s.Authorizer.UserIsAdmin(r) {
+		return api.StatusErrorf(http.StatusForbidden, "The certificate can only be deleted or replaced by a client that can edit the server configuration while core.trust_ca_certificates is enabled")
 	}
 
 	return nil

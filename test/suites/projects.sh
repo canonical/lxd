@@ -899,6 +899,27 @@ test_projects_restrictions() {
   ! lxc profile device add default eth0 nic nictype=bridge parent=netManaged || false
   ! lxc profile device add default eth0 nic nictype=bridge parent=netUnmanaged || false
 
+  # Check that the foo network cannot be created via project p1, even though it is specified in the access list
+  ! lxc network create foo || false
+
+  # Check that once foo does exist, it can be viewed and accessed but cannot be modified via project p1
+  lxc network create foo --project default ipv4.address=none ipv6.address=none
+  lxc network list | grep -wF "foo"
+  lxc network show foo
+  lxc network info foo
+  lxc network get foo ipv4.address
+
+  # Cannot modify or delete the foo network via p1
+  ! lxc network set foo user.foo=bah || false
+  ! lxc network delete foo || false
+  ! lxc network rename foo bar || false
+
+  # Can use foo for instance devices
+  lxc profile device add default eth0 nic network=foo
+
+  # Clean up
+  lxc profile device remove default eth0
+  lxc network delete foo --project default
   ip link delete "${netUnmanaged}"
 
   # Disable restrictions to allow devices to be added to profile.
@@ -1130,6 +1151,67 @@ test_projects_restrictions() {
 
   lxc network delete "${netManaged}"
   lxc storage volume delete "${pool}" "v-proj$$"
+}
+
+test_projects_restrictions_profile_inheritance() {
+  # A restricted project that inherits the default project's profiles must not
+  # receive forbidden configuration through an update to a shared profile.
+
+  # Earlier tests in the shared daemon leave profiles in the default project. A
+  # project that inherits the default profiles sees all of them, so an inherited
+  # profile that carries forbidden low-level config would make instance creation
+  # in the restricted project fail. Delete every profile but the default one, so
+  # the restricted project inherits a known-clean set.
+  for profile in $(lxc profile list --format csv | cut -d, -f1); do
+    if [ "${profile}" != "default" ]; then
+      lxc profile delete "${profile}"
+    fi
+  done
+
+  # Create a restricted project that inherits the default project's profiles
+  # (features.profiles unset, so the project borrows the default profile).
+  # Allow unmanaged NICs, because the inherited default profile carries a p2p
+  # eth0 that the test harness adds, and a restricted project blocks it otherwise.
+  lxc project create proj-prop \
+    -c features.profiles= \
+    -c features.images=false \
+    -c restricted=true \
+    -c restricted.devices.nic=allow \
+    -c restricted.containers.privilege=unprivileged
+
+  # The inherited default profile is visible in the project.
+  lxc profile list --project proj-prop --format csv | cut -d, -f1 | grep -xF default
+
+  # A container in the restricted project that uses the shared default profile.
+  lxc init --empty c1 --project proj-prop
+
+  # Setting a forbidden key directly on the instance is rejected.
+  ! lxc config set c1 security.privileged=true --project proj-prop || false
+
+  # Setting the same forbidden key on the shared default profile must also be
+  # rejected, because it would propagate to the restricted project's instance.
+  ! lxc profile set default security.privileged=true || false
+
+  # Low-level keys forbidden in the restricted project are rejected the same way.
+  ! lxc profile set default raw.lxc="lxc.hook.pre-start=" || false
+
+  # The forbidden configuration did not reach the instance.
+  [ -z "$(lxc config get c1 security.privileged --project proj-prop --expanded || echo fail)" ]
+
+  # An allowed key on the shared profile still updates and propagates.
+  lxc profile set default user.greeting=hello
+  [ "$(lxc config get c1 user.greeting --project proj-prop --expanded)" = "hello" ]
+  lxc profile unset default user.greeting
+
+  # Relaxing the restriction lets the previously forbidden update through.
+  lxc project set proj-prop restricted.containers.privilege=allow
+  lxc profile set default security.privileged=true
+  [ "$(lxc config get c1 security.privileged --project proj-prop --expanded)" = "true" ]
+  lxc profile unset default security.privileged
+
+  # Clean up.
+  lxc delete c1 --project proj-prop
+  lxc project delete proj-prop
 }
 
 # Test project state api

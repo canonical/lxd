@@ -92,7 +92,12 @@ networkTests() {
 }
 
 # Configure LXD
-lxc storage create default zfs
+poolDriver="zfs"
+if ! hasSupportedStorageDriver "${poolDriver}"; then
+    echo "${LXD_SNAP_CHANNEL} does not support ${poolDriver} on this kernel, falling back to btrfs"
+    poolDriver="btrfs"
+fi
+lxc storage create default "${poolDriver}"
 lxc profile device add default root disk path=/ pool=default
 
 # Launch instances with physical NICs

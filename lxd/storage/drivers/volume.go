@@ -229,13 +229,18 @@ func (v Volume) MountInUse() bool {
 // EnsureMountPath creates the volume's mount path if missing, then sets the correct permission for the type.
 // If permission setting fails and the volume is a snapshot then the error is ignored as snapshots are read only.
 func (v Volume) EnsureMountPath() error {
+	return v.ensureMountPath(false)
+}
+
+// ensureMountPath can require a new mount directory to reserve a snapshot name.
+func (v Volume) ensureMountPath(requireNew bool) error {
 	volPath := v.MountPath()
 
 	revert := revert.New()
 	defer revert.Fail()
 
 	// Create volume's mount path if missing, with any created directories set to 0711.
-	if !shared.PathExists(volPath) {
+	if requireNew || !shared.PathExists(volPath) {
 		if v.IsSnapshot() {
 			// Create the parent directory if needed.
 			parentName, _, _ := api.GetParentAndSnapshotName(v.name)

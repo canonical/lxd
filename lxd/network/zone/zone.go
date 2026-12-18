@@ -2,10 +2,14 @@ package zone
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/miekg/dns"
 
 	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/cluster"
@@ -144,6 +148,23 @@ func (d *zone) validateName(name string) error {
 		return fmt.Errorf(`Name cannot start with "/"`)
 	}
 
+	return validateZoneFileName(name)
+}
+
+// validateZoneFileName checks that name is written into a zone file as a single domain name.
+func validateZoneFileName(name string) error {
+	hasSpecialChar := strings.ContainsFunc(name, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(`;()"\`, r)
+	})
+	if hasSpecialChar {
+		return errors.New(`Name cannot contain whitespace, control characters or any of ;()"\`)
+	}
+
+	_, ok := dns.IsDomainName(name + ".")
+	if !ok {
+		return errors.New("Name is not a valid domain name")
+	}
+
 	return nil
 }
 
@@ -152,7 +173,7 @@ func (d *zone) validateConfig(info *api.NetworkZonePut) error {
 	rules := map[string]func(value string) error{}
 
 	// Regular config keys.
-	rules["dns.nameservers"] = validate.IsListOf(validate.IsAny)
+	rules["dns.nameservers"] = validate.IsListOf(validateZoneFileName)
 	rules["network.nat"] = validate.Optional(validate.IsBool)
 
 	// Validate peer config.
@@ -348,6 +369,12 @@ func (d *zone) Content() (*strings.Builder, error) {
 			isReverse := isReverse4 || isReverse6
 
 			genRecord := func(name string, ip net.IP) map[string]string {
+				// Skip names that cannot be written into the zone file, as a single bad line fails the
+				// transfer of the whole zone. A PTR name includes the forward zone name of another project.
+				if validateZoneFileName(name) != nil {
+					return nil
+				}
+
 				isV4 := ip.To4() != nil
 
 				// Skip disabled families.
@@ -452,6 +479,11 @@ func (d *zone) Content() (*strings.Builder, error) {
 	}
 
 	for _, extraRecord := range extraRecords {
+		// Skip records stored before their name and entries were validated, as they are written into the zone file as is.
+		if validateZoneFileName(extraRecord.Name+"."+d.info.Name) != nil || d.validateEntries(extraRecord.Writable()) != nil {
+			continue
+		}
+
 		for _, entry := range extraRecord.Entries {
 			record := map[string]string{}
 			if entry.TTL > 0 {

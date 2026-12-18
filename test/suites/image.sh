@@ -110,7 +110,11 @@ test_image_import_dir() {
     tar -C unpacked -xf "$image"
     # shellcheck disable=2039,2034,2155,3043
     local fingerprint="$(lxc image import unpacked | awk '{print $NF;}')"
-    rm -rf "$image" unpacked
+    # sqfs2tar needs a named input for unified image metadata.
+    mksquashfs unpacked image-import-dir.squashfs -noappend -quiet
+    lxc image import image-import-dir.squashfs --alias image-import-dir-squashfs
+    lxc image delete image-import-dir-squashfs
+    rm -rf "$image" unpacked image-import-dir.squashfs
 
     lxc image export "$fingerprint"
     # shellcheck disable=2039,2034,2155,3043
@@ -157,6 +161,34 @@ test_image_import_metadata() {
   ! lxc image list -f csv -c l | grep -qF "image-invalid-metadata" || false
 
   rm -rf "${tmpDir}"
+
+  sub_test "Reject split image whose metadata tarball has a rootfs symlink"
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+  mkdir -p "${tmpDir}/meta" "${tmpDir}/rootfs" "${tmpDir}/target"
+  cat > "${tmpDir}/meta/metadata.yaml" << EOF
+architecture: $(uname -m)
+creation_date: 1
+EOF
+  ln -s "${tmpDir}/target" "${tmpDir}/meta/rootfs"
+  touch "${tmpDir}/rootfs/pwned"
+  tar -cf "${tmpDir}/meta.tar" -C "${tmpDir}/meta" .
+  tar -cf "${tmpDir}/rootfs.tar" -C "${tmpDir}/rootfs" .
+
+  lxc image import "${tmpDir}/meta.tar" "${tmpDir}/rootfs.tar" --alias rootfs-symlink
+
+  if out="$(lxc init rootfs-symlink c-rootfs-symlink 2>&1)"; then
+    echo "ERROR: Instance creation from image with symlinked rootfs succeeded"
+    exit 1
+  fi
+
+  echo "${out}" | grep -F 'Entry "rootfs" is not a directory'
+
+  # Ensure nothing was written outside the instance volume.
+  [ ! -e "${tmpDir}/target/pwned" ]
+
+  lxc image delete rootfs-symlink
+  rm -rf "${tmpDir}"
 }
 
 test_image_metadata_confined() {
@@ -166,7 +198,7 @@ test_image_metadata_confined() {
   ct_name="c1"
 
   # The full error the client receives from any confined os.Root operation on the escaping symlink.
-  err_msg="Error: openat metadata.yaml: path escapes from parent"
+  err_msg="Error: statat metadata.yaml: path escapes from parent"
 
   ensure_import_testimage
 
@@ -268,7 +300,7 @@ test_image_backup_confined() {
   local ct_name ct_backup_path err_msg pool_driver pool_name
 
   ct_name="c1"
-  err_msg="openat backup.yaml: path escapes from parent"
+  err_msg="statat backup.yaml: path escapes from parent"
 
   ensure_import_testimage
 
@@ -397,7 +429,7 @@ test_image_refresh() {
 }
 
 test_image_with_rootfs_symlink() {
-  local tmpDir imgDir imgTar format out
+  local imgDir imgTar format out
 
   for format in gnu ustar pax; do
     sub_test "Reject top-level symlink during rootfs unpack (${format})"
@@ -406,25 +438,18 @@ test_image_with_rootfs_symlink() {
     imgTar="${imgDir}/image.tar"
 
     lxc image import "${imgTar}" --alias image-rootfs-symlink
-    lxc init image-rootfs-symlink c-symlink
 
-    # Once instance is created, create file on host FS.
-    tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
-    echo "This is a file on the host FS" > "${imgDir}/hostfs.txt"
-
-    # Try pulling the file from the instance and ensure the injected symlink is not followed.
-    if out=$(lxc file pull c-symlink/hostfs.txt "${tmpDir}/hostfs.txt" 2>&1); then
-      echo "ERROR: Pulling file with a top-level rootfs symlink unexpectedly succeeded" >&2
+    # Try creating an instance from the image and ensure the injected symlink is not followed.
+    if out=$(lxc init image-rootfs-symlink c-symlink 2>&1); then
+      echo "ERROR: Creating instance with a top-level rootfs symlink unexpectedly succeeded" >&2
       exit 1
     fi
 
-    echo "${out}" | grep -q "path escapes from parent"
+    echo "${out}" | grep -q "Entry \"rootfs\" is not a directory"
 
     # Cleanup.
-    lxc delete -f c-symlink
     lxc image delete image-rootfs-symlink
 
-    rm -rf "${tmpDir}"
     rm -rf "${imgDir}"
   done
 }
@@ -459,49 +484,67 @@ create_image_with_rootfs_symlink() {
 }
 
 test_image_with_templates_symlink() {
-  local tmpDir imgDir format tplListOut tplShowOut tplCreateOut tplDeleteOut expectErr
-  expectErr="openat templates: path escapes from parent"
+  local tmpDir imgDir format out tplListOut tplShowOut tplCreateOut tplDeleteOut expectErr ct_templates_path
+  expectErr="Entry \"templates\" is not a directory"
 
   for format in gnu ustar pax; do
-    sub_test "Reject top-level symlink for templates directory (${format})"
+    sub_test "Reject top-level symlink for templates directory on image unpack (${format})"
 
     imgDir=$(create_image_with_templates_symlink "${format}")
 
-    # Import image and initialize container.
+    # Import image and ensure instance initialization rejects the templates symlink.
     lxc image import "${imgDir}/image.tar" --alias image-templates-symlink
-    lxc init image-templates-symlink c-symlink
-
-    # Attempt creating and reading template file from the instance with injected top-level symlink.
-    if tplListOut=$(lxc config template list c-symlink 2>&1); then
-      echo "ERROR: Listing templates with a top-level symlink unexpectedly succeeded" >&2
+    if out=$(lxc init image-templates-symlink c-symlink 2>&1); then
+      echo "ERROR: Creating instance with a top-level templates symlink unexpectedly succeeded" >&2
       exit 1
     fi
 
-    if tplShowOut=$(lxc config template show c-symlink non-existing 2>&1); then
-      echo "ERROR: Showing a template with a top-level symlink unexpectedly succeeded" >&2
-      exit 1
-    fi
+    echo "${out}" | grep -qF "disallowed entries"
+    ! lxc info c-symlink || false
 
-    if tplCreateOut=$(lxc config template create c-symlink tpl1 2>&1); then
-      echo "ERROR: Creating a template with a top-level symlink unexpectedly succeeded" >&2
-      exit 1
-    fi
-
-    if tplDeleteOut=$(lxc config template delete c-symlink tpl1 2>&1); then
-      echo "ERROR: Deleting a template with a top-level symlink unexpectedly succeeded" >&2
-      exit 1
-    fi
-
-    echo "${tplListOut}" | grep "${expectErr}"
-    echo "${tplShowOut}" | grep "${expectErr}"
-    echo "${tplDeleteOut}" | grep "${expectErr}"
-    echo "${tplCreateOut}" | grep "${expectErr}"
-
-    lxc delete -f c-symlink
     lxc image delete image-templates-symlink
-
     rm -rf "${imgDir}"
   done
+
+  sub_test "Reject pre-existing top-level symlink for templates directory on template API"
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+  ensure_import_testimage
+  lxc launch testimage c-symlink
+  ct_templates_path="$(realpath "${LXD_DIR}/containers/c-symlink")/templates"
+  rm -rf "${ct_templates_path}"
+  ln -s "${tmpDir}" "${ct_templates_path}"
+  lxc stop -f c-symlink
+
+  # Attempt creating and reading template file from the instance with planted top-level symlink.
+  if tplListOut=$(lxc config template list c-symlink 2>&1); then
+    echo "ERROR: Listing templates with a top-level symlink unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if tplShowOut=$(lxc config template show c-symlink non-existing 2>&1); then
+    echo "ERROR: Showing a template with a top-level symlink unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if tplCreateOut=$(lxc config template create c-symlink tpl1 2>&1); then
+    echo "ERROR: Creating a template with a top-level symlink unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  if tplDeleteOut=$(lxc config template delete c-symlink tpl1 2>&1); then
+    echo "ERROR: Deleting a template with a top-level symlink unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${tplListOut}" | grep -F "${expectErr}"
+  echo "${tplShowOut}" | grep -F "${expectErr}"
+  echo "${tplDeleteOut}" | grep -F "${expectErr}"
+  echo "${tplCreateOut}" | grep -F "${expectErr}"
+
+  lxc delete c-symlink
+  lxc image delete testimage
+  rm -rf "${tmpDir}"
 }
 
 create_image_with_templates_symlink() {
@@ -569,4 +612,362 @@ test_image_import_metadata_not_regular_file() {
     lxc image delete image-invalid-metadata
     rm -rf "${tmpDir}"
   done
+}
+
+test_image_import_vm_qcow2_external_file() {
+  local tmpDir out
+
+  if ! lxc query /1.0 | jq -e '.environment.instance_types | contains(["virtual-machine"])' >/dev/null; then
+    echo "==> SKIP: VMs are not supported"
+    return
+  fi
+
+  check_dependencies qemu-img
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+
+  printf '%s\n' "architecture: $(uname -m)" "creation_date: 1" > "${tmpDir}/metadata.yaml"
+  tar -cf "${tmpDir}/metadata.tar" -C "${tmpDir}" metadata.yaml
+
+  sub_test "Reject unpacking a VM image whose qcow2 file has a backing file"
+  qemu-img create -q -f raw "${tmpDir}/backing.img" 1M
+  qemu-img create -q -f qcow2 -b "${tmpDir}/backing.img" -F raw "${tmpDir}/backing.qcow2"
+  lxc image import "${tmpDir}/metadata.tar" "${tmpDir}/backing.qcow2" --alias image-qcow2-backing
+  if out=$(lxc init image-qcow2-backing v1 --vm 2>&1); then
+    echo "ERROR: Initializing a VM from an image with a qcow2 backing file unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${out}"
+  lxc image delete image-qcow2-backing
+
+  sub_test "Reject unpacking a VM image whose qcow2 file has an external data file"
+  qemu-img create -q -f qcow2 -o "data_file=${tmpDir}/data.img" "${tmpDir}/data.qcow2" 1M
+  lxc image import "${tmpDir}/metadata.tar" "${tmpDir}/data.qcow2" --alias image-qcow2-data
+  if out=$(lxc init image-qcow2-data v1 --vm 2>&1); then
+    echo "ERROR: Initializing a VM from an image with a qcow2 data file unexpectedly succeeded" >&2
+    exit 1
+  fi
+
+  echo "${out}"
+  lxc image delete image-qcow2-data
+
+  rm -rf "${tmpDir}"
+}
+
+# image_token_secret_hidden asserts that the secret of an image token operation is not present in operation queries or operation events.
+# Usage: image_token_secret_hidden <op_id> <secret> <monfile>
+image_token_secret_hidden() {
+  local op_id="${1}"
+  local secret="${2}"
+  local monfile="${3}"
+  local no_secret='(.metadata // {}) | has("secret") | not'
+  local output
+
+  # The secret is not returned when querying the operation directly.
+  output="$(lxc query "/1.0/operations/${op_id}")"
+  echo "${output}" | jq --exit-status ".class == \"token\" and .status == \"Running\" and (${no_secret})"
+  ! echo "${output}" | grep -F "${secret}" || false
+
+  # The secret is not returned when listing operations.
+  output="$(lxc query "/1.0/operations?recursion=1")"
+  echo "${output}" | jq --exit-status --arg id "${op_id}" "[.[][] | select(.id == \$id)] | length == 1 and all(${no_secret})"
+  ! echo "${output}" | grep -F "${secret}" || false
+
+  # The secret is not sent in operation events.
+  # shellcheck disable=SC2016
+  local op_events='map(select(.metadata.id == $id))'
+  for _ in $(seq 50); do
+    jq --exit-status --slurp --arg id "${op_id}" "${op_events} | length >= 1" "${monfile}" > /dev/null 2>&1 && break
+    sleep 0.1
+  done
+
+  jq --exit-status --slurp --arg id "${op_id}" "${op_events} | length >= 1 and all(.metadata | ${no_secret})" "${monfile}"
+  ! grep -F "${secret}" "${monfile}" || false
+}
+
+test_image_secret_handling() {
+  ensure_import_testimage
+
+  local fingerprint
+  fingerprint="$(lxc query /1.0/images/aliases/testimage | jq --exit-status --raw-output '.target')"
+
+  # Call the lxc binary directly so that the background monitor can be killed and JSON request bodies are passed as-is.
+  local lxc_bin
+  lxc_bin="$(unset -f lxc; command -v lxc)"
+
+  local monfile="${TEST_DIR}/image-secret-handling.jsonl"
+  "${lxc_bin}" monitor --type=operation --format=json > "${monfile}" &
+  local mon_pid=$!
+  # Give the monitor a moment to connect.
+  sleep 1
+
+  sub_test "Image upload token secret is only returned on creation"
+  local created upload_op_id upload_secret
+  created="$("${lxc_bin}" query -X POST /1.0/images --data "{\"source\":{\"type\":\"image\",\"mode\":\"push\",\"fingerprint\":\"${fingerprint}\"}}")"
+  upload_op_id="$(echo "${created}" | jq --exit-status --raw-output '.id')"
+  upload_secret="$(echo "${created}" | jq --exit-status --raw-output '.metadata.secret')"
+  echo "${created}" | jq --exit-status --arg image "/1.0/images/${fingerprint}" '.class == "token" and .resources.images == [$image]'
+  [ -n "${upload_secret}" ]
+
+  image_token_secret_hidden "${upload_op_id}" "${upload_secret}" "${monfile}"
+
+  sub_test "Image download token secret is only returned on creation"
+  local download_op_id download_secret
+  created="$(lxc query -X POST "/1.0/images/${fingerprint}/secret")"
+  download_op_id="$(echo "${created}" | jq --exit-status --raw-output '.id')"
+  download_secret="$(echo "${created}" | jq --exit-status --raw-output '.metadata.secret')"
+  echo "${created}" | jq --exit-status --arg image "/1.0/images/${fingerprint}" '.class == "token" and .resources.images == [$image]'
+  [ -n "${download_secret}" ]
+
+  image_token_secret_hidden "${download_op_id}" "${download_secret}" "${monfile}"
+
+  lxc operation delete "${upload_op_id}"
+  lxc operation delete "${download_op_id}"
+
+  # Clean up.
+  kill -9 "${mon_pid}" || true
+  rm -f "${monfile}"
+}
+
+test_image_import_device_node() {
+  local tmpDir imgTar format out
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+
+  ensure_import_testimage
+
+  # Create device nodes from within a privileged container.
+  # The /dev node is created in the rootfs by detaching the runtime /dev tmpfs first.
+  lxc launch testimage c-mknod -c security.privileged=true
+  lxc exec c-mknod -- sh -c 'umount -l /dev && mknod /dev/devnode c 1 3'
+  lxc exec c-mknod -- sh -c 'mkdir -p /root && mknod /root/devnode c 1 3'
+  lxc stop -f c-mknod
+
+  # Publish uncompressed so the tarball can be unpacked and repacked in different formats.
+  lxc publish c-mknod --alias image-mknod --compression none
+  lxc delete c-mknod
+  lxc image export image-mknod "${tmpDir}/"
+  lxc image delete image-mknod
+  imgTar="$(echo "${tmpDir}"/*.tar)"
+  [ -f "${imgTar}" ]
+
+  # Unpack the image preserving the device nodes (requires root).
+  mkdir "${tmpDir}/src-all"
+  tar -xpf "${imgTar}" --numeric-owner -C "${tmpDir}/src-all"
+  rm "${imgTar}"
+  [ -c "${tmpDir}/src-all/rootfs/dev/devnode" ]
+  [ -c "${tmpDir}/src-all/rootfs/root/devnode" ]
+
+  # Create a copy of the image that only contains the device node under /dev.
+  cp -a "${tmpDir}/src-all" "${tmpDir}/src-devonly"
+  rm "${tmpDir}/src-devonly/rootfs/root/devnode"
+
+  for format in tar squashfs-split squashfs-unified; do
+    sub_test "Reject unpacking a ${format} image containing a device node outside /dev"
+    import_device_node_image "${format}" "${tmpDir}/src-all" "${tmpDir}/out" image-mknod
+    if out=$(lxc init image-mknod c1 2>&1); then
+      echo "ERROR: Initializing an instance from a ${format} image with a device node unexpectedly succeeded" >&2
+      exit 1
+    fi
+
+    if [ "${format}" == "tar" ] || ! { unsquashfs -version 2>&1 || true; } | awk '/^unsquashfs version / { split($3, v, "."); if (v[1] > 4 || (v[1] == 4 && v[2] >= 6)) ok=1 } END { exit !ok }'; then
+      echo "${out}" | grep -E 'Cannot mknod: Operation not permitted'
+    else
+      echo "${out}" | grep 'create_inode: failed to create character device .* because Operation not permitted'
+    fi
+
+    lxc image delete image-mknod
+
+    sub_test "Device nodes under /dev are skipped when unpacking a ${format} image"
+    import_device_node_image "${format}" "${tmpDir}/src-devonly" "${tmpDir}/out" image-mknod
+    lxc init image-mknod c2
+
+    # The /dev directory must exist in the unpacked rootfs but the device node must not.
+    lxc query "/1.0/instances/c2/files?path=/dev" > /dev/null
+    if lxc file pull c2/dev/devnode "${tmpDir}/devnode"; then
+      echo "ERROR: Device node under /dev unexpectedly present in the unpacked ${format} image" >&2
+      exit 1
+    fi
+
+    lxc delete c2
+    lxc image delete image-mknod
+  done
+
+  sub_test "Non-canonical /dev entries, root dir perms, and SELinux xattrs on tar image unpack"
+  python3 - "${tmpDir}/src-devonly/metadata.yaml" "${tmpDir}/hardened-image.tar" << 'EOF'
+import io
+import sys
+import tarfile
+
+meta_path, out_tar = sys.argv[1], sys.argv[2]
+with open(meta_path, "rb") as mf:
+    meta_bytes = mf.read()
+
+with tarfile.open(out_tar, "w", format=tarfile.PAX_FORMAT) as tf:
+    dot = tarfile.TarInfo("./")
+    dot.type = tarfile.DIRTYPE
+    dot.mode = 0o777
+    dot.uid = 1000
+    dot.gid = 1000
+    tf.addfile(dot)
+
+    meta = tarfile.TarInfo("metadata.yaml")
+    meta.size = len(meta_bytes)
+    meta.mode = 0o644
+    tf.addfile(meta, io.BytesIO(meta_bytes))
+
+    for d in ("rootfs/", "rootfs/dev/", "rootfs/etc/"):
+        di = tarfile.TarInfo(d)
+        di.type = tarfile.DIRTYPE
+        di.mode = 0o755
+        tf.addfile(di)
+
+    sneaky = tarfile.TarInfo("./rootfs/./dev/sneaky")
+    sneaky.size = 6
+    sneaky.mode = 0o644
+    tf.addfile(sneaky, io.BytesIO(b"bypass"))
+
+    sel = tarfile.TarInfo("rootfs/etc/selinux-check")
+    sel.size = 4
+    sel.mode = 0o644
+    sel.pax_headers = {
+        "SCHILY.xattr.user.keep": "kept",
+        "SCHILY.xattr.security.capability": "\x01\x00\x00\x02\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        "SCHILY.xattr.security.selinux": "unconfined_u:object_r:etc_t:s0\x00",
+        "RHT.security.selinux": "unconfined_u:object_r:etc_t:s0",
+    }
+    tf.addfile(sel, io.BytesIO(b"data"))
+    tf.addfile(tarfile.TarInfo("rootfs/etc/selinux-control"))
+EOF
+
+  lxc image import "${tmpDir}/hardened-image.tar" --alias image-tar-hardening
+  lxc init image-tar-hardening c-tar-hardening
+  if lxc file pull c-tar-hardening/dev/sneaky "${tmpDir}/sneaky" 2> /dev/null; then
+    echo "ERROR: Non-canonical /dev entry unexpectedly survived tar image unpack" >&2
+    exit 1
+  fi
+
+  lxc file pull c-tar-hardening/etc/selinux-check "${tmpDir}/selinux-check"
+  if [ "$(storage_backend "${LXD_DIR}")" = "dir" ]; then
+    local ctDir
+    ctDir="${LXD_DIR}/storage-pools/lxdtest-$(basename "${LXD_DIR}")/containers/c-tar-hardening"
+    [ "$(stat -c '%u:%g %a' "${ctDir}")" = "0:0 100" ]
+    check_image_labels "${ctDir}/rootfs"
+  fi
+
+  lxc delete c-tar-hardening
+  lxc image delete image-tar-hardening
+
+  rm -rf "${tmpDir}"
+}
+
+check_image_labels() {
+  python3 - "$1/etc/selinux-check" << 'EOF'
+import errno
+import os
+import sys
+
+p = sys.argv[1]
+assert os.getxattr(p, "user.keep") == b"kept"
+assert "security.capability" in os.listxattr(p)
+
+def label(path):
+    try:
+        return os.getxattr(path, "security.selinux")
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, errno.ENOTSUP):
+            return None
+        raise
+
+assert label(p) == label(os.path.join(os.path.dirname(p), "selinux-control"))
+EOF
+}
+
+test_image_split_root_metadata() {
+  local tmpDir ctDir format
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+  sub_test "Split rootfs images preserve guest metadata and use host SELinux labels"
+  cat > "${tmpDir}/metadata.yaml" << EOF
+architecture: $(uname -m)
+creation_date: 1
+EOF
+  tar -C "${tmpDir}" -cf "${tmpDir}/split-meta.tar" metadata.yaml
+  python3 - "${tmpDir}/split-root.tar" << 'EOF'
+import io
+import sys
+import tarfile
+
+with tarfile.open(sys.argv[1], "w", format=tarfile.PAX_FORMAT) as tf:
+    for name in (".", "etc", "dev", "rootfs", "rootfs/dev"):
+        entry = tarfile.TarInfo(name)
+        entry.type = tarfile.DIRTYPE
+        entry.mode = 0o750 if name == "." else 0o755
+        tf.addfile(entry)
+
+    # Include file data so older unsquashfs can read the fragment table.
+    keep = tarfile.TarInfo("rootfs/dev/keep")
+    data = b"keep\n"
+    keep.size = len(data)
+    tf.addfile(keep, io.BytesIO(data))
+    tf.addfile(tarfile.TarInfo("etc/selinux-control"))
+    entry = tarfile.TarInfo("etc/selinux-check")
+    entry.size = 4
+    entry.mode = 0o644
+    entry.pax_headers = {
+        "SCHILY.xattr.user.keep": "kept",
+        "SCHILY.xattr.security.capability": "\x01\x00\x00\x02\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        "SCHILY.xattr.security.selinux": "unconfined_u:object_r:etc_t:s0\x00",
+    }
+    tf.addfile(entry, io.BytesIO(b"data"))
+EOF
+  tar2sqfs --quiet --no-skip --force "${tmpDir}/split-root.squashfs" < "${tmpDir}/split-root.tar"
+  for format in tar squashfs; do
+    lxc image import "${tmpDir}/split-meta.tar" "${tmpDir}/split-root.${format}" --alias image-split-root
+    lxc init image-split-root c-split-root
+    lxc file pull c-split-root/rootfs/dev/keep "${tmpDir}/nested-dev-keep"
+    if [ "$(storage_backend "${LXD_DIR}")" = "dir" ]; then
+      ctDir="${LXD_DIR}/storage-pools/lxdtest-$(basename "${LXD_DIR}")/containers/c-split-root"
+      [ "$(stat -c %a "${ctDir}/rootfs")" = 750 ]
+      check_image_labels "${ctDir}/rootfs"
+    fi
+    lxc delete c-split-root
+    lxc image delete image-split-root
+  done
+
+  rm -rf "${tmpDir}"
+}
+
+# import_device_node_image packs the unpacked image in srcDir using the given format and imports it with the given alias.
+import_device_node_image() {
+  local format srcDir outDir alias
+  format="${1}"
+  srcDir="${2}"
+  outDir="${3}"
+  alias="${4}"
+
+  rm -rf "${outDir}"
+  mkdir "${outDir}"
+
+  case "${format}" in
+    tar)
+      tar -cf "${outDir}/image.tar" -C "${srcDir}" .
+      lxc image import "${outDir}/image.tar" --alias "${alias}"
+      ;;
+    squashfs-split)
+      tar -cf "${outDir}/meta.tar" -C "${srcDir}" --exclude=./rootfs .
+      mksquashfs "${srcDir}/rootfs" "${outDir}/rootfs.squashfs" -noappend -quiet
+      lxc image import "${outDir}/meta.tar" "${outDir}/rootfs.squashfs" --alias "${alias}"
+      ;;
+    squashfs-unified)
+      mksquashfs "${srcDir}" "${outDir}/image.squashfs" -noappend -quiet
+      lxc image import "${outDir}/image.squashfs" --alias "${alias}"
+      ;;
+    *)
+      echo "ERROR: Unknown image format ${format}" >&2
+      exit 1
+      ;;
+  esac
+
+  rm -rf "${outDir}"
 }

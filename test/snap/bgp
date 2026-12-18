@@ -368,6 +368,11 @@ lxc config unset core.bgp_address
 waitFRRSession down
 
 # Cleanup.
+# On LXD 5.0, unsetting core.bgp_address stops GoBGP without clearing the
+# server reference (fixed in newer LXD releases), so deleting a network with
+# BGP config fails with "bgp server hasn't started yet" until LXD restarts.
+systemctl restart snap.lxd.daemon.service
+lxd waitready --timeout=300
 lxc network delete "${BGP_NET}"
 lxc config set core.bgp_asn="" core.bgp_routerid=""
 lxc storage delete default

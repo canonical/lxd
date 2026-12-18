@@ -449,6 +449,7 @@ Key                                         | Type      | Description
 `volatile.<name>.host_name`                 | string    | Network device name on the host
 `volatile.<name>.hwaddr`                    | string    | Network device MAC address (when no `hwaddr` property is set on the device itself)
 `volatile.<name>.last_state.created`        | string    | Whether the network device physical device was created (`true` or `false`)
+`volatile.<name>.last_state.device`         | string    | Sysfs path of the bus device behind a physical device that was moved into an instance
 `volatile.<name>.last_state.mtu`            | string    | Network device original MTU used when moving a physical device into an instance
 `volatile.<name>.last_state.hwaddr`         | string    | Network device original MAC used when moving a physical device into an instance
 `volatile.<name>.last_state.ip_addresses`   | string    | Network device comma-separated list of last used IP addresses

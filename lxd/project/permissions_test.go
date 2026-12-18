@@ -391,3 +391,238 @@ func TestAllowVolumeMove_CrossProjectDoesNotCancelTargetVolume(t *testing.T) {
 	})
 	assert.EqualError(t, err, `Failed checking if volume move allowed: Reached maximum aggregate value "100MiB" for "limits.disk" in project "dst-proj"`)
 }
+
+// A profile update that would add forbidden configuration to an instance must be
+// rejected for a restricted project that inherits the profile, even though the
+// profile's own project is unrestricted (regression test for a cross-project
+// restriction bypass through profile propagation).
+func TestAllowProfileUpdate_InheritedByRestrictedProject(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	// A restricted project that inherits the default project's profiles
+	// (features.profiles=false).
+	restrictedID, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "restricted"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), restrictedID, map[string]string{
+		"restricted":                      "true",
+		"restricted.containers.privilege": "unprivileged",
+		"features.profiles":               "false",
+	})
+	require.NoError(t, err)
+
+	// A container in the restricted project that uses the inherited default profile.
+	instID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "restricted",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = cluster.UpdateInstanceProfiles(ctx, tx.Tx(), int(instID), "restricted", []string{"default"})
+	require.NoError(t, err)
+
+	req := api.ProfilePut{
+		Config: map[string]string{"security.privileged": "true"},
+	}
+
+	// The profile's own project ("default") is unrestricted, so checking only it
+	// passes and misses the bypass.
+	err = project.AllowProfileUpdate(tx, "default", "default", req)
+	require.NoError(t, err)
+
+	// Checking the restricted project that inherits the profile rejects the update.
+	err = project.AllowProfileUpdate(tx, "restricted", "default", req)
+	require.ErrorContains(t, err, "Privileged containers are forbidden")
+}
+
+// A restricted project refuses a received snapshot that carries a disk device the project forbids.
+func TestAllowSnapshotImport_ForbiddenDisk(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{
+		"restricted":              "true",
+		"restricted.devices.disk": "block",
+	})
+	require.NoError(t, err)
+
+	info, err := project.FetchProject(tx, "p1", true)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+
+	snapshot := api.Instance{
+		Name: "c1/snap0",
+		Type: instancetype.Container.String(),
+		Devices: map[string]map[string]string{
+			"data": {
+				"type":   "disk",
+				"pool":   "default",
+				"source": "vol1",
+				"path":   "/mnt",
+			},
+		},
+	}
+
+	err = project.AllowSnapshotImport(*info, snapshot)
+	assert.EqualError(t, err, `Invalid device "data" on container "c1/snap0" of project "p1": Disk devices are forbidden`)
+}
+
+// A restricted project refuses a received snapshot that carries a forbidden configuration key.
+func TestAllowSnapshotImport_ForbiddenConfig(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{
+		"restricted": "true",
+	})
+	require.NoError(t, err)
+
+	info, err := project.FetchProject(tx, "p1", true)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+
+	snapshot := api.Instance{
+		Name: "c1/snap0",
+		Type: instancetype.Container.String(),
+		Config: map[string]string{
+			"security.privileged": "true",
+		},
+	}
+
+	err = project.AllowSnapshotImport(*info, snapshot)
+	assert.EqualError(t, err, `Invalid value "true" for config "security.privileged" on container "c1/snap0" of project "p1": Privileged containers are forbidden`)
+}
+
+// A permitted snapshot does not count against the instance limits of a restricted project that
+// holds the parent instance.
+func TestAllowSnapshotImport_IgnoresInstanceLimits(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{
+		"restricted":        "true",
+		"limits.containers": "1",
+		"limits.instances":  "1",
+		"limits.memory":     "1GiB",
+	})
+	require.NoError(t, err)
+
+	instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instanceID, map[string]string{
+		"limits.memory": "1GiB",
+	})
+	require.NoError(t, err)
+
+	info, err := project.FetchProject(tx, "p1", true)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+
+	snapshot := api.Instance{
+		Name: "c1/snap0",
+		Type: instancetype.Container.String(),
+		Config: map[string]string{
+			"limits.memory": "1GiB",
+		},
+	}
+
+	err = project.AllowSnapshotImport(*info, snapshot)
+	assert.NoError(t, err)
+}
+
+// If the instance being updated is no longer present in the project (e.g. it
+// was renamed or deleted concurrently), AllowInstanceUpdate must return a not
+// found error instead of panicking.
+func TestAllowInstanceUpdate_InstanceMissing(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
+	require.NoError(t, err)
+
+	_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1-renamed",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	require.NotPanics(t, func() {
+		err = project.AllowInstanceUpdate(tx, "p1", "c1", api.InstancePut{}, map[string]string{})
+	})
+
+	require.Error(t, err)
+	require.True(t, api.StatusErrorCheck(err, http.StatusNotFound))
+}
+
+func setupRestrictedProfileProject(t *testing.T) (*db.ClusterTx, func()) {
+	tx, cleanup := db.NewTestClusterTx(t)
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true", "features.profiles": "true"})
+	require.NoError(t, err)
+
+	_, err = cluster.CreateProfile(ctx, tx.Tx(), cluster.Profile{Project: "p1", Name: "q"})
+	require.NoError(t, err)
+
+	return tx, cleanup
+}
+
+// Updating an existing profile with a restricted key must be rejected.
+func TestAllowProfileUpdate_RestrictedKeyRejected(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	req := api.ProfilePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd = /bin/sh"}}
+	err := project.AllowProfileUpdate(tx, "p1", "q", req)
+	assert.Error(t, err)
+
+	err = project.AllowProfileUpdate(tx, "p1", "q", api.ProfilePut{})
+	assert.NoError(t, err)
+}
+
+// If the profile being updated cannot be found (e.g. it was concurrently renamed),
+// the check must fail closed instead of silently passing.
+func TestAllowProfileUpdate_MissingProfileFails(t *testing.T) {
+	tx, cleanup := setupRestrictedProfileProject(t)
+	defer cleanup()
+
+	req := api.ProfilePut{Config: map[string]string{"raw.lxc": "lxc.init.cmd = /bin/sh"}}
+	err := project.AllowProfileUpdate(tx, "p1", "p", req)
+	assert.Error(t, err)
+	assert.True(t, api.StatusErrorCheck(err, 404))
+}

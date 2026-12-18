@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,8 +22,10 @@ import (
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/ip"
 	"github.com/canonical/lxd/lxd/network"
+	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/shared"
+	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/units"
@@ -85,6 +88,36 @@ func NetworkSetDevMAC(devName string, mac string) error {
 	return nil
 }
 
+// networkNICParentVLAN returns a function that gives the parent and VLAN of an instance's NIC device.
+// A NIC using a managed network does not have them in its device config, so they are taken from the network.
+func networkNICParentVLAN(s *state.State) func(inst instance.Instance, dev deviceConfig.Device) (parent string, vlanID string) {
+	netConfigs := make(map[string]map[string]string)
+
+	return func(inst instance.Instance, dev deviceConfig.Device) (string, string) {
+		if dev["network"] == "" {
+			return dev["parent"], dev["vlan"]
+		}
+
+		// Networks with a parent (macvlan, physical and sriov) only exist in the default project.
+		instProject := inst.Project()
+		if project.NetworkProjectFromRecord(&instProject) != api.ProjectDefaultName {
+			return "", ""
+		}
+
+		netConfig, ok := netConfigs[dev["network"]]
+		if !ok {
+			n, err := network.LoadByName(s, api.ProjectDefaultName, dev["network"])
+			if err == nil {
+				netConfig = n.Config()
+			}
+
+			netConfigs[dev["network"]] = netConfig
+		}
+
+		return netConfig["parent"], netConfig["vlan"]
+	}
+}
+
 // networkRemoveInterfaceIfNeeded removes a network interface by name but only if no other instance is using it.
 func networkRemoveInterfaceIfNeeded(state *state.State, nic string, current instance.Instance, parent string, vlanID string) error {
 	// Check if it's used by another instance.
@@ -93,13 +126,19 @@ func networkRemoveInterfaceIfNeeded(state *state.State, nic string, current inst
 		return err
 	}
 
+	nicParentVLAN := networkNICParentVLAN(state)
 	for _, inst := range instances {
 		if inst.Name() == current.Name() && inst.Project().Name == current.Project().Name {
 			continue
 		}
 
 		for devName, dev := range inst.ExpandedDevices() {
-			if dev["type"] != "nic" || dev["vlan"] != vlanID || dev["parent"] != parent {
+			if dev["type"] != "nic" {
+				continue
+			}
+
+			devParent, devVLANID := nicParentVLAN(inst, dev)
+			if devVLANID != vlanID || devParent != parent {
 				continue
 			}
 
@@ -131,9 +170,15 @@ func networkCreateVlanDeviceIfNeeded(state *state.State, parent string, vlanDevi
 			return "", err
 		}
 
+		nicParentVLAN := networkNICParentVLAN(state)
 		for _, inst := range instances {
 			for devName, dev := range inst.ExpandedDevices() {
-				if dev["type"] != "nic" || dev["vlan"] != vlanID || dev["parent"] != parent {
+				if dev["type"] != "nic" {
+					continue
+				}
+
+				devParent, devVLANID := nicParentVLAN(inst, dev)
+				if devVLANID != vlanID || devParent != parent {
 					continue
 				}
 
@@ -165,7 +210,33 @@ func networkSnapshotPhysicalNIC(hostName string, volatile map[string]string) err
 	}
 
 	volatile["last_state.hwaddr"] = mac
+
+	// Store the bus device so restore can check the instance returned the same NIC.
+	volatile["last_state.device"] = networkDevBusPath(hostName)
+
 	return nil
+}
+
+// networkDevBusPath returns the sysfs path of the bus device behind a network interface, or for a VLAN interface
+// the bus device behind its parent. It returns an empty string if there is no bus device, such as for veth or tap
+// interfaces, or for a VLAN interface whose parent is in another network namespace.
+func networkDevBusPath(devName string) string {
+	devPath := "/sys/class/net/" + devName + "/device"
+	if shared.PathExists("/proc/net/vlan/" + devName) {
+		lowerPaths, _ := filepath.Glob("/sys/class/net/" + devName + "/lower_*/device")
+		if len(lowerPaths) != 1 {
+			return ""
+		}
+
+		devPath = lowerPaths[0]
+	}
+
+	busPath, err := filepath.EvalSymlinks(devPath)
+	if err != nil {
+		return ""
+	}
+
+	return busPath
 }
 
 // networkRestorePhysicalNIC restores NIC properties from volatile to what they were before it was attached.
@@ -173,6 +244,17 @@ func networkRestorePhysicalNIC(hostName string, volatile map[string]string) erro
 	// If we created the "physical" device and then it should be removed.
 	if shared.IsTrue(volatile["last_state.created"]) {
 		return network.InterfaceRemove(hostName)
+	}
+
+	// The instance can return an interface of its own under the original name. Remove it so that it is not
+	// attached to the next instance using this NIC.
+	if volatile["last_state.device"] != "" && networkDevBusPath(hostName) != volatile["last_state.device"] {
+		err := network.InterfaceRemove(hostName)
+		if err != nil {
+			return fmt.Errorf("Failed removing interface %q returned in place of device %q: %w", hostName, volatile["last_state.device"], err)
+		}
+
+		return fmt.Errorf("Interface %q returned by the instance is not device %q", hostName, volatile["last_state.device"])
 	}
 
 	// Bring the interface down, as this is sometimes needed to change settings on the nic.

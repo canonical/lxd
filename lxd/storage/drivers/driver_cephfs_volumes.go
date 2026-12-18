@@ -1,6 +1,7 @@
 package drivers
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/rsync"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/ioprogress"
@@ -154,16 +156,28 @@ func (d *cephfs) CreateVolumeFromCopy(vol VolumeCopy, srcVol VolumeCopy, allowIn
 }
 
 // CreateVolumeFromMigration creates a new volume (with or without snapshots) from a migration data stream.
-func (d *cephfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) error {
+func (d *cephfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteCloser, volTargetArgs migration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) (retErr error) {
 	if volTargetArgs.MigrationType.FSType != migration.MigrationFSType_RSYNC {
 		return ErrNotSupported
 	}
 
-	// Create the main volume path.
-	volPath := vol.MountPath()
-	err := vol.EnsureMountPath()
-	if err != nil {
-		return err
+	if volTargetArgs.Refresh {
+		err := checkCephFSRestoreRsyncVersion()
+		if err != nil {
+			return err
+		}
+
+		finish, err := protectRsyncRefresh(d, vol.Volume, volTargetArgs.Snapshots, op)
+		if err != nil {
+			return err
+		}
+
+		defer func() { retErr = finish(retErr) }()
+	} else {
+		err := vol.EnsureMountPath()
+		if err != nil {
+			return err
+		}
 	}
 
 	// Create slice of snapshots created if revert needed later.
@@ -181,22 +195,33 @@ func (d *cephfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteClos
 			_ = d.DeleteVolumeSnapshot(snapVol, op)
 		}
 
-		_ = os.RemoveAll(volPath)
+		if !volTargetArgs.Refresh {
+			_ = os.RemoveAll(vol.MountPath())
+		}
 	}()
 
 	// Ensure the volume is mounted.
-	err = vol.MountTask(func(mountPath string, op *operations.Operation) error {
+	err := vol.MountTask(func(mountPath string, op *operations.Operation) error {
 		path := shared.AddSlash(mountPath)
+
+		recvFSVol := func(volName string) error {
+			var wrapper *ioprogress.ProgressTracker
+			if volTargetArgs.TrackProgress {
+				wrapper = migration.ProgressTracker(op, "fs_progress", volName)
+			}
+
+			err := rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+			if err != nil {
+				return err
+			}
+
+			return filesystem.SanitizeReceivedVolume(mountPath, vol.Type().IsInstance(), vol.Type() == VolumeTypeVM)
+		}
 
 		// Snapshots are sent first by the sender, so create these first.
 		for _, snapName := range volTargetArgs.Snapshots {
 			// Receive the snapshot.
-			var wrapper *ioprogress.ProgressTracker
-			if volTargetArgs.TrackProgress {
-				wrapper = migration.ProgressTracker(op, "fs_progress", snapName)
-			}
-
-			err = rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+			err := recvFSVol(snapName)
 			if err != nil {
 				return err
 			}
@@ -216,19 +241,14 @@ func (d *cephfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteClos
 
 		if vol.contentType == ContentTypeFS {
 			// Apply the size limit.
-			err = d.SetVolumeQuota(vol.Volume, vol.ConfigSize(), false, op)
+			err := d.SetVolumeQuota(vol.Volume, vol.ConfigSize(), false, op)
 			if err != nil {
 				return err
 			}
 		}
 
 		// Receive the main volume from sender.
-		var wrapper *ioprogress.ProgressTracker
-		if volTargetArgs.TrackProgress {
-			wrapper = migration.ProgressTracker(op, "fs_progress", vol.name)
-		}
-
-		return rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+		return recvFSVol(vol.name)
 	}, op)
 	if err != nil {
 		return err
@@ -569,15 +589,29 @@ func (d *cephfs) VolumeSnapshots(vol Volume, op *operations.Operation) ([]string
 	return genericVFSVolumeSnapshots(d, vol, op)
 }
 
+func checkCephFSRestoreRsyncVersion() error {
+	if !rsync.AtLeast("3.1.3") {
+		return errors.New("CephFS snapshot restore requires rsync 3.1.3 or newer for xattr filters")
+	}
+
+	return nil
+}
+
 // RestoreVolume resets a volume to its snapshotted state.
 func (d *cephfs) RestoreVolume(vol Volume, snapVol Volume, op *operations.Operation) error {
+	err := checkCephFSRestoreRsyncVersion()
+	if err != nil {
+		return err
+	}
+
 	sourcePath := GetVolumeMountPath(d.name, vol.volType, vol.name)
 	_, snapshotName, _ := api.GetParentAndSnapshotName(snapVol.name)
 	cephSnapPath := filepath.Join(sourcePath, ".snap", snapshotName)
 
-	// Restore using rsync.
+	// Restore file xattrs, leaving CephFS layout and quota attributes alone.
+	// Rsync handles POSIX ACLs separately with -A and SELinux labels stay filtered as for any rsync copy.
 	bwlimit := d.config["rsync.bwlimit"]
-	output, err := rsync.LocalCopy(cephSnapPath, vol.MountPath(), bwlimit, false)
+	output, err := rsync.LocalCopy(cephSnapPath, vol.MountPath(), bwlimit, true, "--checksum", "--filter=-x ceph.*", "--filter=-x system.*")
 	if err != nil {
 		return fmt.Errorf("Failed to rsync volume: %s: %w", string(output), err)
 	}

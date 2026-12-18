@@ -35,6 +35,7 @@ import (
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -706,6 +707,11 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		return response.Conflict(fmt.Errorf("Volume by that name already exists"))
 	}
 
+	// Reject mismatched migration refreshes before starting the migration or syncing snapshots.
+	if dbVolume != nil && req.Source.Type == "migration" && dbVolume.ContentType != req.ContentType {
+		return response.BadRequest(fmt.Errorf("Custom volume %q has content type %q on the target but %q on the source", dbVolume.Name, dbVolume.ContentType, req.ContentType))
+	}
+
 	target := request.QueryParam(r, "target")
 
 	// Check if we need to switch to migration
@@ -765,7 +771,7 @@ func clusterCopyCustomVolumeInternal(s *state.State, r *http.Request, sourceAddr
 		Pool:       req.Source.Pool,
 		Migration:  true,
 		VolumeOnly: req.Source.VolumeOnly,
-		Project:    req.Source.Project,
+		Project:    projectName,
 		Source: api.StorageVolumeSource{
 			Location: req.Source.Location,
 		},
@@ -1074,7 +1080,7 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 			return response.BadRequest(fmt.Errorf("Target project does not have features.storage.volumes enabled"))
 		}
 
-		if projectName == targetProjectName {
+		if targetProjectName != api.ProjectDefaultName && projectName == targetProjectName {
 			return response.BadRequest(fmt.Errorf("Project and target project are the same"))
 		}
 
@@ -1216,7 +1222,7 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		run := func(op *operations.Operation) error {
-			return migrateStorageVolume(s, r, volumeName, srcPoolName, targetMemberInfo.Name, targetProjectName, req, op)
+			return migrateStorageVolume(s, r, volumeName, srcPoolName, targetMemberInfo.Name, projectName, req, op)
 		}
 
 		resources := map[string][]api.URL{}
@@ -1384,6 +1390,12 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 		return nil, fmt.Errorf("The cluster member hosting the storage volume is offline")
 	}
 
+	// Load the source volume so its config, description, and content type are preserved on the destination.
+	srcVol, err := storagePools.VolumeDBGet(srcPool, srcProjectName, srcVolumeName, storageDrivers.VolumeTypeCustom)
+	if err != nil {
+		return nil, fmt.Errorf("Failed loading source storage volume: %w", err)
+	}
+
 	run := func(op *operations.Operation) error {
 		if newVolumeName == "" {
 			newVolumeName = srcVolumeName
@@ -1445,8 +1457,13 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 
 		// Request pull mode migration on destination.
 		err = dest.CreateStoragePoolVolume(newPoolName, api.StorageVolumesPost{
-			Name: newVolumeName,
-			Type: "custom",
+			Name:        newVolumeName,
+			Type:        "custom",
+			ContentType: srcVol.ContentType,
+			StorageVolumePut: api.StorageVolumePut{
+				Config:      srcVol.Config,
+				Description: srcVol.Description,
+			},
 			Source: api.StorageVolumeSource{
 				Type:        "migration",
 				Mode:        "pull",
@@ -1519,18 +1536,25 @@ func storagePoolVolumeTypePostRename(s *state.State, r *http.Request, poolName s
 	revert := revert.New()
 	defer revert.Fail()
 
-	// Update devices using the volume in instances and profiles.
-	err = storagePoolVolumeUpdateUsers(s, projectName, pool.Name(), vol, pool.Name(), &newVol)
-	if err != nil {
-		return response.SmartError(err)
-	}
-
 	// Use an empty operation for this sync response to pass the requestor
 	op := &operations.Operation{}
 	op.SetRequestor(r)
 
 	err = pool.RenameCustomVolume(projectName, vol.Name, req.Name, op)
 	if err != nil {
+		return response.SmartError(err)
+	}
+
+	// Update the users after the destination volume exists.
+	err = storagePoolVolumeUpdateUsers(s, projectName, pool.Name(), vol, pool.Name(), &newVol, revert)
+	if err != nil {
+		// Restore the source volume before rolling back its device references.
+		revert.Add(func() {
+			err := pool.RenameCustomVolume(projectName, req.Name, vol.Name, op)
+			if err != nil {
+				logger.Error("Failed reverting custom volume rename", logger.Ctx{"project": projectName, "pool": poolName, "volume": req.Name, "err": err})
+			}
+		})
 		return response.SmartError(err)
 	}
 
@@ -1581,14 +1605,10 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 		}
 
 		// Update devices using the volume in instances and profiles.
-		err = storagePoolVolumeUpdateUsers(s, requestProjectName, pool.Name(), vol, newPool.Name(), &newVol)
+		err = storagePoolVolumeUpdateUsers(s, requestProjectName, pool.Name(), vol, newPool.Name(), &newVol, revert)
 		if err != nil {
 			return err
 		}
-
-		revert.Add(func() {
-			_ = storagePoolVolumeUpdateUsers(s, projectName, newPool.Name(), &newVol, pool.Name(), vol)
-		})
 
 		// Provide empty description and nil config to instruct CreateCustomVolumeFromCopy to copy it
 		// from source volume.
@@ -2251,7 +2271,7 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 		defer func() { _ = os.Remove(tarFile.Name()) }()
 
 		// Decompress to tarFile temporary file.
-		err = archive.ExtractWithFds(decomArgs[0], decomArgs[1:], nil, nil, s.OS, tarFile)
+		err = archive.ExtractWithFds(s.OS, decomArgs[0], decomArgs[1:], nil, backupFile.Name(), nil, tarFile)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -2271,7 +2291,7 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	}
 
 	logger.Debug("Reading backup file info")
-	bInfo, err := backup.GetInfo(backupFile, s.OS, backupFile.Name())
+	bInfo, err := backup.GetInfo(backupFile, s.OS)
 	if err != nil {
 		return response.BadRequest(err)
 	}

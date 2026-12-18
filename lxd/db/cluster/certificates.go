@@ -144,3 +144,25 @@ func CreateCertificateWithProjects(ctx context.Context, tx *sql.Tx, cert Certifi
 
 	return id, err
 }
+
+// RenameCertificateByNameAndType renames the certificate with the given name and type. It is used to keep a cluster
+// member's server certificate trust store entry, which is keyed by the member name, in sync when the member is renamed.
+func RenameCertificateByNameAndType(ctx context.Context, tx *sql.Tx, oldName string, newName string, certificateType certificate.Type) error {
+	result, err := tx.ExecContext(ctx, "UPDATE certificates SET name = ? WHERE name = ? AND type = ?", newName, oldName, certificateType)
+	if err != nil {
+		return err
+	}
+
+	// Require exactly one matching certificate so a missing row or unexpected duplicates surface as an error instead
+	// of silently leaving the trust store out of sync.
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if count != 1 {
+		return fmt.Errorf("Expected to rename a single certificate with name %q and type %d but renamed %d", oldName, certificateType, count)
+	}
+
+	return nil
+}

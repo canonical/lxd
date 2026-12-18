@@ -4,6 +4,7 @@ test_container_devices_disk() {
 
   lxc init testimage foo
 
+  test_container_devices_disk_path_validation
   test_container_devices_disk_shift
   test_container_devices_raw_mount_options
   test_container_devices_disk_ceph
@@ -12,6 +13,68 @@ test_container_devices_disk() {
   test_container_devices_disk_char
 
   lxc delete -f foo
+}
+
+test_container_devices_disk_path_validation() {
+  # shellcheck disable=2039,3043
+  local err
+
+  sub_test "Verify a disk or unix device path with a parent directory component is rejected"
+  err="$(! lxc config device add foo mnt-escape disk source=/tmp path=/mnt/../../etc 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  err="$(! lxc config device add foo unix-escape unix-char major=1 minor=3 path=/dev/../../etc/null 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  # The source is used as the path inside the container when path is not set.
+  err="$(! lxc config device add foo unix-escape unix-char major=1 minor=3 "source=${TEST_DIR}/dev/../../etc/null" 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain \"..\" path components"
+
+  sub_test "Verify a disk device path with control characters or quotes is rejected"
+  # A path with a newline would otherwise break out of a quoted value in a
+  # server-generated host pathname and the generated QEMU configuration file.
+  err="$(! lxc config device add foo mnt-inject disk source=/tmp "path=$(printf '/mnt/x\n[mon]')" 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain quotes or control characters"
+
+  # A path with a double quote is rejected for the same reason.
+  err="$(! lxc config device add foo mnt-inject disk source=/tmp 'path=/mnt/x\"foo' 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must not contain quotes or control characters"
+
+  # A normal path is still accepted.
+  lxc config device add foo mnt-ok disk source=/tmp path=/mnt/ok
+  lxc config device remove foo mnt-ok
+
+  sub_test "Verify a pool-backed disk on a path that is no longer valid can still be stopped and removed"
+  # Attach a custom volume to the running instance, then rewrite its path in the database to a
+  # relative path that an older LXD accepted. The device fails validation but must still stop.
+  POOL="lxdtest-$(basename "${LXD_DIR}")"
+  lxc storage volume create "${POOL}" vol-legacy
+  lxc config device add foo mnt-legacy disk pool="${POOL}" source=vol-legacy path=/mnt/legacy
+  lxc start foo
+  lxd sql global "UPDATE instances_devices_config SET value='mnt/legacy' WHERE key='path' AND value='/mnt/legacy'"
+  [ "$(lxc config device get foo mnt-legacy path)" = "mnt/legacy" ]
+
+  # Stopping the instance runs the disk stop hooks for the invalid device.
+  lxc stop -f foo
+  [ "$(lxc list -f csv -c s foo)" = "STOPPED" ]
+
+  # The instance does not start until the user corrects the path.
+  err="$(! lxc start foo 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${err}")" != "fail" ]
+  echo "${err}" | grep -qF "Must be an absolute path"
+
+  # Removing the invalid device from a running instance runs the same stop hooks.
+  lxc config device set foo mnt-legacy path=/mnt/legacy
+  lxc start foo
+  lxd sql global "UPDATE instances_devices_config SET value='mnt/legacy' WHERE key='path' AND value='/mnt/legacy'"
+  lxc config device remove foo mnt-legacy
+  lxc stop -f foo
+  lxc storage volume delete "${POOL}" vol-legacy
 }
 
 test_container_devices_disk_shift() {

@@ -277,6 +277,17 @@ test_clustering_membership() {
   # The node isn't clustered anymore.
   ! LXD_DIR="${LXD_FOUR_DIR}" lxc cluster list || false
 
+  sub_test "Renaming a cluster member renames its server certificate trust store entry"
+  # A renamed member's server certificate trust store entry (keyed by member name) must be renamed too. Otherwise the
+  # entry is stranded under the old name and stays trusted after the member is removed (GHSA-q3xj-r9qq-p638).
+  LXD_DIR="${LXD_ONE_DIR}" lxd sql global 'SELECT name FROM certificates WHERE type = 2' | grep -wF node5
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5 node5renamed
+  ! LXD_DIR="${LXD_ONE_DIR}" lxd sql global 'SELECT name FROM certificates WHERE type = 2' | grep -wF node5 || false
+  LXD_DIR="${LXD_ONE_DIR}" lxd sql global 'SELECT name FROM certificates WHERE type = 2' | grep -wF node5renamed
+  # Rename back so the rest of the test is unaffected.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster rename node5renamed node5
+  LXD_DIR="${LXD_ONE_DIR}" lxd sql global 'SELECT name FROM certificates WHERE type = 2' | grep -wF node5
+
   # Generate a join token for the sixth node.
   LXD_DIR="${LXD_ONE_DIR}" lxc cluster list
   token=$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster add node6 | tail -n 1)
@@ -311,6 +322,48 @@ test_clustering_membership() {
   # Check token has been deleted
   LXD_DIR="${LXD_TWO_DIR}" lxc cluster list-tokens
   ! LXD_DIR="${LXD_TWO_DIR}" lxc cluster list-tokens | grep node7 || false
+
+  sub_test "Token secrets held by other members are only returned to sufficiently privileged callers"
+  # Operations are held by the member that created them, so the tokens are created on the first member and queried via the second member.
+  local join_token join_secret cert_token
+  join_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster add --quiet node8)"
+  join_secret="$(echo "${join_token}" | base64 -d | jq --exit-status --raw-output '.secret')"
+  cert_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name token-secrets --quiet)"
+
+  # The admin sees the secrets via the second member.
+  LXD_DIR="${LXD_TWO_DIR}" lxc query "/1.0/operations?project=default&recursion=1" | jq --exit-status --arg secret "${join_secret}" '[.[][] | select(.class == "token" and .metadata.serverName == "node8" and .metadata.secret == $secret)] | length == 1'
+  LXD_DIR="${LXD_TWO_DIR}" lxc config trust list-tokens --format json | jq --exit-status --arg token "${cert_token}" '[.[] | select(.ClientName == "token-secrets" and .Token == $token)] | length == 1'
+
+  # The viewer is a restricted client that can see operations in the default project, but is not an admin so must not see token secrets.
+  local viewer_conf fresh_conf client_token viewer_output join_op_id
+  viewer_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  fresh_conf="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  client_token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name token-viewer --quiet --restricted --projects default)"
+  LXD_CONF="${viewer_conf}" lxc_remote remote add token-viewer "https://100.64.1.102:8443" --password "${client_token}"
+
+  viewer_output="$(LXD_CONF="${viewer_conf}" lxc_remote query "token-viewer:/1.0/operations?project=default&recursion=1")"
+  echo "${viewer_output}" | jq --exit-status '[.[][] | select(.class == "token")] | length >= 2 and all(.metadata | has("secret") | not)'
+  ! echo "${viewer_output}" | grep -F "${join_secret}" || false
+  join_op_id="$(echo "${viewer_output}" | jq --exit-status --raw-output 'first(.[][] | select(.class == "token" and .metadata.serverName == "node8")) | .id')"
+
+  # Requests for a single operation held by another member are forwarded to it, and the member handling the request redacts the response for the original caller.
+  viewer_output="$(LXD_CONF="${viewer_conf}" lxc_remote query "token-viewer:/1.0/operations/${join_op_id}")"
+  echo "${viewer_output}" | jq --exit-status '.class == "token" and (.metadata | has("secret") | not)'
+  ! echo "${viewer_output}" | grep -F "${join_secret}" || false
+  LXD_DIR="${LXD_TWO_DIR}" lxc query "/1.0/operations/${join_op_id}" | jq --exit-status --arg secret "${join_secret}" '.metadata.secret == $secret'
+
+  LXD_CONF="${viewer_conf}" lxc_remote cluster list-tokens token-viewer: --format json | jq --exit-status 'length == 0'
+  LXD_CONF="${viewer_conf}" lxc_remote config trust list-tokens token-viewer: --format json | jq --exit-status 'length == 0'
+
+  sub_test "Tokens held by other members can still be used"
+  LXD_CONF="${fresh_conf}" lxc_remote remote add token-secrets "https://100.64.1.102:8443" --password "${cert_token}"
+  ! LXD_DIR="${LXD_ONE_DIR}" lxc config trust list-tokens --format json | grep -F token-secrets || false
+
+  # Clean up
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster revoke-token node8
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust remove "$(cert_fingerprint "${fresh_conf}/client.crt")"
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust remove "$(cert_fingerprint "${viewer_conf}/client.crt")"
+  rm -rf "${viewer_conf}" "${fresh_conf}"
 
   # Set cluster token expiry to 30 seconds
   LXD_DIR="${LXD_ONE_DIR}" lxc config set cluster.join_token_expiry=30S
@@ -667,6 +720,68 @@ test_clustering_storage() {
     LXD_DIR="${LXD_TWO_DIR}" lxc storage volume show pool1 vol2 | grep -q node2
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume rename pool1 vol2 vol3 --target=node2
     LXD_DIR="${LXD_TWO_DIR}" lxc storage volume show pool1 vol3 | grep -q node2
+
+    sub_test "Verify cross-member volume move cannot move a same-named volume in another project"
+    LXD_DIR="${LXD_ONE_DIR}" lxc project create proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc project create proj-b
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 samevol user.owner=proj-a --target=node1 --project proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 samevol user.owner=proj-b --target=node1 --project proj-b
+    echo proj-a > "${LXD_ONE_SOURCE}/custom/proj-a_samevol/owner"
+    echo proj-b > "${LXD_ONE_SOURCE}/custom/proj-b_samevol/owner"
+
+    # Request a move of proj-a's volume to node2, but set the project in the request body to proj-b.
+    LXD_DIR="${LXD_ONE_DIR}" lxc query --wait --request POST "/1.0/storage-pools/pool1/volumes/custom/samevol?project=proj-a&target=node2" \
+      --data '{\"name\": \"samevol\", \"pool\": \"pool1\", \"migration\": true, \"project\": \"proj-b\", \"source\": {\"location\": \"node1\"}}'
+
+    # The migration operation does not wait for the volume creation on the destination member, so wait for it to complete.
+    for _ in $(seq 20); do
+      [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-a --format csv --columns nL)" = "samevol,node2" ] && break
+      sleep 0.5
+    done
+
+    # proj-b's volume must be untouched and still on node1.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-b --format csv --columns nL)" = "samevol,node1" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 samevol user.owner --target=node1 --project proj-b)" = "proj-b" ]
+    [ "$(< "${LXD_ONE_SOURCE}/custom/proj-b_samevol/owner")" = "proj-b" ]
+    ! stat "${LXD_TWO_SOURCE}/custom/proj-b_samevol" || false
+
+    # Only proj-a's volume is moved, and it remains in proj-a.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-a --format csv --columns nL)" = "samevol,node2" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 samevol user.owner --target=node2 --project proj-a)" = "proj-a" ]
+    [ "$(< "${LXD_TWO_SOURCE}/custom/proj-a_samevol/owner")" = "proj-a" ]
+    ! stat "${LXD_ONE_SOURCE}/custom/proj-a_samevol" || false
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 samevol --target=node2 --project proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 samevol --target=node1 --project proj-b
+
+    sub_test "Verify volume move between cluster members and projects at the same time"
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 movevol user.owner=proj-a --target=node1 --project proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume create pool1 movevol user.owner=proj-b --target=node1 --project proj-b
+    echo proj-a > "${LXD_ONE_SOURCE}/custom/proj-a_movevol/owner"
+    echo proj-b > "${LXD_ONE_SOURCE}/custom/proj-b_movevol/owner"
+
+    # Move proj-a's volume from node1 to node2 and into proj-b, which already has a same-named volume on node1.
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume move pool1/movevol pool1/movevol --project proj-a --target=node1 --destination-target=node2 --target-project proj-b
+
+    # The volume is gone from proj-a on both members.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-a --format csv --columns nL || echo fail)" = "" ]
+    ! stat "${LXD_ONE_SOURCE}/custom/proj-a_movevol" || false
+    ! stat "${LXD_TWO_SOURCE}/custom/proj-a_movevol" || false
+
+    # The moved volume is in proj-b on node2, with its config and data preserved.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume list pool1 --project proj-b --format csv --columns nL | sort)" = "movevol,node1
+movevol,node2" ]
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 movevol user.owner --target=node2 --project proj-b)" = "proj-a" ]
+    [ "$(< "${LXD_TWO_SOURCE}/custom/proj-b_movevol/owner")" = "proj-a" ]
+
+    # proj-b's existing volume on node1 is untouched.
+    [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc storage volume get pool1 movevol user.owner --target=node1 --project proj-b)" = "proj-b" ]
+    [ "$(< "${LXD_ONE_SOURCE}/custom/proj-b_movevol/owner")" = "proj-b" ]
+
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 movevol --target=node1 --project proj-b
+    LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 movevol --target=node2 --project proj-b
+    LXD_DIR="${LXD_ONE_DIR}" lxc project delete proj-a
+    LXD_DIR="${LXD_ONE_DIR}" lxc project delete proj-b
 
     # Delete pool and check cleaned up.
     LXD_DIR="${LXD_ONE_DIR}" lxc storage volume delete pool1 vol1 --target=node1
@@ -1505,6 +1620,11 @@ EOF
   LXD_DIR="${LXD_TWO_DIR}" lxc exec c1 -- ls /mnt | grep -qxF hello
   LXD_DIR="${LXD_TWO_DIR}" lxc exec c2 -- ls /mnt | grep -qxF hello
 
+  # Check a profile PATCH is applied on every member.
+  LXD_DIR="${LXD_TWO_DIR}" lxc query --wait -X PATCH /1.0/profiles/web -d "{\\\"devices\\\": {\\\"web2\\\": {\\\"type\\\": \\\"disk\\\", \\\"source\\\": \\\"${source}\\\", \\\"path\\\": \\\"/mnt2\\\"}}}"
+  LXD_DIR="${LXD_TWO_DIR}" lxc exec c1 -- test -e /mnt2/hello
+  LXD_DIR="${LXD_TWO_DIR}" lxc exec c2 -- test -e /mnt2/hello
+
   LXD_DIR="${LXD_TWO_DIR}" lxc stop c1 --force
   LXD_DIR="${LXD_ONE_DIR}" lxc stop c2 --force
 
@@ -1586,6 +1706,61 @@ test_clustering_update_cert() {
 
   LXD_DIR="${LXD_ONE_DIR}" lxc info --target node2 | grep -q "server_name: node2"
   LXD_DIR="${LXD_TWO_DIR}" lxc info --target node1 | grep -q "server_name: node1"
+
+  sub_test "Token fingerprint is enforced for a cluster certificate signed by a CA the client trusts"
+  # shellcheck disable=2039,3043
+  local ca_dir conf_dir name token url output lxc_bin
+  url="https://100.64.1.101:8443"
+  ca_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+  conf_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+
+  # Create a CA and two cluster certificates signed by it. The members verify each other against the first DNS name.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 -nodes -days 1 -subj "/CN=test-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "${ca_dir}/ca.key" -out "${ca_dir}/ca.crt"
+  printf 'subjectAltName=DNS:lxd-cluster.test,IP:100.64.1.101,IP:100.64.1.102\nextendedKeyUsage=serverAuth,clientAuth\n' > "${ca_dir}/ext.cnf"
+  for name in old new; do
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -subj "/CN=lxd-cluster.test" \
+      -keyout "${ca_dir}/${name}.key" -out "${ca_dir}/${name}.csr"
+    openssl x509 -req -in "${ca_dir}/${name}.csr" -CA "${ca_dir}/ca.crt" -CAkey "${ca_dir}/ca.key" -CAcreateserial \
+      -days 1 -sha384 -extfile "${ca_dir}/ext.cnf" -out "${ca_dir}/${name}.crt"
+  done
+
+  # The client trusts the CA, so it verifies the cluster certificate without storing it.
+  cp "${ca_dir}/ca.crt" "${conf_dir}/client.ca"
+  gen_cert_and_key "${conf_dir}/client.key" "${conf_dir}/client.crt" "client"
+
+  # The first client run may print a hint that must not end up in the output compared below.
+  LXD_CONF="${conf_dir}" lxc remote list
+
+  # Get a token embedding the fingerprint of the first certificate, then move the cluster to the second one.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${ca_dir}/old.crt" "${ca_dir}/old.key" -q
+  token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name ca-pinned --quiet)"
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster update-cert "${ca_dir}/new.crt" "${ca_dir}/new.key" -q
+
+  # The certificate verifies but is not the one the token was issued for, so the token must not be sent.
+  # Call the binary directly, the lxc wrapper's shell trace would end up in the compared output.
+  lxc_bin="$(unset -f lxc; command -v lxc)"
+  [ "$(LXD_CONF="${conf_dir}" "${lxc_bin}" remote add cluster "${token}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
+  [ "$(LXD_CONF="${conf_dir}" "${lxc_bin}" remote add cluster "${url}" --password "${token}" 2>&1)" = "Error: Certificate fingerprint mismatch between certificate token and server \"${url}\"" ]
+
+  # The same applies to a token given as the password when the certificate is accepted.
+  output="$(! DEBUG="" LXD_CONF="${conf_dir}" lxc remote add cluster "${url}" --accept-certificate --password "${token}" 2>&1 || echo fail)"
+  [ "$(tail -1 <<< "${output}")" != "fail" ]
+  echo "${output}" | grep -F "Server certificate does not match the trust token fingerprint"
+
+  # A token is single use, so it still being listed shows that it never reached the cluster.
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust list-tokens -f json | jq --exit-status '[.[] | select(.ClientName == "ca-pinned")] | length == 1'
+  LXD_DIR="${LXD_ONE_DIR}" lxc config trust revoke-token ca-pinned
+
+  # A token issued for the current certificate works, and no server certificate is stored as the CA is trusted.
+  token="$(LXD_DIR="${LXD_ONE_DIR}" lxc config trust add --name ca-pinned --quiet)"
+  LXD_CONF="${conf_dir}" lxc remote add cluster "${token}"
+  LXD_CONF="${conf_dir}" lxc cluster list cluster:
+  [ ! -e "${conf_dir}/servercerts/cluster.crt" ]
+  LXD_CONF="${conf_dir}" lxc remote remove cluster
+
+  rm -rf "${ca_dir}" "${conf_dir}"
 
   LXD_DIR="${LXD_TWO_DIR}" lxd shutdown
   LXD_DIR="${LXD_ONE_DIR}" lxd shutdown

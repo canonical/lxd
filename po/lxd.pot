@@ -7,7 +7,7 @@
 msgid   ""
 msgstr  "Project-Id-Version: lxd\n"
         "Report-Msgid-Bugs-To: lxd@lists.canonical.com\n"
-        "POT-Creation-Date: 2026-09-15 16:43+0000\n"
+        "POT-Creation-Date: 2026-11-25 08:50+0000\n"
         "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
         "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
         "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -357,15 +357,15 @@ msgstr  ""
 msgid   "<old alias> <new alias>"
 msgstr  ""
 
-#: lxc/remote.go:849 lxc/remote.go:906
+#: lxc/remote.go:908 lxc/remote.go:965
 msgid   "<remote>"
 msgstr  ""
 
-#: lxc/remote.go:946
+#: lxc/remote.go:1005
 msgid   "<remote> <URL>"
 msgstr  ""
 
-#: lxc/remote.go:776
+#: lxc/remote.go:835
 msgid   "<remote> <new-name>"
 msgstr  ""
 
@@ -385,7 +385,7 @@ msgstr  ""
 msgid   "ADDRESS"
 msgstr  ""
 
-#: lxc/alias.go:139 lxc/image.go:1067 lxc/image_alias.go:234
+#: lxc/alias.go:139 lxc/image_alias.go:234 lxc/image.go:1067
 msgid   "ALIAS"
 msgstr  ""
 
@@ -397,11 +397,11 @@ msgstr  ""
 msgid   "ARCHITECTURE"
 msgstr  ""
 
-#: lxc/remote.go:758
+#: lxc/remote.go:817
 msgid   "AUTH TYPE"
 msgstr  ""
 
-#: lxc/remote.go:101
+#: lxc/remote.go:102
 msgid   "Accept certificate"
 msgstr  ""
 
@@ -446,11 +446,11 @@ msgstr  ""
 msgid   "Add new aliases"
 msgstr  ""
 
-#: lxc/remote.go:90
+#: lxc/remote.go:91
 msgid   "Add new remote servers"
 msgstr  ""
 
-#: lxc/remote.go:91
+#: lxc/remote.go:92
 msgid   "Add new remote servers\n"
         "\n"
         "URL for remote resources must be HTTPS (https://).\n"
@@ -497,7 +497,7 @@ msgstr  ""
 msgid   "Address: %s"
 msgstr  ""
 
-#: lxc/remote.go:583
+#: lxc/remote.go:632
 #, c-format
 msgid   "Admin password (or token) for %s:"
 msgstr  ""
@@ -529,7 +529,7 @@ msgstr  ""
 msgid   "All projects"
 msgstr  ""
 
-#: lxc/remote.go:189
+#: lxc/remote.go:190
 msgid   "All server addresses are unavailable"
 msgstr  ""
 
@@ -599,7 +599,7 @@ msgid   "Attach to instance consoles\n"
         "as well as retrieve past log entries from it."
 msgstr  ""
 
-#: lxc/remote.go:569
+#: lxc/remote.go:618
 #, c-format
 msgid   "Authentication type '%s' not supported by server"
 msgstr  ""
@@ -618,7 +618,7 @@ msgstr  ""
 msgid   "Auto update: %s"
 msgstr  ""
 
-#: lxc/remote.go:137
+#: lxc/remote.go:138
 msgid   "Available projects:"
 msgstr  ""
 
@@ -649,7 +649,7 @@ msgstr  ""
 msgid   "Bad device override syntax, expecting <device>,<key>=<value>: %s"
 msgstr  ""
 
-#: lxc/network.go:330 lxc/network_acl.go:383 lxc/network_forward.go:285 lxc/network_peer.go:281 lxc/network_zone.go:325 lxc/network_zone.go:923
+#: lxc/network_acl.go:383 lxc/network_forward.go:285 lxc/network.go:330 lxc/network_peer.go:281 lxc/network_zone.go:325 lxc/network_zone.go:923
 #, c-format
 msgid   "Bad key/value pair: %s"
 msgstr  ""
@@ -771,7 +771,7 @@ msgstr  ""
 msgid   "Can't read from stdin: %w"
 msgstr  ""
 
-#: lxc/remote.go:885
+#: lxc/remote.go:944
 msgid   "Can't remove the default remote"
 msgstr  ""
 
@@ -800,7 +800,7 @@ msgstr  ""
 msgid   "Can't unset key '%s', it's not currently set"
 msgstr  ""
 
-#: lxc/remote.go:106
+#: lxc/remote.go:107
 msgid   "Candid domain to use"
 msgstr  ""
 
@@ -841,11 +841,11 @@ msgstr  ""
 msgid   "Certificate add token for %s deleted"
 msgstr  ""
 
-#: lxc/remote.go:470
+#: lxc/remote.go:519
 msgid   "Certificate fingerprint"
 msgstr  ""
 
-#: lxc/remote.go:226
+#: lxc/remote.go:274
 #, c-format
 msgid   "Certificate fingerprint mismatch between certificate token and server %q"
 msgstr  ""
@@ -859,7 +859,7 @@ msgstr  ""
 msgid   "Client %s certificate add token:"
 msgstr  ""
 
-#: lxc/remote.go:623
+#: lxc/remote.go:682
 msgid   "Client certificate now trusted by server:"
 msgstr  ""
 
@@ -913,7 +913,7 @@ msgstr  ""
 msgid   "Cluster member %s removed from group %s"
 msgstr  ""
 
-#: lxc/config.go:102 lxc/config.go:386 lxc/config.go:529 lxc/config.go:735 lxc/config.go:858 lxc/copy.go:62 lxc/info.go:46 lxc/init.go:62 lxc/move.go:67 lxc/network.go:297 lxc/network.go:720 lxc/network.go:789 lxc/network.go:1131 lxc/network.go:1216 lxc/network.go:1280 lxc/network_forward.go:171 lxc/network_forward.go:235 lxc/network_forward.go:407 lxc/network_forward.go:530 lxc/network_forward.go:672 lxc/network_forward.go:749 lxc/network_forward.go:815 lxc/storage.go:96 lxc/storage.go:344 lxc/storage.go:415 lxc/storage.go:668 lxc/storage.go:762 lxc/storage.go:847 lxc/storage_volume.go:336 lxc/storage_volume.go:538 lxc/storage_volume.go:617 lxc/storage_volume.go:861 lxc/storage_volume.go:1075 lxc/storage_volume.go:1188 lxc/storage_volume.go:1614 lxc/storage_volume.go:1694 lxc/storage_volume.go:1821 lxc/storage_volume.go:1967 lxc/storage_volume.go:2071 lxc/storage_volume.go:2111 lxc/storage_volume.go:2204 lxc/storage_volume.go:2276 lxc/storage_volume.go:2426
+#: lxc/config.go:102 lxc/config.go:386 lxc/config.go:529 lxc/config.go:735 lxc/config.go:858 lxc/copy.go:62 lxc/info.go:46 lxc/init.go:62 lxc/move.go:67 lxc/network_forward.go:171 lxc/network_forward.go:235 lxc/network_forward.go:407 lxc/network_forward.go:530 lxc/network_forward.go:672 lxc/network_forward.go:749 lxc/network_forward.go:815 lxc/network.go:297 lxc/network.go:720 lxc/network.go:789 lxc/network.go:1131 lxc/network.go:1216 lxc/network.go:1280 lxc/storage.go:96 lxc/storage.go:344 lxc/storage.go:415 lxc/storage.go:668 lxc/storage.go:762 lxc/storage.go:847 lxc/storage_volume.go:336 lxc/storage_volume.go:538 lxc/storage_volume.go:617 lxc/storage_volume.go:861 lxc/storage_volume.go:1075 lxc/storage_volume.go:1188 lxc/storage_volume.go:1614 lxc/storage_volume.go:1694 lxc/storage_volume.go:1821 lxc/storage_volume.go:1967 lxc/storage_volume.go:2071 lxc/storage_volume.go:2111 lxc/storage_volume.go:2204 lxc/storage_volume.go:2276 lxc/storage_volume.go:2426
 msgid   "Cluster member name"
 msgstr  ""
 
@@ -964,7 +964,7 @@ msgstr  ""
 msgid   "Config key/value to apply to the target instance"
 msgstr  ""
 
-#: lxc/cluster.go:718 lxc/cluster_group.go:340 lxc/config.go:269 lxc/config.go:344 lxc/config_metadata.go:148 lxc/config_trust.go:314 lxc/image.go:464 lxc/network.go:683 lxc/network_acl.go:621 lxc/network_forward.go:636 lxc/network_peer.go:611 lxc/network_zone.go:552 lxc/network_zone.go:1144 lxc/profile.go:519 lxc/project.go:315 lxc/storage.go:307 lxc/storage_volume.go:994 lxc/storage_volume.go:1026
+#: lxc/cluster.go:718 lxc/cluster_group.go:340 lxc/config.go:269 lxc/config.go:344 lxc/config_metadata.go:148 lxc/config_trust.go:314 lxc/image.go:464 lxc/network_acl.go:621 lxc/network_forward.go:636 lxc/network.go:683 lxc/network_peer.go:611 lxc/network_zone.go:552 lxc/network_zone.go:1144 lxc/profile.go:519 lxc/project.go:315 lxc/storage.go:307 lxc/storage_volume.go:994 lxc/storage_volume.go:1026
 #, c-format
 msgid   "Config parsing error: %s"
 msgstr  ""
@@ -1068,12 +1068,12 @@ msgstr  ""
 msgid   "Cores:"
 msgstr  ""
 
-#: lxc/remote.go:505
+#: lxc/remote.go:554
 #, c-format
 msgid   "Could not close server cert file %q: %w"
 msgstr  ""
 
-#: lxc/remote.go:232 lxc/remote.go:489
+#: lxc/remote.go:280 lxc/remote.go:538
 msgid   "Could not create server cert dir"
 msgstr  ""
 
@@ -1102,7 +1102,7 @@ msgstr  ""
 msgid   "Could not write new remote certificate for remote '%s' with error: %v"
 msgstr  ""
 
-#: lxc/remote.go:500
+#: lxc/remote.go:549
 #, c-format
 msgid   "Could not write server cert file %q: %w"
 msgstr  ""
@@ -1221,7 +1221,7 @@ msgstr  ""
 msgid   "DEFAULT TARGET ADDRESS"
 msgstr  ""
 
-#: lxc/cluster.go:185 lxc/cluster_group.go:439 lxc/image.go:1072 lxc/image_alias.go:237 lxc/list.go:559 lxc/network.go:982 lxc/network_acl.go:149 lxc/network_forward.go:146 lxc/network_peer.go:141 lxc/network_zone.go:140 lxc/network_zone.go:743 lxc/operation.go:173 lxc/profile.go:659 lxc/project.go:493 lxc/storage.go:643 lxc/storage_volume.go:1508
+#: lxc/cluster.go:185 lxc/cluster_group.go:439 lxc/image_alias.go:237 lxc/image.go:1072 lxc/list.go:559 lxc/network_acl.go:149 lxc/network_forward.go:146 lxc/network.go:982 lxc/network_peer.go:141 lxc/network_zone.go:140 lxc/network_zone.go:743 lxc/operation.go:173 lxc/profile.go:659 lxc/project.go:493 lxc/storage.go:643 lxc/storage_volume.go:1508
 msgid   "DESCRIPTION"
 msgstr  ""
 
@@ -1321,7 +1321,7 @@ msgstr  ""
 msgid   "Delete warning"
 msgstr  ""
 
-#: lxc/action.go:33 lxc/action.go:54 lxc/action.go:76 lxc/action.go:99 lxc/alias.go:23 lxc/alias.go:60 lxc/alias.go:110 lxc/alias.go:159 lxc/alias.go:214 lxc/cluster.go:30 lxc/cluster.go:119 lxc/cluster.go:203 lxc/cluster.go:254 lxc/cluster.go:315 lxc/cluster.go:387 lxc/cluster.go:419 lxc/cluster.go:469 lxc/cluster.go:552 lxc/cluster.go:637 lxc/cluster.go:752 lxc/cluster.go:828 lxc/cluster.go:930 lxc/cluster.go:1009 lxc/cluster.go:1115 lxc/cluster.go:1136 lxc/cluster_group.go:31 lxc/cluster_group.go:85 lxc/cluster_group.go:158 lxc/cluster_group.go:215 lxc/cluster_group.go:267 lxc/cluster_group.go:383 lxc/cluster_group.go:457 lxc/cluster_group.go:530 lxc/cluster_group.go:578 lxc/cluster_group.go:632 lxc/cluster_role.go:24 lxc/cluster_role.go:51 lxc/cluster_role.go:107 lxc/config.go:33 lxc/config.go:96 lxc/config.go:381 lxc/config.go:514 lxc/config.go:731 lxc/config.go:855 lxc/config_device.go:25 lxc/config_device.go:79 lxc/config_device.go:209 lxc/config_device.go:286 lxc/config_device.go:357 lxc/config_device.go:451 lxc/config_device.go:549 lxc/config_device.go:556 lxc/config_device.go:669 lxc/config_device.go:742 lxc/config_metadata.go:28 lxc/config_metadata.go:56 lxc/config_metadata.go:181 lxc/config_template.go:28 lxc/config_template.go:68 lxc/config_template.go:111 lxc/config_template.go:153 lxc/config_template.go:241 lxc/config_template.go:301 lxc/config_trust.go:34 lxc/config_trust.go:87 lxc/config_trust.go:236 lxc/config_trust.go:350 lxc/config_trust.go:432 lxc/config_trust.go:534 lxc/config_trust.go:580 lxc/config_trust.go:651 lxc/console.go:40 lxc/copy.go:42 lxc/delete.go:32 lxc/exec.go:41 lxc/export.go:32 lxc/file.go:85 lxc/file.go:126 lxc/file.go:177 lxc/file.go:249 lxc/file.go:491 lxc/file.go:1069 lxc/image.go:38 lxc/image.go:158 lxc/image.go:322 lxc/image.go:377 lxc/image.go:498 lxc/image.go:662 lxc/image.go:899 lxc/image.go:1033 lxc/image.go:1352 lxc/image.go:1439 lxc/image.go:1497 lxc/image.go:1548 lxc/image.go:1603 lxc/image_alias.go:24 lxc/image_alias.go:60 lxc/image_alias.go:107 lxc/image_alias.go:152 lxc/image_alias.go:255 lxc/import.go:28 lxc/info.go:34 lxc/init.go:44 lxc/launch.go:24 lxc/list.go:50 lxc/main.go:83 lxc/manpage.go:22 lxc/monitor.go:34 lxc/move.go:38 lxc/network.go:33 lxc/network.go:132 lxc/network.go:217 lxc/network.go:290 lxc/network.go:369 lxc/network.go:419 lxc/network.go:504 lxc/network.go:589 lxc/network.go:717 lxc/network.go:786 lxc/network.go:909 lxc/network.go:1002 lxc/network.go:1073 lxc/network.go:1125 lxc/network.go:1213 lxc/network.go:1277 lxc/network_acl.go:30 lxc/network_acl.go:95 lxc/network_acl.go:166 lxc/network_acl.go:219 lxc/network_acl.go:267 lxc/network_acl.go:328 lxc/network_acl.go:413 lxc/network_acl.go:493 lxc/network_acl.go:523 lxc/network_acl.go:654 lxc/network_acl.go:703 lxc/network_acl.go:752 lxc/network_acl.go:767 lxc/network_acl.go:888 lxc/network_allocations.go:51 lxc/network_forward.go:30 lxc/network_forward.go:87 lxc/network_forward.go:168 lxc/network_forward.go:232 lxc/network_forward.go:330 lxc/network_forward.go:399 lxc/network_forward.go:497 lxc/network_forward.go:527 lxc/network_forward.go:669 lxc/network_forward.go:731 lxc/network_forward.go:746 lxc/network_forward.go:811 lxc/network_peer.go:29 lxc/network_peer.go:82 lxc/network_peer.go:159 lxc/network_peer.go:216 lxc/network_peer.go:332 lxc/network_peer.go:400 lxc/network_peer.go:489 lxc/network_peer.go:519 lxc/network_peer.go:644 lxc/network_zone.go:29 lxc/network_zone.go:86 lxc/network_zone.go:157 lxc/network_zone.go:212 lxc/network_zone.go:272 lxc/network_zone.go:355 lxc/network_zone.go:435 lxc/network_zone.go:466 lxc/network_zone.go:585 lxc/network_zone.go:633 lxc/network_zone.go:690 lxc/network_zone.go:760 lxc/network_zone.go:812 lxc/network_zone.go:871 lxc/network_zone.go:953 lxc/network_zone.go:1029 lxc/network_zone.go:1059 lxc/network_zone.go:1177 lxc/network_zone.go:1226 lxc/network_zone.go:1241 lxc/network_zone.go:1287 lxc/operation.go:25 lxc/operation.go:57 lxc/operation.go:107 lxc/operation.go:194 lxc/profile.go:30 lxc/profile.go:105 lxc/profile.go:168 lxc/profile.go:251 lxc/profile.go:321 lxc/profile.go:375 lxc/profile.go:425 lxc/profile.go:553 lxc/profile.go:614 lxc/profile.go:675 lxc/profile.go:751 lxc/profile.go:803 lxc/profile.go:879 lxc/profile.go:935 lxc/project.go:30 lxc/project.go:94 lxc/project.go:159 lxc/project.go:222 lxc/project.go:349 lxc/project.go:410 lxc/project.go:511 lxc/project.go:568 lxc/project.go:647 lxc/project.go:678 lxc/project.go:731 lxc/project.go:790 lxc/publish.go:34 lxc/query.go:34 lxc/remote.go:35 lxc/remote.go:91 lxc/remote.go:651 lxc/remote.go:689 lxc/remote.go:779 lxc/remote.go:852 lxc/remote.go:908 lxc/remote.go:948 lxc/rename.go:22 lxc/restore.go:24 lxc/snapshot.go:28 lxc/storage.go:34 lxc/storage.go:93 lxc/storage.go:167 lxc/storage.go:217 lxc/storage.go:341 lxc/storage.go:411 lxc/storage.go:583 lxc/storage.go:662 lxc/storage.go:758 lxc/storage.go:844 lxc/storage_volume.go:44 lxc/storage_volume.go:166 lxc/storage_volume.go:241 lxc/storage_volume.go:332 lxc/storage_volume.go:535 lxc/storage_volume.go:614 lxc/storage_volume.go:689 lxc/storage_volume.go:771 lxc/storage_volume.go:852 lxc/storage_volume.go:1061 lxc/storage_volume.go:1176 lxc/storage_volume.go:1319 lxc/storage_volume.go:1403 lxc/storage_volume.go:1610 lxc/storage_volume.go:1691 lxc/storage_volume.go:1806 lxc/storage_volume.go:1950 lxc/storage_volume.go:2059 lxc/storage_volume.go:2105 lxc/storage_volume.go:2202 lxc/storage_volume.go:2269 lxc/storage_volume.go:2421 lxc/version.go:22 lxc/warning.go:30 lxc/warning.go:72 lxc/warning.go:263 lxc/warning.go:304 lxc/warning.go:358
+#: lxc/action.go:33 lxc/action.go:54 lxc/action.go:76 lxc/action.go:99 lxc/alias.go:23 lxc/alias.go:60 lxc/alias.go:110 lxc/alias.go:159 lxc/alias.go:214 lxc/cluster.go:30 lxc/cluster.go:119 lxc/cluster.go:203 lxc/cluster.go:254 lxc/cluster.go:315 lxc/cluster.go:387 lxc/cluster.go:419 lxc/cluster.go:469 lxc/cluster.go:552 lxc/cluster.go:637 lxc/cluster.go:752 lxc/cluster.go:828 lxc/cluster.go:930 lxc/cluster.go:1009 lxc/cluster.go:1115 lxc/cluster.go:1136 lxc/cluster_group.go:31 lxc/cluster_group.go:85 lxc/cluster_group.go:158 lxc/cluster_group.go:215 lxc/cluster_group.go:267 lxc/cluster_group.go:383 lxc/cluster_group.go:457 lxc/cluster_group.go:530 lxc/cluster_group.go:578 lxc/cluster_group.go:632 lxc/cluster_role.go:24 lxc/cluster_role.go:51 lxc/cluster_role.go:107 lxc/config_device.go:25 lxc/config_device.go:79 lxc/config_device.go:209 lxc/config_device.go:286 lxc/config_device.go:357 lxc/config_device.go:451 lxc/config_device.go:549 lxc/config_device.go:556 lxc/config_device.go:669 lxc/config_device.go:742 lxc/config.go:33 lxc/config.go:96 lxc/config.go:381 lxc/config.go:514 lxc/config.go:731 lxc/config.go:855 lxc/config_metadata.go:28 lxc/config_metadata.go:56 lxc/config_metadata.go:181 lxc/config_template.go:28 lxc/config_template.go:68 lxc/config_template.go:111 lxc/config_template.go:153 lxc/config_template.go:241 lxc/config_template.go:301 lxc/config_trust.go:34 lxc/config_trust.go:87 lxc/config_trust.go:236 lxc/config_trust.go:350 lxc/config_trust.go:432 lxc/config_trust.go:534 lxc/config_trust.go:580 lxc/config_trust.go:651 lxc/console.go:40 lxc/copy.go:42 lxc/delete.go:32 lxc/exec.go:41 lxc/export.go:32 lxc/file.go:85 lxc/file.go:126 lxc/file.go:177 lxc/file.go:249 lxc/file.go:491 lxc/file.go:1069 lxc/image_alias.go:24 lxc/image_alias.go:60 lxc/image_alias.go:107 lxc/image_alias.go:152 lxc/image_alias.go:255 lxc/image.go:38 lxc/image.go:158 lxc/image.go:322 lxc/image.go:377 lxc/image.go:498 lxc/image.go:662 lxc/image.go:899 lxc/image.go:1033 lxc/image.go:1352 lxc/image.go:1439 lxc/image.go:1497 lxc/image.go:1548 lxc/image.go:1603 lxc/import.go:28 lxc/info.go:34 lxc/init.go:44 lxc/launch.go:24 lxc/list.go:50 lxc/main.go:83 lxc/manpage.go:22 lxc/monitor.go:34 lxc/move.go:38 lxc/network_acl.go:30 lxc/network_acl.go:95 lxc/network_acl.go:166 lxc/network_acl.go:219 lxc/network_acl.go:267 lxc/network_acl.go:328 lxc/network_acl.go:413 lxc/network_acl.go:493 lxc/network_acl.go:523 lxc/network_acl.go:654 lxc/network_acl.go:703 lxc/network_acl.go:752 lxc/network_acl.go:767 lxc/network_acl.go:888 lxc/network_allocations.go:51 lxc/network_forward.go:30 lxc/network_forward.go:87 lxc/network_forward.go:168 lxc/network_forward.go:232 lxc/network_forward.go:330 lxc/network_forward.go:399 lxc/network_forward.go:497 lxc/network_forward.go:527 lxc/network_forward.go:669 lxc/network_forward.go:731 lxc/network_forward.go:746 lxc/network_forward.go:811 lxc/network.go:33 lxc/network.go:132 lxc/network.go:217 lxc/network.go:290 lxc/network.go:369 lxc/network.go:419 lxc/network.go:504 lxc/network.go:589 lxc/network.go:717 lxc/network.go:786 lxc/network.go:909 lxc/network.go:1002 lxc/network.go:1073 lxc/network.go:1125 lxc/network.go:1213 lxc/network.go:1277 lxc/network_peer.go:29 lxc/network_peer.go:82 lxc/network_peer.go:159 lxc/network_peer.go:216 lxc/network_peer.go:332 lxc/network_peer.go:400 lxc/network_peer.go:489 lxc/network_peer.go:519 lxc/network_peer.go:644 lxc/network_zone.go:29 lxc/network_zone.go:86 lxc/network_zone.go:157 lxc/network_zone.go:212 lxc/network_zone.go:272 lxc/network_zone.go:355 lxc/network_zone.go:435 lxc/network_zone.go:466 lxc/network_zone.go:585 lxc/network_zone.go:633 lxc/network_zone.go:690 lxc/network_zone.go:760 lxc/network_zone.go:812 lxc/network_zone.go:871 lxc/network_zone.go:953 lxc/network_zone.go:1029 lxc/network_zone.go:1059 lxc/network_zone.go:1177 lxc/network_zone.go:1226 lxc/network_zone.go:1241 lxc/network_zone.go:1287 lxc/operation.go:25 lxc/operation.go:57 lxc/operation.go:107 lxc/operation.go:194 lxc/profile.go:30 lxc/profile.go:105 lxc/profile.go:168 lxc/profile.go:251 lxc/profile.go:321 lxc/profile.go:375 lxc/profile.go:425 lxc/profile.go:553 lxc/profile.go:614 lxc/profile.go:675 lxc/profile.go:751 lxc/profile.go:803 lxc/profile.go:879 lxc/profile.go:935 lxc/project.go:30 lxc/project.go:94 lxc/project.go:159 lxc/project.go:222 lxc/project.go:349 lxc/project.go:410 lxc/project.go:511 lxc/project.go:568 lxc/project.go:647 lxc/project.go:678 lxc/project.go:731 lxc/project.go:790 lxc/publish.go:34 lxc/query.go:34 lxc/remote.go:36 lxc/remote.go:92 lxc/remote.go:710 lxc/remote.go:748 lxc/remote.go:838 lxc/remote.go:911 lxc/remote.go:967 lxc/remote.go:1007 lxc/rename.go:22 lxc/restore.go:24 lxc/snapshot.go:28 lxc/storage.go:34 lxc/storage.go:93 lxc/storage.go:167 lxc/storage.go:217 lxc/storage.go:341 lxc/storage.go:411 lxc/storage.go:583 lxc/storage.go:662 lxc/storage.go:758 lxc/storage.go:844 lxc/storage_volume.go:44 lxc/storage_volume.go:166 lxc/storage_volume.go:241 lxc/storage_volume.go:332 lxc/storage_volume.go:535 lxc/storage_volume.go:614 lxc/storage_volume.go:689 lxc/storage_volume.go:771 lxc/storage_volume.go:852 lxc/storage_volume.go:1061 lxc/storage_volume.go:1176 lxc/storage_volume.go:1319 lxc/storage_volume.go:1403 lxc/storage_volume.go:1610 lxc/storage_volume.go:1691 lxc/storage_volume.go:1806 lxc/storage_volume.go:1950 lxc/storage_volume.go:2059 lxc/storage_volume.go:2105 lxc/storage_volume.go:2202 lxc/storage_volume.go:2269 lxc/storage_volume.go:2421 lxc/version.go:22 lxc/warning.go:30 lxc/warning.go:72 lxc/warning.go:263 lxc/warning.go:304 lxc/warning.go:358
 msgid   "Description"
 msgstr  ""
 
@@ -1592,7 +1592,7 @@ msgstr  ""
 msgid   "Error retrieving aliases: %w"
 msgstr  ""
 
-#: lxc/cluster.go:362 lxc/config.go:621 lxc/config.go:653 lxc/network.go:1191 lxc/network_acl.go:468 lxc/network_forward.go:470 lxc/network_peer.go:464 lxc/network_zone.go:410 lxc/network_zone.go:1004 lxc/profile.go:857 lxc/project.go:622 lxc/storage.go:724 lxc/storage_volume.go:1883 lxc/storage_volume.go:1921
+#: lxc/cluster.go:362 lxc/config.go:621 lxc/config.go:653 lxc/network_acl.go:468 lxc/network_forward.go:470 lxc/network.go:1191 lxc/network_peer.go:464 lxc/network_zone.go:410 lxc/network_zone.go:1004 lxc/profile.go:857 lxc/project.go:622 lxc/storage.go:724 lxc/storage_volume.go:1883 lxc/storage_volume.go:1921
 #, c-format
 msgid   "Error setting properties: %v"
 msgstr  ""
@@ -1602,7 +1602,7 @@ msgstr  ""
 msgid   "Error unsetting properties: %v"
 msgstr  ""
 
-#: lxc/cluster.go:356 lxc/network.go:1185 lxc/network_acl.go:462 lxc/network_forward.go:464 lxc/network_peer.go:458 lxc/network_zone.go:404 lxc/network_zone.go:998 lxc/profile.go:851 lxc/project.go:616 lxc/storage.go:718 lxc/storage_volume.go:1877 lxc/storage_volume.go:1915
+#: lxc/cluster.go:356 lxc/network_acl.go:462 lxc/network_forward.go:464 lxc/network.go:1185 lxc/network_peer.go:458 lxc/network_zone.go:404 lxc/network_zone.go:998 lxc/profile.go:851 lxc/project.go:616 lxc/storage.go:718 lxc/storage_volume.go:1877 lxc/storage_volume.go:1915
 #, c-format
 msgid   "Error unsetting property: %v"
 msgstr  ""
@@ -1699,7 +1699,7 @@ msgstr  ""
 msgid   "FILENAME"
 msgstr  ""
 
-#: lxc/config_trust.go:411 lxc/image.go:1069 lxc/image.go:1070 lxc/image_alias.go:235
+#: lxc/config_trust.go:411 lxc/image_alias.go:235 lxc/image.go:1069 lxc/image.go:1070
 msgid   "FINGERPRINT"
 msgstr  ""
 
@@ -1797,11 +1797,11 @@ msgstr  ""
 msgid   "Failed to accept incoming connection: %w"
 msgstr  ""
 
-#: lxc/remote.go:198
+#: lxc/remote.go:199
 msgid   "Failed to add remote"
 msgstr  ""
 
-#: lxc/remote.go:249
+#: lxc/remote.go:297
 #, c-format
 msgid   "Failed to close server cert file %q: %w"
 msgstr  ""
@@ -1811,7 +1811,7 @@ msgstr  ""
 msgid   "Failed to connect to cluster member: %w"
 msgstr  ""
 
-#: lxc/remote.go:239
+#: lxc/remote.go:287
 #, c-format
 msgid   "Failed to create %q: %w"
 msgstr  ""
@@ -1821,12 +1821,12 @@ msgstr  ""
 msgid   "Failed to create alias %s: %w"
 msgstr  ""
 
-#: lxc/remote.go:264
+#: lxc/remote.go:313
 #, c-format
 msgid   "Failed to create certificate: %w"
 msgstr  ""
 
-#: lxc/remote.go:271
+#: lxc/remote.go:320
 #, c-format
 msgid   "Failed to find project: %w"
 msgstr  ""
@@ -1851,7 +1851,7 @@ msgstr  ""
 msgid   "Failed to walk path for %s: %s"
 msgstr  ""
 
-#: lxc/remote.go:244
+#: lxc/remote.go:292
 #, c-format
 msgid   "Failed to write server cert file %q: %w"
 msgstr  ""
@@ -1860,7 +1860,7 @@ msgstr  ""
 msgid   "Fast mode (same as --columns=nsacPt)"
 msgstr  ""
 
-#: lxc/network.go:940 lxc/network_acl.go:125 lxc/network_zone.go:116 lxc/operation.go:137
+#: lxc/network_acl.go:125 lxc/network.go:940 lxc/network_zone.go:116 lxc/operation.go:137
 msgid   "Filtering isn't supported yet"
 msgstr  ""
 
@@ -1916,7 +1916,7 @@ msgid   "Forcefully removing a server from the cluster should only be done as a 
         "Are you really sure you want to force removing %s? (yes/no): "
 msgstr  ""
 
-#: lxc/alias.go:112 lxc/cluster.go:121 lxc/cluster.go:829 lxc/cluster_group.go:385 lxc/config_template.go:243 lxc/config_trust.go:352 lxc/config_trust.go:434 lxc/image.go:1059 lxc/image_alias.go:157 lxc/list.go:134 lxc/network.go:913 lxc/network.go:1004 lxc/network_acl.go:98 lxc/network_allocations.go:57 lxc/network_forward.go:90 lxc/network_peer.go:85 lxc/network_zone.go:89 lxc/network_zone.go:693 lxc/operation.go:109 lxc/profile.go:618 lxc/project.go:412 lxc/project.go:792 lxc/remote.go:693 lxc/storage.go:585 lxc/storage_volume.go:1419 lxc/warning.go:94
+#: lxc/alias.go:112 lxc/cluster.go:121 lxc/cluster.go:829 lxc/cluster_group.go:385 lxc/config_template.go:243 lxc/config_trust.go:352 lxc/config_trust.go:434 lxc/image_alias.go:157 lxc/image.go:1059 lxc/list.go:134 lxc/network_acl.go:98 lxc/network_allocations.go:57 lxc/network_forward.go:90 lxc/network.go:913 lxc/network.go:1004 lxc/network_peer.go:85 lxc/network_zone.go:89 lxc/network_zone.go:693 lxc/operation.go:109 lxc/profile.go:618 lxc/project.go:412 lxc/project.go:792 lxc/remote.go:752 lxc/storage.go:585 lxc/storage_volume.go:1419 lxc/warning.go:94
 msgid   "Format (csv|json|table|yaml|compact)"
 msgstr  ""
 
@@ -1952,7 +1952,7 @@ msgstr  ""
 msgid   "Frequency: %vMhz (min: %vMhz, max: %vMhz)"
 msgstr  ""
 
-#: lxc/remote.go:761
+#: lxc/remote.go:820
 msgid   "GLOBAL"
 msgstr  ""
 
@@ -1968,7 +1968,7 @@ msgstr  ""
 msgid   "Generate manpages for all commands"
 msgstr  ""
 
-#: lxc/remote.go:160 lxc/remote.go:407
+#: lxc/remote.go:161 lxc/remote.go:456
 msgid   "Generating a client certificate. This may take a minute..."
 msgstr  ""
 
@@ -2316,7 +2316,7 @@ msgstr  ""
 msgid   "Instance type"
 msgstr  ""
 
-#: lxc/remote.go:359
+#: lxc/remote.go:408
 #, c-format
 msgid   "Invalid URL scheme \"%s\" in \"%s\""
 msgstr  ""
@@ -2396,7 +2396,7 @@ msgstr  ""
 msgid   "Invalid path %s"
 msgstr  ""
 
-#: lxc/remote.go:348
+#: lxc/remote.go:397
 #, c-format
 msgid   "Invalid protocol: %s"
 msgstr  ""
@@ -2440,7 +2440,7 @@ msgstr  ""
 msgid   "LISTEN ADDRESS"
 msgstr  ""
 
-#: lxc/list.go:600 lxc/network.go:1056 lxc/network_forward.go:152 lxc/operation.go:178 lxc/storage_volume.go:1515 lxc/warning.go:221
+#: lxc/list.go:600 lxc/network_forward.go:152 lxc/network.go:1056 lxc/operation.go:178 lxc/storage_volume.go:1515 lxc/warning.go:221
 msgid   "LOCATION"
 msgstr  ""
 
@@ -2717,7 +2717,7 @@ msgid   "List storage volumes\n"
         "    U - Current disk usage"
 msgstr  ""
 
-#: lxc/remote.go:688 lxc/remote.go:689
+#: lxc/remote.go:747 lxc/remote.go:748
 msgid   "List the available remotes"
 msgstr  ""
 
@@ -2960,7 +2960,7 @@ msgid   "Manage storage volumes\n"
         "Unless specified through a prefix, all volume operations affect \"custom\" (user created) volumes."
 msgstr  ""
 
-#: lxc/remote.go:34 lxc/remote.go:35
+#: lxc/remote.go:35 lxc/remote.go:36
 msgid   "Manage the list of remote servers"
 msgstr  ""
 
@@ -3064,7 +3064,7 @@ msgstr  ""
 msgid   "Missing network ACL name"
 msgstr  ""
 
-#: lxc/network.go:156 lxc/network.go:241 lxc/network.go:393 lxc/network.go:443 lxc/network.go:528 lxc/network.go:633 lxc/network.go:744 lxc/network.go:812 lxc/network.go:1027 lxc/network.go:1097 lxc/network.go:1155 lxc/network.go:1239 lxc/network_forward.go:116 lxc/network_forward.go:192 lxc/network_forward.go:256 lxc/network_forward.go:355 lxc/network_forward.go:428 lxc/network_forward.go:574 lxc/network_forward.go:693 lxc/network_forward.go:770 lxc/network_forward.go:836 lxc/network_peer.go:111 lxc/network_peer.go:181 lxc/network_peer.go:238 lxc/network_peer.go:356 lxc/network_peer.go:427 lxc/network_peer.go:557 lxc/network_peer.go:666
+#: lxc/network_forward.go:116 lxc/network_forward.go:192 lxc/network_forward.go:256 lxc/network_forward.go:355 lxc/network_forward.go:428 lxc/network_forward.go:574 lxc/network_forward.go:693 lxc/network_forward.go:770 lxc/network_forward.go:836 lxc/network.go:156 lxc/network.go:241 lxc/network.go:393 lxc/network.go:443 lxc/network.go:528 lxc/network.go:633 lxc/network.go:744 lxc/network.go:812 lxc/network.go:1027 lxc/network.go:1097 lxc/network.go:1155 lxc/network.go:1239 lxc/network_peer.go:111 lxc/network_peer.go:181 lxc/network_peer.go:238 lxc/network_peer.go:356 lxc/network_peer.go:427 lxc/network_peer.go:557 lxc/network_peer.go:666
 msgid   "Missing network name"
 msgstr  ""
 
@@ -3196,7 +3196,7 @@ msgstr  ""
 msgid   "Must supply instance name for: "
 msgstr  ""
 
-#: lxc/cluster.go:180 lxc/cluster.go:912 lxc/cluster_group.go:438 lxc/config_trust.go:409 lxc/config_trust.go:514 lxc/list.go:567 lxc/network.go:977 lxc/network_acl.go:148 lxc/network_peer.go:140 lxc/network_zone.go:139 lxc/network_zone.go:742 lxc/profile.go:658 lxc/project.go:488 lxc/remote.go:755 lxc/storage.go:635 lxc/storage_volume.go:1507
+#: lxc/cluster.go:180 lxc/cluster.go:912 lxc/cluster_group.go:438 lxc/config_trust.go:409 lxc/config_trust.go:514 lxc/list.go:567 lxc/network_acl.go:148 lxc/network.go:977 lxc/network_peer.go:140 lxc/network_zone.go:139 lxc/network_zone.go:742 lxc/profile.go:658 lxc/project.go:488 lxc/remote.go:814 lxc/storage.go:635 lxc/storage_volume.go:1507
 msgid   "NAME"
 msgstr  ""
 
@@ -3216,7 +3216,7 @@ msgstr  ""
 msgid   "NICs:"
 msgstr  ""
 
-#: lxc/network.go:954 lxc/operation.go:155 lxc/project.go:456 lxc/project.go:461 lxc/project.go:466 lxc/project.go:471 lxc/remote.go:711 lxc/remote.go:716 lxc/remote.go:721
+#: lxc/network.go:954 lxc/operation.go:155 lxc/project.go:456 lxc/project.go:461 lxc/project.go:466 lxc/project.go:471 lxc/remote.go:770 lxc/remote.go:775 lxc/remote.go:780
 msgid   "NO"
 msgstr  ""
 
@@ -3242,7 +3242,7 @@ msgstr  ""
 msgid   "Name"
 msgstr  ""
 
-#: lxc/remote.go:142
+#: lxc/remote.go:143
 msgid   "Name of the project to use for this remote:"
 msgstr  ""
 
@@ -3429,7 +3429,7 @@ msgstr  ""
 msgid   "Only \"custom\" volumes can be snapshotted"
 msgstr  ""
 
-#: lxc/remote.go:342
+#: lxc/remote.go:391
 msgid   "Only https URLs are supported for simplestreams"
 msgstr  ""
 
@@ -3496,11 +3496,11 @@ msgstr  ""
 msgid   "PROJECT"
 msgstr  ""
 
-#: lxc/remote.go:757
+#: lxc/remote.go:816
 msgid   "PROTOCOL"
 msgstr  ""
 
-#: lxc/image.go:1071 lxc/remote.go:759
+#: lxc/image.go:1071 lxc/remote.go:818
 msgid   "PUBLIC"
 msgstr  ""
 
@@ -3529,7 +3529,7 @@ msgstr  ""
 msgid   "Perform an incremental copy"
 msgstr  ""
 
-#: lxc/remote.go:190
+#: lxc/remote.go:191
 msgid   "Please provide an alternate server address (empty to abort):"
 msgstr  ""
 
@@ -3541,7 +3541,7 @@ msgstr  ""
 msgid   "Please provide cluster member name: "
 msgstr  ""
 
-#: lxc/remote.go:481
+#: lxc/remote.go:530
 msgid   "Please type 'y', 'n' or the fingerprint:"
 msgstr  ""
 
@@ -3558,7 +3558,7 @@ msgstr  ""
 msgid   "Press ctrl+c to finish"
 msgstr  ""
 
-#: lxc/cluster.go:719 lxc/cluster_group.go:341 lxc/config.go:270 lxc/config.go:345 lxc/config_metadata.go:149 lxc/config_template.go:207 lxc/config_trust.go:315 lxc/image.go:465 lxc/network.go:684 lxc/network_acl.go:622 lxc/network_forward.go:637 lxc/network_peer.go:612 lxc/network_zone.go:553 lxc/network_zone.go:1145 lxc/profile.go:520 lxc/project.go:316 lxc/storage.go:308 lxc/storage_volume.go:995 lxc/storage_volume.go:1027
+#: lxc/cluster.go:719 lxc/cluster_group.go:341 lxc/config.go:270 lxc/config.go:345 lxc/config_metadata.go:149 lxc/config_template.go:207 lxc/config_trust.go:315 lxc/image.go:465 lxc/network_acl.go:622 lxc/network_forward.go:637 lxc/network.go:684 lxc/network_peer.go:612 lxc/network_zone.go:553 lxc/network_zone.go:1145 lxc/profile.go:520 lxc/project.go:316 lxc/storage.go:308 lxc/storage_volume.go:995 lxc/storage_volume.go:1027
 msgid   "Press enter to open the editor again or ctrl+c to abort change"
 msgstr  ""
 
@@ -3659,7 +3659,7 @@ msgstr  ""
 msgid   "Project %s renamed to %s"
 msgstr  ""
 
-#: lxc/remote.go:107
+#: lxc/remote.go:108
 msgid   "Project to use for the remote"
 msgstr  ""
 
@@ -3741,7 +3741,7 @@ msgid   "Provide the type of the storage volume if it is not custom.\n"
         "    Removes the snapshot expiration period for a virtual machine \"data\" in pool \"default\"."
 msgstr  ""
 
-#: lxc/remote.go:105
+#: lxc/remote.go:106
 msgid   "Public image server"
 msgstr  ""
 
@@ -3820,40 +3820,40 @@ msgstr  ""
 msgid   "Refreshing the image: %s"
 msgstr  ""
 
-#: lxc/remote.go:809
+#: lxc/remote.go:868
 #, c-format
 msgid   "Remote %s already exists"
 msgstr  ""
 
-#: lxc/project.go:757 lxc/remote.go:800 lxc/remote.go:873 lxc/remote.go:929 lxc/remote.go:969
+#: lxc/project.go:757 lxc/remote.go:859 lxc/remote.go:932 lxc/remote.go:988 lxc/remote.go:1028
 #, c-format
 msgid   "Remote %s doesn't exist"
 msgstr  ""
 
-#: lxc/remote.go:309
+#: lxc/remote.go:358
 #, c-format
 msgid   "Remote %s exists as <%s>"
 msgstr  ""
 
-#: lxc/remote.go:881
+#: lxc/remote.go:940
 #, c-format
 msgid   "Remote %s is global and cannot be removed"
 msgstr  ""
 
-#: lxc/remote.go:804 lxc/remote.go:877 lxc/remote.go:973
+#: lxc/remote.go:863 lxc/remote.go:936 lxc/remote.go:1032
 #, c-format
 msgid   "Remote %s is static and cannot be modified"
 msgstr  ""
 
-#: lxc/remote.go:298
+#: lxc/remote.go:347
 msgid   "Remote address must not be empty"
 msgstr  ""
 
-#: lxc/remote.go:102
+#: lxc/remote.go:103
 msgid   "Remote admin password"
 msgstr  ""
 
-#: lxc/remote.go:303
+#: lxc/remote.go:352
 msgid   "Remote names may not contain colons"
 msgstr  ""
 
@@ -3911,7 +3911,7 @@ msgstr  ""
 msgid   "Remove profiles from instances"
 msgstr  ""
 
-#: lxc/remote.go:851 lxc/remote.go:852
+#: lxc/remote.go:910 lxc/remote.go:911
 msgid   "Remove remotes"
 msgstr  ""
 
@@ -3959,7 +3959,7 @@ msgstr  ""
 msgid   "Rename projects"
 msgstr  ""
 
-#: lxc/remote.go:778 lxc/remote.go:779
+#: lxc/remote.go:837 lxc/remote.go:838
 msgid   "Rename remotes"
 msgstr  ""
 
@@ -4093,7 +4093,7 @@ msgstr  ""
 msgid   "STATE"
 msgstr  ""
 
-#: lxc/remote.go:760
+#: lxc/remote.go:819
 msgid   "STATIC"
 msgstr  ""
 
@@ -4117,19 +4117,23 @@ msgstr  ""
 msgid   "Send a raw query to LXD"
 msgstr  ""
 
-#: lxc/remote.go:104
+#: lxc/remote.go:105
 msgid   "Server authentication type (tls or candid)"
 msgstr  ""
 
-#: lxc/remote.go:479
+#: lxc/remote.go:528
 msgid   "Server certificate NACKed by user"
 msgstr  ""
 
-#: lxc/remote.go:619
+#: lxc/remote.go:237
+msgid   "Server certificate does not match the trust token fingerprint"
+msgstr  ""
+
+#: lxc/remote.go:678
 msgid   "Server doesn't trust us after authentication"
 msgstr  ""
 
-#: lxc/remote.go:103
+#: lxc/remote.go:104
 msgid   "Server protocol (lxd or simplestreams)"
 msgstr  ""
 
@@ -4282,7 +4286,7 @@ msgid   "Set storage volume configuration keys\n"
         "    lxc storage volume set [<remote>:]<pool> [<type>/]<volume> <key> <value>"
 msgstr  ""
 
-#: lxc/remote.go:947 lxc/remote.go:948
+#: lxc/remote.go:1006 lxc/remote.go:1007
 msgid   "Set the URL for the remote"
 msgstr  ""
 
@@ -4458,7 +4462,7 @@ msgstr  ""
 msgid   "Show storage volume state information"
 msgstr  ""
 
-#: lxc/remote.go:650 lxc/remote.go:651
+#: lxc/remote.go:709 lxc/remote.go:710
 msgid   "Show the default remote"
 msgstr  ""
 
@@ -4646,7 +4650,7 @@ msgstr  ""
 msgid   "Switch the current project"
 msgstr  ""
 
-#: lxc/remote.go:907 lxc/remote.go:908
+#: lxc/remote.go:966 lxc/remote.go:967
 msgid   "Switch the default remote"
 msgstr  ""
 
@@ -4658,7 +4662,7 @@ msgstr  ""
 msgid   "TOKEN"
 msgstr  ""
 
-#: lxc/config_trust.go:408 lxc/image.go:1076 lxc/image_alias.go:236 lxc/list.go:573 lxc/network.go:978 lxc/network.go:1052 lxc/network_allocations.go:26 lxc/operation.go:172 lxc/storage_volume.go:1506 lxc/warning.go:216
+#: lxc/config_trust.go:408 lxc/image_alias.go:236 lxc/image.go:1076 lxc/list.go:573 lxc/network_allocations.go:26 lxc/network.go:978 lxc/network.go:1052 lxc/operation.go:172 lxc/storage_volume.go:1506 lxc/warning.go:216
 msgid   "TYPE"
 msgstr  ""
 
@@ -4933,6 +4937,11 @@ msgstr  ""
 msgid   "Transmit policy"
 msgstr  ""
 
+#: lxc/remote.go:219 lxc/remote.go:257
+#, c-format
+msgid   "Trust token cannot be used with non-HTTPS address %q"
+msgstr  ""
+
 #: lxc/action.go:288 lxc/launch.go:110
 #, c-format
 msgid   "Try `lxc info --show-log %s` for more info"
@@ -4968,7 +4977,7 @@ msgstr  ""
 msgid   "UPLOAD DATE"
 msgstr  ""
 
-#: lxc/cluster.go:181 lxc/remote.go:756
+#: lxc/cluster.go:181 lxc/remote.go:815
 msgid   "URL"
 msgstr  ""
 
@@ -4976,7 +4985,7 @@ msgstr  ""
 msgid   "USAGE"
 msgstr  ""
 
-#: lxc/network.go:983 lxc/network_acl.go:150 lxc/network_allocations.go:24 lxc/network_zone.go:141 lxc/profile.go:660 lxc/project.go:494 lxc/storage.go:644 lxc/storage_volume.go:1510
+#: lxc/network_acl.go:150 lxc/network_allocations.go:24 lxc/network.go:983 lxc/network_zone.go:141 lxc/profile.go:660 lxc/project.go:494 lxc/storage.go:644 lxc/storage_volume.go:1510
 msgid   "USED BY"
 msgstr  ""
 
@@ -4994,7 +5003,7 @@ msgstr  ""
 msgid   "Unable to create a temporary file: %v"
 msgstr  ""
 
-#: lxc/remote.go:221 lxc/remote.go:255
+#: lxc/remote.go:269 lxc/remote.go:304
 msgid   "Unavailable remote server"
 msgstr  ""
 
@@ -5266,7 +5275,7 @@ msgstr  ""
 msgid   "Whether or not to snapshot the instance's running state"
 msgstr  ""
 
-#: lxc/network.go:956 lxc/operation.go:157 lxc/project.go:458 lxc/project.go:463 lxc/project.go:468 lxc/project.go:473 lxc/remote.go:713 lxc/remote.go:718 lxc/remote.go:723
+#: lxc/network.go:956 lxc/operation.go:157 lxc/project.go:458 lxc/project.go:463 lxc/project.go:468 lxc/project.go:473 lxc/remote.go:772 lxc/remote.go:777 lxc/remote.go:782
 msgid   "YES"
 msgstr  ""
 
@@ -5294,7 +5303,7 @@ msgstr  ""
 msgid   "[<remote:>]<pool> <volume> <profile> [<device name>] [<path>]"
 msgstr  ""
 
-#: lxc/cluster.go:116 lxc/cluster.go:826 lxc/cluster_group.go:380 lxc/config_trust.go:347 lxc/config_trust.go:430 lxc/monitor.go:32 lxc/network.go:906 lxc/network_acl.go:92 lxc/network_zone.go:83 lxc/operation.go:104 lxc/profile.go:611 lxc/project.go:407 lxc/storage.go:580 lxc/version.go:20 lxc/warning.go:69
+#: lxc/cluster.go:116 lxc/cluster.go:826 lxc/cluster_group.go:380 lxc/config_trust.go:347 lxc/config_trust.go:430 lxc/monitor.go:32 lxc/network_acl.go:92 lxc/network.go:906 lxc/network_zone.go:83 lxc/operation.go:104 lxc/profile.go:611 lxc/project.go:407 lxc/storage.go:580 lxc/version.go:20 lxc/warning.go:69
 msgid   "[<remote>:]"
 msgstr  ""
 
@@ -5534,7 +5543,7 @@ msgstr  ""
 msgid   "[<remote>:]<member> <role[,role...]>"
 msgstr  ""
 
-#: lxc/network.go:366 lxc/network.go:587 lxc/network.go:784 lxc/network.go:1000 lxc/network.go:1211 lxc/network_forward.go:84 lxc/network_peer.go:79
+#: lxc/network_forward.go:84 lxc/network.go:366 lxc/network.go:587 lxc/network.go:784 lxc/network.go:1000 lxc/network.go:1211 lxc/network_peer.go:79
 msgid   "[<remote>:]<network>"
 msgstr  ""
 
@@ -5802,7 +5811,7 @@ msgstr  ""
 msgid   "[<remote>:][<instance>] <key>=<value>..."
 msgstr  ""
 
-#: lxc/remote.go:89
+#: lxc/remote.go:90
 msgid   "[<remote>] <IP|FQDN|URL|token>"
 msgstr  ""
 
@@ -5810,7 +5819,7 @@ msgstr  ""
 msgid   "[[<remote>:]<name>]"
 msgstr  ""
 
-#: lxc/project.go:478 lxc/remote.go:746
+#: lxc/project.go:478 lxc/remote.go:805
 msgid   "current"
 msgstr  ""
 
@@ -6059,7 +6068,7 @@ msgid   "lxc storage volume import default backup0.tar.gz\n"
         "		Create a new custom volume using backup0.tar.gz as the source."
 msgstr  ""
 
-#: lxc/remote.go:478
+#: lxc/remote.go:527
 msgid   "n"
 msgstr  ""
 
@@ -6071,7 +6080,7 @@ msgstr  ""
 msgid   "no"
 msgstr  ""
 
-#: lxc/remote.go:471
+#: lxc/remote.go:520
 msgid   "ok (y/n/[fingerprint])?"
 msgstr  ""
 
@@ -6108,7 +6117,7 @@ msgstr  ""
 msgid   "used by"
 msgstr  ""
 
-#: lxc/remote.go:480
+#: lxc/remote.go:529
 msgid   "y"
 msgstr  ""
 

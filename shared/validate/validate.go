@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -254,6 +255,16 @@ func IsNetworkMAC(value string) error {
 	// Check is valid Ethernet MAC length and delimiter.
 	if err != nil || len(value) != 17 || strings.ContainsAny(value, "-.") {
 		return fmt.Errorf("Invalid MAC address, must be 6 bytes of hex separated by colons")
+	}
+
+	return nil
+}
+
+// IsNetworkHardwareAddress validates a hardware address (Ethernet, EUI-64 or InfiniBand) as accepted by net.ParseMAC.
+func IsNetworkHardwareAddress(value string) error {
+	_, err := net.ParseMAC(value)
+	if err != nil {
+		return fmt.Errorf("Invalid hardware address %q", value)
 	}
 
 	return nil
@@ -561,6 +572,19 @@ var validCompressionCommands = []string{
 	"zstd",
 }
 
+// validCompressionArguments lists the arguments accepted after each compression command name.
+// Only a compression level and `--rsyncable` are accepted because neither can name a file.
+// A command without an entry takes no arguments.
+var validCompressionArguments = map[string]*regexp.Regexp{
+	"bzip2": regexp.MustCompile(`^-[1-9]$`),
+	"gzip":  regexp.MustCompile(`^(-[1-9]|--rsyncable)$`),
+	"lzma":  regexp.MustCompile(`^-[0-9]$`),
+	"pigz":  regexp.MustCompile(`^(-[1-9]|--rsyncable)$`),
+	"pzstd": regexp.MustCompile(`^-(1[0-9]|[1-9])$`),
+	"xz":    regexp.MustCompile(`^-[0-9]$`),
+	"zstd":  regexp.MustCompile(`^(-(1[0-9]|[1-9])|--rsyncable)$`),
+}
+
 // IsCompressionAlgorithm validates whether a value is a valid compression algorithm and is available on the system.
 func IsCompressionAlgorithm(value string) error {
 	if value == "none" {
@@ -582,6 +606,14 @@ func IsCompressionAlgorithm(value string) error {
 
 	if !slices.Contains(validCompressionCommands, cmd) {
 		return fmt.Errorf("Invalid compression algorithm %q", cmd)
+	}
+
+	// Any other argument could change where the command reads or writes.
+	validArgument := validCompressionArguments[cmd]
+	for _, arg := range fields[1:] {
+		if validArgument == nil || !validArgument.MatchString(arg) {
+			return fmt.Errorf("Invalid compression argument %q", arg)
+		}
 	}
 
 	// Going to look up tar2sqfs executable binary
@@ -695,6 +727,38 @@ func IsAbsFilePath(value string) error {
 	}
 
 	return nil
+}
+
+// IsNoParentPathComponent checks that value has no ".." path component.
+func IsNoParentPathComponent(value string) error {
+	if slices.Contains(strings.Split(value, "/"), "..") {
+		return errors.New(`Must not contain ".." path components`)
+	}
+
+	return nil
+}
+
+// IsDeviceMountPath checks that value is valid for use as a disk device mount path.
+// An empty value is allowed, as block and ISO volumes have no path. A non-empty value must be
+// absolute and must not contain quotes or control characters, which otherwise break out of quoted
+// values in server-generated host pathnames and the generated QEMU configuration file.
+// It must not contain ".." path components, as the path is resolved on the host.
+func IsDeviceMountPath(value string) error {
+	if value == "" {
+		return nil
+	}
+
+	for _, r := range value {
+		if r == '"' || r == 0x7f || r < 0x20 {
+			return errors.New("Must not contain quotes or control characters")
+		}
+	}
+
+	if !path.IsAbs(value) {
+		return errors.New("Must be an absolute path")
+	}
+
+	return IsNoParentPathComponent(value)
 }
 
 // ParseNetworkVLANRange parses a VLAN range in the form "number" or "start-end".
@@ -908,4 +972,13 @@ func IsNvidiaConfigValue(value string) error {
 	}
 
 	return nil
+}
+
+// ValidateSHA256Hex validates that value is a 64-character lowercase hexadecimal SHA-256 digest.
+func ValidateSHA256Hex(value string) error {
+	if len(value) != 64 {
+		return errors.New("SHA-256 digest must contain 64 characters")
+	}
+
+	return IsLowercaseHex(value)
 }

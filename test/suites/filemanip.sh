@@ -1,3 +1,42 @@
+# _file_mount_start starts "lxc file mount" in the background and waits until it is ready.
+# Usage: _file_mount_start <instance> <output file> [extra flags...]. Sets mountPID.
+_file_mount_start() {
+  local instance="${1}"
+  local out_file="${2}"
+  shift 2
+
+  local cmd
+  cmd=$(unset -f lxc; command -v lxc)
+  "${cmd}" file mount "${instance}" --listen=127.0.0.1:2022 "$@" > "${out_file}" &
+  mountPID=$!
+
+  for _ in $(seq 100); do
+    # The login line is printed last, after the listener and host key are set up.
+    if grep -qE '^Login ' "${out_file}"; then
+      return 0
+    fi
+
+    if ! kill -0 "${mountPID}" 2>/dev/null; then
+      echo "lxc file mount exited during startup" >&2
+      cat "${out_file}" >&2
+      return 1
+    fi
+
+    sleep 0.1
+  done
+
+  echo "lxc file mount not ready after 10s" >&2
+  cat "${out_file}" >&2
+  return 1
+}
+
+# _file_mount_stop stops the mount started by _file_mount_start.
+_file_mount_stop() {
+  kill -9 "${mountPID}" 2>/dev/null || true
+  # Wait for exit so the listener releases port 2022 before the next mount.
+  wait "${mountPID}" 2>/dev/null || true
+}
+
 test_filemanip() {
   # Workaround for shellcheck getting confused by "cd"
   set -e
@@ -128,15 +167,221 @@ test_filemanip() {
   fi
 
   # Test SFTP functionality.
-  cmd=$(unset -f lxc; command -v lxc)
-  $cmd file mount filemanip --listen=127.0.0.1:2022 --no-auth &
-  mountPID=$!
-  sleep 1
+  NOAUTH_FILE="$(mktemp)"
+  _file_mount_start filemanip "${NOAUTH_FILE}" --no-auth
+  rm "${NOAUTH_FILE}"
 
   output=$(curl -s -S --insecure sftp://127.0.0.1:2022/foo || true)
-  kill -9 ${mountPID}
-  lxc delete filemanip -f
+  _file_mount_stop
   [ "$output" = "foo" ]
+
+  sub_test "Verify recursive pull on case-insensitive filesystem does not write through symlinks"
+  # A case-sensitive Linux instance can hold two entries in one directory whose names
+  # differ only in case (e.g. "Link" and "link"). When pulled recursively onto a
+  # case-insensitive client filesystem (reproduced here with ext4 casefold/+F), both
+  # names resolve to the same local path.
+  #
+  # Test three symlink targets, each in its own subdirectory so we can ensure the
+  # symlink is listed before the colliding regular file across all storage backends
+  # (including ZFS, which uses a random per-directory ZAP hash salt):
+  #   1. sibling: "${casefold_mnt}/home/.zshrc" (sibling in parent <target> dir)
+  #   2. outside: "${TEST_DIR}/casefold-outside" (path outside <target> dir)
+  #   3. intra:   "/tmp/casefold-src/cfg" (another file in the pulled tree)
+  local casefold_file="" casefold_dev=""
+  configure_loop_device casefold_file casefold_dev
+  casefold_mnt="$(mktemp -d -p "${TEST_DIR}" casefold.XXX)"
+  if mkfs.ext4 -q -O casefold -m0 "${casefold_dev}" 2>/dev/null \
+    && mount "${casefold_dev}" "${casefold_mnt}" 2>/dev/null; then
+    mkdir "${casefold_mnt}/home"
+    if chattr +F "${casefold_mnt}/home" 2>/dev/null; then
+      echo "safe-zshrc" > "${casefold_mnt}/home/.zshrc"
+      echo "safe-outside" > "${TEST_DIR}/casefold-outside"
+
+      # The lxc test wrapper evals its arguments, so avoid double quotes inside the scripts.
+      lxc exec filemanip --project=test -- sh -c '
+        mkdir -p /tmp/casefold-src/sibling /tmp/casefold-src/outside /tmp/casefold-src/intra
+        echo safe-cfg > /tmp/casefold-src/cfg
+
+        ln -s '"${casefold_mnt}"'/home/.zshrc /tmp/casefold-src/sibling/Link
+        printf sibling-payload > /tmp/casefold-src/sibling/link
+
+        ln -s '"${TEST_DIR}"'/casefold-outside /tmp/casefold-src/outside/Link
+        printf outside-payload > /tmp/casefold-src/outside/link
+
+        ln -s /tmp/casefold-src/cfg /tmp/casefold-src/intra/Link
+        printf intra-payload > /tmp/casefold-src/intra/link
+      '
+
+      # Ensure the symlink entry comes first in LXD's directory listing for each
+      # subdirectory. On creation-ordered filesystems (btrfs, linear ext4, shortform
+      # xfs), "Link" is already first. On hash-ordered filesystems (ZFS microZAP,
+      # ext4 htree), if "link" hashed ahead of "Link", swap which name is the symlink
+      # within the same directory (preserving its hash salt).
+      local sub link_target payload
+      for sub in sibling outside intra; do
+        case "${sub}" in
+          sibling)
+            link_target="${casefold_mnt}/home/.zshrc"
+            payload="sibling-payload"
+            ;;
+          outside)
+            link_target="${TEST_DIR}/casefold-outside"
+            payload="outside-payload"
+            ;;
+          intra)
+            link_target="/tmp/casefold-src/cfg"
+            payload="intra-payload"
+            ;;
+          *)
+            return 1
+            ;;
+        esac
+
+        if ! my_curl "https://${LXD_ADDR}/1.0/instances/filemanip/files?path=/tmp/casefold-src/${sub}&project=test" | jq --exit-status '.metadata[0] == "Link"' >/dev/null; then
+          lxc exec filemanip --project=test -- sh -c '
+            rm -f /tmp/casefold-src/'"${sub}"'/Link /tmp/casefold-src/'"${sub}"'/link
+            printf %s '"${payload}"' > /tmp/casefold-src/'"${sub}"'/Link
+            ln -s '"${link_target}"' /tmp/casefold-src/'"${sub}"'/link
+          '
+        fi
+      done
+
+      lxc file pull --recursive filemanip/tmp/casefold-src "${casefold_mnt}/home"
+
+      # Sibling in target, external file, and intra-tree file must all remain untouched.
+      [ "$(< "${casefold_mnt}/home/.zshrc")" = "safe-zshrc" ]
+      [ "$(< "${TEST_DIR}/casefold-outside")" = "safe-outside" ]
+      [ "$(< "${casefold_mnt}/home/casefold-src/cfg")" = "safe-cfg" ]
+
+      # Each subdirectory pulled the symlink first and the colliding regular file
+      # second, so every final entry must be the regular file with its payload.
+      [ ! -L "${casefold_mnt}/home/casefold-src/sibling/link" ]
+      [ "$(< "${casefold_mnt}/home/casefold-src/sibling/link")" = "sibling-payload" ]
+      [ ! -L "${casefold_mnt}/home/casefold-src/outside/link" ]
+      [ "$(< "${casefold_mnt}/home/casefold-src/outside/link")" = "outside-payload" ]
+      [ ! -L "${casefold_mnt}/home/casefold-src/intra/link" ]
+      [ "$(< "${casefold_mnt}/home/casefold-src/intra/link")" = "intra-payload" ]
+
+      rm -f "${TEST_DIR}/casefold-outside"
+      lxc exec filemanip --project=test -- rm -rf /tmp/casefold-src
+    else
+      echo "==> SKIP: kernel does not support ext4 casefold (+F)"
+    fi
+
+    umount "${casefold_mnt}"
+  else
+    echo "==> SKIP: mkfs.ext4 or kernel does not support ext4 casefold"
+  fi
+
+  rmdir "${casefold_mnt}"
+  deconfigure_loop_device "${casefold_file}" "${casefold_dev}"
+
+  sub_test "Verify forkfile does not read instance NSS or locale files"
+  # SFTP directory listings resolve file owner UIDs/GIDs and format mtimes, which in an
+  # uninitialized glibc/Go runtime would parse /etc/nsswitch.conf (and dlopen NSS shared
+  # objects) and read /etc/localtime from the current root filesystem. Because forkfile
+  # locks NSS to "files" on the host before entering the instance and pins time.Local to
+  # UTC, it must never open those files inside the instance. Replace both paths with
+  # writerless FIFOs and use an unmapped UID/GID so any regression blocks on open() and
+  # causes my_curl to fail once --max-time 5s elapses.
+  lxc exec filemanip --project=test -- sh -c '
+    mkdir -p /etc /tmp/nss-check
+    touch /tmp/nss-check/unmapped
+    chown 12345:12345 /tmp/nss-check/unmapped
+    rm -f /etc/nsswitch.conf /etc/localtime
+    mkfifo /etc/nsswitch.conf /etc/localtime
+  '
+
+  # Kill any existing forkfile process so the running-instance test spawns a fresh one.
+  if [ -f "${LXD_DIR}/logs/test_filemanip/forkfile.pid" ]; then
+    kill -TERM "$(cat "${LXD_DIR}/logs/test_filemanip/forkfile.pid")" 2>/dev/null || true
+    for _ in $(seq 50); do
+      [ ! -f "${LXD_DIR}/logs/test_filemanip/forkfile.pid" ] && break
+      sleep 0.1
+    done
+  fi
+
+  my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip/files?path=/tmp/nss-check&project=test" | jq --exit-status '.metadata == ["unmapped"]'
+
+  # Test stopped instance and a never-started copy containing the same FIFOs.
+  lxc stop -f filemanip
+  my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip/files?path=/tmp/nss-check&project=test" | jq --exit-status '.metadata == ["unmapped"]'
+
+  lxc copy filemanip filemanip-never-started
+  my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip-never-started/files?path=/tmp/nss-check&project=test" | jq --exit-status '.metadata == ["unmapped"]'
+  lxc delete -f filemanip-never-started
+
+  lxc delete filemanip -f
+
+  sub_test "Verify special files cannot be transferred"
+  # Plant a device node (/dev/null's major:minor, so an unfixed read returns at once instead of
+  # timing out) and a FIFO in an instance, then stop it: a stopped instance's forkfile runs as
+  # host root.
+  lxc launch testimage filemanip-special -c security.privileged=true
+  lxc exec filemanip-special --project=test -- sh -c '
+    mknod -m 666 /special-dev c 1 3
+    ln -s /special-dev /special-dev-link
+    mkfifo /special-fifo
+    echo regular > /regular
+  '
+
+  # A running instance's device nodes are refused through the files API too.
+  my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=/dev/null&project=test" | jq --exit-status '.error_code == 400 and (.error | contains("Cannot transfer special file"))'
+
+  lxc stop -f filemanip-special
+
+  # HEAD only stats the path, so it still reports special files.
+  for special_path in /special-dev /special-fifo; do
+    head_headers="$(my_curl --max-time 5 -sS -D - -o /dev/null -I "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=${special_path}&project=test")"
+    grep -iq '^X-LXD-type: file' <<< "${head_headers}"
+  done
+
+  # GET and POST refuse device nodes and FIFOs, also through a symlink, without hanging.
+  for special_path in /special-dev /special-fifo; do
+    my_curl --max-time 5 "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=${special_path}&project=test" | jq --exit-status '.error_code == 400 and (.error | contains("Cannot transfer special file"))'
+  done
+
+  for special_path in /special-dev /special-dev-link /special-fifo; do
+    my_curl --max-time 5 -X POST --data-binary "payload" "https://${LXD_ADDR}/1.0/instances/filemanip-special/files?path=${special_path}&project=test" | jq --exit-status '.error_code == 400 and (.error | contains("Cannot transfer special file"))'
+  done
+
+  [ "$(lxc file pull filemanip-special/regular -)" = "regular" ]
+
+  # The SFTP path (lxc file mount) cannot open the device node either.
+  NOAUTH_FILE="$(mktemp)"
+  _file_mount_start filemanip-special "${NOAUTH_FILE}" --no-auth
+  rm "${NOAUTH_FILE}"
+
+  for special_path in /special-dev /special-dev-link; do
+    if curl -s -S --insecure --max-time 5 -o /dev/null "sftp://127.0.0.1:2022${special_path}"; then
+      echo "ERROR: SFTP read succeeded on device node ${special_path}"
+      exit 1
+    fi
+
+    if curl -s -S --insecure --max-time 5 -T "${TEST_DIR}/filemanip" "sftp://127.0.0.1:2022${special_path}"; then
+      echo "ERROR: SFTP write succeeded on device node ${special_path}"
+      exit 1
+    fi
+  done
+
+  [ "$(curl -s -S --insecure --max-time 5 sftp://127.0.0.1:2022/regular)" = "regular" ]
+
+  # Reading the FIFO over lxc file mount blocks, but it must not keep forkfile busy forever: starting
+  # the instance stops forkfile and kills it once the stop timeout passes, instead of waiting for the
+  # blocked read. The read itself only ends when the client gives up, so end it here.
+  curl -s -S --insecure --max-time 120 -o /dev/null "sftp://127.0.0.1:2022/special-fifo" &
+  fifoPID=$!
+  sleep 2
+  timeout 90 lxc start filemanip-special
+  kill "${fifoPID}" 2>/dev/null || true
+  wait "${fifoPID}" || true
+
+  _file_mount_stop
+
+  # Special files can still be deleted.
+  lxc file delete filemanip-special/special-dev
+  lxc file delete filemanip-special/special-fifo
+  lxc delete -f filemanip-special
 
   rm "${TEST_DIR}"/source/baz
   rm -rf "${TEST_DIR}/dest"

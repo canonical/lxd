@@ -30,7 +30,13 @@ setup_instance_gocoverage target
 
 echo "==> Setup LXD on the target VM"
 installLXDSnapInstance target "${LXD_SNAP_CHANNEL}"
-lxc exec target -- lxd init --auto --network-address "[::]" --network-port "8443" --storage-backend "zfs"
+lxc exec target -- lxd waitready --timeout=300
+targetDriver="zfs"
+if ! lxc exec target -- bash -c "$(declare -f hasSupportedStorageDriver); hasSupportedStorageDriver ${targetDriver}"; then
+  echo "${LXD_SNAP_CHANNEL} does not support ${targetDriver} in target VM, falling back to btrfs"
+  targetDriver="btrfs"
+fi
+lxc exec target -- lxd init --auto --network-address "[::]" --network-port "8443" --storage-backend "${targetDriver}"
 
 echo "==> Add the target VM as a remote LXD"
 token="$(lxc exec target -- lxc config trust add --name host --quiet)"

@@ -1,10 +1,12 @@
 package apparmor
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -16,107 +18,121 @@ import (
 )
 
 var archiveProfileTpl = template.Must(template.New("archiveProfile").Parse(`#include <tunables/global>
-profile "{{.name}}" {
+profile "{{.name}}" flags=(attach_disconnected,mediate_deleted) {
   #include <abstractions/base>
-  #include <abstractions/nameservice>
 
 {{range $index, $element := .allowedCommandPaths}}
-  {{$element}} mixr,
+  "{{$element}}" mixr,
 {{- end }}
 
-  {{ .outputPath }}/ rw,
-  {{ .outputPath }}/** rwl,
-  {{ .backupsPath }}/** rw,
-  {{ .imagesPath }}/** r,
+{{- if .inputPath }}
+  "{{ .inputPath }}" r,
+{{- end }}
+
+{{- if .outputPath }}
+  "{{ .outputPath }}" rw,
+  "{{ .outputPath }}/" rw,
+  "{{ .outputPath }}/**" rwl,
+{{- end }}
 
   signal (receive) set=("term"),
 
+{{- if .outputPath }}
   # Capabilities
   capability chown,
   capability dac_override,
   capability dac_read_search,
   capability fowner,
   capability fsetid,
-  capability mknod,
   capability setfcap,
+{{- end }}
 
 {{- if .snap }}
   # Snap-specific libraries
   /snap/lxd/*/lib/**.so*                  mr,
 {{- end }}
+
+{{if .libraryPath -}}
+  # Shared libraries
+{{range $index, $element := .libraryPath}}
+  "{{$element}}/**" mr,
+{{- end }}
+{{- end }}
 }
 `))
 
-// ArchiveLoad ensures that the archive's policy is loaded into the kernel.
-func ArchiveLoad(sysOS *sys.OS, outputPath string, allowedCommandPaths []string) error {
-	profile := filepath.Join(aaPath, "profiles", ArchiveProfileFilename(outputPath))
-	content, err := os.ReadFile(profile)
-	if err != nil && !os.IsNotExist(err) {
-		return err
+// ArchiveLoad loads a temporary AppArmor profile confining an archive helper to the given commands,
+// optional input file, and optional output path. A system without AppArmor receives a no-op cleanup.
+// When AppArmor is enabled, failure to administer the profile is an error.
+func ArchiveLoad(sysOS *sys.OS, inputPath string, outputPath string, allowedCommandPaths []string) (string, func(), error) {
+	if !sysOS.AppArmorAvailable {
+		return "", func() {}, nil
 	}
 
-	updated, err := archiveProfile(outputPath, allowedCommandPaths)
+	if !sysOS.AppArmorAdmin {
+		return "", nil, errors.New("Cannot load archive AppArmor profile without policy administration privileges")
+	}
+
+	revert := revert.New()
+	defer revert.Fail()
+
+	name := profileName("archive", uuid.New().String())
+	content, err := archiveProfile(name, inputPath, outputPath, allowedCommandPaths)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 
-	if string(content) != string(updated) {
-		err = os.WriteFile(profile, []byte(updated), 0600)
+	profilePath := filepath.Join(aaPath, "profiles", name)
+	err = os.WriteFile(profilePath, []byte(content), 0600)
+	if err != nil {
+		return "", nil, err
+	}
+
+	revert.Add(func() { _ = os.Remove(profilePath) })
+
+	err = loadProfile(sysOS, name)
+	if err != nil {
+		return "", nil, err
+	}
+
+	cleanup := func() {
+		_ = deleteProfile(sysOS, name, name)
+	}
+
+	revert.Success()
+	return name, cleanup, nil
+}
+
+// archiveProfile generates the AppArmor profile template from the given input, output, and command paths.
+func archiveProfile(name string, inputPath string, outputPath string, allowedCommandPaths []string) (string, error) {
+	inputPathFull := inputPath
+	if inputPath != "" {
+		resolved, err := filepath.EvalSymlinks(inputPath)
+		if err == nil {
+			inputPathFull = resolved
+		}
+
+		err = validateRulePath(inputPathFull)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
 
-	err = loadProfile(sysOS, ArchiveProfileFilename(outputPath))
-	if err != nil {
-		return err
-	}
+	outputPathFull := outputPath
+	if outputPath != "" {
+		resolved, err := filepath.EvalSymlinks(outputPath)
+		if err == nil {
+			outputPathFull = resolved
+		}
 
-	return nil
-}
-
-// ArchiveUnload ensures that the archive's policy namespace is unloaded to free kernel memory.
-// This does not delete the policy from disk or cache.
-func ArchiveUnload(sysOS *sys.OS, outputPath string) error {
-	err := unloadProfile(sysOS, ArchiveProfileName(outputPath), ArchiveProfileFilename(outputPath))
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// ArchiveDelete removes the profile from cache/disk.
-func ArchiveDelete(sysOS *sys.OS, outputPath string) error {
-	return deleteProfile(sysOS, ArchiveProfileName(outputPath), ArchiveProfileFilename(outputPath))
-}
-
-// archiveProfile generates the AppArmor profile template from the given destination path.
-func archiveProfile(outputPath string, allowedCommandPaths []string) (string, error) {
-	rootPath := ""
-	if shared.InSnap() {
-		rootPath = "/var/lib/snapd/hostfs"
-	}
-
-	// Attempt to deref all paths.
-	outputPathFull, err := filepath.EvalSymlinks(outputPath)
-	if err != nil {
-		outputPathFull = outputPath // Use requested path if cannot resolve it.
-	}
-
-	backupsPath := shared.VarPath("backups")
-	backupsPathFull, err := filepath.EvalSymlinks(backupsPath)
-	if err == nil {
-		backupsPath = backupsPathFull
-	}
-
-	imagesPath := shared.VarPath("images")
-	imagesPathFull, err := filepath.EvalSymlinks(imagesPath)
-	if err == nil {
-		imagesPath = imagesPathFull
+		err = validateRulePath(outputPathFull)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	derefCommandPaths := make([]string, len(allowedCommandPaths))
+	libraryPaths := ldLibraryPaths()
 	for i, cmd := range allowedCommandPaths {
 		cmdFull, err := filepath.EvalSymlinks(cmd)
 		if err == nil {
@@ -124,17 +140,27 @@ func archiveProfile(outputPath string, allowedCommandPaths []string) (string, er
 		} else {
 			derefCommandPaths[i] = cmd
 		}
+
+		err = validateRulePath(derefCommandPaths[i])
+		if err != nil {
+			return "", err
+		}
+
+		for _, entry := range execLibraryPaths(derefCommandPaths[i]) {
+			if !slices.Contains(libraryPaths, entry) {
+				libraryPaths = append(libraryPaths, entry)
+			}
+		}
 	}
 
 	// Render the profile.
 	sb := &strings.Builder{}
-	err = archiveProfileTpl.Execute(sb, map[string]any{
-		"name":                ArchiveProfileName(outputPath), // Use non-deferenced outputPath for name.
-		"outputPath":          outputPathFull,                 // Use deferenced path in AppArmor profile.
-		"rootPath":            rootPath,
-		"backupsPath":         backupsPath,
-		"imagesPath":          imagesPath,
-		"allowedCommandPaths": derefCommandPaths,
+	err := archiveProfileTpl.Execute(sb, map[string]any{
+		"name":                name,
+		"inputPath":           rulePathEscaper.Replace(inputPathFull),
+		"outputPath":          rulePathEscaper.Replace(outputPathFull),
+		"allowedCommandPaths": escapeRulePaths(derefCommandPaths),
+		"libraryPath":         escapeRulePaths(libraryPaths),
 		"snap":                shared.InSnap(),
 	})
 	if err != nil {
@@ -142,18 +168,6 @@ func archiveProfile(outputPath string, allowedCommandPaths []string) (string, er
 	}
 
 	return sb.String(), nil
-}
-
-// ArchiveProfileName returns the AppArmor profile name.
-func ArchiveProfileName(outputPath string) string {
-	name := strings.Replace(strings.Trim(outputPath, "/"), "/", "-", -1)
-	return profileName("archive", name)
-}
-
-// ArchiveProfileFilename returns the name of the on-disk profile name.
-func ArchiveProfileFilename(outputPath string) string {
-	name := strings.Replace(strings.Trim(outputPath, "/"), "/", "-", -1)
-	return profileName("archive", name)
 }
 
 // compressProfileTpl is a template for a highly restricted apparmor profile for use when compressing instances or

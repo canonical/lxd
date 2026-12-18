@@ -143,19 +143,7 @@ func (d *lvm) CreateVolumeFromCopy(vol VolumeCopy, srcVol VolumeCopy, allowIncon
 
 	// We can use optimised copying when the pool is backed by an LVM thinpool.
 	if d.usesThinpool() {
-		err = d.copyThinpoolVolume(vol.Volume, srcVol.Volume, srcSnapshots, false)
-		if err != nil {
-			return err
-		}
-
-		// For VMs, also copy the filesystem volume.
-		if vol.IsVMBlock() {
-			srcFSVol := srcVol.NewVMBlockFilesystemVolume()
-			fsVol := vol.NewVMBlockFilesystemVolume()
-			return d.copyThinpoolVolume(fsVol, srcFSVol, srcSnapshots, false)
-		}
-
-		return nil
+		return d.copyThinpoolVolume(vol.Volume, srcVol.Volume, srcSnapshots, false)
 	}
 
 	// Otherwise run the generic copy.
@@ -865,17 +853,12 @@ func (d *lvm) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) err
 	parentVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, parentName, snapVol.config, snapVol.poolConfig)
 	snapPath := snapVol.MountPath()
 
-	// Create the parent directory.
-	err := createParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
-	if err != nil {
-		return err
-	}
-
 	revert := revert.New()
 	defer revert.Fail()
 
-	// Create snapshot directory.
-	err = snapVol.EnsureMountPath()
+	// Reserve the name before creating the LV, so a concurrent snapshot
+	// cannot clean up another snapshot's mount path on failure.
+	err := snapVol.ensureMountPath(true)
 	if err != nil {
 		return err
 	}
@@ -1344,7 +1327,7 @@ func (d *lvm) RestoreVolume(vol Volume, snapVol Volume, op *operations.Operation
 			if snapVol.IsVMBlock() || snapVol.contentType == ContentTypeFS {
 				bwlimit := d.config["rsync.bwlimit"]
 				d.Logger().Debug("Copying fileystem volume", logger.Ctx{"sourcePath": srcMountPath, "targetPath": mountPath, "bwlimit": bwlimit})
-				_, err := rsync.LocalCopy(srcMountPath, mountPath, bwlimit, true)
+				_, err := rsync.LocalCopy(srcMountPath, mountPath, bwlimit, true, "--checksum")
 				if err != nil {
 					return err
 				}

@@ -257,6 +257,52 @@ func TestGetImageFile_SanitizesFilePaths(t *testing.T) {
 	}
 }
 
+func TestGetImageFile_RejectsDotfileAndInvalidPaths(t *testing.T) {
+	metaContent := []byte("fake-metadata-content")
+	rootfsContent := []byte("fake-rootfs-content")
+	combinedFP := computeCombinedFingerprint(metaContent, rootfsContent)
+
+	tests := []struct {
+		name       string
+		metaPath   string
+		rootfsPath string
+	}{
+		{
+			name:       "dotfile metadata path",
+			metaPath:   "images/test/.bashrc",
+			rootfsPath: "images/test/rootfs.squashfs",
+		},
+		{
+			name:       "dotfile rootfs path",
+			metaPath:   "images/test/meta.tar.xz",
+			rootfsPath: "images/test/.bashrc",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newTestSimpleStreamsServerWithPaths(t, metaContent, rootfsContent, combinedFP, tt.metaPath, tt.rootfsPath)
+			defer server.Close()
+
+			images := newTestSimpleStream(server)
+
+			metaFile, err := os.CreateTemp(t.TempDir(), "meta")
+			require.NoError(t, err)
+			defer metaFile.Close()
+
+			rootfsFile, err := os.CreateTemp(t.TempDir(), "rootfs")
+			require.NoError(t, err)
+			defer rootfsFile.Close()
+
+			_, err = images.GetImageFile(combinedFP, ImageFileRequest{
+				MetaFile:   metaFile,
+				RootfsFile: rootfsFile,
+			})
+			require.Error(t, err)
+		})
+	}
+}
+
 // newTestSimpleStreamsServerWithDelta creates a test server that serves a simplestreams index with
 // two image versions, a source version and a current version with a delta. The delta allows
 // upgrading from srcRootfs to newRootfs.

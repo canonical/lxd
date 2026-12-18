@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,6 +32,7 @@ import (
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
@@ -387,56 +387,43 @@ func (d *common) Path() string {
 	return storagePools.InstancePath(d.dbType, d.project.Name, d.name, d.isSnapshot)
 }
 
-// openSubPath opens name as a confined [os.Root] beneath [common.Path], rejecting any attempt to
-// escape the instance path.
-func (d *common) openSubPath(name string) (*os.Root, error) {
-	parent, err := os.OpenRoot(d.Path())
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = parent.Close() }()
-
-	root, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, fmt.Errorf("Failed opening %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	return root, nil
-}
-
-// openOrCreateSubPath is like openSubPath but also creates the name if it does not exist.
-func (d *common) openOrCreateSubPath(name string, mode os.FileMode) (*os.Root, error) {
-	parent, err := os.OpenRoot(d.Path())
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = parent.Close() }()
-
-	err = parent.Mkdir(name, mode)
-	if err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("Failed creating %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	root, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, fmt.Errorf("Failed opening %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	return root, nil
-}
-
 // OpenRootfs opens the instance's rootfs directory as a confined *os.Root.
 // Caller must close the returned Root.
 func (d *common) OpenRootfs() (*os.Root, error) {
-	return d.openSubPath("rootfs")
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenDirInRoot(instanceRoot, "rootfs")
 }
 
 // OpenTemplates opens the instance's templates directory as a confined *os.Root, creating it if absent.
 // Caller must close the returned Root.
 func (d *common) OpenTemplates() (*os.Root, error) {
-	return d.openOrCreateSubPath("templates", 0700)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "templates", 0700)
+}
+
+// OpenConfig opens the instance's config directory as a confined *os.Root, creating it if absent.
+// Caller must close the returned Root.
+func (d *common) OpenConfig() (*os.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "config", 0500)
 }
 
 // OpenRoot opens the instance's root directory as a confined *os.Root.
@@ -1578,6 +1565,61 @@ func (d *common) deleteSnapshots(deleteFunc func(snapInst instance.Instance) err
 		if err != nil {
 			return fmt.Errorf("Failed deleting snapshot %q: %w", snapInsts[k].Name(), err)
 		}
+	}
+
+	return nil
+}
+
+// snapshotImportChecker validates snapshots received during a migration or copy against a target
+// project's restrictions, so a forbidden snapshot is refused rather than recorded unchecked.
+type snapshotImportChecker struct {
+	restrictions *project.ProjectInfo
+}
+
+// newSnapshotImportChecker fetches the target project restrictions once. It returns a nil checker
+// when the project has no limits or restrictions.
+func newSnapshotImportChecker(ctx context.Context, s *state.State, projectName string) (*snapshotImportChecker, error) {
+	var restrictions *project.ProjectInfo
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		restrictions, err = project.FetchProject(tx, projectName, true)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if restrictions == nil {
+		return nil, nil
+	}
+
+	return &snapshotImportChecker{
+		restrictions: restrictions,
+	}, nil
+}
+
+// check returns an error if the received snapshot carries configuration or devices the target
+// project forbids.
+func (c *snapshotImportChecker) check(snapArgs db.InstanceArgs) error {
+	profiles := make([]string, 0, len(snapArgs.Profiles))
+	for _, profile := range snapArgs.Profiles {
+		profiles = append(profiles, profile.Name)
+	}
+
+	snapshot := api.Instance{
+		Name:    snapArgs.Name,
+		Project: c.restrictions.Project.Name,
+		Type:    snapArgs.Type.String(),
+		InstancePut: api.InstancePut{
+			Config:   snapArgs.Config,
+			Devices:  snapArgs.Devices.CloneNative(),
+			Profiles: profiles,
+		},
+	}
+
+	err := project.AllowSnapshotImport(*c.restrictions, snapshot)
+	if err != nil {
+		return fmt.Errorf("Snapshot %q cannot be placed in project %q: %w", snapArgs.Name, c.restrictions.Project.Name, err)
 	}
 
 	return nil

@@ -102,13 +102,15 @@ func (d *disk) CanMigrate() bool {
 }
 
 // sourceIsCephFs returns true if the disks source config setting is a CephFS share.
+// With a "pool" set the source is the name of a custom volume, even if it starts with "cephfs:".
 func (d *disk) sourceIsCephFs() bool {
-	return strings.HasPrefix(d.config["source"], "cephfs:")
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "cephfs:")
 }
 
 // sourceIsCeph returns true if the disks source config setting is a Ceph RBD.
+// With a "pool" set the source is the name of a custom volume, even if it starts with "ceph:".
 func (d *disk) sourceIsCeph() bool {
-	return strings.HasPrefix(d.config["source"], "ceph:")
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "ceph:")
 }
 
 // CanHotPlug returns whether the device can be managed whilst the instance is running.
@@ -192,7 +194,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		"ceph.cluster_name": validate.IsAny,
 		"ceph.user_name":    validate.IsAny,
 		"boot.priority":     validate.Optional(validate.IsUint32),
-		"path":              validate.IsAny,
+		"path":              validate.IsDeviceMountPath,
 		"io.cache":          validate.Optional(validate.IsOneOf("none", "writeback", "unsafe")),
 	}
 
@@ -1761,6 +1763,15 @@ func (d *disk) postStop() error {
 
 	// Check if pool-specific action should be taken to unmount custom volume disks.
 	if d.config["pool"] != "" && d.config["path"] != "/" {
+		// validateConfig loads the pool only after the config rules pass. A device whose config an
+		// older LXD accepted can fail those rules after an upgrade, and it must still stop cleanly.
+		if d.pool == nil {
+			d.pool, err = storagePools.LoadByName(d.state, d.config["pool"])
+			if err != nil {
+				return fmt.Errorf("Failed getting storage pool %q: %w", d.config["pool"], err)
+			}
+		}
+
 		// Only custom volumes can be attached currently.
 		storageProjectName, err := project.StorageVolumeProject(d.state.DB.Cluster, d.inst.Project().Name, db.StoragePoolVolumeTypeCustom)
 		if err != nil {
@@ -2209,7 +2220,31 @@ local-hostname: %s
 	// templates on first boot. The vendor-data template then modifies the system so that the
 	// config drive is mounted and the agent is started on subsequent boots.
 	isoPath := filepath.Join(d.inst.Path(), "config.iso")
-	_, err = shared.RunCommand(mkisofsPath, "-joliet", "-rock", "-input-charset", "utf8", "-output-charset", "utf8", "-volid", "cidata", "-o", isoPath, scratchDir)
+
+	// Create the ISO file through the confined instance root. Any existing entry is removed first and the file
+	// is created exclusively, so that a planted symlink is never written through. mkisofs then writes to the
+	// created file through its file descriptor.
+	instanceRoot, err := d.inst.OpenRoot()
+	if err != nil {
+		return "", err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	err = instanceRoot.Remove("config.iso")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("Failed removing existing %s file: %w", diskSourceCloudInit, err)
+	}
+
+	isoFile, err := filesystem.OpenRegularFileInRoot(instanceRoot, "config.iso", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", fmt.Errorf("Failed creating %s file: %w", diskSourceCloudInit, err)
+	}
+
+	defer func() { _ = isoFile.Close() }()
+
+	// The inherited file shows up as file descriptor 3 in the child.
+	_, err = shared.RunCommandInheritFds(context.TODO(), []*os.File{isoFile}, mkisofsPath, "-joliet", "-rock", "-input-charset", "utf8", "-output-charset", "utf8", "-volid", "cidata", "-o", "/dev/fd/3", scratchDir)
 	if err != nil {
 		return "", err
 	}
@@ -2252,8 +2287,14 @@ func (d *disk) Remove() error {
 
 		defer func() { _ = pool.UnmountInstance(d.inst, nil) }()
 
-		isoPath := filepath.Join(d.inst.Path(), "config.iso")
-		err = os.Remove(isoPath)
+		instanceRoot, err := d.inst.OpenRoot()
+		if err != nil {
+			return err
+		}
+
+		defer func() { _ = instanceRoot.Close() }()
+
+		err = instanceRoot.Remove("config.iso")
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("Failed removing %s file: %w", diskSourceCloudInit, err)
 		}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -78,6 +79,22 @@ import (
 )
 
 // Helper functions.
+
+// lxcNewContainer returns a new go-lxc struct for the given container with an empty configuration.
+// liblxc automatically loads "<lxcpath>/<name>/config" if it exists. As that path is the root of the
+// instance's storage volume (whose content may come from untrusted images, backups or migrations),
+// any configuration loaded from it must be discarded so that it cannot inject LXC config (e.g. hooks).
+func lxcNewContainer(name string, lxcPath string) (*liblxc.Container, error) {
+	cc, err := liblxc.NewContainer(name, lxcPath)
+	if err != nil {
+		return nil, err
+	}
+
+	cc.ClearConfig()
+
+	return cc, nil
+}
+
 func lxcSetConfigItem(c *liblxc.Container, key string, value string) error {
 	if c == nil {
 		return fmt.Errorf("Uninitialized go-lxc struct")
@@ -658,7 +675,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 
 	// Load the go-lxc struct
 	cname := project.Instance(d.Project().Name, d.Name())
-	cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+	cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 	if err != nil {
 		return nil, err
 	}
@@ -1675,7 +1692,7 @@ func (d *lxc) deviceDetachNIC(configCopy map[string]string, netIF []deviceConfig
 	if instanceRunning {
 		// For some reason, having network config confuses detach, so get our own go-lxc struct.
 		cname := project.Instance(d.Project().Name, d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 		if err != nil {
 			return err
 		}
@@ -4374,7 +4391,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	if shared.StringInSlice("raw.lxc", changedConfig) && d.expandedConfig["raw.lxc"] != "" {
 		// Get a new liblxc instance.
 		cname := project.Instance(d.Project().Name, d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 		if err != nil {
 			return err
 		}
@@ -4971,18 +4988,26 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 	// Path inside the tar image is the pathname starting after cDir.
 	offset := len(cDir) + 1
 
-	writeToTar := func(path string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
+	writeToTar := func(root *os.Root) filepath.WalkFunc {
+		rootName := root.Name()
+		return func(path string, _ os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
 
-		err = tarWriter.WriteFile(path[offset:], path, fi, false)
-		if err != nil {
-			d.logger.Debug("Error tarring up", logger.Ctx{"path": path, "err": err})
-			return err
-		}
+			relPath, err := filepath.Rel(rootName, path)
+			if err != nil {
+				return err
+			}
 
-		return nil
+			err = tarWriter.WriteFileInRoot(path[offset:], root, relPath, false)
+			if err != nil {
+				d.logger.Debug("Error tarring up", logger.Ctx{"path": path, "err": err})
+				return err
+			}
+
+			return nil
+		}
 	}
 
 	instanceRoot, err := d.OpenRoot()
@@ -4994,7 +5019,7 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.Open("metadata.yaml")
+	metadataFile, err := filesystem.OpenRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		_ = tarWriter.Close()
 		d.logger.Error("Failed exporting instance", ctxMap)
@@ -5084,14 +5109,7 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 			return meta, err
 		}
 
-		fi, err := os.Lstat(fnam)
-		if err != nil {
-			_ = tarWriter.Close()
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
-		err = tarWriter.WriteFile("metadata.yaml", fnam, fi, false)
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
 			_ = tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", logger.Ctx{"err": err})
@@ -5137,23 +5155,8 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 			}
 		}
 
-		// Include metadata.yaml in the tarball.
-		var fi fs.FileInfo
-		if properties != nil || !expiration.IsZero() {
-			fi, err = os.Lstat(fnam)
-		} else {
-			fi, err = metadataFile.Stat()
-		}
-
-		if err != nil {
-			_ = tarWriter.Close()
-			d.logger.Debug("Error statting during export", logger.Ctx{"fileName": fnam})
-			d.logger.Error("Failed exporting instance", ctxMap)
-			return meta, err
-		}
-
 		// In both sub-cases the desired tar entry name is always "metadata.yaml".
-		err = tarWriter.WriteFile("metadata.yaml", fnam, fi, false)
+		err = tarWriter.WriteFile("metadata.yaml", fnam, false)
 		if err != nil {
 			_ = tarWriter.Close()
 			d.logger.Debug("Error writing to tarfile", logger.Ctx{"err": err})
@@ -5168,9 +5171,9 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 		return meta, err
 	}
 
-	_ = rootfsRoot.Close()
+	defer func() { _ = rootfsRoot.Close() }()
 
-	err = filepath.Walk(rootfsRoot.Name(), writeToTar)
+	err = filepath.Walk(rootfsRoot.Name(), writeToTar(rootfsRoot))
 	if err != nil {
 		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err
@@ -5182,9 +5185,9 @@ func (d *lxc) Export(w io.Writer, properties map[string]string, expiration time.
 		return meta, err
 	}
 
-	_ = templatesRoot.Close()
+	defer func() { _ = templatesRoot.Close() }()
 
-	err = filepath.Walk(templatesRoot.Name(), writeToTar)
+	err = filepath.Walk(templatesRoot.Name(), writeToTar(templatesRoot))
 	if err != nil {
 		d.logger.Error("Failed exporting instance", ctxMap)
 		return meta, err
@@ -5430,6 +5433,11 @@ func (d *lxc) MigrateSend(args instance.MigrateSendArgs) error {
 
 	// Only send the snapshots that the target requests when refreshing.
 	if respHeader.GetRefresh() {
+		err = migration.ValidateRequestedSnapshots(offerHeader.SnapshotNames, respHeader.GetSnapshotNames())
+		if err != nil {
+			return fmt.Errorf("Failed validating snapshots requested by target: %w", err)
+		}
+
 		volSourceArgs.Snapshots = respHeader.GetSnapshotNames()
 		allSnapshots := volSourceArgs.Info.Config.VolumeSnapshots
 
@@ -6204,6 +6212,16 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// VolumeTargetArgs. So if VolumeOnly was requested, do not populate them.
 		if args.Snapshots {
 			volTargetArgs.Snapshots = make([]string, 0, len(snapshots))
+
+			// Validate received snapshots against the target project restrictions, fetched once.
+			var snapChecker *snapshotImportChecker
+			if args.ClusterMoveSourceName != d.name && len(snapshots) > 0 {
+				snapChecker, err = newSnapshotImportChecker(ctx, d.state, d.project.Name)
+				if err != nil {
+					return err
+				}
+			}
+
 			for _, snap := range snapshots {
 				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, *snap.Name)
 
@@ -6223,6 +6241,15 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 						snapLocalRootDiskDeviceKey, _, _ := instancetype.GetRootDiskDevice(snapArgs.Devices.CloneNative())
 						if snapLocalRootDiskDeviceKey != "" {
 							snapArgs.Devices[snapLocalRootDiskDeviceKey]["pool"] = parentStoragePool
+						}
+					}
+
+					// Refuse a received snapshot that carries configuration or devices the
+					// target project forbids, rather than recording it unchecked.
+					if snapChecker != nil {
+						err = snapChecker.check(*snapArgs)
+						if err != nil {
+							return err
 						}
 					}
 
@@ -6311,6 +6338,11 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 						return fmt.Errorf("Failed receiving pre-dump rsync: %w", err)
 					}
 
+					err = filesystem.SanitizeReceivedCRIUDir(imagesDir)
+					if err != nil {
+						return fmt.Errorf("Failed sanitizing pre-dump directory: %w", err)
+					}
+
 					d.logger.Debug("Done receiving pre-dump rsync")
 
 					d.logger.Debug("Waiting to receive pre-dump header")
@@ -6339,6 +6371,11 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			err = rsync.Recv(shared.AddSlash(imagesDir), stateConn, nil, rsyncFeatures)
 			if err != nil {
 				return fmt.Errorf("Failed receiving final dump rsync: %w", err)
+			}
+
+			err = filesystem.SanitizeReceivedCRIUDir(imagesDir)
+			if err != nil {
+				return fmt.Errorf("Failed sanitizing final dump directory: %w", err)
 			}
 
 			d.logger.Debug("Done receiving final dump rsync")
@@ -6637,7 +6674,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 
 	defer func() { _ = instanceRoot.Close() }()
 
-	metadataFile, err := instanceRoot.ReadFile("metadata.yaml")
+	metadataFile, err := filesystem.ReadRegularFileNoFollowInRoot(instanceRoot, "metadata.yaml")
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -6714,8 +6751,8 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 			return fmt.Errorf("Could not access template file: %w", err)
 		}
 
-		if tplFileStat.Mode()&os.ModeSymlink == os.ModeSymlink {
-			return errors.New("Template file is a symlink")
+		if !tplFileStat.Mode().IsRegular() {
+			return errors.New("Template file is not a regular file")
 		}
 
 		return nil
@@ -6755,7 +6792,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 			// O_CREATE|O_EXCL lets us determine existence at open time without a
 			// separate stat, avoiding a time-of-check to time-of-use race. The
 			// enclosing *os.Root prevents the path from escaping the container rootfs.
-			w, err = rootfsRoot.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+			w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 			if errors.Is(err, fs.ErrNotExist) {
 				// A parent directory is missing, create the tree and retry.
 				err = filesystem.MkdirAllOwner(rootfsRoot, path.Dir(relPath), 0755, int(rootUID), int(rootGID))
@@ -6763,7 +6800,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 					return err
 				}
 
-				w, err = rootfsRoot.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+				w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 			}
 
 			switch {
@@ -6789,7 +6826,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 
 				// Open the existing file for writing, truncating it. Opening a
 				// directory for writing fails atomically with EISDIR.
-				w, err = rootfsRoot.OpenFile(relPath, os.O_WRONLY|os.O_TRUNC, 0)
+				w, err = filesystem.OpenRegularFileInRoot(rootfsRoot, relPath, os.O_WRONLY|os.O_TRUNC, 0)
 				if err != nil {
 					if errors.Is(err, syscall.EISDIR) {
 						return fmt.Errorf("Template target path %q is a directory, not a regular file", tplPath)
@@ -6804,8 +6841,8 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 				return fmt.Errorf("Failed creating template file %q: %w", tplPath, err)
 			}
 
-			// Read the template
-			tplString, err := templatesRoot.ReadFile(tpl.Template)
+			// Read the template.
+			tplString, err := filesystem.ReadRegularFileNoFollowInRoot(templatesRoot, tpl.Template)
 			if err != nil {
 				return fmt.Errorf("Failed to read template file: %w", err)
 			}
@@ -7005,10 +7042,20 @@ func (d *lxc) FileSFTPConn() (net.Conn, error) {
 		// Finalize the args.
 		args = append(args, fmt.Sprintf("%d", d.InitPID()))
 
+		// Pass only a minimal allowlist of environment variables to forkfile.
+		env := []string{"LC_ALL=C", "LANG=C", "TZ=UTC"}
+		for _, k := range []string{"PATH", "LD_LIBRARY_PATH", "GOCOVERDIR"} {
+			v, ok := os.LookupEnv(k)
+			if ok {
+				env = append(env, k+"="+v)
+			}
+		}
+
 		// Prepare sftp server.
 		forkfile := exec.Cmd{
 			Path:       d.state.OS.ExecPath,
 			Args:       args,
+			Env:        env,
 			ExtraFiles: extraFiles,
 		}
 
@@ -7113,38 +7160,84 @@ func (d *lxc) FileSFTP() (*sftp.Client, error) {
 	return client, nil
 }
 
+// forkfileStopTimeout bounds how long StopForkFile waits for forkfile to finish its file operations after
+// asking it to stop. A request blocked on a FIFO never finishes on its own.
+const forkfileStopTimeout = 30 * time.Second
+
 // StopForkFile attempts to send SIGTERM (if force is true) or SIGINT to forkfile then waits for it to exit.
+// After SIGINT, forkfile is killed if it has not exited within forkfileStopTimeout.
 func (d *lxc) StopForkFile(force bool) {
+	lockName := d.forkfileRunningLockName()
+
 	// Make sure that when the function exits, no forkfile is running by acquiring the lock (which indicates
 	// that forkfile isn't running and holding the lock) and then releasing it.
-	defer func() {
-		unlock, err := locking.Lock(context.TODO(), d.forkfileRunningLockName())
+	waitStopped := func(ctx context.Context) bool {
+		unlock, err := locking.Lock(ctx, lockName)
 		if err != nil {
-			return
+			return false
 		}
 
 		unlock()
-	}()
 
-	content, err := os.ReadFile(filepath.Join(d.LogPath(), "forkfile.pid"))
-	if err != nil {
+		return true
+	}
+
+	// readPID returns the PID recorded for the running forkfile. The spawner removes the PID file as soon
+	// as it has reaped forkfile, before unmounting the rootfs and releasing the lock.
+	readPID := func() (int, bool) {
+		content, err := os.ReadFile(filepath.Join(d.LogPath(), "forkfile.pid"))
+		if err != nil {
+			return 0, false
+		}
+
+		pid, err := strconv.ParseUint(strings.TrimSpace(string(content)), 10, 32)
+		if err != nil || pid > math.MaxInt {
+			return 0, false
+		}
+
+		return int(pid), true
+	}
+
+	validPID, ok := readPID()
+	if !ok {
+		waitStopped(context.TODO())
 		return
 	}
 
-	pid, err := strconv.ParseInt(strings.TrimSpace(string(content)), 10, 64)
-	if err != nil {
-		return
-	}
-
-	d.logger.Debug("Stopping forkfile", logger.Ctx{"pid": pid, "force": force})
+	d.logger.Debug("Stopping forkfile", logger.Ctx{"pid": validPID, "force": force})
 
 	if force {
 		// Forcefully kill the running process.
-		_ = unix.Kill(int(pid), unix.SIGTERM)
-	} else {
-		// Try to send SIGINT to forkfile to indicate it should not accept any new connection.
-		_ = unix.Kill(int(pid), unix.SIGINT)
+		_ = unix.Kill(validPID, unix.SIGTERM)
+		waitStopped(context.TODO())
+		return
 	}
+
+	// Send SIGINT to indicate that forkfile should not accept any new connection and exit once the
+	// current ones are done. If it has already exited, only wait for the spawner to finish cleaning up.
+	err := unix.Kill(validPID, unix.SIGINT)
+	if errors.Is(err, unix.ESRCH) {
+		waitStopped(context.TODO())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), forkfileStopTimeout)
+	defer cancel()
+
+	if waitStopped(ctx) {
+		return
+	}
+
+	// Only kill forkfile if it is still recorded as running. Once its PID file is gone it has been reaped
+	// and the spawner is still cleaning up (for example unmounting the rootfs), and its PID may have been
+	// reused.
+	currentPID, ok := readPID()
+	if ok && currentPID == validPID {
+		d.logger.Warn("Forkfile did not stop in time, killing it", logger.Ctx{"pid": validPID, "timeout": forkfileStopTimeout})
+		_ = unix.Kill(validPID, unix.SIGKILL)
+	}
+
+	waitStopped(context.TODO())
 }
 
 // Console attaches to the instance console.
@@ -7268,36 +7361,90 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 
 	defer func() { _ = logFile.Close() }()
 
-	// Prepare the subcommand
-	cname := project.Instance(d.Project().Name, d.Name())
-	args := []string{
-		d.state.OS.ExecPath,
-		"forkexec",
-		cname,
-		d.state.OS.LxcPath,
-		filepath.Join(d.LogPath(), "lxc.conf"),
-		req.Cwd,
-		fmt.Sprintf("%d", req.User),
-		fmt.Sprintf("%d", req.Group),
+	openDevNull := func(flag int) (*os.File, error) {
+		f, err := os.OpenFile(os.DevNull, flag, 0)
+		if err != nil {
+			return nil, fmt.Errorf("Failed opening %q: %w", os.DevNull, err)
+		}
+
+		return f, nil
 	}
 
-	if d.state.OS.CoreScheduling && !d.state.OS.ContainerCoreScheduling {
-		args = append(args, "1")
-	} else {
-		args = append(args, "0")
+	if stdin == nil {
+		stdin, err = openDevNull(os.O_RDONLY)
+		if err != nil {
+			return nil, err
+		}
+
+		defer func() { _ = stdin.Close() }()
 	}
 
-	args = append(args, "--")
-	args = append(args, "env")
+	if stdout == nil {
+		stdout, err = openDevNull(os.O_WRONLY)
+		if err != nil {
+			return nil, err
+		}
+
+		defer func() { _ = stdout.Close() }()
+	}
+
+	if stderr == nil {
+		stderr, err = openDevNull(os.O_WRONLY)
+		if err != nil {
+			return nil, err
+		}
+
+		defer func() { _ = stderr.Close() }()
+	}
+
+	// Prepare the environment and command arguments. These are passed through a
+	// sealed memfd rather than the command line so they are not exposed in
+	// /proc/<pid>/cmdline and are not limited by ARG_MAX.
+	args := make([]string, 0, 2+len(envSlice)+2+len(req.Command))
+
+	// Environment
+	args = append(args, "--", "env")
 	args = append(args, envSlice...)
 
-	args = append(args, "--")
-	args = append(args, "cmd")
+	// Command
+	args = append(args, "--", "cmd")
 	args = append(args, req.Command...)
+
+	var argsBuf bytes.Buffer
+	for _, arg := range args {
+		if strings.IndexByte(arg, '\x00') >= 0 {
+			return nil, errors.New("Exec arguments cannot contain NUL bytes")
+		}
+
+		argsBuf.WriteString(arg)
+		argsBuf.WriteByte(0)
+	}
+
+	argsFile, err := linux.CreateSealedMemfd("forkexec-args", argsBuf.Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("Failed creating forkexec arguments memfd: %w", err)
+	}
+
+	defer func() { _ = argsFile.Close() }()
+
+	coresched := "0"
+	if d.state.OS.CoreScheduling && !d.state.OS.ContainerCoreScheduling {
+		coresched = "1"
+	}
 
 	cmd := exec.Cmd{}
 	cmd.Path = d.state.OS.ExecPath
-	cmd.Args = args
+	cmd.Args = []string{
+		d.state.OS.ExecPath,
+		"forkexec",
+		project.Instance(d.Project().Name, d.Name()),
+		d.state.OS.LxcPath,
+		filepath.Join(d.LogPath(), "lxc.conf"),
+		req.Cwd,
+		strconv.FormatUint(uint64(req.User), 10),
+		strconv.FormatUint(uint64(req.Group), 10),
+		coresched,
+	}
 
 	cmd.Stdin = nil
 	cmd.Stdout = logFile
@@ -7327,9 +7474,10 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		return nil, err
 	}
 
-	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus}
+	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, argsFile}
 	err = cmd.Start()
 	_ = wStatus.Close()
+	_ = argsFile.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -7931,8 +8079,11 @@ func (d *lxc) RemoveMount(mount string) error {
 	return nil
 }
 
-// InsertSeccompUnixDevice inserts a seccomp device.
-func (d *lxc) InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error {
+// InsertSeccompUnixDevice inserts a seccomp device on behalf of the task with the given PID.
+// That task's root, working directory and IDs are looked up by PID, so validate is called once
+// they have been read and must return an error if the PID may have been recycled since the
+// request was made.
+func (d *lxc) InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error {
 	if pid < 0 {
 		return fmt.Errorf("Invalid request PID specified")
 	}
@@ -7968,6 +8119,13 @@ func (d *lxc) InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid 
 		m["path"] = filepath.Join(rootPath, prefixPath, m["path"])
 	} else {
 		m["path"] = filepath.Join(rootPath, m["path"])
+	}
+
+	// Everything above was resolved through the PID. Make sure it still belonged to the
+	// requestor before acting on any of it.
+	err = validate()
+	if err != nil {
+		return fmt.Errorf("Failed validating requestor process: %w", err)
 	}
 
 	idmapSet, err := d.CurrentIdmap()
@@ -8055,7 +8213,7 @@ func (d *lxc) FillNetworkDevice(name string, m deviceConfig.Device) (deviceConfi
 
 		// Attempt to include all existing interfaces
 		cname := project.Instance(d.Project().Name, d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := lxcNewContainer(cname, d.state.OS.LxcPath)
 		if err == nil {
 			defer func() { _ = cc.Release() }()
 
