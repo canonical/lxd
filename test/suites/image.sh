@@ -51,7 +51,7 @@ test_image_post_cleanup() {
     # A request without an image source must be rejected without crashing the daemon
     # and without leaving the build directory and request body behind.
     ! lxc query -X POST /1.0/images -d '{}' || false
-    ! lxc query -X POST /1.0/images -d '{"source": null}' || false
+    ! lxc query -X POST /1.0/images -d '{\"source\": null}' || false
 
     # The daemon must still be responsive.
     lxc query /1.0 > /dev/null
