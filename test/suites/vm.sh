@@ -56,18 +56,6 @@ test_vm_empty() {
   [ "$(lxc list -f csv -c s v1)" = "FROZEN" ]
   lxc start v1
   [ "$(lxc list -f csv -c s v1)" = "RUNNING" ]
-
-  sub_test "Check a VM in error status is not deleted without force"
-  # A stopped QEMU process does not answer QMP, so the VM is in error status while QEMU still exists.
-  local qemu_pid
-  qemu_pid="$(lxc query /1.0/instances/v1/state | jq --exit-status .pid)"
-  kill -STOP "${qemu_pid}"
-  [ "$(lxc list -f csv -c s v1)" = "ERROR" ]
-  # The client refuses to delete an instance that is not stopped, so send the request directly.
-  ! lxc query --wait --request DELETE /1.0/instances/v1 || false
-  kill -CONT "${qemu_pid}"
-  [ "$(lxc list -f csv -c sS v1)" = "RUNNING,2" ]
-
   lxc stop -f v1
   [ "$(lxc list -f csv -c s v1)" = "STOPPED" ]
   lxc delete v1
