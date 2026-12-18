@@ -22,6 +22,16 @@ For a tour of [LXD UI](https://github.com/canonical/lxd-ui) updates, please see 
 
 % Optionally add any other introductory notes here. Fill out the content of the sections below, and delete any sections that are not relevant to this release.
 
+(ref-release-notes-update-instructions)=
+## Update instructions
+
+For instructions on how to update the LXD snap, see {ref}`howto-snap`.
+
+Certain updates in this release require instances to be rebooted to take effect.
+For details on how to stop and start instances, see {ref}`instances-manage`.
+
+% Optionally add any additional requirements or instructions here.
+
 (ref-release-notes-x.y-highlights)=
 ## Highlights
 
@@ -36,12 +46,27 @@ This section highlights new and improved features in this release.
 
 % Dedicate a separate ### section for each new and improved UI update description.
 
+(ref-release-notes-x.y-security-fixes)=
+## Security fixes
+
+Any security fixes in this release will be disclosed after embargo.
+LXD security advisories posted on [Discourse](https://discourse.ubuntu.com/tags/c/project/lxd/126/release/88) provide the most up-to-date information about security fixes.
+
+% After the embargo is lifted, provide a list of links to each resolved GHSA on the model below.
+% Include the vale comments to skip the spell check on the titles
+%
+% <!-- vale off -->
+% - GHSA title (CVE-number)
+% <!-- vale on -->
+
 (ref-release-notes-x.y-bugfixes)=
 ## Bug fixes
 
 The following bug fixes are included in this release.
 
+<!-- vale off -->
 % List of links to resolved bugfix issues
+<!-- vale on -->
 
 (ref-release-notes-x.y-incompatible)=
 ## Backwards-incompatible changes
