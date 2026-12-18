@@ -67,7 +67,7 @@ test_storage_local_volume_handling() {
     lxc storage volume set "${pool}" vol1 user.foo=snap0
     lxc storage volume set "${pool}" vol1 snapshots.expiry=1H
 
-    lxc storage volume create "${pool}" blockVol --type=block
+    lxc storage volume create "${pool}" blockVol --type=block size="${DEFAULT_VOLUME_SIZE}"
     truncate -s 25MiB foo.iso
     lxc storage volume import "${pool}" ./foo.iso isoVol
 
