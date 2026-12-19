@@ -1,5 +1,5 @@
 test_storage_driver_cephfs() {
-  local lxd_backend
+  local lxd_backend target out quota rc=0
 
   lxd_backend=$(storage_backend "${LXD_DIR}")
   if [ "${lxd_backend}" != "ceph" ]; then
@@ -12,8 +12,39 @@ test_storage_driver_cephfs() {
     return
   fi
 
-  # Simple create/delete attempt
+  sub_test "Restore a deleted file and its xattrs after a failed CephFS refresh"
   lxc storage create cephfs cephfs source="${LXD_CEPH_CEPHFS}/$(basename "${LXD_DIR}")"
+  lxc storage create refresh-source dir
+  lxc storage volume create refresh-source source
+  lxc storage volume snapshot refresh-source source incoming
+  lxc storage volume create cephfs target size=100MiB
+
+  target="${LXD_DIR}/storage-pools/cephfs/custom/default_target"
+  echo before > "${target}/marker"
+  setfattr -n user.marker -v original "${target}/marker"
+  sync "${target}/marker"
+  quota="$(getfattr --only-values --absolute-names -n ceph.quota.max_bytes "${target}")"
+  [ "${quota}" -gt 0 ]
+
+  # Reserve the incoming snapshot name directly in CephFS. The empty source snapshot
+  # deletes the marker before LXD tries to create the snapshot and hits the collision.
+  mkdir "${target}/.snap/incoming"
+  if ! echo before | cmp - "${target}/.snap/incoming/marker"; then
+    rmdir "${target}/.snap/incoming"
+    return 1
+  fi
+  out=$(lxc storage volume copy refresh-source/source cephfs/target --refresh 2>&1) || rc=$?
+  rmdir "${target}/.snap/incoming"
+
+  [ "${rc}" -ne 0 ]
+  echo "${out}" | grep -F '.snap/incoming: file exists'
+  echo before | cmp - "${target}/marker"
+  [ "$(getfattr --only-values --absolute-names -n user.marker "${target}/marker")" = original ]
+  [ "$(getfattr --only-values --absolute-names -n ceph.quota.max_bytes "${target}")" = "${quota}" ]
+
+  lxc storage volume delete cephfs target
+  lxc storage volume delete refresh-source source
+  lxc storage delete refresh-source
   lxc storage delete cephfs
 
   # Test invalid key combinations for auto-creation of cephfs entities.

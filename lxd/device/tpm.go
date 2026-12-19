@@ -53,8 +53,8 @@ func (d *tpm) validateConfig(instConf instance.ConfigReader) error {
 	//  required: for containers
 	//  shortdesc: Resource manager path inside the container
 	if instConf.Type() == instancetype.Container {
-		rules["path"] = validate.IsNotEmpty
-		rules["pathrm"] = validate.IsNotEmpty
+		rules["path"] = validate.Required(validate.IsNotEmpty, validate.IsInstanceDevicePath, unixValidDestPath)
+		rules["pathrm"] = validate.Required(validate.IsNotEmpty, validate.IsInstanceDevicePath, unixValidDestPath)
 	} else {
 		rules["path"] = validate.IsAny
 		rules["pathrm"] = validate.IsAny
@@ -97,14 +97,24 @@ func (d *tpm) Start() (*deviceConfig.RunConfig, error) {
 		return nil, fmt.Errorf("Failed to validate environment: %w", err)
 	}
 
-	tpmDevPath := filepath.Join(d.inst.Path(), "tpm."+filesystem.PathNameEncode(d.name))
+	tpmDevName := "tpm." + filesystem.PathNameEncode(d.name)
+	tpmDevPath := filepath.Join(d.inst.Path(), tpmDevName)
 
-	if !shared.PathExists(tpmDevPath) {
-		err := os.Mkdir(tpmDevPath, 0700)
-		if err != nil {
-			return nil, fmt.Errorf("Failed to create device path %q: %w", tpmDevPath, err)
-		}
+	// Create the device directory through the confined instance root as swtpm writes its state into it.
+	// This fails if the entry exists but is not a directory or is a symlink.
+	instanceRoot, err := d.inst.OpenRoot()
+	if err != nil {
+		return nil, fmt.Errorf("Failed opening instance path: %w", err)
 	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	tpmDevRoot, err := filesystem.OpenOrCreateDirInRoot(instanceRoot, tpmDevName, 0700)
+	if err != nil {
+		return nil, fmt.Errorf("Failed creating device path %q: %w", tpmDevPath, err)
+	}
+
+	_ = tpmDevRoot.Close()
 
 	if d.inst.Type() == instancetype.VM {
 		return d.startVM()
@@ -135,16 +145,12 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 	// Stop the TPM emulator if anything goes wrong.
 	revert.Add(func() { _ = proc.Stop() })
 
-	pidPath := filepath.Join(d.inst.DevicesPath(), escapedDeviceName+".pid")
+	pidPath := filepath.Join(d.inst.DevicesPath(), tpmPIDFileName(d.name))
 
 	err = proc.Save(pidPath)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to save swtpm state for device %q: %w", d.name, err)
 	}
-
-	const TPM_MINOR = 244
-	const TPM_NUM_DEVICES = 65536
-	var major, minor, minorRM int
 
 	// We need to capture the output of the TPM emulator since it contains the device path. To do
 	// that, we wait until something has been written to the log file (stdout redirect), and then
@@ -169,37 +175,43 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 
 	// The output will be something like:
 	//   New TPM device: /dev/tpm1 (major/minor = 253/1)
-	// We just need the major/minor numbers.
-	fields := strings.Split(string(line), " ")
-
-	if len(fields) < 7 {
+	// The device numbers come from sysfs as the resource manager has its own major.
+	_, devInfo, found := strings.Cut(string(line), "/dev/tpm")
+	if !found {
 		return nil, errors.New("Failed to get TPM device information")
 	}
 
-	_, err = fmt.Sscanf(fields[6], "%d/%d)", &major, &minor)
+	var index int
+	var major, minor uint32
+
+	_, err = fmt.Sscanf(devInfo, "%d (major/minor = %d/%d)", &index, &major, &minor)
 	if err != nil {
-		return nil, fmt.Errorf("Failed to retrieve major/minor number: %w", err)
+		return nil, fmt.Errorf("Failed retrieving TPM device index and major/minor number: %w", err)
 	}
 
-	// Return error as we were unable to retrieve information regarding the TPM device.
-	if major == 0 && minor == 0 {
-		return nil, errors.New("Failed to get TPM device information")
+	sysMajor, sysMinor, err := tpmSysfsDevNum(fmt.Sprintf("/sys/class/tpm/tpm%d/dev", index))
+	if err != nil {
+		return nil, err
 	}
 
-	if minor == TPM_MINOR {
-		minorRM = TPM_NUM_DEVICES
-	} else {
-		minorRM = TPM_NUM_DEVICES + minor
+	// Make sure sysfs describes the device swtpm reported.
+	if sysMajor != major || sysMinor != minor {
+		return nil, fmt.Errorf("TPM device %d does not match the reported device numbers", index)
+	}
+
+	majorRM, minorRM, err := tpmSysfsDevNum(fmt.Sprintf("/sys/class/tpmrm/tpmrm%d/dev", index))
+	if err != nil {
+		return nil, err
 	}
 
 	runConf := deviceConfig.RunConfig{}
 
-	err = unixDeviceSetupCharNum(d.state, d.inst.DevicesPath(), "unix", d.name, d.config, uint32(major), uint32(minor), d.config["path"], false, &runConf)
+	err = unixDeviceSetupCharNum(d.state, d.inst.DevicesPath(), "unix", d.name, d.config, major, minor, d.config["path"], false, &runConf)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to setup unix device: %w", err)
 	}
 
-	err = unixDeviceSetupCharNum(d.state, d.inst.DevicesPath(), "unix", d.name, d.config, uint32(major), uint32(minorRM), d.config["pathrm"], false, &runConf)
+	err = unixDeviceSetupCharNum(d.state, d.inst.DevicesPath(), "unix", d.name, d.config, majorRM, minorRM, d.config["pathrm"], false, &runConf)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to setup unix device: %w", err)
 	}
@@ -207,6 +219,32 @@ func (d *tpm) startContainer() (*deviceConfig.RunConfig, error) {
 	revert.Success()
 
 	return &runConf, nil
+}
+
+// tpmSysfsDevNum returns the device numbers from a sysfs dev file.
+func tpmSysfsDevNum(path string) (major uint32, minor uint32, err error) {
+	var content []byte
+
+	// The kernel creates the file shortly after swtpm reports the device.
+	for range 20 {
+		content, err = os.ReadFile(path)
+		if !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if err != nil {
+		return 0, 0, fmt.Errorf("Failed reading %q: %w", path, err)
+	}
+
+	_, err = fmt.Sscanf(strings.TrimSpace(string(content)), "%d:%d", &major, &minor)
+	if err != nil {
+		return 0, 0, fmt.Errorf("Failed parsing %q: %w", path, err)
+	}
+
+	return major, minor, nil
 }
 
 func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
@@ -286,7 +324,7 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 
 	revert.Add(func() { _ = proc.Stop() })
 
-	pidPath := filepath.Join(d.inst.DevicesPath(), escapedDeviceName+".pid")
+	pidPath := filepath.Join(d.inst.DevicesPath(), tpmPIDFileName(d.name))
 
 	err = proc.Save(pidPath)
 	if err != nil {
@@ -299,9 +337,32 @@ func (d *tpm) startVM() (*deviceConfig.RunConfig, error) {
 	return &runConf, nil
 }
 
+// legacyTPMPIDFileName returns the swtpm PID file name used before the name was prefixed.
+func legacyTPMPIDFileName(deviceName string) string {
+	return filesystem.PathNameEncode(deviceName) + ".pid"
+}
+
+// MigrateLegacyTPMPIDFile renames a TPM device's unprefixed swtpm PID file to the prefixed name.
+// An upgrade patch uses it so that Stop can find an swtpm started before the name was prefixed.
+// It acts only when the legacy file exists, is a regular file owned by root and is not a mount point,
+// so a disk mounted at the legacy name is never renamed, which would reintroduce the name collision.
+func MigrateLegacyTPMPIDFile(devicesPath string, deviceName string) error {
+	legacyPath := filepath.Join(devicesPath, legacyTPMPIDFileName(deviceName))
+	currentPath := filepath.Join(devicesPath, tpmPIDFileName(deviceName))
+
+	return migrateLegacyPIDFile(legacyPath, currentPath, "")
+}
+
+// tpmPIDFileName returns the name of the swtpm PID file in the instance's devices directory.
+// A device name cannot start with a dot, so the leading dot keeps the name apart from any file or mount
+// that is named after a device, such as a disk mount or a PID file written before the name was prefixed.
+func tpmPIDFileName(deviceName string) string {
+	return ".swtpm-" + filesystem.PathNameEncode(deviceName) + ".pid"
+}
+
 // Stop terminates the TPM emulator.
 func (d *tpm) Stop() (*deviceConfig.RunConfig, error) {
-	pidPath := filepath.Join(d.inst.DevicesPath(), d.name+".pid")
+	pidPath := filepath.Join(d.inst.DevicesPath(), tpmPIDFileName(d.name))
 	runConf := deviceConfig.RunConfig{}
 
 	defer func() { _ = os.Remove(pidPath) }()
@@ -326,6 +387,15 @@ func (d *tpm) Stop() (*deviceConfig.RunConfig, error) {
 		if err != nil {
 			return nil, fmt.Errorf("Failed to remove unix device: %w", err)
 		}
+
+		runConf.PostHooks = append(runConf.PostHooks, func() error {
+			err := unixDeviceDeleteFiles(d.state, d.inst.DevicesPath(), "unix", d.name, "")
+			if err != nil {
+				return fmt.Errorf("Failed deleting files for device %q: %w", d.name, err)
+			}
+
+			return nil
+		})
 	}
 
 	return &runConf, nil
@@ -333,7 +403,8 @@ func (d *tpm) Stop() (*deviceConfig.RunConfig, error) {
 
 // Remove removes the TPM state file.
 func (d *tpm) Remove() error {
-	tpmDevPath := filepath.Join(d.inst.Path(), "tpm."+d.name)
+	escapedDeviceName := filesystem.PathNameEncode(d.name)
+	tpmDevPath := filepath.Join(d.inst.Path(), "tpm."+escapedDeviceName)
 
 	return os.RemoveAll(tpmDevPath)
 }

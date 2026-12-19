@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +23,7 @@ import (
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/device"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
+	"github.com/canonical/lxd/lxd/device/filters"
 	"github.com/canonical/lxd/lxd/device/nictype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
@@ -32,9 +33,11 @@ import (
 	"github.com/canonical/lxd/lxd/maas"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project"
+	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	storageDrivers "github.com/canonical/lxd/lxd/storage/drivers"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
@@ -397,62 +400,56 @@ func (d *common) Path() string {
 	return storagePools.InstancePath(d.dbType, d.project.Name, d.name, d.isSnapshot)
 }
 
-// openSubPath opens name as a confined [os.Root] beneath [common.Path], rejecting any attempt to
-// escape the instance path.
-func (d *common) openSubPath(name string) (*os.Root, error) {
-	parent, err := os.OpenRoot(d.Path())
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = parent.Close() }()
-
-	root, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, fmt.Errorf("Failed opening %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	return root, nil
-}
-
-// openOrCreateSubPath is like openSubPath but also creates the name if it does not exist.
-func (d *common) openOrCreateSubPath(name string, mode os.FileMode) (*os.Root, error) {
-	parent, err := os.OpenRoot(d.Path())
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = parent.Close() }()
-
-	err = parent.Mkdir(name, mode)
-	if err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("Failed creating %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	root, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, fmt.Errorf("Failed opening %q for instance %q (path %s): %w", name, d.Name(), d.Path(), err)
-	}
-
-	return root, nil
-}
-
 // OpenRootfs opens the instance's rootfs directory as a confined *os.Root.
 // Caller must close the returned Root.
 func (d *common) OpenRootfs() (*os.Root, error) {
-	return d.openSubPath("rootfs")
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenDirInRoot(instanceRoot, "rootfs")
 }
 
 // OpenExecOutput opens the instance's exec-output directory as a confined *os.Root, creating it if absent.
 // Caller must close the returned Root.
 func (d *common) OpenExecOutput() (*os.Root, error) {
-	return d.openOrCreateSubPath("exec-output", 0700)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "exec-output", 0700)
 }
 
 // OpenTemplates opens the instance's templates directory as a confined *os.Root, creating it if absent.
 // Caller must close the returned Root.
 func (d *common) OpenTemplates() (*os.Root, error) {
-	return d.openOrCreateSubPath("templates", 0700)
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "templates", 0700)
+}
+
+// OpenConfig opens the instance's config directory as a confined *os.Root, creating it if absent.
+// Caller must close the returned Root.
+func (d *common) OpenConfig() (*os.Root, error) {
+	instanceRoot, err := d.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = instanceRoot.Close() }()
+
+	return filesystem.OpenOrCreateDirInRoot(instanceRoot, "config", 0500)
 }
 
 // OpenRoot opens the instance's root directory as a confined *os.Root.
@@ -708,7 +705,9 @@ func (d *common) rebuildCommon(inst instance.Instance, img *api.Image, op *opera
 	}
 
 	// Reset relevant volatile keys.
-	delete(instLocalConfig, "volatile.idmap.next")
+	// The on-disk ID map is reset, but "volatile.idmap.next" is kept as the map allocated for the next start
+	// still applies. Dropping it would make the next start fall back to "volatile.idmap.current", which may be
+	// an older map that overlaps ranges since allocated to other containers.
 	delete(instLocalConfig, "volatile.last_state.idmap")
 
 	pool, err := d.getStoragePool()
@@ -720,6 +719,17 @@ func (d *common) rebuildCommon(inst instance.Instance, img *api.Image, op *opera
 	if err != nil {
 		return err
 	}
+
+	// Any saved runtime state was on the deleted volume, and the new volume must not be restored from a state
+	// file supplied by the image.
+	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return tx.UpdateInstanceStatefulFlag(ctx, d.id, false)
+	})
+	if err != nil {
+		return fmt.Errorf("Failed clearing instance stateful flag: %w", err)
+	}
+
+	d.stateful = false
 
 	// Rebuild as empty if there is no image provided.
 	if img == nil {
@@ -985,6 +995,13 @@ func (d *common) restoreCommon(inst instance.Instance, source instance.Instance)
 		return false, nil, err
 	}
 
+	// Check the root disk of the snapshot before stopping the instance, as the update below fails on an
+	// invalid root disk and would leave the instance stopped.
+	err = d.validateRestoreRootDisk(source)
+	if err != nil {
+		return false, nil, err
+	}
+
 	op, err = operationlock.Create(d.Project().Name, d.Name(), operationlock.ActionRestore, false, false)
 	if err != nil {
 		return false, nil, fmt.Errorf("Failed creating instance restore operation: %w", err)
@@ -1069,6 +1086,23 @@ func (d *common) restoreCommon(inst instance.Instance, source instance.Instance)
 	return wasRunning, op, nil
 }
 
+// validateRestoreRootDisk validates the root disk of the snapshot to restore. Unlike other devices, devicesUpdate
+// does not skip an invalid root disk on internal updates.
+func (d *common) validateRestoreRootDisk(source instance.Instance) error {
+	for _, entry := range source.ExpandedDevices().Sorted() {
+		if !filters.IsRootDisk(entry.Config) {
+			continue
+		}
+
+		err := device.Validate(source, d.state, entry.Name, entry.Config.Clone())
+		if err != nil {
+			return fmt.Errorf("Failed validation for device %q: %w", entry.Name, err)
+		}
+	}
+
+	return nil
+}
+
 // insertConfigkey function attempts to insert the instance config key into the database. If the insert fails
 // then the database is queried to check whether another query inserted the same key. If the key is still
 // unpopulated then the insert querty is retried until it succeeds or a retry limit is reached.
@@ -1117,6 +1151,40 @@ func (d *common) isStartableStatusCode(statusCode api.StatusCode) error {
 	return nil
 }
 
+// instanceOwnConfigChanged returns whether an update changes the config, devices or profile list of the instance
+// itself. The volatile keys LXD sets while applying an update are ignored, so an update that only applies changed
+// profiles does not count.
+func instanceOwnConfigChanged(oldConfig map[string]string, newConfig map[string]string, oldDevices deviceConfig.Devices, newDevices deviceConfig.Devices, oldProfiles []api.Profile, newProfiles []api.Profile) bool {
+	nonVolatile := func(config map[string]string) map[string]string {
+		filtered := make(map[string]string, len(config))
+		for key, value := range config {
+			if !strings.HasPrefix(key, instancetype.ConfigVolatilePrefix) {
+				filtered[key] = value
+			}
+		}
+
+		return filtered
+	}
+
+	if !maps.Equal(nonVolatile(oldConfig), nonVolatile(newConfig)) {
+		return true
+	}
+
+	deviceEqual := func(oldDevice deviceConfig.Device, newDevice deviceConfig.Device) bool {
+		return maps.Equal(oldDevice, newDevice)
+	}
+
+	if !maps.EqualFunc(oldDevices, newDevices, deviceEqual) {
+		return true
+	}
+
+	profileEqual := func(oldProfile api.Profile, newProfile api.Profile) bool {
+		return oldProfile.Name == newProfile.Name
+	}
+
+	return !slices.EqualFunc(oldProfiles, newProfiles, profileEqual)
+}
+
 // getStartupSnapNameAndExpiry returns the name and expiry for a snapshot to be taken at startup.
 func (d *common) getStartupSnapNameAndExpiry(inst instance.Instance) (string, *time.Time, error) {
 	schedule := strings.ToLower(d.expandedConfig["snapshots.schedule"])
@@ -1126,6 +1194,12 @@ func (d *common) getStartupSnapNameAndExpiry(inst instance.Instance) (string, *t
 
 	triggers := strings.Split(schedule, ", ")
 	if !slices.Contains(triggers, "@startup") {
+		return "", nil, nil
+	}
+
+	// Skip the startup snapshot when the project blocks snapshots, as the scheduled snapshot task does.
+	err := limits.AllowSnapshotCreation(&d.project)
+	if err != nil {
 		return "", nil, nil
 	}
 
@@ -1393,6 +1467,11 @@ func (d *common) onStopOperationSetup(target string) (*operationlock.InstanceOpe
 
 // warningsDelete deletes any persistent warnings for the instance.
 func (d *common) warningsDelete() error {
+	// Snapshot IDs come from a separate table and can match the ID of an unrelated instance.
+	if d.IsSnapshot() {
+		return nil
+	}
+
 	err := d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return dbCluster.DeleteWarnings(ctx, tx.Tx(), dbCluster.EntityType(entity.TypeInstance), d.ID())
 	})
@@ -1770,14 +1849,18 @@ func (d *common) devicesRegister(inst instance.Instance) {
 }
 
 // devicesUpdate applies device changes to an instance.
-func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool) (devlxdEvents []map[string]any, err error) {
+// The root disk update is returned for the caller to run right before recording the changes, as a resize
+// cannot be reverted.
+func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool) (devlxdEvents []map[string]any, rootDiskUpdate func() error, err error) {
 	revert := revert.New()
 	defer revert.Fail()
 
 	dm, ok := inst.(deviceManager)
 	if !ok {
-		return nil, errors.New("Instance is not compatible with deviceManager interface")
+		return nil, nil, errors.New("Instance is not compatible with deviceManager interface")
 	}
+
+	var rootDisk device.Device
 
 	// Remove devices in reverse order to how they were added.
 	for _, entry := range removeDevices.Reversed() {
@@ -1797,7 +1880,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			if instanceRunning {
 				err = dm.deviceStop(dev, instanceRunning, "")
 				if err != nil {
-					return nil, fmt.Errorf("Failed to stop device %q: %w", dev.Name(), err)
+					return nil, nil, fmt.Errorf("Failed to stop device %q: %w", dev.Name(), err)
 				}
 
 				devlxdEvents = append(devlxdEvents, map[string]any{
@@ -1809,7 +1892,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 			err = d.deviceRemove(dev, instanceRunning)
 			if err != nil && err != device.ErrUnsupportedDevType {
-				return nil, fmt.Errorf("Failed to remove device %q: %w", dev.Name(), err)
+				return nil, nil, fmt.Errorf("Failed to remove device %q: %w", dev.Name(), err)
 			}
 		}
 
@@ -1818,7 +1901,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		// this device (as its an actual removal or a device type change).
 		err = d.deviceVolatileReset(entry.Name, entry.Config, addDevices[entry.Name])
 		if err != nil {
-			return nil, fmt.Errorf("Failed to reset volatile data for device %q: %w", entry.Name, err)
+			return nil, nil, fmt.Errorf("Failed to reset volatile data for device %q: %w", entry.Name, err)
 		}
 	}
 
@@ -1831,8 +1914,10 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
-				return nil, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
+			// The root disk size is accounted for in the project limits, so its config must never be
+			// recorded without being applied.
+			if userRequested || filters.IsRootDisk(entry.Config) {
+				return nil, nil, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
@@ -1844,8 +1929,8 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 		err = d.deviceAdd(dev, instanceRunning)
 		if err != nil {
-			if userRequested {
-				return nil, fmt.Errorf("Failed to add device %q: %w", dev.Name(), err)
+			if userRequested || filters.IsRootDisk(entry.Config) {
+				return nil, nil, fmt.Errorf("Failed adding device %q: %w", dev.Name(), err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
@@ -1858,12 +1943,12 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		if instanceRunning {
 			err = dev.PreStartCheck()
 			if err != nil {
-				return nil, fmt.Errorf("Failed pre-start check for device %q: %w", dev.Name(), err)
+				return nil, nil, fmt.Errorf("Failed pre-start check for device %q: %w", dev.Name(), err)
 			}
 
 			runConf, err := dm.deviceStart(dev, instanceRunning)
 			if err != nil && err != device.ErrUnsupportedDevType {
-				return nil, fmt.Errorf("Failed to start device %q: %w", dev.Name(), err)
+				return nil, nil, fmt.Errorf("Failed to start device %q: %w", dev.Name(), err)
 			}
 
 			revert.Add(func() { _ = dm.deviceStop(dev, instanceRunning, "") })
@@ -1882,7 +1967,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 					}
 
 					if value == "" {
-						return nil, errors.New(`Empty "mountTag" on device's mount options`)
+						return nil, nil, errors.New(`Empty "mountTag" on device's mount options`)
 					}
 
 					agentMount := instancetype.VMAgentMount{
@@ -1910,8 +1995,8 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
-				return nil, fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
+			if userRequested || filters.IsRootDisk(entry.Config) {
+				return nil, nil, fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
@@ -1948,14 +2033,37 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			continue
 		}
 
+		// The root disk is updated last, by the caller, as a resize cannot be reverted.
+		if filters.IsRootDisk(entry.Config) {
+			rootDisk = dev
+			continue
+		}
+
 		err = dev.Update(oldExpandedDevices, instanceRunning)
 		if err != nil {
-			return nil, fmt.Errorf("Failed to update device %q: %w", dev.Name(), err)
+			return nil, nil, fmt.Errorf("Failed to update device %q: %w", dev.Name(), err)
 		}
 	}
 
+	// Keep the revert steps in case the root disk update fails.
+	cleanup := revert.Clone().Fail
 	revert.Success()
-	return devlxdEvents, nil
+
+	rootDiskUpdate = func() error {
+		if rootDisk == nil {
+			return nil
+		}
+
+		err := rootDisk.Update(oldExpandedDevices, instanceRunning)
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("Failed updating device %q: %w", rootDisk.Name(), err)
+		}
+
+		return nil
+	}
+
+	return devlxdEvents, rootDiskUpdate, nil
 }
 
 // devicesRemove runs device removal function for each device.
@@ -2111,7 +2219,7 @@ func (d *common) removeDiskDevices() error {
 		}
 
 		// Always try to unmount the host side
-		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH)
+		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
 
 		// Remove the entry
 		diskPath := filepath.Join(d.DevicesPath(), f.Name())
@@ -2119,6 +2227,64 @@ func (d *common) removeDiskDevices() error {
 		if err != nil {
 			d.logger.Error("Failed to remove disk device path", logger.Ctx{"err": err, "path": diskPath})
 		}
+	}
+
+	return nil
+}
+
+// snapshotImportChecker validates snapshots received during a migration or copy against a target
+// project's restrictions, so a forbidden snapshot is refused rather than recorded unchecked.
+type snapshotImportChecker struct {
+	state        *state.State
+	restrictions *limits.ProjectInfo
+}
+
+// newSnapshotImportChecker fetches the target project restrictions once. It returns a nil checker
+// when the project has no limits or restrictions.
+func newSnapshotImportChecker(ctx context.Context, s *state.State, projectName string) (*snapshotImportChecker, error) {
+	var restrictions *limits.ProjectInfo
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		restrictions, err = limits.FetchProject(ctx, tx, projectName, true)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if restrictions == nil {
+		return nil, nil
+	}
+
+	return &snapshotImportChecker{
+		state:        s,
+		restrictions: restrictions,
+	}, nil
+}
+
+// check returns an error if the received snapshot carries configuration or devices the target
+// project forbids.
+func (c *snapshotImportChecker) check(snapArgs db.InstanceArgs) error {
+	profiles := make([]string, 0, len(snapArgs.Profiles))
+	for _, profile := range snapArgs.Profiles {
+		profiles = append(profiles, profile.Name)
+	}
+
+	snapshot := api.Instance{
+		Name:    snapArgs.Name,
+		Project: c.restrictions.Project.Name,
+		Type:    snapArgs.Type.String(),
+	}
+
+	snapshot.SetWritable(api.InstancePut{
+		Config:   snapArgs.Config,
+		Devices:  snapArgs.Devices.CloneNative(),
+		Profiles: profiles,
+	})
+
+	err := limits.AllowSnapshotImport(c.state.GlobalConfig, *c.restrictions, snapshot)
+	if err != nil {
+		return fmt.Errorf("Snapshot %q cannot be placed in project %q: %w", snapArgs.Name, c.restrictions.Project.Name, err)
 	}
 
 	return nil

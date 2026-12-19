@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestMkdirAllOwner(t *testing.T) {
@@ -303,4 +304,129 @@ func TestGetMountinfoMalformedLines(t *testing.T) {
 	fields, err := GetMountinfo(path, dir)
 	require.NoError(t, err)
 	assert.Equal(t, "0:58", fields[2])
+}
+
+// A "config" entry at the root of a container volume (which liblxc would load as "<lxcpath>/<name>/config")
+// must be removed without following symlinks and without touching anything else.
+func TestRemoveLXCConfigFile(t *testing.T) {
+	t.Run("regular file", func(t *testing.T) {
+		volPath := t.TempDir()
+		configPath := filepath.Join(volPath, "config")
+		rootfsFile := filepath.Join(volPath, "rootfs", "config")
+
+		require.NoError(t, os.WriteFile(configPath, []byte("lxc.hook.pre-start = /bin/evil\n"), 0o600))
+		require.NoError(t, os.MkdirAll(filepath.Dir(rootfsFile), 0o755))
+		require.NoError(t, os.WriteFile(rootfsFile, []byte("keep"), 0o600))
+
+		require.NoError(t, RemoveLXCConfigFile(volPath))
+		assert.NoFileExists(t, configPath)
+		assert.FileExists(t, rootfsFile)
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		volPath := t.TempDir()
+		target := filepath.Join(t.TempDir(), "target")
+
+		require.NoError(t, os.WriteFile(target, []byte("host file"), 0o600))
+		require.NoError(t, os.Symlink(target, filepath.Join(volPath, "config")))
+
+		require.NoError(t, RemoveLXCConfigFile(volPath))
+		assert.NoFileExists(t, filepath.Join(volPath, "config"))
+		assert.FileExists(t, target)
+	})
+
+	t.Run("missing", func(t *testing.T) {
+		require.NoError(t, RemoveLXCConfigFile(t.TempDir()))
+	})
+}
+
+// TestSetMountNoSuidNoDev checks that the flags apply to a bind mount and the mounts below it, not to the source.
+// Mounting needs root, for example in a user and mount namespace with `unshare -Urm`.
+func TestSetMountNoSuidNoDev(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to create mounts")
+	}
+
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	dst := filepath.Join(base, "dst")
+	require.NoError(t, os.Mkdir(src, 0o700))
+	require.NoError(t, os.Mkdir(dst, 0o700))
+
+	// A source filesystem with a second filesystem below it, as a recursive disk share has.
+	require.NoError(t, unix.Mount("tmpfs", src, "tmpfs", 0, ""))
+	t.Cleanup(func() { _ = unix.Unmount(src, unix.MNT_DETACH) })
+	require.NoError(t, os.Mkdir(filepath.Join(src, "sub"), 0o700))
+	require.NoError(t, unix.Mount("tmpfs", filepath.Join(src, "sub"), "tmpfs", 0, ""))
+
+	// The host-side share mount is a recursive bind mount of the source.
+	require.NoError(t, unix.Mount(src, dst, "none", unix.MS_BIND|unix.MS_REC, ""))
+	t.Cleanup(func() { _ = unix.Unmount(dst, unix.MNT_DETACH) })
+
+	require.NoError(t, SetMountNoSuidNoDev(dst))
+
+	flags := func(path string) int64 {
+		var st unix.Statfs_t
+		require.NoError(t, unix.Statfs(path, &st))
+		// Statfs_t.Flags is int32 on 32-bit targets such as armhf, so convert it explicitly.
+		return int64(st.Flags)
+	}
+
+	for _, path := range []string{dst, filepath.Join(dst, "sub")} {
+		assert.NotZero(t, flags(path)&unix.ST_NOSUID, "%q is not nosuid", path)
+		assert.NotZero(t, flags(path)&unix.ST_NODEV, "%q is not nodev", path)
+	}
+
+	// The flags belong to the bind mount, so the source mount keeps its own.
+	assert.Zero(t, flags(src)&unix.ST_NOSUID, "source mount became nosuid")
+	assert.Zero(t, flags(src)&unix.ST_NODEV, "source mount became nodev")
+}
+
+func TestUnescapeMountinfoPath(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{`/var/lib/lxd/devices/v1/disk.share.mnt`, `/var/lib/lxd/devices/v1/disk.share.mnt`},
+		{`/mnt/a\040b`, `/mnt/a b`},
+		{`/mnt/tab\011x`, "/mnt/tab\tx"},
+		{`/mnt/nl\012x`, "/mnt/nl\nx"},
+		{`/mnt/back\134slash`, `/mnt/back\slash`},
+		{`/mnt/trailing\`, `/mnt/trailing\`},
+		{`/mnt/short\04`, `/mnt/short\04`},
+		{`/mnt/notoctal\09x`, `/mnt/notoctal\09x`},
+		{`/mnt/toolarge\777`, `/mnt/toolarge\777`},
+	}
+
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, unescapeMountinfoPath(tt.in), tt.in)
+	}
+}
+
+// TestIsMountPointSpacedBindMount checks bind mounts on the same filesystem whose paths have spaces.
+// The device numbers are equal, so only the mountinfo entry can tell that the path is a mount point.
+// The kernel escapes ASCII whitespace in mountinfo but leaves other Unicode whitespace as it is.
+// Mounting needs root, for example in a user and mount namespace with `unshare -Urm`.
+func TestIsMountPointSpacedBindMount(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to create mounts")
+	}
+
+	for _, name := range []string{"dst dir", "dst\ttab", "dst\u2003em space", "dst\u00a0no-break space"} {
+		t.Run(name, func(t *testing.T) {
+			base := filepath.Join(t.TempDir(), "with space")
+			require.NoError(t, os.Mkdir(base, 0o700))
+
+			src := filepath.Join(base, "src dir")
+			dst := filepath.Join(base, name)
+			require.NoError(t, os.Mkdir(src, 0o700))
+			require.NoError(t, os.Mkdir(dst, 0o700))
+
+			require.NoError(t, unix.Mount(src, dst, "none", unix.MS_BIND, ""))
+			t.Cleanup(func() { _ = unix.Unmount(dst, unix.MNT_DETACH) })
+
+			assert.True(t, IsMountPoint(dst), "bind mount at %q is not detected", dst)
+			assert.False(t, IsMountPoint(src), "bind source is not a mount point")
+		})
+	}
 }

@@ -217,6 +217,22 @@ func daemonStorageValidate(s *state.State, target string) (validatedTarget strin
 		return "", errors.New("Storage volumes for use by LXD itself cannot have snapshots")
 	}
 
+	// Check the volume is not attached to any instances or profiles.
+	// The daemon itself is not considered so that a volume can be shared between images and backups storage.
+	err = storagePools.VolumeUsedByInstanceDevices(s, poolName, api.ProjectDefaultName, &dbVol.StorageVolume, false, func(inst db.InstanceArgs, _ api.Project, _ []string) error {
+		return fmt.Errorf("Storage volume %q is attached to instance %q in project %q", target, inst.Name, inst.Project)
+	})
+	if err != nil {
+		return "", err
+	}
+
+	err = storagePools.VolumeUsedByProfileDevices(s, poolName, api.ProjectDefaultName, &dbVol.StorageVolume, func(_ int64, profile api.Profile, p api.Project, _ []string) error {
+		return fmt.Errorf("Storage volume %q is attached to profile %q in project %q", target, profile.Name, p.Name)
+	})
+	if err != nil {
+		return "", err
+	}
+
 	// Mount volume.
 	_, err = pool.MountCustomVolume(api.ProjectDefaultName, volumeName, nil)
 	if err != nil {

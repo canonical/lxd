@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -107,13 +108,15 @@ func (d *disk) CanMigrate() bool {
 }
 
 // sourceIsCephFs returns true if the disks source config setting is a CephFS share.
+// With a "pool" set the source is the name of a custom volume, even if it starts with "cephfs:".
 func (d *disk) sourceIsCephFs() bool {
-	return strings.HasPrefix(d.config["source"], "cephfs:")
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "cephfs:")
 }
 
 // sourceIsCeph returns true if the disks source config setting is a Ceph RBD.
+// With a "pool" set the source is the name of a custom volume, even if it starts with "ceph:".
 func (d *disk) sourceIsCeph() bool {
-	return strings.HasPrefix(d.config["source"], "ceph:")
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "ceph:")
 }
 
 // CanHotPlug returns whether the device can be managed whilst the instance is running.
@@ -382,6 +385,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		"boot.priority": validate.Optional(validate.IsUint32),
 		// lxdmeta:generate(entities=device-disk; group=device-conf; key=path)
 		// This option specifies the path inside the container where the disk will be mounted.
+		// The path must be an absolute path without quotes or control characters.
 		// For containers, this option allows mounting filesystem disk devices, as well as specific paths and individual files within those devices.
 		// For VMs, this option allows mounting filesystem disk devices and paths within them. Mounting individual files is not supported.
 		// ---
@@ -389,7 +393,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		//  required: yes
 		//  condition: container
 		//  shortdesc: Mount path
-		"path": validate.IsAny,
+		"path": validate.IsDeviceMountPath,
 		// lxdmeta:generate(entities=device-disk; group=device-conf; key=io.cache)
 		// Possible values are `none`, `writeback`, or `unsafe`.
 		// ---
@@ -564,6 +568,21 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 					return fmt.Errorf(`Failed loading "%s/%s" from project %q: %w`, volumeType, volumeName, storageProjectName, err)
 				}
 
+				// Volumes used for daemon storage cannot be attached to instances.
+				// Note that all daemon storage volumes are in the default project, regardless of project specific
+				// daemon storage settings.
+				if volumeType == storageDrivers.VolumeTypeCustom && storageProjectName == api.ProjectDefaultName {
+					parentName, _, _ := api.GetParentAndSnapshotName(volumeName)
+					usedByDaemon, err := storagePools.VolumeUsedByDaemon(d.state, d.pool.Name(), parentName)
+					if err != nil {
+						return fmt.Errorf("Failed checking if custom volume is used by LXD itself: %w", err)
+					}
+
+					if usedByDaemon {
+						return api.NewStatusError(http.StatusForbidden, "Volume is in use")
+					}
+				}
+
 				err = d.checkBlockVolSharing(instConf.Type(), storageProjectName, &dbCustomVolume.StorageVolume)
 				if err != nil {
 					return err
@@ -699,24 +718,21 @@ func (d *disk) validateEnvironmentSourcePath() error {
 		return fmt.Errorf("Failed accessing source path %q for disk %q: %w", sourceHostPath, d.name, err)
 	}
 
-	// If project not default then check if using restricted disk paths.
-	// Default project cannot be restricted, so don't bother loading the project config in that case.
+	// If restricted disk paths are in force, then check the disk's source is allowed, and record the
+	// allowed parent path for later use during device start up sequence.
+	// This applies to every project, including the default one, as it can be restricted too.
 	instProject := d.inst.Project()
-	if instProject.Name != api.ProjectDefaultName {
-		// If restricted disk paths are in force, then check the disk's source is allowed, and record the
-		// allowed parent path for later user during device start up sequence.
-		if shared.IsTrue(instProject.Config["restricted"]) && instProject.Config["restricted.devices.disk.paths"] != "" {
-			allowed, restrictedParentSourcePath := project.CheckRestrictedDevicesDiskPaths(instProject.Config, d.config["source"])
-			if !allowed {
-				return fmt.Errorf("Disk source path %q not allowed by project for disk %q", d.config["source"], d.name)
-			}
-
-			if shared.IsTrue(d.config["shift"]) {
-				return errors.New(`The "shift" property cannot be used with a restricted source path`)
-			}
-
-			d.restrictedParentSourcePath = shared.HostPath(restrictedParentSourcePath)
+	if shared.IsTrue(instProject.Config["restricted"]) && instProject.Config["restricted.devices.disk.paths"] != "" {
+		allowed, restrictedParentSourcePath := project.CheckRestrictedDevicesDiskPaths(instProject.Config, d.config["source"])
+		if !allowed {
+			return fmt.Errorf("Disk source path %q not allowed by project for disk %q", d.config["source"], d.name)
 		}
+
+		if shared.IsTrue(d.config["shift"]) {
+			return errors.New(`The "shift" property cannot be used with a restricted source path`)
+		}
+
+		d.restrictedParentSourcePath = shared.HostPath(restrictedParentSourcePath)
 	}
 
 	return nil
@@ -1013,9 +1029,31 @@ func (d *disk) startContainer() (*deviceConfig.RunConfig, error) {
 
 // vmVirtfsProxyHelperPaths returns the path for PID file to use with virtfs-proxy-helper process.
 func (d *disk) vmVirtfsProxyHelperPaths() string {
-	pidPath := filepath.Join(d.inst.DevicesPath(), filesystem.PathNameEncode(d.name)+".pid")
+	return filepath.Join(d.inst.DevicesPath(), virtfsProxyHelperPIDFileName(d.name))
+}
 
-	return pidPath
+// virtfsProxyHelperPIDFileName returns the name of the virtfs-proxy-helper PID file in the instance's devices
+// directory. A device name cannot start with a dot, so the leading dot keeps the name apart from any file or
+// mount that is named after a device, such as a disk mount or a virtiofsd PID file.
+func virtfsProxyHelperPIDFileName(deviceName string) string {
+	return ".virtfs-proxy-" + filesystem.PathNameEncode(deviceName) + ".pid"
+}
+
+// legacyVirtfsProxyHelperPIDFileName returns the virtfs-proxy-helper PID file name used before the name was
+// prefixed.
+func legacyVirtfsProxyHelperPIDFileName(deviceName string) string {
+	return filesystem.PathNameEncode(deviceName) + ".pid"
+}
+
+// MigrateLegacyVirtfsProxyHelperPIDFile renames a disk device's unprefixed virtfs-proxy-helper PID file to the
+// prefixed name. An upgrade patch uses it so that stopping the device can find a virtfs-proxy-helper started
+// before the name was prefixed. Besides the checks of migrateLegacyPIDFile, the file must record a
+// virtfs-proxy-helper process, as the legacy name of a device can match the virtiofsd PID file of another.
+func MigrateLegacyVirtfsProxyHelperPIDFile(devicesPath string, deviceName string) error {
+	legacyPath := filepath.Join(devicesPath, legacyVirtfsProxyHelperPIDFileName(deviceName))
+	currentPath := filepath.Join(devicesPath, virtfsProxyHelperPIDFileName(deviceName))
+
+	return migrateLegacyPIDFile(legacyPath, currentPath, "virtfs-proxy-helper")
 }
 
 // vmVirtiofsdPaths returns the path for the socket and PID file to use with virtiofsd process.
@@ -1274,6 +1312,13 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 				mount.DevSource = deviceConfig.DevSourcePath{Path: mountedPath}
 
 				revert.Add(revertFunc)
+
+				// The share stays mounted on the host while the VM runs, and only virtiofsd needs it.
+				// Setuid files and device nodes that the guest puts on it must not take effect on the host.
+				err = filesystem.SetMountNoSuidNoDev(mountedPath)
+				if err != nil {
+					return nil, err
+				}
 
 				mount.TargetPath = d.config["path"]
 				mount.FSType = "9p"
@@ -1872,11 +1917,9 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 	}
 
 	// Create the devices directory if missing.
-	if !shared.PathExists(d.inst.DevicesPath()) {
-		err := os.Mkdir(d.inst.DevicesPath(), 0711)
-		if err != nil {
-			return nil, "", false, err
-		}
+	err := createDevicesDir(d.inst)
+	if err != nil {
+		return nil, "", false, err
 	}
 
 	// Clean any existing entry.
@@ -1907,7 +1950,7 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 	}
 
 	// Mount the fs.
-	err := DiskMount(srcPath, devPath, isRecursive, d.config["propagation"], mntOptions, fsName)
+	err = DiskMount(srcPath, devPath, isRecursive, d.config["propagation"], mntOptions, fsName)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -1966,6 +2009,11 @@ func (d *disk) localSourceOpen(srcPath string) (*os.File, error) {
 	}
 
 	return f, nil
+}
+
+// isSameInstance returns whether a and b refer to the same instance.
+func isSameInstance(a instance.Instance, b instance.Instance) bool {
+	return a.Project().Name == b.Project().Name && a.Name() == b.Name()
 }
 
 func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName string, volumeType cluster.StoragePoolVolumeType, remapPath string) error {
@@ -2084,7 +2132,8 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 				// If we're the only one who's attached that container
 				// we can shift the storage volume.
 				// I'm not sure if we want some locking here.
-				if volumeUsedBy[0].Name() != d.inst.Name() {
+				// Instance names are only unique within a project.
+				if !isSameInstance(volumeUsedBy[0], d.inst) {
 					return errors.New("Idmaps of container and storage volume are not identical")
 				}
 			}
@@ -2140,16 +2189,34 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 	}
 
 	// Update last idmap.
-	poolVolumePut.Config["volatile.idmap.last"] = jsonIdmap
-
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.UpdateStoragePoolVolume(ctx, projectName, volumeName, volumeType, d.pool.ID(), poolVolumePut.Description, poolVolumePut.Config)
+		return updateVolumeIdmapConfig(ctx, tx, d.pool.ID(), projectName, volumeName, volumeType, jsonIdmap, nextJSONMap)
 	})
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// updateVolumeIdmapConfig sets the volatile.idmap.last and volatile.idmap.next keys of a storage volume.
+// The rest of the volume config is read again inside the transaction, so that changes made by a concurrent
+// volume update since the volume was loaded are not reverted.
+func updateVolumeIdmapConfig(ctx context.Context, tx *db.ClusterTx, poolID int64, projectName string, volumeName string, volumeType cluster.StoragePoolVolumeType, lastIdmap string, nextIdmap string) error {
+	dbVolume, err := tx.GetStoragePoolVolume(ctx, poolID, projectName, volumeType, volumeName, true)
+	if err != nil {
+		return err
+	}
+
+	config := maps.Clone(dbVolume.Config)
+	if config == nil {
+		config = map[string]string{}
+	}
+
+	config["volatile.idmap.last"] = lastIdmap
+	config["volatile.idmap.next"] = nextIdmap
+
+	return tx.UpdateStoragePoolVolume(ctx, projectName, volumeName, volumeType, poolID, dbVolume.Description, config)
 }
 
 // Stop is run when the device is removed from the instance.
@@ -2209,6 +2276,15 @@ func (d *disk) postStop() error {
 
 	// Check if pool-specific action should be taken to unmount custom volume disks.
 	if d.config["pool"] != "" && d.config["path"] != "/" {
+		// validateConfig loads the pool only after the config rules pass. A device whose config an
+		// older LXD accepted can fail those rules after an upgrade, and it must still stop cleanly.
+		if d.pool == nil {
+			d.pool, err = storagePools.LoadByName(d.state, d.config["pool"])
+			if err != nil {
+				return fmt.Errorf("Failed getting storage pool %q: %w", d.config["pool"], err)
+			}
+		}
+
 		volumeName, _, dbVolumeType, err := d.sourceVolumeFields()
 		if err != nil {
 			return err
@@ -2600,19 +2676,19 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 // generateVMConfigDrive generates an ISO containing the cloud init config for a VM.
 // Returns the path to the ISO.
 func (d *disk) generateVMConfigDrive() (string, error) {
-	scratchDir := filepath.Join(d.inst.DevicesPath(), filesystem.PathNameEncode(d.name))
-
 	// Check we have the mkisofs tool available.
 	mkisofsPath, err := exec.LookPath("mkisofs")
 	if err != nil {
 		return "", err
 	}
 
-	// Create config drive dir.
-	err = os.MkdirAll(scratchDir, 0100)
+	// Create a new config drive dir, so that it cannot be the mount path of another device.
+	scratchDir, err := os.MkdirTemp(d.inst.DevicesPath(), "cloud-init.")
 	if err != nil {
 		return "", err
 	}
+
+	defer func() { _ = os.RemoveAll(scratchDir) }()
 
 	instanceConfig := d.inst.ExpandedConfig()
 
@@ -2680,13 +2756,34 @@ func (d *disk) generateVMConfigDrive() (string, error) {
 	// templates on first boot. The vendor-data template then modifies the system so that the
 	// config drive is mounted and the agent is started on subsequent boots.
 	isoPath := filepath.Join(d.inst.Path(), "config.iso")
-	_, err = shared.RunCommandContext(context.TODO(), mkisofsPath, "-joliet", "-rock", "-input-charset", "utf8", "-output-charset", "utf8", "-volid", "cidata", "-o", isoPath, scratchDir)
+
+	// Create the ISO file through the confined instance root. Any existing entry is removed first and the file
+	// is created exclusively, so that a planted symlink is never written through. mkisofs then writes to the
+	// created file through its file descriptor.
+	instanceRoot, err := d.inst.OpenRoot()
 	if err != nil {
 		return "", err
 	}
 
-	// Remove the config drive folder.
-	_ = os.RemoveAll(scratchDir)
+	defer func() { _ = instanceRoot.Close() }()
+
+	err = instanceRoot.Remove("config.iso")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("Failed removing existing %s file: %w", diskSourceCloudInit, err)
+	}
+
+	isoFile, err := filesystem.OpenRegularFileInRoot(instanceRoot, "config.iso", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", fmt.Errorf("Failed creating %s file: %w", diskSourceCloudInit, err)
+	}
+
+	defer func() { _ = isoFile.Close() }()
+
+	// The inherited file shows up as file descriptor 3 in the child.
+	_, err = shared.RunCommandInheritFds(context.TODO(), []*os.File{isoFile}, mkisofsPath, "-joliet", "-rock", "-input-charset", "utf8", "-output-charset", "utf8", "-volid", "cidata", "-o", "/dev/fd/3", scratchDir)
+	if err != nil {
+		return "", err
+	}
 
 	return isoPath, nil
 }
@@ -2723,8 +2820,14 @@ func (d *disk) Remove() error {
 
 		defer func() { _ = pool.UnmountInstance(d.inst, nil) }()
 
-		isoPath := filepath.Join(d.inst.Path(), "config.iso")
-		err = os.Remove(isoPath)
+		instanceRoot, err := d.inst.OpenRoot()
+		if err != nil {
+			return err
+		}
+
+		defer func() { _ = instanceRoot.Close() }()
+
+		err = instanceRoot.Remove("config.iso")
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("Failed removing %s file: %w", diskSourceCloudInit, err)
 		}

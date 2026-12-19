@@ -28,6 +28,7 @@ import (
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
@@ -706,14 +707,14 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 			defer func() { _ = execOutputRoot.Close() }()
 
 			// Prepare stdout and stderr recording.
-			stdout, err = execOutputRoot.OpenFile(fmt.Sprintf("exec_%s.stdout", op.ID()), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+			stdout, err = filesystem.OpenRegularFileInRoot(execOutputRoot, fmt.Sprintf("exec_%s.stdout", op.ID()), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 			if err != nil {
 				return err
 			}
 
 			defer func() { _ = stdout.Close() }()
 
-			stderr, err = execOutputRoot.OpenFile(fmt.Sprintf("exec_%s.stderr", op.ID()), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+			stderr, err = filesystem.OpenRegularFileInRoot(execOutputRoot, fmt.Sprintf("exec_%s.stderr", op.ID()), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 			if err != nil {
 				return err
 			}

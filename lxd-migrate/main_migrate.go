@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -210,8 +211,7 @@ func (c *cmdMigrate) askServer() (lxd.InstanceServer, string, error) {
 	}
 
 	args := lxd.ConnectionArgs{
-		UserAgent:          "LXD-MIGRATE " + version.Version,
-		InsecureSkipVerify: true,
+		UserAgent: "LXD-MIGRATE " + version.Version,
 	}
 
 	certificate, err := shared.GetRemoteCertificate(context.Background(), serverURL, args.UserAgent)
@@ -236,6 +236,10 @@ func (c *cmdMigrate) askServer() (lxd.InstanceServer, string, error) {
 
 		fmt.Println("")
 	}
+
+	// Trust only the certificate the server presented above, on every connection to it.
+	serverCert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw}))
+	args.TLSServerCert = serverCert
 
 	server, err := lxd.ConnectLXD(serverURL, &args)
 	if err != nil {
@@ -353,7 +357,7 @@ func (c *cmdMigrate) askServer() (lxd.InstanceServer, string, error) {
 		authType = api.AuthenticationMethodTLS
 	}
 
-	return c.connectTarget(serverURL, certPath, keyPath, authType, token)
+	return c.connectTarget(serverURL, certPath, keyPath, authType, token, serverCert)
 }
 
 // newMigrateData creates a new migration configuration from the provided flags. The configuration is

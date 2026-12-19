@@ -1,3 +1,20 @@
+tls_stream_wait_closed() {
+  local pid="${1}"
+  local timeout="${2:-10}"
+
+  for _ in $(seq "$((timeout * 10))"); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      wait "${pid}" || true
+      return 0
+    fi
+
+    sleep 0.1
+  done
+
+  echo "Stream ${pid} still open after ${timeout}s" >&2
+  return 1
+}
+
 test_authorization() {
   ensure_import_testimage
   ensure_has_localhost_remote "${LXD_ADDR}"
@@ -339,10 +356,63 @@ fine_grained: true"
   ! lxc_remote auth identity show "oidc:tls/${tls_identity_fingerprint}" || false
   ! lxc_remote auth identity delete "oidc:tls/${tls_identity_fingerprint}" || false
 
-  # But the TLS identity can see and delete itself
+  sub_test "Only server can_edit can delete or replace TLS identities while core.trust_ca_certificates is enabled"
+
+  # A CA-signed certificate that is not in the trust store authenticates as an unrestricted PKI client while
+  # core.trust_ca_certificates is enabled, so deleting or replacing a TLS identity grants its holder admin access
+  # (GHSA-q3xj-r9qq-p638).
+  LXD_CONF="${TEST_DIR}" gen_cert_and_key "victim"
+  LXD_CONF="${TEST_DIR}" gen_cert_and_key "victim-new"
+  victim_new_cert="$(jq --exit-status --null-input --arg cert "$(< "${TEST_DIR}/victim-new.crt")" '{tls_certificate: $cert}')"
+  lxc auth identity create tls/victim "${TEST_DIR}/victim.crt"
+  lxc auth identity create tls/victim-pending
+  lxc auth group create identity-managers
+  lxc auth group permission add identity-managers server can_delete_identities
+  lxc auth group permission add identity-managers server can_edit_identities
+  # Deleting an identity by name looks it up first, and can_delete_identities does not grant viewing it.
+  lxc auth group permission add identity-managers server can_view_identities
+  lxc auth identity group add "tls/${tls_identity_fingerprint}" identity-managers
+  lxc config set core.trust_ca_certificates true
+
+  # Permission to delete or edit identities is not enough.
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim || false
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim-pending || false
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete "tls:tls/${tls_identity_fingerprint}" || false
+  ! LXD_CONF="${LXD_CONF2}" lxc_remote query -X PATCH tls:/1.0/auth/identities/tls/victim --data "${victim_new_cert}" || false
+  lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim.crt")"
+  lxc auth identity list --format csv | grep -F victim-pending
+
+  # Permission to edit the server configuration is enough.
+  lxc auth group permission add identity-managers server can_edit
+  LXD_CONF="${LXD_CONF2}" lxc_remote query -X PATCH tls:/1.0/auth/identities/tls/victim --data "${victim_new_cert}"
+  lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim-new.crt")"
+  LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim
+  LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim-pending
+  lxc auth group permission remove identity-managers server can_edit
+
+  # With core.trust_ca_certificates disabled, permission to delete identities is enough again.
+  lxc config unset core.trust_ca_certificates
+  lxc auth identity create tls/victim "${TEST_DIR}/victim.crt"
+  LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete tls:tls/victim
+  ! lxc auth identity list --format csv | grep -F "$(cert_fingerprint "${TEST_DIR}/victim.crt")" || false
+  lxc auth group delete identity-managers
+
+  # Send an incomplete request body that the handler waits for after the access check passed.
+  local slow_body_out
+  slow_body_out="$(mktemp -p "${TEST_DIR}" XXX)"
+  printf 'PUT /1.0/auth/identities/tls/test-user HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{' "${LXD_ADDR}" | openssl s_client -quiet -connect "${LXD_ADDR}" -cert "${LXD_CONF2}/client.crt" -key "${LXD_CONF2}/client.key" > "${slow_body_out}" 2>&1 &
+  local slow_body_pid=$!
+  sleep 1
+  kill -0 "${slow_body_pid}"
+
+  # The TLS identity can see and delete itself
   LXD_CONF="${LXD_CONF2}" lxc_remote auth identity list tls: --format csv | grep -wF "${tls_identity_fingerprint}"
   LXD_CONF="${LXD_CONF2}" lxc_remote auth identity delete "tls:tls/${tls_identity_fingerprint}"
   ! lxc auth identity list --format csv | grep -F "${tls_identity_fingerprint}" || false
+
+  sub_test "Verify a request of a TLS identity is closed while it sends the body when the identity is deleted"
+  tls_stream_wait_closed "${slow_body_pid}"
+  ! grep -F 'HTTP/1.1' "${slow_body_out}" || false
 
   # The TLS identity is not trusted after deletion.
   LXD_CONF="${LXD_CONF2}" lxc_remote query tls:/1.0 | jq --exit-status '.auth == "untrusted"'
@@ -1076,8 +1146,8 @@ auth_project_features() {
   # Create a custom volume.
   lxc_remote storage volume create "${remote}:${pool_name}" blah-volume --project blah
 
-  # There should now be two volume URLs, one instance, one image, and one profile URL in the used-by list.
-  [ "$(lxc_remote project list "${remote}:" --format csv | cut -d, -f9)" = "5" ]
+  # The instance root volume is reported through the instance, so the used-by list holds one custom volume, one instance, one image, and one profile URL.
+  [ "$(lxc_remote project list "${remote}:" --format csv | cut -d, -f9)" = "4" ]
 
   # Delete resources in project blah so that we can modify project features.
   lxc_remote delete "${remote}:blah-instance" --project blah
@@ -1122,8 +1192,33 @@ auth_project_features() {
   # Delete it anyway to test that we can import a new one.
   lxc image delete "${test_image_fingerprint}" --project default
 
-  # Members of test-group can create images.
+  # Members of test-group cannot create images unless they have can_create_images in the default project.
+  ! lxc_remote image import "${TEST_DIR}/${test_image_fingerprint}.tar.xz" "${remote}:" --project blah || false
+  lxc auth group permission add test-group project default can_create_images
   lxc_remote image import "${TEST_DIR}/${test_image_fingerprint}.tar.xz" "${remote}:" --project blah
+
+  sub_test "Verify can_create_images in the default project only publishes instances the caller can view"
+  lxc init "${test_image_fingerprint}" blah-instance --project blah
+  publish_fingerprint="$(lxc_remote query -X POST --wait "${remote}:/1.0/images?project=blah" --data '{"source":{"type":"instance","name":"blah-instance"}}' | jq --exit-status --raw-output '.metadata.fingerprint')"
+  lxc image delete "${publish_fingerprint}" --project default
+  lxc delete blah-instance --project blah
+
+  lxc project create blah-hidden -c features.images=false -c features.profiles=false
+  # The image was imported through project blah, so it has no profiles in the default project. Use the default profile
+  # of the default project, which project blah-hidden shares, to get a root disk.
+  lxc init "${test_image_fingerprint}" hidden-instance --project blah-hidden --profile default
+  # Only compare the last line, as xtrace output (LXD_VERBOSE) is also captured by 2>&1.
+  err="$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"instance","name":"hidden-instance"}}' 2>&1 || true)"
+  [ "${err##*$'\n'}" = "Error: Not Found" ]
+  lxc snapshot hidden-instance snap0 --project blah-hidden
+  err="$(lxc_remote query -X POST "${remote}:/1.0/images?project=blah-hidden" --data '{"source":{"type":"snapshot","name":"hidden-instance/snap0"}}' 2>&1 || true)"
+  [ "${err##*$'\n'}" = "Error: Not Found" ]
+  lxc delete hidden-instance --project blah-hidden
+  lxc project delete blah-hidden
+
+  # Members of test-group cannot create image aliases unless they have can_create_image_aliases in the default project.
+  ! lxc_remote image alias create "${remote}:testimage" "${test_image_fingerprint}" --project blah || false
+  lxc auth group permission add test-group project default can_create_image_aliases
   lxc_remote image alias create "${remote}:testimage" "${test_image_fingerprint}" --project blah
 
   # We can view the image we've created via project blah (whose effective project is default) because we've granted the
@@ -1134,6 +1229,8 @@ auth_project_features() {
   # Image clean up
   lxc image delete "${test_image_fingerprint}" --project default
   lxc auth group permission remove test-group project default can_view_images
+  lxc auth group permission remove test-group project default can_create_images
+  lxc auth group permission remove test-group project default can_create_image_aliases
   lxc auth group permission remove test-group project default can_view
   rm "${TEST_DIR}/${test_image_fingerprint}.tar.xz"
 
@@ -1169,7 +1266,9 @@ auth_project_features() {
   # Members of test-group cannot delete the network.
   ! lxc_remote network delete "${remote}:${networkName}" --project blah || false
 
-  # Create a network in the blah project.
+  # Members of test-group cannot create networks unless they have can_create_networks in the default project
+  ! lxc_remote network create "${remote}:blah-network" --project blah ipv4.address=none ipv6.address=none || false
+  lxc auth group permission add test-group project default can_create_networks
   lxc_remote network create "${remote}:blah-network" --project blah ipv4.address=none ipv6.address=none
 
   # The network is visible only because we have granted view access on networks in the default project.
@@ -1185,10 +1284,18 @@ auth_project_features() {
   # Members of test-group cannot delete the network.
   ! lxc_remote network delete "${remote}:blah-network" --project blah || false
 
+  # Members of test-group cannot create network ACLs unless they have can_create_network_acls in the default project.
+  ! lxc_remote network acl create "${remote}:blah-acl" --project blah || false
+  lxc auth group permission add test-group project default can_create_network_acls
+  lxc_remote network acl create "${remote}:blah-acl" --project blah
+  lxc network acl delete blah-acl --project default
+  lxc auth group permission remove test-group project default can_create_network_acls
+
   # Network clean up
   lxc network delete "${networkName}" --project blah
   lxc network delete blah-network --project blah
   lxc auth group permission remove test-group project default can_view_networks
+  lxc auth group permission remove test-group project default can_create_networks
   lxc auth group permission remove test-group project default can_view
 
   ### NETWORK ZONES (initial value is false in new projects).
@@ -1219,7 +1326,9 @@ auth_project_features() {
   # Members of test-group can delete the network zone.
   ! lxc_remote network zone delete "${remote}:${zoneName}" --project blah || false
 
-  # Create a network zone in the blah project.
+  # Members of test-group cannot create network zones unless they have can_create_network_zones in the default project.
+  ! lxc_remote network zone create "${remote}:blah-zone" --project blah || false
+  lxc auth group permission add test-group project default can_create_network_zones
   lxc_remote network zone create "${remote}:blah-zone" --project blah
 
   # Network zone is visible to members of test-group in project blah (because they can view network zones in the default project).
@@ -1236,6 +1345,7 @@ auth_project_features() {
   lxc network zone delete "${zoneName}" --project blah
   lxc network zone delete blah-zone --project blah
   lxc auth group permission remove test-group project default can_view_network_zones
+  lxc auth group permission remove test-group project default can_create_network_zones
   lxc auth group permission remove test-group project default can_view
 
   ### Network allocations
@@ -1314,7 +1424,9 @@ auth_project_features() {
   # Members of test-group cannot delete the profile.
   ! lxc_remote profile delete "${remote}:${profileName}" --project blah || false
 
-  # Create a profile in the blah project.
+  # Members of test-group cannot create profiles unless they have can_create_profiles in the default project
+  ! lxc_remote profile create "${remote}:blah-profile" --project blah || false
+  lxc auth group permission add test-group project default can_create_profiles
   lxc_remote profile create "${remote}:blah-profile" --project blah
 
   # Profile is visible to members of test-group in project blah and project default.
@@ -1330,6 +1442,7 @@ auth_project_features() {
   lxc profile delete "${profileName}" --project blah
   lxc profile delete blah-profile --project blah
   lxc auth group permission remove test-group project default can_view_profiles
+  lxc auth group permission remove test-group project default can_create_profiles
   lxc auth group permission remove test-group project default can_view
 
   ### STORAGE VOLUMES (initial value is true for new projects)
@@ -1361,7 +1474,9 @@ auth_project_features() {
   # Members of test-group cannot delete the storage volume.
   ! lxc_remote storage volume delete "${remote}:${pool_name}" "${volName}" --project blah || false
 
-  # Create a storage volume in the blah project.
+  # Members of test-group cannot create storage volumes unless they have can_create_storage_volumes in the default project
+  ! lxc_remote storage volume create "${remote}:${pool_name}" blah-volume --project blah || false
+  lxc auth group permission add test-group project default can_create_storage_volumes
   lxc_remote storage volume create "${remote}:${pool_name}" blah-volume --project blah
 
   # Storage volume is visible to members of test-group in project blah (because they can view volumes in the default project).
@@ -1377,6 +1492,7 @@ auth_project_features() {
   lxc storage volume delete "${pool_name}" "${volName}"
   lxc storage volume delete "${pool_name}" blah-volume
   lxc auth group permission remove test-group project default can_view_storage_volumes
+  lxc auth group permission remove test-group project default can_create_storage_volumes
   lxc auth group permission remove test-group project default can_view
 
   ### STORAGE BUCKETS (initial value is true for new projects)
@@ -1415,7 +1531,9 @@ auth_project_features() {
   # Members of test-group cannot delete the storage bucket.
   ! lxc_remote storage bucket delete "${remote}:s3" "${bucketName}" --project blah || false
 
-  # Create a storage bucket in the blah project.
+  # Members of test-group cannot create storage buckets unless they have can_create_storage_buckets in the default project
+  ! lxc_remote storage bucket create "${remote}:s3" blah-bucket --project blah || false
+  lxc auth group permission add test-group project default can_create_storage_buckets
   lxc_remote storage bucket create "${remote}:s3" blah-bucket --project blah
 
   # Storage bucket is visible to members of test-group in project blah (because they can view buckets in the default project).
@@ -1430,6 +1548,7 @@ auth_project_features() {
   lxc storage bucket delete s3 blah-bucket --project blah
   lxc storage bucket delete s3 "${bucketName}" --project blah
   lxc auth group permission remove test-group project default can_view_storage_buckets
+  lxc auth group permission remove test-group project default can_create_storage_buckets
   lxc auth group permission remove test-group project default can_view
   delete_object_storage_pool s3
 

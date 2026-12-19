@@ -236,6 +236,10 @@ jobs:
             /home/runner/go/bin/mini-acme
             /home/runner/go/bin/mini-oidc
             /home/runner/go/bin/sysinfo
+            /home/runner/go/bin/threadmknod
+            /home/runner/go/bin/setxattr
+            /home/runner/go/bin/syscallmount
+            /home/runner/go/bin/bpfload
           retention-days: 1
 
   system-tests:
@@ -780,7 +784,7 @@ jobs:
           - ubuntu-latest
           - macos-latest
           - windows-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ ((github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && matrix.os == 'ubuntu-latest') && 'lxd-private' || matrix.os }}
     needs: code-tests
 
     steps:
@@ -928,7 +932,7 @@ jobs:
           cd lxd-ui
           dotrun install
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         # zizmor: ignore[cache-poisoning]
         with:
           node-version: 22
@@ -1327,3 +1331,6 @@ jobs:
           fi
 
           retry_lp git push --no-follow-tags --quiet --force launchpad HEAD:"${BRANCH}"
+
+          snapChannel="${BRANCH%-*}/${BRANCH##*-}"
+          echo "::notice title=Launchpad snap build::Snap channel: ${snapChannel}, version: ${versionString} (grade: ${grade}, branch: ${BRANCH})"

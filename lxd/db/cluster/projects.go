@@ -176,6 +176,11 @@ func UpdateProject(ctx context.Context, tx *sql.Tx, name string, object api.Proj
 		return fmt.Errorf("Fetch project ID: %w", err)
 	}
 
+	err = CheckLimits(ctx, tx, "projects", "project", id, object.Config, nil)
+	if err != nil {
+		return err
+	}
+
 	stmt, err := Stmt(tx, projectUpdate)
 	if err != nil {
 		return fmt.Errorf("Failed to get \"projectUpdate\" prepared statement: %w", err)

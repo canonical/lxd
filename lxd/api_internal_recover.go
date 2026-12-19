@@ -502,7 +502,9 @@ func internalRecoverScan(ctx context.Context, s *state.State, userPools []api.St
 					continue
 				}
 
-				if rootVolPool.Config != nil {
+				// Backup files no longer contain pool configuration, so an empty config means that the
+				// user supplied config must be used instead.
+				if len(rootVolPool.Config) > 0 {
 					instPoolVol = poolVol
 					break // Stop search once we've found an instance with pool config.
 				}

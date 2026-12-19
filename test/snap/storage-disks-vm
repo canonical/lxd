@@ -51,7 +51,12 @@ loopDevVirtioSCSI="$(losetup --show --find "${loopImgVirtioSCSI}")"
 # Configure LXD
 lxc project switch default
 lxc network create lxdbr0
-lxc storage create default zfs size=20GB volume.size=5GB
+poolDriver="zfs"
+if ! ensureZFSSupport; then
+  echo "${LXD_SNAP_CHANNEL} does not support ${poolDriver} on this kernel, falling back to btrfs"
+  poolDriver="btrfs"
+fi
+lxc storage create default "${poolDriver}" size=20GB volume.size=5GB
 
 lxc profile device add default root disk path="/" pool=default
 lxc profile device add default eth0 nic network=lxdbr0

@@ -47,20 +47,26 @@ var (
 	cookieEncryptionHashFunc = sha512.New
 )
 
+const (
+	// emailVerifiedClaim is the default email verification claim. This is an optional claim in the OIDC spec.
+	emailVerifiedClaim = "email_verified"
+)
+
 // Verifier holds all information needed to verify an access token offline.
 type Verifier struct {
 	accessTokenVerifier *op.AccessTokenVerifier
 	relyingParty        rp.RelyingParty
 	identityCache       *identity.Cache
 
-	clientID       string
-	clientSecret   string
-	issuer         string
-	scopes         []string
-	audience       string
-	groupsClaim    string
-	clusterCert    func() *shared.CertInfo
-	httpClientFunc func() (*http.Client, error)
+	clientID               string
+	clientSecret           string
+	issuer                 string
+	scopes                 []string
+	audience               string
+	groupsClaim            string
+	emailVerificationClaim string
+	clusterCert            func() *shared.CertInfo
+	httpClientFunc         func() (*http.Client, error)
 
 	// host is used for setting a valid callback URL when setting the relyingParty.
 	// When creating the relyingParty, the OIDC library performs discovery (e.g. it calls the /well-known/oidc-configuration endpoint).
@@ -131,6 +137,15 @@ func (o *Verifier) authenticateAccessToken(ctx context.Context, accessToken stri
 
 	id, err := o.identityCache.GetByOIDCSubject(claims.Subject)
 	if err == nil {
+		// The subject is only associated with an identity after the email address has been verified via /userinfo or
+		// the ID token. Access tokens do not usually contain the "email_verified" claim, but if it is present then it
+		// must be true.
+		err = o.checkEmailIsVerified(claims.Claims)
+		var claimErr insufficientClaimErr
+		if err != nil && !errors.As(err, &claimErr) {
+			return nil, fmt.Errorf("Failed parsing claims: %w", err)
+		}
+
 		return &AuthenticationResult{
 			IdentityType:           api.IdentityTypeOIDCClient,
 			Email:                  id.Identifier,
@@ -203,6 +218,18 @@ func (o *Verifier) authenticateIDToken(w http.ResponseWriter, r *http.Request) (
 	return o.getResultFromClaims(claims, claims.Claims)
 }
 
+type insufficientClaimErr struct {
+	err error
+}
+
+func (c insufficientClaimErr) Error() string {
+	return c.err.Error()
+}
+
+func (c insufficientClaimErr) Unwrap() error {
+	return c.err
+}
+
 // getResultFromClaims gets an AuthenticationResult from the given rp.SubjectGetter and claim map.
 // It returns an error if any required values are not present or are invalid.
 func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]any) (*AuthenticationResult, error) {
@@ -236,6 +263,11 @@ func (o *Verifier) getResultFromClaims(sg rp.SubjectGetter, claims map[string]an
 
 // getEmailFromClaims gets a valid email address from the claims or returns an error.
 func (o *Verifier) getEmailFromClaims(claims map[string]any) (string, error) {
+	err := o.checkEmailIsVerified(claims)
+	if err != nil {
+		return "", err
+	}
+
 	emailAny, ok := claims[oidc.ScopeEmail]
 	if !ok {
 		return "", errors.New("Token does not contain an email address")
@@ -246,12 +278,47 @@ func (o *Verifier) getEmailFromClaims(claims map[string]any) (string, error) {
 		return "", fmt.Errorf("Token claim %q has incorrect type (expected %T, got %T)", "email", "", emailAny)
 	}
 
-	_, err := mail.ParseAddress(email)
+	_, err = mail.ParseAddress(email)
 	if err != nil {
 		return "", fmt.Errorf("Token claim %q contains a value %q that is not a valid email address: %w", "email", email, err)
 	}
 
 	return email, nil
+}
+
+// checkEmailIsVerified inspects the claims and returns an error if the email is not verified.
+func (o *Verifier) checkEmailIsVerified(claims map[string]any) error {
+	// Skip if "none". An explicit warning is given on the configuration about this, and this is not the default value.
+	// Some IdPs have no concept of email verification. For example, AD FS considers emails to be attributes specified
+	// by the domain administrator, so it doesn't consider them special or verify them in any way.
+	if o.emailVerificationClaim == "none" {
+		return nil
+	}
+
+	emailVerifiedAny, ok := claims[o.emailVerificationClaim]
+	if !ok {
+		// Return an insufficient claim error only if the email claim is not present. This allows access token verification
+		// to attempt to retrieve the claim by other means (such as /userinfo). Hard errors are returned if the claim is
+		// present and its value is false or invalid.
+		return insufficientClaimErr{err: fmt.Errorf("The %q claim is required", o.emailVerificationClaim)}
+	}
+
+	switch emailVerified := emailVerifiedAny.(type) {
+	case bool:
+		if emailVerified {
+			return nil
+		}
+
+	case string:
+		if shared.IsTrue(emailVerified) {
+			return nil
+		}
+
+	default:
+		return fmt.Errorf("The %q claim is not an expected type (expected %T or %T, got %T)", o.emailVerificationClaim, true, "", emailVerified)
+	}
+
+	return errors.New("Email must be verified")
 }
 
 // getGroupsFromClaims attempts to get the configured groups claim from the token claims and warns if it is not present
@@ -686,23 +753,28 @@ type Opts struct {
 }
 
 // NewVerifier returns a Verifier.
-func NewVerifier(issuer string, clientID string, clientSecret string, scopes []string, audience string, clusterCert func() *shared.CertInfo, identityCache *identity.Cache, httpClientFunc func() (*http.Client, error), options *Opts) (*Verifier, error) {
+func NewVerifier(issuer string, clientID string, clientSecret string, scopes []string, audience string, emailVerificationClaim string, clusterCert func() *shared.CertInfo, identityCache *identity.Cache, httpClientFunc func() (*http.Client, error), options *Opts) (*Verifier, error) {
 	opts := &Opts{}
 
 	if options != nil && options.GroupsClaim != "" {
 		opts.GroupsClaim = options.GroupsClaim
 	}
 
+	if emailVerificationClaim == "" {
+		emailVerificationClaim = emailVerifiedClaim
+	}
+
 	verifier := &Verifier{
-		issuer:         issuer,
-		clientID:       clientID,
-		clientSecret:   clientSecret,
-		scopes:         scopes,
-		audience:       audience,
-		identityCache:  identityCache,
-		groupsClaim:    opts.GroupsClaim,
-		clusterCert:    clusterCert,
-		httpClientFunc: httpClientFunc,
+		issuer:                 issuer,
+		clientID:               clientID,
+		clientSecret:           clientSecret,
+		scopes:                 scopes,
+		audience:               audience,
+		identityCache:          identityCache,
+		groupsClaim:            opts.GroupsClaim,
+		emailVerificationClaim: emailVerificationClaim,
+		clusterCert:            clusterCert,
+		httpClientFunc:         httpClientFunc,
 	}
 
 	return verifier, nil

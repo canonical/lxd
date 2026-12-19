@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/canonical/lxd/lxd/instance"
+	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/migration"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/shared"
@@ -137,6 +138,9 @@ type migrationSourceWs struct {
 	migrationFields
 
 	clusterMoveSourceName string
+
+	// instOp is the instance operation already held by the caller, if any. The caller releases it.
+	instOp *operationlock.InstanceOperation
 
 	pushCertificate  string
 	pushOperationURL string

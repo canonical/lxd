@@ -401,6 +401,42 @@ restore_and_compare_fs() {
   fi
 }
 
+test_snapshot_restore_invalid_root_disk() {
+  local tamper_dir="${LXD_DIR}/snapshot-tamper"
+
+  ensure_import_testimage
+  lxc init testimage c1 -d "${SMALL_ROOT_DISK}"
+  lxc config device set c1 root boot.priority=10
+  lxc snapshot c1 snap0
+  lxc config device set c1 root boot.priority=20
+
+  # Make the root disk of the snapshot invalid through a backup import, which does not validate snapshots.
+  lxc export c1 "${LXD_DIR}/c1.tar.gz"
+  lxc delete c1
+  mkdir "${tamper_dir}"
+  tar --warning=no-timestamp -xzf "${LXD_DIR}/c1.tar.gz" -C "${tamper_dir}"
+  # Only the snapshot has boot.priority 10, the instance has 20.
+  sed -i 's/boot.priority: "\?10"\?$/boot.priority: invalid/' "${tamper_dir}/backup/index.yaml"
+  grep -qF 'boot.priority: invalid' "${tamper_dir}/backup/index.yaml"
+  tar -czf "${LXD_DIR}/c1-tampered.tar.gz" -C "${tamper_dir}" backup
+  lxc import "${LXD_DIR}/c1-tampered.tar.gz"
+
+  sub_test "Restoring a snapshot with an invalid root disk fails"
+  restore_err="$(! lxc restore c1 snap0 2>&1 || false)"
+  grep -qF 'validation for device "root"' <<< "${restore_err}"
+  [ "$(lxc config device get c1 root boot.priority)" = "20" ]
+
+  sub_test "Restoring a snapshot with an invalid root disk leaves a running instance running"
+  lxc start c1
+  restore_err="$(! lxc restore c1 snap0 2>&1 || false)"
+  grep -qF 'validation for device "root"' <<< "${restore_err}"
+  [ "$(lxc list -f csv -c s c1)" = "RUNNING" ]
+  [ "$(lxc config device get c1 root boot.priority)" = "20" ]
+
+  lxc delete -f c1
+  rm -rf "${tamper_dir}" "${LXD_DIR}/c1.tar.gz" "${LXD_DIR}/c1-tampered.tar.gz"
+}
+
 test_snapshot_expiry() {
   local lxd_backend
   lxd_backend=$(storage_backend "$LXD_DIR")
@@ -458,6 +494,14 @@ test_snapshot_schedule() {
   [ "$(lxc list --columns nS --format csv c1)" = "c1,2" ]
 
   lxc delete -f c1 c2 c3 c4 c5
+
+  # A project that blocks snapshots gets no snapshot on startup either.
+  lxc project create snap-block -c features.images=false -c restricted=true -c restricted.devices.nic=allow -c restricted.snapshots=block
+  lxc profile show default | lxc profile edit default --project snap-block
+  lxc launch testimage c1 --project snap-block -c snapshots.schedule='@startup'
+  [ "$(lxc list --project snap-block --columns sS --format csv)" = "RUNNING,0" ]
+  lxc delete -f c1 --project snap-block
+  lxc project delete snap-block
 }
 
 test_snapshot_volume_db_recovery() {

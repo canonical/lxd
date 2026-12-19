@@ -1,18 +1,19 @@
 package drivers
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"go.yaml.in/yaml/v2"
@@ -198,7 +199,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 	// Load optimized backup header file if specified.
 	var optimizedHeader *BTRFSMetaDataHeader
 	if *srcBackup.OptimizedHeader {
-		optimizedHeader, err = d.loadOptimizedBackupHeader(srcData, GetVolumeMountPath(d.name, vol.volType, ""), srcBackup.Snapshots)
+		optimizedHeader, err = d.loadOptimizedBackupHeader(srcData, srcBackup.Snapshots)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -229,7 +230,11 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		return nil, nil, fmt.Errorf("Failed to create temporary directory %q: %w", tmpUnpackDir, err)
 	}
 
-	defer func() { _ = os.RemoveAll(tmpUnpackDir) }()
+	defer func() {
+		// Delete the unpacked subvolumes that were not moved, as the temporary directory cannot be removed while they exist.
+		d.deleteReceivedSubvolumes(tmpUnpackDir)
+		_ = os.RemoveAll(tmpUnpackDir)
+	}()
 
 	err = os.Chmod(tmpUnpackDir, 0100)
 	if err != nil {
@@ -238,7 +243,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 
 	// unpackSubVolume unpacks a subvolume file from a backup tarball file.
 	unpackSubVolume := func(r io.ReadSeeker, unpacker []string, srcFile string, targetPath string) (string, error) {
-		tr, cancelFunc, err := archive.CompressedTarReader(d.state, context.Background(), r, unpacker, targetPath)
+		tr, cancelFunc, err := archive.CompressedTarReader(d.state, context.Background(), r, unpacker, "")
 		if err != nil {
 			return "", err
 		}
@@ -379,7 +384,10 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 	}
 
 	for _, copyOp := range copyOps {
-		err = d.setSubvolumeReadonlyProperty(copyOp.src, false)
+		// Do not let the stream expose the instance through the owner and mode of its root.
+		resetRoot := vol.volType.IsInstance() && filepath.Join(string(filepath.Separator), copyOp.subVolPath) == string(filepath.Separator)
+
+		src, err := d.prepareReceivedSubvolume(copyOp.src, resetRoot)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -387,6 +395,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		// Move unpacked subvolume into its final location.
 		dest, closer, err := d.resolveSubvolumeDest(copyOp.volRoot, copyOp.subVolPath)
 		if err != nil {
+			_ = src.Close()
 			return nil, nil, err
 		}
 
@@ -394,7 +403,12 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 		_ = os.Remove(dest)
 
 		err = os.Rename(copyOp.src, dest)
+		if err == nil {
+			err = checkMovedSubvolume(src, dest)
+		}
+
 		closer()
+		_ = src.Close()
 		if err != nil {
 			return nil, nil, err
 		}
@@ -411,12 +425,56 @@ func (d *btrfs) CreateVolumeFromBackup(vol VolumeCopy, srcBackup backup.Info, sr
 			v, _ = vol.NewSnapshot(subVol.Snapshot)
 		}
 
-		path := filepath.Join(v.MountPath(), subVol.Path)
-		d.logger.Debug("Setting subvolume readonly", logger.Ctx{"name": v.name, "path": path})
-		err = d.setSubvolumeReadonlyProperty(path, true)
+		// The subvolumes received earlier are in place by now and may contain symlinks.
+		d.logger.Debug("Setting subvolume readonly", logger.Ctx{"name": v.name, "path": subVol.Path})
+		err = d.setNestedSubvolumeReadonlyProperty(v.MountPath(), subVol.Path, true)
 		if err != nil {
 			return nil, nil, err
 		}
+	}
+
+	// Hold custom volumes to their configured size, which the project limits account for.
+	// Instances get theirs from the root disk once created.
+	if vol.volType == VolumeTypeCustom && (vol.contentType == ContentTypeFS || vol.contentType == ContentTypeBlock) {
+		err = d.SetVolumeQuota(vol.Volume, vol.ConfigSize(), false, op)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		// btrfs qgroup limit only prevents future writes and allows existing referenced data
+		// to exceed the limit, so verify the received subvolume fits within its configured size.
+		if vol.contentType == ContentTypeFS {
+			sizeBytes, err := units.ParseByteSizeString(vol.ConfigSize())
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if sizeBytes > 0 {
+				usage, err := d.receivedVolumeUsage(vol.Volume)
+				if err != nil {
+					return nil, nil, err
+				}
+
+				if usage > sizeBytes {
+					return nil, nil, fmt.Errorf("Received volume exceeds configured size (%d > %d)", usage, sizeBytes)
+				}
+			}
+		}
+	}
+
+	// Scan the received volume and its snapshots regardless of volume type.
+	// For VMs this is the config volume, and for custom block volumes it is the subvolume containing the disk image.
+	for _, snapName := range srcBackup.Snapshots {
+		snapVol, _ := vol.NewSnapshot(snapName)
+		err = securityScanVolume(d, snapVol, snapVol.MountPath())
+		if err != nil {
+			return nil, nil, fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+		}
+	}
+
+	err = securityScanVolume(d, vol.Volume, vol.MountPath())
+	if err != nil {
+		return nil, nil, err
 	}
 
 	revert.Success()
@@ -461,8 +519,7 @@ func (d *btrfs) createVolumeFromCopy(vol VolumeCopy, srcVol VolumeCopy, allowInc
 		i = subVolCount - 1 - i
 		subVol := subVols[i]
 		if subVol.Readonly && subVol.Path != string(filepath.Separator) {
-			targetSubVolPath := filepath.Join(target, subVol.Path)
-			err = d.setSubvolumeReadonlyProperty(targetSubVolPath, true)
+			err = d.setNestedSubvolumeReadonlyProperty(target, subVol.Path, true)
 			if err != nil {
 				return err
 			}
@@ -574,7 +631,7 @@ func (d *btrfs) CreateVolumeFromMigration(vol VolumeCopy, conn io.ReadWriteClose
 
 	// Inspect negotiated features to see if we are expecting to get a metadata migration header frame.
 	if slices.Contains(volTargetArgs.MigrationType.Features, migration.BTRFSFeatureMigrationHeader) {
-		buf, err := io.ReadAll(conn)
+		buf, err := migration.ReadFrame(conn)
 		if err != nil {
 			return fmt.Errorf("Failed reading BTRFS migration header: %w", err)
 		}
@@ -695,6 +752,7 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 	defer revert.Fail()
 
 	type btrfsCopyOp struct {
+		vol          Volume
 		src          string
 		volRoot      string
 		subVolPath   string
@@ -704,6 +762,9 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 	// copyOps represents copy operations which need to take place once *all* subvolumes have been
 	// received. We don't use a map as the order should be kept.
 	copyOps := []btrfsCopyOp{}
+
+	// receivedPaths records every received subvolume, so that any not moved to their destination can be deleted.
+	var receivedPaths []string
 
 	// receiveVolume receives all subvolumes in a LXD volume from the source.
 	receiveVolume := func(v Volume, receivePath string) error {
@@ -735,6 +796,8 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 				return err
 			}
 
+			receivedPaths = append(receivedPaths, subVolRecvPath)
+
 			receivedVol := Volume{
 				pool:            d.name,
 				mountCustomPath: subVolRecvPath,
@@ -747,6 +810,7 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 
 			// Record the copy operations we need to do after having received all subvolumes.
 			copyOps = append(copyOps, btrfsCopyOp{
+				vol:          v,
 				src:          subVolRecvPath,
 				volRoot:      v.MountPath(),
 				subVolPath:   subVol.Path,
@@ -766,7 +830,17 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		return fmt.Errorf("Failed to create temporary directory under %q: %w", instancesPath, err)
 	}
 
-	defer func() { _ = os.RemoveAll(tmpVolumesMountPoint) }()
+	defer func() {
+		// Delete the received subvolumes that were not moved, as the temporary directory cannot be removed while they exist.
+		// A later stream may have replaced any of them with a symlink, so they are reached without following any symlink.
+		for _, path := range receivedPaths {
+			_ = d.deleteReceivedSubvolume(tmpVolumesMountPoint, path)
+		}
+
+		// Also delete any subvolume a stream created but that was rejected or moved, so it is not in receivedPaths.
+		d.deleteReceivedSubvolumes(tmpVolumesMountPoint)
+		_ = os.RemoveAll(tmpVolumesMountPoint)
+	}()
 
 	err = os.Chmod(tmpVolumesMountPoint, 0100)
 	if err != nil {
@@ -799,6 +873,34 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		return err
 	}
 
+	// Scan the received subvolumes regardless of volume type before they replace any existing content, so that the
+	// target is left untouched if the scan fails. For VMs this is the config volume, and for custom block volumes
+	// it is the subvolume containing the disk image. Each nested subvolume is received separately, so scanning all
+	// of them covers the whole volume. The received subvolumes are read-only so their content cannot change.
+	for _, op := range copyOps {
+		if op.subVolPath == string(filepath.Separator) {
+			err = securityScanVolume(d, op.vol, op.src)
+		} else {
+			// Volume metadata files are only located in the root subvolume. Nested subvolumes of instance
+			// volumes must be in the root filesystem, as they are not checked as part of the metadata area.
+			_, inRootfs := instanceRootfsSubvolumePath(op.subVolPath)
+			if op.vol.volType.IsInstance() && !inRootfs {
+				err = fmt.Errorf("Nested subvolume %q is outside the instance root filesystem", op.subVolPath)
+			} else {
+				err = filesystem.SecurityScan(op.src, false)
+			}
+		}
+
+		if err != nil {
+			if op.vol.IsSnapshot() {
+				_, snapName, _ := api.GetParentAndSnapshotName(op.vol.name)
+				return fmt.Errorf("Failed scanning snapshot %q: %w", snapName, err)
+			}
+
+			return err
+		}
+	}
+
 	if volTargetArgs.Refresh {
 		// Delete main volume after receiving it.
 		err = d.deleteSubvolume(vol.MountPath(), true)
@@ -807,27 +909,75 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		}
 	}
 
+	// Delete the received volume and snapshots if a later step fails, as the caller does not always do so.
+	// The volume is deleted after its snapshots as the revert functions run in reverse order. Each is registered
+	// before or as soon as it is installed, as a later step can fail partway through installing the subvolumes.
+	progressOp := op
+	if !volTargetArgs.Refresh {
+		revert.Add(func() { _ = d.DeleteVolume(vol, progressOp) })
+	}
+
+	installedSnapshots := map[string]bool{}
+
 	// Make all received subvolumes read-write and move them to their final destination
 	for _, op := range copyOps {
-		err = d.setSubvolumeReadonlyProperty(op.src, false)
+		// Do not let the stream expose the instance through the owner and mode of its root.
+		resetRoot := vol.volType.IsInstance() && filepath.Join(string(filepath.Separator), op.subVolPath) == string(filepath.Separator)
+
+		src, err := d.prepareReceivedSubvolume(op.src, resetRoot)
 		if err != nil {
 			return err
 		}
 
 		// Move the received subvolume to its final location beneath the volume root, refusing any
-		// symlink in the received stream that would redirect it outside the volume.
-		dest, closeDest, err := d.resolveSubvolumeDest(op.volRoot, op.subVolPath)
+		// symlink in the received stream that would redirect it outside the volume. Nested subvolumes of
+		// instance volumes are resolved within the root filesystem, so that a symlink in it cannot place
+		// them in the metadata area.
+		destRoot, destPath := op.volRoot, op.subVolPath
+		if op.vol.volType.IsInstance() && op.subVolPath != string(filepath.Separator) {
+			destRoot = filepath.Join(op.volRoot, "rootfs")
+			destPath, _ = instanceRootfsSubvolumePath(op.subVolPath)
+		}
+
+		dest, closeDest, err := d.resolveSubvolumeDest(destRoot, destPath)
 		if err != nil {
+			_ = src.Close()
 			return err
 		}
 
-		// Clear the target for the subvol to use.
-		_ = os.Remove(dest)
+		cleanup := func() {
+			closeDest()
+			_ = src.Close()
+		}
+
+		// Clear the target for the subvol to use. During refresh the volume root may already be a
+		// btrfs subvolume which os.Remove cannot delete. The lexical path is only trusted for the
+		// volume root; a nested destination can only already be a subvolume if the header is malformed.
+		if d.isSubvolume(dest) {
+			if dest != op.volRoot {
+				cleanup()
+				return fmt.Errorf("Subvolume %q already exists under %q", op.subVolPath, op.volRoot)
+			}
+
+			_ = d.deleteSubvolume(dest, true)
+		} else {
+			_ = os.Remove(dest)
+		}
 
 		err = os.Rename(op.src, dest)
+		if err == nil {
+			err = checkMovedSubvolume(src, dest)
+		}
+
 		if err != nil {
-			closeDest()
+			cleanup()
 			return err
+		}
+
+		if op.vol.IsSnapshot() && !installedSnapshots[op.vol.name] {
+			installedSnapshots[op.vol.name] = true
+			snapVol := op.vol
+			revert.Add(func() { _ = d.DeleteVolumeSnapshot(snapVol, progressOp) })
 		}
 
 		// This sets the "Received UUID" field on the subvolume.
@@ -836,13 +986,13 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		// incremental streams (error: "cannot find parent subvolume").
 		// Setting the "Received UUID" field to the value of the received subvolume (before making
 		// it rw) solves this issue.
-		err = setReceivedUUID(dest, op.receivedUUID)
+		err = setReceivedUUID(src, op.receivedUUID)
 		if err != nil {
-			closeDest()
+			cleanup()
 			return fmt.Errorf("Failed setting received UUID: %w", err)
 		}
 
-		closeDest()
+		cleanup()
 	}
 
 	// Restore readonly property on subvolumes that need it.
@@ -856,9 +1006,9 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 			v, _ = vol.NewSnapshot(subVol.Snapshot)
 		}
 
-		path := filepath.Join(v.MountPath(), subVol.Path)
-		d.logger.Debug("Setting subvolume readonly", logger.Ctx{"name": v.name, "path": path})
-		err = d.setSubvolumeReadonlyProperty(path, true)
+		// The subvolumes received earlier are in place by now and may contain symlinks.
+		d.logger.Debug("Setting subvolume readonly", logger.Ctx{"name": v.name, "path": subVol.Path})
+		err = d.setNestedSubvolumeReadonlyProperty(v.MountPath(), subVol.Path, true)
 		if err != nil {
 			return err
 		}
@@ -958,6 +1108,65 @@ func (d *btrfs) GetVolumeUsage(vol Volume) (int64, error) {
 	}
 
 	return usage, nil
+}
+
+// receivedVolumeUsage returns the disk space used by a freshly received filesystem subvolume.
+// It prefers btrfs qgroup accounting via GetVolumeUsage (after a rescan so accounting is current)
+// and falls back to walking the subvolume when quotas are unavailable.
+func (d *btrfs) receivedVolumeUsage(vol Volume) (int64, error) {
+	volPath := vol.MountPath()
+
+	// Ensure qgroup accounting reflects the received data before reading it.
+	_, _ = shared.RunCommandContext(context.TODO(), "btrfs", "quota", "rescan", "-w", volPath)
+
+	usage, err := d.GetVolumeUsage(vol)
+	if err == nil && usage >= 0 {
+		return usage, nil
+	}
+
+	// Quotas are unavailable (e.g. inside a user namespace); sum allocated blocks across unique inodes.
+	type devIno struct {
+		dev uint64
+		ino uint64
+	}
+
+	seen := map[devIno]struct{}{}
+	var total int64
+
+	err = filepath.WalkDir(volPath, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			if info.Mode().IsRegular() {
+				total += info.Size()
+			}
+
+			return nil
+		}
+
+		key := devIno{dev: uint64(st.Dev), ino: st.Ino}
+		_, exists := seen[key]
+		if exists {
+			return nil
+		}
+
+		seen[key] = struct{}{}
+		total += st.Blocks * 512
+		return nil
+	})
+	if err != nil {
+		return -1, fmt.Errorf("Failed calculating received volume usage: %w", err)
+	}
+
+	return total, nil
 }
 
 // SetVolumeQuota applies a size limit on volume.
@@ -1297,7 +1506,7 @@ func (d *btrfs) MigrateVolume(vol VolumeCopy, conn io.ReadWriteCloser, volSrcArg
 
 		migrationHeader = &BTRFSMetaDataHeader{}
 
-		buf, err := io.ReadAll(conn)
+		buf, err := migration.ReadFrame(conn)
 		if err != nil {
 			return fmt.Errorf("Failed reading BTRFS migration header: %w", err)
 		}
@@ -1331,6 +1540,22 @@ func (d *btrfs) MigrateVolume(vol VolumeCopy, conn io.ReadWriteCloser, volSrcArg
 }
 
 func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volSrcArgs *migration.VolumeSourceArgs, subvolumes []BTRFSSubVolume, op *operations.Operation) error {
+	// readonlyRestore tracks subvolume paths that were set readonly for sending and need to be
+	// restored afterward. Restoration is deferred to the end of the function rather than per-send
+	// to avoid toggling readonly state between sends. Toggling clears the received_uuid on
+	// subvolumes that were previously received, causing "cannot find parent subvolume" errors
+	// during btrfs receive on the target.
+	type nestedSubvolume struct {
+		rootPath string
+		relPath  string
+	}
+
+	var readonlyRestore []nestedSubvolume
+	defer func() {
+		for _, subVol := range readonlyRestore {
+			_ = d.setNestedSubvolumeReadonlyProperty(subVol.rootPath, subVol.relPath, false)
+		}
+	}()
 	// sendVolume sends a volume and its subvolumes (if negotiated subvolumes feature) to recipient.
 	sendVolume := func(v Volume, sourcePrefix string, parentPrefix string) error {
 		snapName := "" // Default to empty (sending main volume) from migrationHeader.Subvolumes.
@@ -1360,35 +1585,45 @@ func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volS
 				continue // Skip sending subvolumes of volume if subvolumes feature not negotiated.
 			}
 
+			// The subvolume paths were listed from the volume while its user could change it, so reach
+			// them without following symlinks. The prefixes themselves cannot be changed by the user.
 			// Detect if parent subvolume exists, and if so use it for differential.
 			parentPath := ""
-			if parentPrefix != "" && d.isSubvolume(filepath.Join(parentPrefix, subVolume.Path)) {
-				parentPath = filepath.Join(parentPrefix, subVolume.Path)
+			if parentPrefix != "" {
+				parentRelPath, err := checkNestedSubvolume(parentPrefix, subVolume.Path)
+				if err == nil {
+					parentPath = filepath.Join(parentPrefix, parentRelPath)
 
-				// Set parent subvolume readonly if needed so we can send the subvolume.
-				if !btrfsSubVolumeIsRo(parentPath) {
-					err := d.setSubvolumeReadonlyProperty(parentPath, true)
-					if err != nil {
-						return err
+					// Set parent subvolume readonly if needed so we can send the subvolume.
+					if !isNestedSubvolumeReadonly(parentPrefix, parentRelPath) {
+						err := d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, true)
+						if err != nil {
+							return err
+						}
+
+						readonlyRestore = append(readonlyRestore, nestedSubvolume{rootPath: parentPrefix, relPath: parentRelPath})
 					}
-
-					defer func() { _ = d.setSubvolumeReadonlyProperty(parentPath, false) }()
 				}
 			}
 
+			sourceRelPath, err := checkNestedSubvolume(sourcePrefix, subVolume.Path)
+			if err != nil {
+				return fmt.Errorf("Failed sending volume %v:%s: %w", v.name, subVolume.Path, err)
+			}
+
 			// Set subvolume readonly if needed so we can send it.
-			sourcePath := filepath.Join(sourcePrefix, subVolume.Path)
-			if !btrfsSubVolumeIsRo(sourcePath) {
-				err := d.setSubvolumeReadonlyProperty(sourcePath, true)
+			sourcePath := filepath.Join(sourcePrefix, sourceRelPath)
+			if !isNestedSubvolumeReadonly(sourcePrefix, sourceRelPath) {
+				err := d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, true)
 				if err != nil {
 					return err
 				}
 
-				defer func() { _ = d.setSubvolumeReadonlyProperty(sourcePath, false) }()
+				readonlyRestore = append(readonlyRestore, nestedSubvolume{rootPath: sourcePrefix, relPath: sourceRelPath})
 			}
 
 			d.logger.Debug("Sending subvolume", logger.Ctx{"name": v.name, "source": sourcePath, "parent": parentPath, "path": subVolume.Path})
-			err := d.sendSubvolume(sourcePath, parentPath, conn, wrapper)
+			err = d.sendSubvolume(sourcePath, parentPath, conn, wrapper)
 			if err != nil {
 				return fmt.Errorf("Failed sending volume %v:%s: %w", v.name, subVolume.Path, err)
 			}
@@ -1562,13 +1797,7 @@ func (d *btrfs) BackupVolume(vol VolumeCopy, tarWriter *instancewriter.InstanceT
 			return err
 		}
 
-		// Get info (importantly size) of the generated file for tarball header.
-		tmpFileInfo, err := os.Lstat(tmpFile.Name())
-		if err != nil {
-			return err
-		}
-
-		err = tarWriter.WriteFile(fileName, tmpFile.Name(), tmpFileInfo, false)
+		err = tarWriter.WriteFile(fileName, tmpFile.Name(), false)
 		if err != nil {
 			return err
 		}
@@ -1594,31 +1823,41 @@ func (d *btrfs) BackupVolume(vol VolumeCopy, tarWriter *instancewriter.InstanceT
 				continue // Only add subvolumes related to snapshot name (empty for main vol).
 			}
 
+			// The subvolume paths were listed from the volume while its user could change it, so reach
+			// them without following symlinks. The prefixes themselves cannot be changed by the user.
 			// Detect if parent subvolume exists, and if so use it for differential.
 			parentPath := ""
-			if parentPrefix != "" && d.isSubvolume(filepath.Join(parentPrefix, subVolume.Path)) {
-				parentPath = filepath.Join(parentPrefix, subVolume.Path)
+			if parentPrefix != "" {
+				parentRelPath, err := checkNestedSubvolume(parentPrefix, subVolume.Path)
+				if err == nil {
+					parentPath = filepath.Join(parentPrefix, parentRelPath)
 
-				// Set parent subvolume readonly if needed so we can add the subvolume.
-				if !btrfsSubVolumeIsRo(parentPath) {
-					err = d.setSubvolumeReadonlyProperty(parentPath, true)
-					if err != nil {
-						return err
+					// Set parent subvolume readonly if needed so we can add the subvolume.
+					if !isNestedSubvolumeReadonly(parentPrefix, parentRelPath) {
+						err = d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, true)
+						if err != nil {
+							return err
+						}
+
+						defer func() { _ = d.setNestedSubvolumeReadonlyProperty(parentPrefix, parentRelPath, false) }()
 					}
-
-					defer func() { _ = d.setSubvolumeReadonlyProperty(parentPath, false) }()
 				}
 			}
 
+			sourceRelPath, err := checkNestedSubvolume(sourcePrefix, subVolume.Path)
+			if err != nil {
+				return fmt.Errorf("Failed adding volume %v:%s: %w", v.name, subVolume.Path, err)
+			}
+
 			// Set subvolume readonly if needed so we can add it.
-			sourcePath := filepath.Join(sourcePrefix, subVolume.Path)
-			if !btrfsSubVolumeIsRo(sourcePath) {
-				err = d.setSubvolumeReadonlyProperty(sourcePath, true)
+			sourcePath := filepath.Join(sourcePrefix, sourceRelPath)
+			if !isNestedSubvolumeReadonly(sourcePrefix, sourceRelPath) {
+				err = d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, true)
 				if err != nil {
 					return err
 				}
 
-				defer func() { _ = d.setSubvolumeReadonlyProperty(sourcePath, false) }()
+				defer func() { _ = d.setNestedSubvolumeReadonlyProperty(sourcePrefix, sourceRelPath, false) }()
 			}
 
 			// Default to no subvolume name for root subvolume to maintain backwards compatibility
@@ -1772,7 +2011,7 @@ func (d *btrfs) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) e
 
 	for _, subVol := range subVols {
 		if subVol.Readonly {
-			err = d.setSubvolumeReadonlyProperty(filepath.Join(snapPath, subVol.Path), true)
+			err = d.setNestedSubvolumeReadonlyProperty(snapPath, subVol.Path, true)
 			if err != nil {
 				return err
 			}
@@ -1870,25 +2109,20 @@ func (d *btrfs) volumeSnapshotsSorted(vol Volume, op *operations.Operation) ([]s
 	var snapshotNames []string
 
 	snapshotPrefix := string(vol.volType) + "-snapshots/" + vol.name + "/"
-	scanner := bufio.NewScanner(&stdout)
+	snapshotsPath := GetVolumeSnapshotDir(vol.pool, vol.volType, vol.name)
 
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-
-		if len(fields) != 9 {
+	for _, snapshotName := range parseSubvolumeList(&stdout, snapshotPrefix) {
+		// Exclude subvolumes of snapshots.
+		if strings.Contains(snapshotName, "/") {
 			continue
 		}
 
-		if !strings.HasPrefix(fields[8], snapshotPrefix) {
+		// Paths are printed unescaped, so a line break in a file name can forge an entry.
+		if !isSubvolumeBeneath(snapshotsPath, snapshotName) {
 			continue
 		}
 
-		// Exclude subvolumes of snapshots
-		if strings.Contains(strings.TrimPrefix(fields[8], snapshotPrefix), "/") {
-			continue
-		}
-
-		snapshotNames = append(snapshotNames, filepath.Base(fields[8]))
+		snapshotNames = append(snapshotNames, snapshotName)
 	}
 
 	return snapshotNames, nil
@@ -1935,8 +2169,7 @@ func (d *btrfs) RestoreVolume(vol Volume, snapVol Volume, op *operations.Operati
 		i = subVolCount - 1 - i
 		subVol := subVols[i]
 		if subVol.Readonly && subVol.Path != string(filepath.Separator) {
-			targetSubVolPath := filepath.Join(target, subVol.Path)
-			err = d.setSubvolumeReadonlyProperty(targetSubVolPath, true)
+			err = d.setNestedSubvolumeReadonlyProperty(target, subVol.Path, true)
 			if err != nil {
 				return err
 			}

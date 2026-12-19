@@ -192,6 +192,16 @@ func instanceFileGet(s *state.State, inst instance.Instance, path string) respon
 
 	switch fileType {
 	case "file":
+		// Refuse special files (device nodes, FIFOs, sockets) in containers. The
+		// forkfile helper opens them as root in the instance's root filesystem: a
+		// device node would reach the matching host device, and a FIFO would block
+		// the transfer until another process opened its other end. VMs are served
+		// by lxd-agent inside the guest, where devices are the guest's own. HEAD
+		// only stats the path, so it still reports these as "file".
+		if inst.Type() == instancetype.Container && !stat.Mode().IsRegular() {
+			return response.BadRequest(fmt.Errorf("Cannot transfer special file %q in instance %q", path, inst.Name()))
+		}
+
 		// Open the file.
 		file, err := client.Open(path)
 		if err != nil {
@@ -500,11 +510,23 @@ func instanceFilePost(s *state.State, inst instance.Instance, path string, r *ht
 	}
 
 	// Check if the file already exists.
-	_, err = client.Stat(path)
+	targetStat, err := client.Stat(path)
 	exists := err == nil
 
 	switch headers.Type {
 	case "file":
+		// Refuse to write through an existing special file (device node, FIFO,
+		// socket) in a container. The forkfile helper opens it as root in the
+		// instance's root filesystem: a device node would reach the matching host
+		// device, and a FIFO would block the transfer once its buffer filled. VMs
+		// are served by lxd-agent inside the guest, where devices are the guest's
+		// own. Stat follows symlinks, so this also covers a symlink pointing at a
+		// special file. Symlink and directory pushes never open the target, so they
+		// are not checked.
+		if inst.Type() == instancetype.Container && exists && !targetStat.Mode().IsRegular() && !targetStat.Mode().IsDir() {
+			return response.BadRequest(fmt.Errorf("Cannot transfer special file %q in instance %q", path, inst.Name()))
+		}
+
 		fileMode := os.O_RDWR
 
 		if headers.Write == "overwrite" {

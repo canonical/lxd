@@ -19,7 +19,7 @@ import (
 
 	"go.yaml.in/yaml/v2"
 
-	"github.com/canonical/lxd/lxd/util"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -141,7 +141,7 @@ func parse(path string, outputJSONPath string, excludedPaths []string, substitut
 		defer func() { _ = substitutionDBFile.Close() }()
 
 		substitutionRules = make(map[string]string)
-		err = yaml.NewDecoder(util.MaxBytesReader(substitutionDBFile, util.MaxYAMLFileBytes)).Decode(&substitutionRules)
+		err = yaml.NewDecoder(shared.MaxBytesReader(substitutionDBFile, shared.MaxYAMLFileBytes)).Decode(&substitutionRules)
 		if err != nil {
 			return nil, fmt.Errorf("Error unmarshaling substitution database: %v", err)
 		}

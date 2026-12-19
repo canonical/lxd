@@ -1,6 +1,10 @@
 package drivers
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -38,11 +43,14 @@ func newAgentCertTestInstance(t *testing.T) (*qemu, string) {
 func TestReadAgentCertReturnsExistingMaterial(t *testing.T) {
 	d, instancePath := newAgentCertTestInstance(t)
 
+	_, key, err := shared.GenerateMemCert(true, shared.CertOptions{})
+	require.NoError(t, err)
+
 	for name, contents := range map[string]string{
 		"agent.crt":        "AGENT CERT",
 		"agent.key":        "AGENT KEY",
 		"agent-client.crt": "CLIENT CERT",
-		"agent-client.key": "CLIENT KEY",
+		"agent-client.key": string(key),
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(instancePath, name), []byte(contents), 0600))
 	}
@@ -51,7 +59,29 @@ func TestReadAgentCertReturnsExistingMaterial(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "AGENT CERT", agentCert)
 	assert.Equal(t, "CLIENT CERT", clientCert)
-	assert.Equal(t, "CLIENT KEY", clientKey)
+	assert.Equal(t, string(key), clientKey)
+}
+
+// TestReadAgentCertRejectsNonECClientKey checks that a client key LXD does not generate, such as one
+// coming with an image, is refused.
+func TestReadAgentCertRejectsNonECClientKey(t *testing.T) {
+	d, instancePath := newAgentCertTestInstance(t)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	key := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})
+
+	for name, contents := range map[string]string{
+		"agent.crt":        "AGENT CERT",
+		"agent-client.crt": "CLIENT CERT",
+		"agent-client.key": string(key),
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(instancePath, name), []byte(contents), 0600))
+	}
+
+	_, _, _, err = d.readAgentCert()
+	assert.ErrorContains(t, err, "not an EC private key")
 }
 
 // TestReadAgentCertNeverGeneratesMaterial checks that an empty instance directory

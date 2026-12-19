@@ -3,17 +3,16 @@ name: GHA Security Analysis
 on:
   push:
     branches:
-      - latest-edge
-      - latest-candidate
-      - '[0-9]*-edge'
-      - '[0-9]*-candidate'
+      - main
+      - stable-*
+      - release-*
   pull_request:
 
 permissions: {}
 
 jobs:
   zizmor:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-latest' }}
     permissions:
       security-events: write
       contents: read # only needed for private or internal repos

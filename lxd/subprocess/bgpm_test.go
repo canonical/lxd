@@ -7,8 +7,10 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -411,5 +413,79 @@ func TestImportOldFormat(t *testing.T) {
 	err = imp.Stop()
 	if err != nil {
 		t.Error("Failed stopping process imported from old-format file: ", err)
+	}
+}
+
+// TestNewProcessFromPID checks that a record of a process started outside of this package
+// only ever signals that process once imported.
+func TestNewProcessFromPID(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	err := cmd.Start()
+	if err != nil {
+		t.Fatal("Failed starting process: ", err)
+	}
+
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	record, err := NewProcessFromPID(cmd.Path, cmd.Args[1:], cmd.Process.Pid)
+	if err != nil {
+		t.Fatal("Failed creating process record from PID: ", err)
+	}
+
+	if record.StartTime == 0 || record.BootID == "" {
+		t.Fatal("Process identity was not recorded")
+	}
+
+	path := filepath.Join(t.TempDir(), "proc.yaml")
+	signal := func(record *Process) error {
+		err := record.Save(path)
+		if err != nil {
+			t.Fatal("Failed saving process: ", err)
+		}
+
+		imp, err := ImportProcess(path)
+		if err != nil {
+			t.Fatal("Failed importing process: ", err)
+		}
+
+		return imp.Signal(int64(syscall.SIGKILL))
+	}
+
+	// A record of an earlier process with the same PID must not reach the process.
+	record.StartTime--
+	err = signal(record)
+	if !errors.Is(err, ErrNotRunning) {
+		t.Fatal("Expected ErrNotRunning for a mismatched start time, got: ", err)
+	}
+
+	record.StartTime++
+	bootID := record.BootID
+	record.BootID = "00000000-dead-beef-0000-000000000000"
+	err = signal(record)
+	if !errors.Is(err, ErrNotRunning) {
+		t.Fatal("Expected ErrNotRunning for a mismatched boot ID, got: ", err)
+	}
+
+	// The record of the process itself must reach it.
+	record.BootID = bootID
+	err = signal(record)
+	if err != nil {
+		t.Fatal("Failed signaling process through its record: ", err)
+	}
+
+	err = cmd.Wait()
+	if err == nil {
+		t.Fatal("Expected process to have been killed")
+	}
+
+	// Recording an exited or invalid PID must fail closed rather than omitting identity fields.
+	_, err = NewProcessFromPID(cmd.Path, cmd.Args[1:], cmd.Process.Pid)
+	if err == nil {
+		t.Fatal("Expected error for exited PID")
+	}
+
+	_, err = NewProcessFromPID("nonexistent", nil, -1)
+	if err == nil {
+		t.Fatal("Expected error for invalid PID")
 	}
 }

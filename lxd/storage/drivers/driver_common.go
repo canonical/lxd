@@ -448,6 +448,11 @@ func (d *common) BackupVolume(vol VolumeCopy, tarWriter *instancewriter.Instance
 	return ErrNotSupported
 }
 
+// rsyncRefreshSnapshotName returns the name of the recovery snapshot for a refresh.
+func (d *common) rsyncRefreshSnapshotName(vol Volume, incomingSnapshots []string, id string) (string, error) {
+	return "refresh-" + id, nil
+}
+
 // CreateVolumeSnapshot creates a new snapshot.
 func (d *common) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) error {
 	return ErrNotSupported

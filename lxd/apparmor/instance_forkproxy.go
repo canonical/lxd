@@ -35,6 +35,7 @@ profile "{{ .name }}" flags=(attach_disconnected,mediate_deleted) {
   capability fowner,
   capability fsetid,
   capability kill,
+  capability net_admin,
   capability net_bind_service,
   capability setgid,
   capability setuid,
@@ -181,13 +182,13 @@ func forkproxyProfile(inst instance, dev device) (string, error) {
 // ForkproxyProfileName returns the AppArmor profile name.
 func ForkproxyProfileName(inst instance, dev device) string {
 	path := shared.VarPath("")
-	name := fmt.Sprintf("%s_%s_<%s>", dev.Name(), project.Instance(inst.Project().Name, inst.Name()), path)
+	name := fmt.Sprintf("%s_%s_<%s>", deviceConfig.FileName(dev.Name()), project.Instance(inst.Project().Name, inst.Name()), path)
 	return profileName("forkproxy", name)
 }
 
 // forkproxyProfileFilename returns the name of the on-disk profile name.
 func forkproxyProfileFilename(inst instance, dev device) string {
-	name := fmt.Sprintf("%s_%s", dev.Name(), project.Instance(inst.Project().Name, inst.Name()))
+	name := fmt.Sprintf("%s_%s", deviceConfig.FileName(dev.Name()), project.Instance(inst.Project().Name, inst.Name()))
 	return profileName("forkproxy", name)
 }
 

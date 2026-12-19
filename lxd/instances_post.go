@@ -707,8 +707,8 @@ func createFromCopy(ctx context.Context, s *state.State, projectName string, pro
 }
 
 func createFromBackup(s *state.State, r *http.Request, projectName string, data io.Reader, pool string, instanceName string, devices map[string]map[string]string) response.Response {
-	revert := revert.New()
-	defer revert.Fail()
+	reverter := revert.New()
+	defer reverter.Fail()
 
 	backupsPath := s.BackupsStoragePath()
 
@@ -719,10 +719,17 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	defer func() { _ = os.Remove(backupFile.Name()) }()
-	revert.Add(func() { _ = backupFile.Close() })
+	reverter.Add(func() { _ = backupFile.Close() })
 
 	// Stream uploaded backup data into temporary file.
-	_, err = io.Copy(backupFile, data)
+	uploadRes, err := reserveUploadSpace(r.Context(), s, projectName, pool)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	reverter.Add(uploadRes.Release)
+
+	written, err := io.Copy(shared.NewQuotaWriter(backupFile, uploadRes.Budget()), data)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -750,8 +757,14 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 		defer func() { _ = os.Remove(tarFile.Name()) }()
 
-		// Decompress to tarFile temporary file.
-		err = archive.ExtractWithFds(s, decomArgs[0], decomArgs[1:], nil, nil, tarFile)
+		// Decompress to tarFile temporary file, bounded by the remaining upload budget while
+		// backupFile is still on disk.
+		decomBudget := uploadRes.Budget()
+		if decomBudget >= 0 {
+			decomBudget = max(decomBudget-written, 0)
+		}
+
+		err = archive.DecompressFile(s, decomArgs[0], decomArgs[1:], backupFile.Name(), tarFile, decomBudget)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -762,6 +775,13 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 		// Replace the backup file handle with the handle to the tar file.
 		backupFile = tarFile
+
+		tarInfo, statErr := tarFile.Stat()
+		if statErr == nil {
+			uploadRes.Shrink(tarInfo.Size())
+		}
+	} else {
+		uploadRes.Shrink(written)
 	}
 
 	// Parse the backup information.
@@ -771,7 +791,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	logger.Debug("Reading backup file info")
-	bInfo, err := backup.GetInfo(s, backupFile, backupFile.Name())
+	bInfo, err := backup.GetInfo(s, backupFile)
 	if err != nil {
 		return response.BadRequest(err)
 	}
@@ -815,8 +835,11 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	// Override instance name.
+	// The instance name in the backup config must also be updated as it is used to identify the root
+	// volume in the backup config.
 	if instanceName != "" {
 		bInfo.Name = instanceName
+		bInfo.Config.Instance.Name = instanceName
 		rootVol.Name = instanceName
 	}
 
@@ -950,6 +973,12 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		return response.InternalError(err)
 	}
 
+	// Check that the instance name is not already in use before touching storage.
+	err = checkInstanceNameAvailable(r.Context(), s, bInfo.Project, bInfo.Name)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Ensure the backup's config included in the index reflects the current state.
 	// It is used later to create the actual backup's config.
 	err = backup.UpdateInstanceConfigInPlace(s.DB.Cluster, bInfo)
@@ -958,9 +987,10 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	}
 
 	// Copy reverter so far so we can use it inside run after this function has finished.
-	runRevert := revert.Clone()
+	runRevert := reverter.Clone()
 
 	run := func(_ *operations.Operation) error {
+		defer uploadRes.Release()
 		defer func() { _ = backupFile.Close() }()
 		defer runRevert.Fail()
 
@@ -974,6 +1004,24 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 			return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, pool.Driver().Info().Name)
 		}
 
+		// The volume is unpacked before the instance is created in the database, so serialize imports
+		// under the same name until the instance exists, and check the name again once holding the lock.
+		unlock, err := instanceOperationLock(context.TODO(), bInfo.Project, bInfo.Name)
+		if err != nil {
+			return err
+		}
+
+		defer unlock()
+
+		// Registered after the unlock so that a failed import is cleaned up while still holding the lock.
+		importRevert := revert.New()
+		defer importRevert.Fail()
+
+		err = checkInstanceNameAvailable(context.TODO(), s, bInfo.Project, bInfo.Name)
+		if err != nil {
+			return err
+		}
+
 		// Dump tarball to storage. Because the backup file is unpacked and restored onto the storage
 		// device before the instance is created in the database it is necessary to return two functions;
 		// a post hook that can be run once the instance has been created in the database to run any
@@ -984,7 +1032,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 			return fmt.Errorf("Create instance from backup: %w", err)
 		}
 
-		runRevert.Add(revertHook)
+		importRevert.Add(revertHook)
 
 		err = internalImportFromBackup(context.TODO(), s, bInfo, instanceName != "")
 		if err != nil {
@@ -997,7 +1045,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		}
 
 		// Clean up created instance if the post hook fails below.
-		runRevert.Add(func() { _ = inst.Delete(true) })
+		importRevert.Add(func() { _ = inst.Delete(true) })
 
 		// Run the storage post hook to perform any final actions now that the instance has been created
 		// in the database (this normally includes unmounting volumes that were mounted).
@@ -1009,6 +1057,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 			}
 		}
 
+		importRevert.Success()
 		runRevert.Success()
 
 		return instanceCreateFinish(s, &req, db.InstanceArgs{Name: bInfo.Name, Project: bInfo.Project})
@@ -1022,8 +1071,78 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		return response.InternalError(err)
 	}
 
-	revert.Success()
+	reverter.Success()
 	return operations.OperationResponse(op)
+}
+
+// checkInstanceNameAvailable returns a conflict error if an instance with the given name exists in the project.
+func checkInstanceNameAvailable(ctx context.Context, s *state.State, projectName string, instanceName string) error {
+	return s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		existingID, err := tx.GetInstanceID(ctx, projectName, instanceName)
+		if err != nil && !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return fmt.Errorf("Failed checking for existing instance: %w", err)
+		} else if existingID > 0 {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q already exists", instanceName)
+		}
+
+		return nil
+	})
+}
+
+// instanceProfilesFromNames loads the named profiles from the database and returns them as API
+// structs in the same order as the input names. It is intended to be called inside a cluster
+// transaction.
+func instanceProfilesFromNames(ctx context.Context, tx *db.ClusterTx, projectName string, names []string) ([]api.Profile, error) {
+	if len(names) == 0 {
+		return []api.Profile{}, nil
+	}
+
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if seen[name] {
+			return nil, api.StatusErrorf(http.StatusBadRequest, "Duplicate profile found in request")
+		}
+
+		seen[name] = true
+	}
+
+	// Load all profiles of the project rather than building a query from the client provided list.
+	dbProfiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), dbCluster.ProfileFilter{Project: &projectName})
+	if err != nil {
+		return nil, err
+	}
+
+	dbProfileConfigs, err := dbCluster.GetConfig(ctx, tx.Tx(), "profile")
+	if err != nil {
+		return nil, err
+	}
+
+	dbProfileDevices, err := dbCluster.GetDevices(ctx, tx.Tx(), "profile")
+	if err != nil {
+		return nil, err
+	}
+
+	profilesByName := make(map[string]dbCluster.Profile, len(dbProfiles))
+	for _, p := range dbProfiles {
+		profilesByName[p.Name] = p
+	}
+
+	profiles := make([]api.Profile, 0, len(names))
+	for _, name := range names {
+		profile, found := profilesByName[name]
+		if !found {
+			return nil, fmt.Errorf("Profile %q not found in project %q", name, projectName)
+		}
+
+		apiProfile, err := profile.ToAPI(ctx, tx.Tx(), dbProfileConfigs, dbProfileDevices)
+		if err != nil {
+			return nil, err
+		}
+
+		profiles = append(profiles, *apiProfile)
+	}
+
+	return profiles, nil
 }
 
 // freeRootDiskDeviceName returns a name for an injected root disk device that does not
@@ -1338,46 +1457,9 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 
 		// Load profiles.
 		if len(req.Profiles) > 0 {
-			profileFilters := make([]dbCluster.ProfileFilter, 0, len(req.Profiles))
-			for _, profileName := range req.Profiles {
-				profileFilters = append(profileFilters, dbCluster.ProfileFilter{
-					Project: &profileProject,
-					Name:    &profileName,
-				})
-			}
-
-			dbProfiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), profileFilters...)
+			profiles, err = instanceProfilesFromNames(ctx, tx, profileProject, req.Profiles)
 			if err != nil {
 				return err
-			}
-
-			dbProfileConfigs, err := dbCluster.GetConfig(ctx, tx.Tx(), "profile")
-			if err != nil {
-				return err
-			}
-
-			dbProfileDevices, err := dbCluster.GetDevices(ctx, tx.Tx(), "profile")
-			if err != nil {
-				return err
-			}
-
-			profilesByName := make(map[string]dbCluster.Profile, len(dbProfiles))
-			for _, dbProfile := range dbProfiles {
-				profilesByName[dbProfile.Name] = dbProfile
-			}
-
-			for _, profileName := range req.Profiles {
-				profile, found := profilesByName[profileName]
-				if !found {
-					return fmt.Errorf("Requested profile %q doesn't exist", profileName)
-				}
-
-				apiProfile, err := profile.ToAPI(ctx, tx.Tx(), dbProfileConfigs, dbProfileDevices)
-				if err != nil {
-					return err
-				}
-
-				profiles = append(profiles, *apiProfile)
 			}
 		}
 

@@ -27,6 +27,12 @@ static inline int lxd_close_range(unsigned int fd, unsigned int max_fd, unsigned
 	return syscall(__NR_close_range, fd, max_fd, flags);
 }
 
+// The libc faccessat() wrapper does not always pass AT_EACCESS to the kernel.
+static inline int lxd_faccessat2(int dfd, const char *path, int mode, int flags)
+{
+	return syscall(__NR_faccessat2, dfd, path, mode, flags);
+}
+
 /* arg1 of prctl() */
 #ifndef PR_SCHED_CORE
 #define PR_SCHED_CORE 62

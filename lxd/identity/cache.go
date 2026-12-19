@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"crypto/x509"
 	"fmt"
 	"net/http"
@@ -174,6 +175,27 @@ func (c *Cache) X509Certificates(identityTypes ...string) map[string]x509.Certif
 	}
 
 	return certificates
+}
+
+// HasClientOrMetricsCertWithKey reports whether a client or metrics certificate in the cache shares the given
+// DER-encoded SubjectPublicKeyInfo. It lets authentication detect that a presented certificate belongs to an existing
+// trust store entry even when its fingerprint differs (for example a re-encoded certificate with the same key), so a
+// restricted or metrics-only identity cannot be promoted to an unrestricted CA (PKI) client.
+func (c *Cache) HasClientOrMetricsCertWithKey(subjectPublicKeyInfo []byte) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	for _, entry := range c.entries[api.AuthenticationMethodTLS] {
+		if entry == nil || entry.Certificate == nil || entry.IdentityType == api.IdentityTypeCertificateServer {
+			continue
+		}
+
+		if bytes.Equal(entry.Certificate.RawSubjectPublicKeyInfo, subjectPublicKeyInfo) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // GetByOIDCSubject returns a CacheEntry with the given subject or returns an api.StatusError with http.StatusNotFound.

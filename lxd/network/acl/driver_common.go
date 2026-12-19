@@ -16,7 +16,6 @@ import (
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/config"
 	"github.com/canonical/lxd/lxd/db"
-	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/state"
@@ -26,7 +25,6 @@ import (
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/validate"
-	"github.com/canonical/lxd/shared/version"
 )
 
 // Define type for rule directions.
@@ -127,18 +125,12 @@ func (d *common) usedBy(ctx context.Context, firstOnly bool) ([]string, error) {
 
 	// Find all networks, profiles and instance NICs that use this Network ACL.
 	err := UsedBy(ctx, d.state, d.projectName, func(ctx context.Context, tx *db.ClusterTx, _ []string, usageType any, _ string, _ map[string]string) error {
-		switch u := usageType.(type) {
-		case db.InstanceArgs:
-			usedBy = append(usedBy, api.NewURL().Path(version.APIVersion, "instances", u.Name).Project(u.Project).String())
-		case *api.Network:
-			usedBy = append(usedBy, api.NewURL().Path(version.APIVersion, "networks", u.Name).Project(d.projectName).String())
-		case dbCluster.Profile:
-			usedBy = append(usedBy, api.NewURL().Path(version.APIVersion, "profiles", u.Name).Project(u.Project).String())
-		case *api.NetworkACL:
-			usedBy = append(usedBy, api.NewURL().Path(version.APIVersion, "network-acls", u.Name).Project(d.projectName).String())
-		default:
-			return fmt.Errorf("Unrecognised usage type %T", u)
+		usageURL, err := usedByURL(d.projectName, usageType)
+		if err != nil {
+			return err
 		}
+
+		usedBy = append(usedBy, usageURL)
 
 		if firstOnly {
 			return db.ErrListStop
@@ -198,41 +190,65 @@ func (d *common) validateConfig(ctx context.Context, info *api.NetworkACLPut) er
 		info.Egress[i].Normalise()
 	}
 
+	var validSubjectNames []string
+
+	// Load the ACL names that rule subjects can reference once for all rules.
+	if len(info.Ingress) > 0 || len(info.Egress) > 0 {
+		var acls map[string]int64
+
+		err := d.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+
+			// Get map of ACL names to DB IDs (used for generating OVN port group names).
+			acls, err = tx.GetNetworkACLIDsByNames(ctx, d.Project())
+
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("Failed getting network ACLs for security ACL subject validation: %w", err)
+		}
+
+		validSubjectNames = make([]string, 0, len(acls)+len(ruleSubjectInternalAliases)+len(ruleSubjectExternalAliases))
+		validSubjectNames = append(validSubjectNames, ruleSubjectInternalAliases...)
+		validSubjectNames = append(validSubjectNames, ruleSubjectExternalAliases...)
+
+		for aclName := range acls {
+			validSubjectNames = append(validSubjectNames, aclName)
+		}
+	}
+
+	// Count each rule so that duplicates are found without comparing every pair of rules.
+	ingressRuleCounts := make(map[api.NetworkACLRule]int, len(info.Ingress))
+	for _, rule := range info.Ingress {
+		ingressRuleCounts[rule]++
+	}
+
+	egressRuleCounts := make(map[api.NetworkACLRule]int, len(info.Egress))
+	for _, rule := range info.Egress {
+		egressRuleCounts[rule]++
+	}
+
 	// Validate each ingress rule.
 	for i, ingressRule := range info.Ingress {
-		err := d.validateRule(ctx, ruleDirectionIngress, ingressRule)
+		err := d.validateRule(ruleDirectionIngress, ingressRule, validSubjectNames)
 		if err != nil {
 			return fmt.Errorf("Invalid ingress rule %d: %w", i, err)
 		}
 
-		// Check for duplicates.
-		for ri, r := range info.Ingress {
-			if ri == i {
-				continue // Skip ourselves.
-			}
-
-			if r == ingressRule {
-				return fmt.Errorf("Duplicate of ingress rule %d", i)
-			}
+		if ingressRuleCounts[ingressRule] > 1 {
+			return fmt.Errorf("Duplicate of ingress rule %d", i)
 		}
 	}
 
 	// Validate each egress rule.
 	for i, egressRule := range info.Egress {
-		err := d.validateRule(ctx, ruleDirectionEgress, egressRule)
+		err := d.validateRule(ruleDirectionEgress, egressRule, validSubjectNames)
 		if err != nil {
 			return fmt.Errorf("Invalid egress rule %d: %w", i, err)
 		}
 
-		// Check for duplicates.
-		for ri, r := range info.Egress {
-			if ri == i {
-				continue // Skip ourselves.
-			}
-
-			if r == egressRule {
-				return fmt.Errorf("Duplicate of egress rule %d", i)
-			}
+		if egressRuleCounts[egressRule] > 1 {
+			return fmt.Errorf("Duplicate of egress rule %d", i)
 		}
 	}
 
@@ -270,8 +286,8 @@ func (d *common) validateConfigMap(aclConfig map[string]string, rules map[string
 	return nil
 }
 
-// validateRule validates the rule supplied.
-func (d *common) validateRule(ctx context.Context, direction ruleDirection, rule api.NetworkACLRule) error {
+// validateRule validates the rule supplied. Its subjects can reference the names in validSubjectNames.
+func (d *common) validateRule(direction ruleDirection, rule api.NetworkACLRule, validSubjectNames []string) error {
 	// Validate Action field (required).
 	if !slices.Contains(ValidActions, rule.Action) {
 		return fmt.Errorf("Action must be one of: %s", strings.Join(ValidActions, ", "))
@@ -283,28 +299,7 @@ func (d *common) validateRule(ctx context.Context, direction ruleDirection, rule
 		return fmt.Errorf("State must be one of: %s", strings.Join(validStates, ", "))
 	}
 
-	var acls map[string]int64
-
-	err := d.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		var err error
-
-		// Get map of ACL names to DB IDs (used for generating OVN port group names).
-		acls, err = tx.GetNetworkACLIDsByNames(ctx, d.Project())
-
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("Failed getting network ACLs for security ACL subject validation: %w", err)
-	}
-
-	validSubjectNames := make([]string, 0, len(acls)+len(ruleSubjectInternalAliases)+len(ruleSubjectExternalAliases))
-	validSubjectNames = append(validSubjectNames, ruleSubjectInternalAliases...)
-	validSubjectNames = append(validSubjectNames, ruleSubjectExternalAliases...)
-
-	for aclName := range acls {
-		validSubjectNames = append(validSubjectNames, aclName)
-	}
-
+	var err error
 	var srcHasName, srcHasIPv4, srcHasIPv6 bool
 	var dstHasName, dstHasIPv4, dstHasIPv6 bool
 

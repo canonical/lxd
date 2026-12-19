@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -730,6 +731,10 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Reload the identity cache to add the new certificate. This runs before the notification below so that
+	// the local cache is refreshed even when notifying another cluster member fails.
+	s.UpdateIdentityCache()
+
 	// Send a notification to other cluster members to refresh their identity cache.
 	notifier, err := cluster.NewNotifier(s, networkCert, s.ServerCert(), cluster.NotifyAlive)
 	if err != nil {
@@ -749,9 +754,6 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
-
-	// Reload the identity cache to add the new certificate.
-	s.UpdateIdentityCache()
 
 	lc := lifecycle.CertificateCreated.Event(fingerprint, request.CreateRequestor(r.Context()), nil)
 	s.Events.SendLifecycle("", lc)
@@ -1071,10 +1073,38 @@ func doCertificateUpdate(ctx context.Context, d *Daemon, dbInfo api.Certificate,
 		if err != nil {
 			return response.BadRequest(err)
 		}
+
+		if dbCert.Fingerprint != dbInfo.Fingerprint {
+			err = certificateValidateRemoval(r.Context(), s)
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
 	}
 
 	// Update the database record.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		// A caller that cannot edit the certificate writes back the restricted flag, name and projects that were read
+		// in an earlier transaction. An administrator could have changed them in the meantime, and writing back the
+		// stale copy would silently revert that change and let a restricted client escape its restriction. Re-read
+		// the record inside this transaction and reject the request if any of them changed, rather than reverting
+		// the administrator's change.
+		if !userCanEditCertificate {
+			current, err := dbCluster.GetCertificate(ctx, tx.Tx(), dbInfo.Fingerprint)
+			if err != nil {
+				return err
+			}
+
+			currentInfo, err := current.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			if currentInfo.Restricted != dbInfo.Restricted || currentInfo.Name != dbInfo.Name || !slices.Equal(currentInfo.Projects, dbInfo.Projects) {
+				return api.StatusErrorf(http.StatusConflict, "Certificate was modified concurrently, please retry")
+			}
+		}
+
 		id, err := dbCluster.GetCertificateID(ctx, tx.Tx(), dbInfo.Fingerprint)
 		if err != nil {
 			return err
@@ -1091,6 +1121,11 @@ func doCertificateUpdate(ctx context.Context, d *Daemon, dbInfo api.Certificate,
 		return response.SmartError(err)
 	}
 
+	// Reload the identity cache before notifying other cluster members, so that a failed notification cannot
+	// leave a replaced certificate trusted on this member.
+	authConnRelease(r.Context())
+	s.UpdateIdentityCache()
+
 	// Notify other cluster members to update their identity cache.
 	notifier, err := cluster.NewNotifier(s, networkCert, s.ServerCert(), cluster.NotifyAlive)
 	if err != nil {
@@ -1104,9 +1139,6 @@ func doCertificateUpdate(ctx context.Context, d *Daemon, dbInfo api.Certificate,
 	if err != nil {
 		return response.SmartError(err)
 	}
-
-	// Reload the identity cache.
-	s.UpdateIdentityCache()
 
 	s.Events.SendLifecycle("", lifecycle.CertificateUpdated.Event(dbInfo.Fingerprint, request.CreateRequestor(r.Context()), nil))
 
@@ -1196,6 +1228,11 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
+	err = certificateValidateRemoval(r.Context(), s)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Perform the delete with the expanded fingerprint.
 		return dbCluster.DeleteCertificate(ctx, tx.Tx(), certInfo.Fingerprint)
@@ -1203,6 +1240,12 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	// Reload the local cache immediately after the deletion is committed, independently of the peer notification
+	// below. This refreshes the local identity cache and closes any connections authenticated with the removed
+	// certificate even when notifying another cluster member fails.
+	authConnRelease(r.Context())
+	s.UpdateIdentityCache()
 
 	// Notify other cluster members so that they update their identity cache.
 	notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
@@ -1217,9 +1260,6 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
-
-	// Reload the cache.
-	s.UpdateIdentityCache()
 
 	s.Events.SendLifecycle("", lifecycle.CertificateDeleted.Event(fingerprint, request.CreateRequestor(r.Context()), nil))
 
@@ -1256,4 +1296,21 @@ func certificateValidate(networkCert *shared.CertInfo, cert *x509.Certificate) e
 	}
 
 	return nil
+}
+
+// certificateValidateRemoval checks whether the caller may delete a TLS identity or certificate, or replace its
+// certificate with another one. While core.trust_ca_certificates is enabled, a CA-signed certificate that is not in the
+// trust store authenticates as an unrestricted PKI client, so removing one grants its holder admin access. That
+// requires permission to edit the server configuration, the same permission that enables core.trust_ca_certificates.
+func certificateValidateRemoval(ctx context.Context, s *state.State) error {
+	if !s.GlobalConfig.TrustCACertificates() {
+		return nil
+	}
+
+	err := s.Authorizer.CheckPermission(ctx, entity.ServerURL(), auth.EntitlementCanEdit)
+	if auth.IsDeniedError(err) {
+		return api.NewStatusError(http.StatusForbidden, "The certificate can only be deleted or replaced by a client that can edit the server configuration while core.trust_ca_certificates is enabled")
+	}
+
+	return err
 }

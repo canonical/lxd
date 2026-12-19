@@ -21,6 +21,7 @@ import (
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/request"
@@ -575,6 +576,13 @@ func instancePostMigration(ctx context.Context, s *state.State, inst instance.In
 	localConfig := make(map[string]string)
 	maps.Copy(localConfig, inst.LocalConfig())
 
+	// A move to a cluster member removes the cluster group from the database (see instancePost),
+	// so it must not come back from a copy loaded before. Otherwise the project restriction
+	// check sees it as a new key.
+	if targetMemberInfo != nil && targetGroupName == "" {
+		delete(localConfig, "volatile.cluster.group")
+	}
+
 	// Set user defined configuration entries.
 	maps.Copy(localConfig, req.Config)
 
@@ -859,6 +867,23 @@ func instancePostClusteringMigrate(ctx context.Context, s *state.State, srcPool 
 			srcInstName = srcInst.Name()
 		}
 
+		// Keep the instance stopped until its record and storage are gone from this member, otherwise a start
+		// request can run it here after its record moved. Stop and Rename take their own instance operations,
+		// so the lock is taken after them and the instance is then checked to still be stopped.
+		var moveOp *operationlock.InstanceOperation
+		if !live {
+			moveOp, err = operationlock.Create(srcInst.Project().Name, srcInst.Name(), operationlock.ActionMigrate, false, false)
+			if err != nil {
+				return fmt.Errorf("Failed getting exclusive access to instance %q: %w", srcInst.Name(), err)
+			}
+
+			defer moveOp.Done(nil)
+
+			if srcInst.IsRunning() {
+				return fmt.Errorf("Instance %q must be stopped for a stateless move to another cluster member", srcInst.Name())
+			}
+		}
+
 		snapshots, err := srcInst.Snapshots()
 		if err != nil {
 			return fmt.Errorf("Failed getting source instance snapshots: %w", err)
@@ -891,6 +916,8 @@ func instancePostClusteringMigrate(ctx context.Context, s *state.State, srcPool 
 		if err != nil {
 			return fmt.Errorf("Failed setting up instance migration on source: %w", err)
 		}
+
+		srcMigration.instOp = moveOp
 
 		run := func(op *operations.Operation) error {
 			return srcMigration.Do(s, op)
@@ -1184,7 +1211,7 @@ func checkTargetProjectRestrictions(ctx context.Context, s *state.State, inst in
 		}
 
 		return s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, sourceProject, inst.Name(), updateReq, inst.LocalConfig())
+			return limits.AllowInstanceUpdate(ctx, s.GlobalConfig, tx, sourceProject, inst.Name(), inst.ID(), updateReq)
 		})
 	}
 

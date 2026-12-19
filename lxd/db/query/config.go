@@ -7,6 +7,9 @@ import (
 	"strings"
 )
 
+// MaxConfigKeys is the maximum number of config keys stored for an object.
+const MaxConfigKeys = 1000
+
 // SelectConfig executes a query statement against a "config" table, which must
 // have 'key' and 'value' columns. By default this query returns all keys, but
 // additional WHERE filters can be specified.

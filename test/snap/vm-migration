@@ -6,17 +6,13 @@ set -eux
 # Install dependencies
 install_deps jq
 
-# Install MicroCeph
-install_microceph
-
 # Disk for use by MicroCeph
 backing_file="$(mktemp)"
 truncate -s 20GiB "${backing_file}"
 CEPH_DISK="$(losetup --direct-io=on --show --find "${backing_file}")"
-export CEPH_DISK
 
-# Configure MicroCeph
-configure_microceph
+# Install and configure MicroCeph
+setup_microceph "${CEPH_DISK}"
 
 # Install LXD
 install_lxd
@@ -26,7 +22,11 @@ lxc network create lxdbr0
 lxc profile device add default eth0 nic network=lxdbr0
 
 poolName="vmpool$$"
-poolDriver=zfs
+poolDriver="zfs"
+if ! ensureZFSSupport; then
+    echo "${LXD_SNAP_CHANNEL} does not support ${poolDriver} on this kernel, falling back to btrfs"
+    poolDriver="btrfs"
+fi
 
 echo "==> Create storage pool using driver ${poolDriver}"
 lxc storage create "${poolName}" "${poolDriver}"

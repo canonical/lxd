@@ -185,10 +185,12 @@ type Container interface {
 
 	CurrentIdmap() (*idmap.IdmapSet, error)
 	DiskIdmap() (*idmap.IdmapSet, error)
+	ShmountsPath() string
 	NextIdmap() (*idmap.IdmapSet, error)
 	ConsoleLog(opts liblxc.ConsoleLogOptions) (string, error)
-	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
+	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
 	DevptsFd() (*os.File, error)
+	InitPidFd() (*os.File, error)
 	IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
 	StopForkFile(force bool)
 	MoveMount(source string, target string, fstype string, flags int, idmapType idmap.IdmapStorageType) error
@@ -247,6 +249,9 @@ type MigrateSendArgs struct {
 	MigrateArgs
 
 	AllowInconsistent bool
+
+	// InstanceOperation is the instance operation already held by the caller, which also releases it.
+	InstanceOperation *operationlock.InstanceOperation
 }
 
 // MigrateReceiveArgs represent arguments for instance migration receive.

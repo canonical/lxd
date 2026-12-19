@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -198,22 +197,31 @@ func (r *ProtocolSimpleStreams) GetImageFile(fingerprint string, req ImageFileRe
 	// Download the LXD image file
 	meta, ok := files["meta"]
 	if ok && req.MetaFile != nil {
+		metaName, err := cleanImageFileName(meta.Path)
+		if err != nil {
+			return nil, err
+		}
+
 		size, err := download(meta.Path, "metadata", meta.Sha256, req.MetaFile)
 		if err != nil {
 			return nil, err
 		}
 
-		// Basename the server-provided name to prevent path traversal.
-		resp.MetaName = filepath.Base(meta.Path)
+		resp.MetaName = metaName
 		resp.MetaSize = size
 	}
 
 	// Download the rootfs
 	rootfs, ok := files["root"]
 	if ok && req.RootfsFile != nil {
+		rootfsName, err := cleanImageFileName(rootfs.Path)
+		if err != nil {
+			return nil, err
+		}
+
 		// Look for deltas (requires xdelta3)
 		downloaded := false
-		_, err := exec.LookPath("xdelta3")
+		_, err = exec.LookPath("xdelta3")
 		if err == nil && req.DeltaSourceRetriever != nil {
 			for filename, file := range files {
 				_, srcFingerprint, prefixFound := strings.Cut(filename, "root.delta-")
@@ -301,8 +309,7 @@ func (r *ProtocolSimpleStreams) GetImageFile(fingerprint string, req ImageFileRe
 					return nil, err
 				}
 
-				// Basename the server-provided name to prevent path traversal.
-				resp.RootfsName = filepath.Base(rootfs.Path)
+				resp.RootfsName = rootfsName
 				resp.RootfsSize = size
 				downloaded = true
 
@@ -318,8 +325,7 @@ func (r *ProtocolSimpleStreams) GetImageFile(fingerprint string, req ImageFileRe
 				return nil, err
 			}
 
-			// Basename the server-provided name to prevent path traversal.
-			resp.RootfsName = filepath.Base(rootfs.Path)
+			resp.RootfsName = rootfsName
 			resp.RootfsSize = size
 		}
 	}

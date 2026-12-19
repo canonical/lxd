@@ -33,12 +33,14 @@ var eventsCmd = APIEndpoint{
 }
 
 type eventsServe struct {
-	s *state.State
+	s               *state.State
+	authConns       *authConnTracker
+	authConnTrusted func() bool
 }
 
 // Render starts event socket.
 func (r *eventsServe) Render(w http.ResponseWriter, req *http.Request) error {
-	err := eventsSocket(r.s, req, w)
+	err := eventsSocket(r.s, r.authConns, r.authConnTrusted, req, w)
 
 	if err == nil {
 		// If there was an error on Render, the callback function will be called during the error handling.
@@ -61,7 +63,7 @@ type requestorMetadata struct {
 	} `json:"requestor"`
 }
 
-func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error {
+func eventsSocket(s *state.State, authConns *authConnTracker, authConnTrusted func() bool, r *http.Request, w http.ResponseWriter) error {
 	projectName, allProjects, err := request.ProjectParams(r)
 	if err != nil {
 		return err
@@ -106,11 +108,11 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 		return err
 	}
 
-	// User requested types
-	types := strings.Split(r.FormValue("type"), ",")
-	if len(types) == 1 && types[0] == "" {
+	// User requested types.
+	typeStr := r.FormValue("type")
+	types := []string{}
+	if typeStr == "" {
 		// If no types were requested, return all event types the caller has permission to view.
-		types = []string{}
 		for _, entry := range eventTypes {
 			if !canViewServerEvents && slices.Contains(privilegedEventTypes, entry) {
 				continue
@@ -120,13 +122,21 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 		}
 	} else {
 		// Otherwise, validate the provided types.
-		for _, entry := range types {
+		requestedTypes := strings.Split(typeStr, ",")
+		for _, entry := range requestedTypes {
 			if !slices.Contains(eventTypes, entry) {
 				return api.StatusErrorf(http.StatusBadRequest, "%q isn't a supported event type", entry)
 			}
 
 			if !canViewServerEvents && slices.Contains(privilegedEventTypes, entry) {
 				return api.StatusErrorf(http.StatusForbidden, "Forbidden")
+			}
+		}
+
+		// Keep each requested type once, as every event is matched against the whole list.
+		for _, entry := range eventTypes {
+			if slices.Contains(requestedTypes, entry) {
+				types = append(types, entry)
 			}
 		}
 	}
@@ -258,6 +268,13 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 		return nil
 	}
 
+	// If the caller authenticated with a TLS certificate, close this stream when that certificate no longer
+	// authenticates the caller.
+	if authConnTrusted != nil {
+		unregister := authConns.add(listener.Close, authConnTrusted)
+		defer unregister()
+	}
+
 	listener.Wait(r.Context())
 
 	return nil
@@ -297,5 +314,5 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func eventsGet(d *Daemon, r *http.Request) response.Response {
-	return &eventsServe{s: d.State()}
+	return &eventsServe{s: d.State(), authConns: d.authConns, authConnTrusted: d.authConnCheck(r)}
 }

@@ -314,7 +314,15 @@ func deleteParentSnapshotDirIfEmpty(poolName string, volType VolumeType, volName
 // ensureSparseFile creates a sparse empty file at specified location with specified size.
 // If the path already exists, the file is truncated to the requested size.
 func ensureSparseFile(filePath string, sizeBytes int64) error {
-	f, err := os.OpenFile(filePath, os.O_RDWR|os.O_CREATE, 0600)
+	// Symlinks planted through untrusted volume content must not leave the directory holding the file.
+	root, err := os.OpenRoot(filepath.Dir(filePath))
+	if err != nil {
+		return fmt.Errorf("Failed opening %q: %w", filePath, err)
+	}
+
+	defer func() { _ = root.Close() }()
+
+	f, err := filesystem.OpenRegularFileInRoot(root, filepath.Base(filePath), os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return fmt.Errorf("Failed to open %s: %w", filePath, err)
 	}
@@ -342,12 +350,24 @@ func ensureVolumeBlockFile(vol Volume, path string, sizeBytes int64, allowUnsafe
 	// Get rounded block size to avoid QEMU boundary issues.
 	sizeBytes = vol.driver.roundVolumeBlockSizeBytes(vol, sizeBytes)
 
-	if shared.PathExists(path) {
-		fi, err := os.Stat(path)
-		if err != nil {
-			return false, err
-		}
+	// Lstat confined to the parent directory so symlinked block files are rejected as non-regular.
+	var fi os.FileInfo
 
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err == nil {
+		fi, err = root.Lstat(filepath.Base(path))
+		_ = root.Close()
+	}
+
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+
+	if err == nil && !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("Block file %q is not a regular file", path)
+	}
+
+	if err == nil {
 		oldSizeBytes := fi.Size()
 		if sizeBytes == oldSizeBytes {
 			return false, nil
@@ -382,7 +402,7 @@ func ensureVolumeBlockFile(vol Volume, path string, sizeBytes int64, allowUnsafe
 
 	// If path doesn't exist, then there has been no filler function supplied to create it from another source.
 	// So instead create an empty volume (use for PXE booting a VM).
-	err := ensureSparseFile(path, sizeBytes)
+	err = ensureSparseFile(path, sizeBytes)
 	if err != nil {
 		return false, fmt.Errorf("Failed creating disk image %q as size %d: %w", path, sizeBytes, err)
 	}

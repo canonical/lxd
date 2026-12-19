@@ -18,6 +18,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -155,6 +156,15 @@ type ContextAwareRequest interface {
 	WithContext(ctx context.Context) *http.Request
 }
 
+// crlClockSkew is how far ahead of the local clock a CRL can be issued, so that small clock differences do not reject it.
+const crlClockSkew = 5 * time.Minute
+
+// crlWarningInterval limits how often an out of date CRL is logged, as it is checked on every request.
+const crlWarningInterval = time.Hour
+
+// crlWarningTime is the Unix time at which an out of date CRL was last logged.
+var crlWarningTime atomic.Int64
+
 // certificateInDate returns an error if the current time is before the certificates "not before", or after the
 // certificates "not after".
 func certificateInDate(cert x509.Certificate) error {
@@ -171,7 +181,7 @@ func certificateInDate(cert x509.Certificate) error {
 }
 
 // CheckCASignature returns whether the certificate is signed by the CA, whether the certificate has been revoked, and the
-// certificate fingerprint.
+// certificate fingerprint. The certificate is not trusted if the CRL is outside of its validity period.
 func CheckCASignature(cert x509.Certificate, networkCert *shared.CertInfo) (trusted bool, revoked bool, fingerprint string) {
 	err := certificateInDate(cert)
 	if err != nil {
@@ -212,6 +222,18 @@ func CheckCASignature(cert x509.Certificate, networkCert *shared.CertInfo) (trus
 			// Certificate has been revoked
 			return false, true, ""
 		}
+	}
+
+	// Fail closed as an out of date CRL may miss recent revocations (the next update is optional).
+	// This runs after the revocation lookup so that a listed certificate is still reported as revoked.
+	now := time.Now()
+	if now.Add(crlClockSkew).Before(crl.ThisUpdate) || (!crl.NextUpdate.IsZero() && now.After(crl.NextUpdate)) {
+		last := crlWarningTime.Load()
+		if now.Sub(time.Unix(last, 0)) >= crlWarningInterval && crlWarningTime.CompareAndSwap(last, now.Unix()) {
+			logger.Warn("Rejecting CA-signed certificates as the certificate revocation list is outside of its validity period", logger.Ctx{"thisUpdate": crl.ThisUpdate, "nextUpdate": crl.NextUpdate})
+		}
+
+		return false, false, ""
 	}
 
 	// Certificate not revoked.

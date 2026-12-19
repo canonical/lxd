@@ -16,6 +16,15 @@ import (
 var monitors = map[string]*Monitor{}
 var monitorsLock sync.Mutex
 
+// connectLock serializes the connection attempts to a single QMP socket.
+type connectLock struct {
+	mu    sync.Mutex
+	users int
+}
+
+// connectLocks holds the per path connection locks, protected by monitorsLock.
+var connectLocks = map[string]*connectLock{}
+
 // RingbufSize is the size of the agent serial ringbuffer in bytes.
 var RingbufSize = 16
 
@@ -222,13 +231,42 @@ func (m *Monitor) run(cmd string, args any, resp any) error {
 
 // Connect creates or retrieves an existing QMP monitor for the path.
 func Connect(path string, serialCharDev string, eventHandler func(name string, data map[string]any)) (*Monitor, error) {
-	monitorsLock.Lock()
-	defer monitorsLock.Unlock()
-
 	// Look for an existing monitor.
-	monitor, ok := monitors[path]
-	if ok {
-		monitor.eventHandler = eventHandler
+	monitorsLock.Lock()
+	monitor := lookupMonitor(path, eventHandler)
+	if monitor != nil {
+		monitorsLock.Unlock()
+		return monitor, nil
+	}
+
+	pathLock, ok := connectLocks[path]
+	if !ok {
+		pathLock = &connectLock{}
+		connectLocks[path] = pathLock
+	}
+
+	pathLock.users++
+	monitorsLock.Unlock()
+
+	defer func() {
+		monitorsLock.Lock()
+		pathLock.users--
+		if pathLock.users == 0 {
+			delete(connectLocks, path)
+		}
+
+		monitorsLock.Unlock()
+	}()
+
+	// Connecting can wait on an unresponsive QEMU, so it happens without monitorsLock to keep the other VMs usable.
+	pathLock.mu.Lock()
+	defer pathLock.mu.Unlock()
+
+	// Another caller may have connected while this one waited for the path lock.
+	monitorsLock.Lock()
+	monitor = lookupMonitor(path, eventHandler)
+	monitorsLock.Unlock()
+	if monitor != nil {
 		return monitor, nil
 	}
 
@@ -275,6 +313,11 @@ func Connect(path string, serialCharDev string, eventHandler func(name string, d
 	// causing multiple events.
 	monitor.onDisconnectEvent = true
 
+	// Hold monitorsLock from start until registration, so that a Disconnect from the event goroutine
+	// removes the monitor from the map only after it was added.
+	monitorsLock.Lock()
+	defer monitorsLock.Unlock()
+
 	// Spawn goroutines.
 	err = monitor.start()
 	if err != nil {
@@ -285,6 +328,19 @@ func Connect(path string, serialCharDev string, eventHandler func(name string, d
 	monitors[path] = monitor
 
 	return monitor, nil
+}
+
+// lookupMonitor returns the registered monitor for the path with its event handler updated, or nil.
+// The caller must hold monitorsLock.
+func lookupMonitor(path string, eventHandler func(name string, data map[string]any)) *Monitor {
+	monitor, ok := monitors[path]
+	if !ok {
+		return nil
+	}
+
+	monitor.eventHandler = eventHandler
+
+	return monitor
 }
 
 // AgenStarted indicates whether an agent has been detected.

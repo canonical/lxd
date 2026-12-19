@@ -272,10 +272,48 @@ static inline int bpf(int cmd, union bpf_attr *attr, size_t size)
 	return syscall(__NR_bpf, cmd, attr, size);
 }
 
+#ifndef CAP_BPF
+#define CAP_BPF 39
+#endif
+
+// Load a device cgroup program with only the CAP_BPF and CAP_NET_ADMIN it needs.
+// CAP_PERFMON or CAP_SYS_ADMIN would let the program read kernel memory.
+static int bpf_prog_load_restricted(union bpf_attr *attr, size_t size, bool *caps_lost)
+{
+	struct __user_cap_header_struct hdr = {
+		.version = _LINUX_CAPABILITY_VERSION_3,
+	};
+	struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {},
+				      load_caps[_LINUX_CAPABILITY_U32S_3];
+	int fd, saved_errno;
+
+	if (syscall(__NR_capget, &hdr, caps))
+		return -1;
+
+	// Each of the two capabilities lives in a word of its own.
+	memcpy(load_caps, caps, sizeof(caps));
+	load_caps[CAP_TO_INDEX(CAP_NET_ADMIN)].effective &= CAP_TO_MASK(CAP_NET_ADMIN);
+	load_caps[CAP_TO_INDEX(CAP_BPF)].effective &= CAP_TO_MASK(CAP_BPF);
+
+	if (syscall(__NR_capset, &hdr, load_caps))
+		return -1;
+
+	fd = bpf(BPF_PROG_LOAD, attr, size);
+	saved_errno = errno;
+
+	// The caller must not reuse this thread if its capabilities cannot be restored.
+	if (syscall(__NR_capset, &hdr, caps))
+		*caps_lost = true;
+
+	errno = saved_errno;
+	return fd;
+}
+
 static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 			      int tgid, struct seccomp_notify_proxy_msg *msg,
 			      struct seccomp_notif *req, struct seccomp_notif_resp *resp,
-			      int *bpf_cmd, int *bpf_prog_type, int *bpf_attach_type)
+			      int *bpf_cmd, int *bpf_prog_type, int *bpf_attach_type,
+			      bool *caps_lost)
 {
 	__do_close int pidfd = -EBADF, bpf_target_fd = -EBADF, bpf_attach_fd = -EBADF,
 		       bpf_prog_fd = -EBADF;
@@ -347,7 +385,15 @@ static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 		if (ret != insn_size)
 			return -EIO;
 
-		memcpy(&new_attr, &attr, sizeof(attr));
+		// Only pass plain values, file descriptors and pointers would refer to LXD itself.
+		new_attr.prog_type		= attr.prog_type;
+		new_attr.insn_cnt		= attr.insn_cnt;
+		new_attr.log_level		= attr.log_level;
+		new_attr.log_size		= attr.log_size;
+		new_attr.kern_version		= attr.kern_version;
+		new_attr.prog_flags		= attr.prog_flags;
+		new_attr.expected_attach_type	= attr.expected_attach_type;
+		memcpy(new_attr.prog_name, attr.prog_name, sizeof(new_attr.prog_name));
 
 		if (attr.log_size > sizeof(log_buf))
 			new_attr.log_size = sizeof(log_buf);
@@ -360,7 +406,7 @@ static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 
 		new_attr.insns		= ptr_to_u64(insn);
 		new_attr.license	= ptr_to_u64(license);
-		bpf_prog_fd = bpf(cmd, &new_attr, sizeof(new_attr));
+		bpf_prog_fd = bpf_prog_load_restricted(&new_attr, sizeof(new_attr), caps_lost);
 		if (bpf_prog_fd < 0) {
 			int saved_errno = errno;
 
@@ -455,23 +501,6 @@ static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 #define MS_LAZYTIME (1<<25)
 #endif
 
-static bool lxd_pid_cap_is_set(pid_t pid, cap_value_t cap, cap_flag_t flag)
-{
-	int ret;
-	cap_t caps;
-	cap_flag_value_t flagval;
-
-	caps = cap_get_pid(pid);
-	if (!caps)
-		return false;
-
-	ret = cap_get_flag(caps, cap, flag, &flagval);
-	if (ret < 0)
-		return false;
-
-	return flagval == CAP_SET;
-}
-
 */
 import "C"
 
@@ -489,6 +518,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -499,6 +529,7 @@ import (
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/idmap"
 	_ "github.com/canonical/lxd/lxd/include" // Used by cgo
+	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/linux"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/state"
@@ -658,8 +689,10 @@ type Instance interface {
 	CurrentIdmap() (*idmap.IdmapSet, error)
 	DiskIdmap() (*idmap.IdmapSet, error)
 	IdmappedStorage(path string, fstype string) idmap.IdmapStorageType
-	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
+	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int, validate func() error) error
 }
+
+var headerCapEff = []byte("CapEff:")
 
 var seccompPath = shared.VarPath("security", "seccomp")
 
@@ -793,8 +826,16 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 			return "", fmt.Errorf("Unable to configure allowlist, liblxc is does not support: %q", "seccomp_allow_deny_syntax")
 		}
 
+		err := instancetype.IsSeccompSyscallList(allowlist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid security.syscalls.allow: %w", err)
+		}
+
 		policy += "allowlist\n[all]\n"
 		policy += allowlist
+		if !strings.HasSuffix(allowlist, "\n") {
+			policy += "\n"
+		}
 	} else {
 		if !s.OS.LXCFeatures["seccomp_allow_deny_syntax"] {
 			return "", fmt.Errorf("Unable to configure denylist, liblxc is does not support: %q", "seccomp_allow_deny_syntax")
@@ -870,6 +911,11 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 
 	denylist := config["security.syscalls.deny"]
 	if denylist != "" {
+		err := instancetype.IsSeccompSyscallList(denylist)
+		if err != nil {
+			return "", fmt.Errorf("Invalid security.syscalls.deny: %w", err)
+		}
+
 		policy += denylist
 	}
 
@@ -985,6 +1031,20 @@ func (siov *Iovec) PutSeccompIovec() {
 	C.free(unsafe.Pointer(siov.resp))
 	C.free(unsafe.Pointer(siov.cookie))
 	C.free(unsafe.Pointer(siov.iov))
+}
+
+// notifyValid returns nil if the task that raised the seccomp notification is still blocked
+// waiting for a response, and unix.ENOENT if the notification is gone. A nil result proves the
+// task has been alive since it trapped, so its ID cannot have been recycled in the meantime and
+// anything looked up through that ID before this call belongs to the task that issued the
+// system call.
+func (siov *Iovec) notifyValid() error {
+	ret := C.seccomp_notify_id_valid(C.int(siov.notifyFd), C.uint64_t(siov.req.id))
+	if ret != 0 {
+		return unix.Errno(-ret)
+	}
+
+	return nil
 }
 
 // ReceiveSeccompIovec receives a seccomp iovec.
@@ -1120,19 +1180,28 @@ func NewSeccompServer(s *state.State, path string, findPID func(pid int32, state
 					return
 				}
 
+				// Handlers reply on the raw descriptor, so only close it once they are all done.
+				var handlers sync.WaitGroup
+
+				defer func() {
+					_ = c.Close()
+					handlers.Wait()
+					_ = unixFile.Close()
+				}()
+
 				for {
 					siov := NewSeccompIovec(ucred)
 					bytes, err := siov.ReceiveSeccompIovec(int(unixFile.Fd()))
 					if err != nil {
 						logger.Debugf("Disconnected from seccomp socket after failed receive: pid=%v, err=%s", ucred.Pid, err)
-						_ = c.Close()
+						siov.PutSeccompIovec()
 						return
 					}
 
 					if siov.IsValidSeccompIovec(bytes) {
-						go func() { _ = server.HandleValid(int(unixFile.Fd()), siov, findPID) }()
+						handlers.Go(func() { _ = server.HandleValid(int(unixFile.Fd()), siov, findPID) })
 					} else {
-						go server.HandleInvalid(int(unixFile.Fd()), siov)
+						handlers.Go(func() { server.HandleInvalid(int(unixFile.Fd()), siov) })
 					}
 				}
 			}()
@@ -1149,6 +1218,38 @@ func TaskIDs(pid int) (UID int64, GID int64, fsUID int64, fsGID int64, err error
 		return -1, -1, -1, -1, err
 	}
 
+	return taskIDsFromStatus(status)
+}
+
+// readProcFdFile reads a regular file (such as "status") relative to a pinned /proc/<pid>
+// directory fd. Using the fd rather than re-deriving the path from the PID guarantees the
+// read targets the same process the fd was opened for, even if that PID has since been
+// recycled.
+func readProcFdFile(procFd int, name string) ([]byte, error) {
+	fd, err := unix.Openat(procFd, name, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	f := os.NewFile(uintptr(fd), "/proc/<pid>/"+name)
+	defer func() { _ = f.Close() }()
+
+	return io.ReadAll(f)
+}
+
+// taskIDsFromProcFd returns the task IDs read through a pinned /proc/<pid> directory fd.
+func taskIDsFromProcFd(procFd int) (UID int64, GID int64, fsUID int64, fsGID int64, err error) {
+	status, err := readProcFdFile(procFd, "status")
+	if err != nil {
+		return -1, -1, -1, -1, err
+	}
+
+	return taskIDsFromStatus(status)
+}
+
+// taskIDsFromStatus parses the effective and filesystem UID/GID out of the contents of a
+// /proc/<pid>/status file.
+func taskIDsFromStatus(status []byte) (UID int64, GID int64, fsUID int64, fsGID int64, err error) {
 	reUID, err := regexp.Compile(`^Uid:\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)`)
 	if err != nil {
 		return -1, -1, -1, -1, err
@@ -1223,6 +1324,11 @@ func TaskIDs(pid int) (UID int64, GID int64, fsUID int64, fsGID int64, err error
 		}
 	}
 
+	// Callers hand these IDs to helpers that treat -1 as "leave unchanged".
+	if !UIDFound || !GIDFound {
+		return -1, -1, -1, -1, errors.New("Task IDs not found in process status")
+	}
+
 	return UID, GID, fsUID, fsGID, nil
 }
 
@@ -1261,51 +1367,103 @@ func FindTGID(procFd int) (uint32, error) {
 	return 0, errors.New("Task group leader ID not found")
 }
 
+// capEffFromProcFd reads the effective capability set from the status file of a pinned
+// /proc/<pid> directory fd, returning it as a bitmask indexed by capability number.
+func capEffFromProcFd(procFd int) (uint64, error) {
+	status, err := readProcFdFile(procFd, "status")
+	if err != nil {
+		return 0, err
+	}
+
+	return capEffFromStatus(status)
+}
+
+// capEffFromStatus parses the effective capability bitmask out of the contents of a
+// /proc/<pid>/status file.
+func capEffFromStatus(status []byte) (uint64, error) {
+	for line := range bytes.SplitSeq(status, []byte("\n")) {
+		if !bytes.HasPrefix(line, headerCapEff) {
+			continue
+		}
+
+		fields := bytes.Fields(line)
+		if len(fields) < 2 {
+			return 0, errors.New("Malformed CapEff line in process status")
+		}
+
+		return strconv.ParseUint(string(fields[1]), 16, 64)
+	}
+
+	return 0, errors.New("CapEff not found in process status")
+}
+
 // isCapableInCtInitUserns checks if intercepted syscall's caller has a (cap) effective
-// capability in the container's initial user namespace.
+// capability in the container's initial user namespace. The requestor is resolved through
+// the seccomp-validated /proc handle (siov.procFd) rather than its PID, so a recycled PID
+// cannot redirect the check onto a different process.
 func isCapableInCtInitUserns(siov *Iovec, capability C.int) (bool, error) {
 	containerInitPID := int(siov.msg.init_pid)
-	targetPID := int(siov.req.pid)
 
 	ctInitUserNS, err := os.Readlink("/proc/" + strconv.FormatInt(int64(containerInitPID), 10) + "/ns/user")
 	if err != nil {
 		return false, fmt.Errorf("Can't get userns for container's init process: %w", err)
 	}
 
-	reqUserNS, err := os.Readlink("/proc/" + strconv.FormatInt(int64(targetPID), 10) + "/ns/user")
+	buf := make([]byte, unix.PathMax)
+	n, err := unix.Readlinkat(siov.procFd, "ns/user", buf)
 	if err != nil {
 		return false, fmt.Errorf("Can't get userns for requestor process: %w", err)
 	}
+
+	reqUserNS := string(buf[:n])
 
 	// Ensure that requestor process is in the initial container's userns
 	if ctInitUserNS != reqUserNS {
 		return false, nil
 	}
 
-	return bool(C.lxd_pid_cap_is_set(C.int(targetPID), capability, C.CAP_EFFECTIVE)), nil
+	capSet, err := capEffFromProcFd(siov.procFd)
+	if err != nil {
+		return false, fmt.Errorf("Cannot read effective capabilities for requestor process: %w", err)
+	}
+
+	return capSet&(uint64(1)<<uint(capability)) != 0, nil
 }
 
-// CallForkmknod executes fork mknod.
-func CallForkmknod(c Instance, dev deviceConfig.Device, requestPID int, s *state.State) int {
-	uid, gid, fsuid, fsgid, err := TaskIDs(requestPID)
+// dupNotifyFd duplicates a seccomp notify fd into a file that a forksyscall helper can inherit.
+// The caller must close it.
+func dupNotifyFd(notifyFd int) (*os.File, error) {
+	fd, err := unix.FcntlInt(uintptr(notifyFd), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	return os.NewFile(uintptr(fd), "seccomp-notify"), nil
+}
+
+// CallForkmknod executes the forksyscall mknod helper on behalf of the task that raised the
+// seccomp notification notifyID on notifyFd. The helper inherits the notify fd and confirms the
+// notification is still valid right before creating the node, so that nothing it resolved
+// through the requestor's ID can belong to a different task that reused that ID.
+func CallForkmknod(c Instance, dev deviceConfig.Device, uid int64, gid int64, fsuid int64, fsgid int64, notifyFd int, notifyID uint64) int {
+	notifyFile, err := dupNotifyFd(notifyFd)
 	if err != nil {
 		return int(-C.EPERM)
 	}
 
-	pidFdNr, pidFd := MakePidFd(requestPID, s)
-	if pidFdNr >= 0 {
-		defer func() { _ = pidFd.Close() }()
-	}
+	defer func() { _ = notifyFile.Close() }()
 
+	// The first inherited file is file descriptor 3 in the helper.
 	_, stderr, err := shared.RunCommandSplit(
 		context.TODO(),
 		nil,
-		[]*os.File{pidFd},
+		[]*os.File{notifyFile},
 		util.GetExecPath(),
 		"forksyscall",
 		"mknod",
 		dev["pid"],
-		strconv.FormatInt(int64(pidFdNr), 10),
+		"3",
+		strconv.FormatUint(notifyID, 10),
 		dev["path"],
 		dev["mode_t"],
 		dev["dev_t"],
@@ -1369,13 +1527,26 @@ func (s *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
 		return int(-C.EPERM)
 	}
 
-	errno := CallForkmknod(c, dev, int(args.cPid), s.s)
+	// Read the requestor's ids through the seccomp-validated /proc handle rather than its PID.
+	uid, gid, fsuid, fsgid, err := taskIDsFromProcFd(siov.procFd)
+	if err != nil {
+		l.Error("Failed reading task IDs for mknod requestor process", logger.Ctx{"err": err})
+		return int(-C.EPERM)
+	}
+
+	// Each path below revalidates the notification between its last by-ID lookup and the work
+	// it guards: the forksyscall helper re-checks it right before mknodat, and the fallback
+	// re-checks it after resolving the requestor's root, cwd and ids. So no separate check is
+	// needed here.
+	errno := CallForkmknod(c, dev, uid, gid, fsuid, fsgid, siov.notifyFd, uint64(siov.req.id))
 	if errno != int(-C.ENOMEDIUM) {
 		return errno
 	}
 
+	// The fallback resolves the requestor's root, cwd and ids through its ID once more, so it is
+	// handed the notification check to run once it has done so.
 	l.Debug("Using fallback codepath for mknod syscall interception...")
-	err = c.InsertSeccompUnixDevice("forkmknod.unix."+strconv.FormatInt(int64(args.cPid), 10), dev, int(args.cPid))
+	err = c.InsertSeccompUnixDevice("forkmknod.unix."+strconv.FormatInt(int64(args.cPid), 10), dev, int(args.cPid), siov.notifyValid)
 	if err != nil {
 		return int(-C.EPERM)
 	}
@@ -1664,6 +1835,10 @@ func (s *Server) HandleSetxattrSyscall(c Instance, siov *Iovec) int {
 		"setxattr",
 		strconv.FormatInt(int64(args.pid), 10),
 		strconv.FormatInt(int64(pidFdNr), 10),
+		strconv.FormatInt(uid, 10),
+		strconv.FormatInt(gid, 10),
+		strconv.FormatInt(fsuid, 10),
+		strconv.FormatInt(fsgid, 10),
 		strconv.FormatInt(args.nsuid, 10),
 		strconv.FormatInt(args.nsgid, 10),
 		strconv.FormatInt(args.nsfsuid, 10),
@@ -2382,14 +2557,6 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	args.fstype = C.GoString(&mntFs[0])
 	ctx["fstype"] = args.fstype
 
-	// idmap shift
-	fullSrcPath := filepath.Join(fmt.Sprintf("/proc/%d/root/", args.pid), args.source)
-	if shared.PathExists(fullSrcPath) {
-		args.idmapType = s.MountSyscallShift(c, fullSrcPath)
-	} else {
-		args.idmapType = s.MountSyscallShift(c, args.source)
-	}
-
 	// unsigned long mountflags
 	args.flags = int(siov.req.data.args[3])
 
@@ -2484,14 +2651,26 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 			strconv.FormatInt(int64(args.pid), 10),
 			strconv.FormatInt(int64(pidFdNr), 10),
 			"1",
-			strconv.FormatInt(args.uid, 10),
-			strconv.FormatInt(args.gid, 10),
-			strconv.FormatInt(args.fsuid, 10),
-			strconv.FormatInt(args.fsgid, 10),
+			// forksyscall switches to these IDs inside the container's user namespace.
+			strconv.FormatInt(args.nsuid, 10),
+			strconv.FormatInt(args.nsgid, 10),
+			strconv.FormatInt(args.nsfsuid, 10),
+			strconv.FormatInt(args.nsfsgid, 10),
 			fuseSource,
 			args.target,
 			fuseOpts)
 	} else {
+		args.idmapType = idmap.IdmapStorageNone
+		if args.fstype != "hugetlbfs" {
+			args.idmapType, err = s.resolveMountSyscallShift(c, siov.procFd, siov.notifyValid, args.source, args.fstype)
+			if err != nil {
+				ctx["err"] = fmt.Sprintf("Failed validating mount syscall requestor: %s", err)
+				ctx["syscall_continue"] = "true"
+				C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+				return 0
+			}
+		}
+
 		_, _, err = shared.RunCommandSplit(
 			context.TODO(),
 			nil,
@@ -2542,6 +2721,7 @@ func (s *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 
 	defer logger.Debug("Handling bpf syscall", ctx)
 	var bpfCmd, bpfProgType, bpfAttachType C.int
+	var capsLost C.bool
 
 	if shared.IsFalseOrEmpty(c.ExpandedConfig()["security.syscalls.intercept.bpf.devices"]) {
 		ctx["syscall_continue"] = "true"
@@ -2558,8 +2738,7 @@ func (s *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 		return 0
 	}
 
-	// Locking to a thread shouldn't be necessary but it still makes me
-	// queezy that Go could just wander off to somehwere.
+	// Programs get loaded with reduced capabilities, which are per thread.
 	runtime.LockOSThread()
 	ret := C.handle_bpf_syscall(
 		C.pid_t(siov.req.pid),
@@ -2571,8 +2750,15 @@ func (s *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 		siov.resp,
 		&bpfCmd,
 		&bpfProgType,
-		&bpfAttachType)
-	runtime.UnlockOSThread()
+		&bpfAttachType,
+		&capsLost)
+	if capsLost {
+		// Stay locked so that Go terminates the thread with the goroutine rather than reusing it.
+		logger.Error("Failed restoring capabilities after loading bpf program", ctx)
+	} else {
+		runtime.UnlockOSThread()
+	}
+
 	ctx["bpf_cmd"] = strconv.FormatInt(int64(bpfCmd), 10)
 	ctx["bpf_prog_type"] = strconv.FormatInt(int64(bpfProgType), 10)
 	ctx["bpf_attach_type"] = strconv.FormatInt(int64(bpfAttachType), 10)
@@ -2746,17 +2932,108 @@ func (s *Server) MountSyscallValid(c Instance, args *MountArgs) (bool, string) {
 	return false, ""
 }
 
-// MountSyscallShift checks whether this mount syscall needs shifting.
-func (s *Server) MountSyscallShift(c Instance, path string) idmap.IdmapStorageType {
+// openMountSourceInDir opens source relative to rootFd (when absolute) or cwdFd
+// (when relative), strictly confined so neither ".." nor symlinks nor /proc
+// magic links can escape the directory. It returns an O_PATH fd that the caller
+// must close, or (-1, nil) when source is empty.
+func openMountSourceInDir(rootFd int, cwdFd int, source string) (int, error) {
+	if source == "" {
+		return -1, nil
+	}
+
+	dirFd := cwdFd
+	resolveFlags := uint64(unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS)
+	if strings.HasPrefix(source, "/") {
+		dirFd = rootFd
+		resolveFlags = unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS
+	}
+
+	fd, err := unix.Openat2(dirFd, source, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: resolveFlags,
+	})
+	if err != nil {
+		return -1, err
+	}
+
+	return fd, nil
+}
+
+// openMountSourceInProc opens source inside the trapped process's root or
+// working directory via its pinned /proc/<pid> directory fd.
+func openMountSourceInProc(procFd int, source string) (int, error) {
+	if source == "" {
+		return -1, nil
+	}
+
+	dirName := "cwd"
+	if strings.HasPrefix(source, "/") {
+		dirName = "root"
+	}
+
+	dirFd, err := unix.Openat(procFd, dirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+
+	defer func() { _ = unix.Close(dirFd) }()
+
+	return openMountSourceInDir(dirFd, dirFd, source)
+}
+
+func (s *Server) mountSyscallShiftNeeded(c Instance) bool {
 	if shared.IsTrue(c.ExpandedConfig()["security.syscalls.intercept.mount.shift"]) {
 		diskIdmap, err := c.DiskIdmap()
 		if err != nil {
-			return idmap.IdmapStorageNone
+			return false
 		}
 
-		if diskIdmap == nil {
-			return c.IdmappedStorage(path, "none")
+		return diskIdmap == nil
+	}
+
+	return false
+}
+
+// resolveMountSyscallShift resolves source within the trapped process's root
+// or working directory and probes idmapped mount support for fsType.
+func (s *Server) resolveMountSyscallShift(c Instance, procFd int, validate func() error, source string, fsType string) (idmap.IdmapStorageType, error) {
+	if !s.mountSyscallShiftNeeded(c) {
+		return idmap.IdmapStorageNone, nil
+	}
+
+	srcFd, err := openMountSourceInProc(procFd, source)
+	if err == nil && srcFd >= 0 {
+		defer func() { _ = unix.Close(srcFd) }()
+	}
+
+	// Verify the trapped task is still alive so the /proc fd and opened
+	// source belong to it before probing.
+	if validate != nil {
+		validErr := validate()
+		if validErr != nil {
+			return idmap.IdmapStorageNone, validErr
 		}
+	}
+
+	if err == nil && srcFd >= 0 {
+		return s.MountSyscallShift(c, fmt.Sprintf("/proc/self/fd/%d", srcFd), fsType), nil
+	}
+
+	// Never fall back to probing a host path when source does not exist
+	// inside the container. Only allow empty-path probing for non-bind
+	// filesystems when source is a non-path label (e.g. "tmpfs" or "none").
+	bindMount := fsType == "" || fsType == "none"
+	if bindMount || strings.Contains(source, "/") {
+		return idmap.IdmapStorageNone, nil
+	}
+
+	return s.MountSyscallShift(c, "", fsType), nil
+}
+
+// MountSyscallShift checks whether this mount syscall needs shifting.
+func (s *Server) MountSyscallShift(c Instance, path string, fsType string) idmap.IdmapStorageType {
+	if s.mountSyscallShiftNeeded(c) {
+		return c.IdmappedStorage(path, fsType)
 	}
 
 	return idmap.IdmapStorageNone

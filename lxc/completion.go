@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -1685,4 +1686,38 @@ func (g *cmdGlobal) cmpFiles(toComplete string, includeLocalFiles bool) ([]strin
 
 	files, fileDirectives := g.cmpLocalFiles(toComplete, nil)
 	return append(instances, files...), directives | fileDirectives
+}
+
+const (
+	// unsafeCharacters are a list of common unsafe characters.
+	// Any completions containing these characters are omitted.
+	unsafeCharacters = " \t\r\n'\"$()&;|<>?*[]{}#\\~`@,!"
+)
+
+func isUnsafeCompletion(s string) bool {
+	unsafeRunes := []rune(unsafeCharacters)
+	return s == "" || strings.ContainsFunc(s, func(r rune) bool {
+		return slices.Contains(unsafeRunes, r) || !unicode.IsPrint(r)
+	})
+}
+
+func safeCompletionWrapper(f cobra.CompletionFunc) cobra.CompletionFunc {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
+		completions, directive := f(cmd, args, toComplete)
+		return slices.DeleteFunc(completions, isUnsafeCompletion), directive
+	}
+}
+
+// omitUnsafeCompletions omits any completions containing unsafe characters.
+// It accepts the root command, and recursively applies a wrapper function.
+// It does not cover flag completions. These need to be wrapped with [safeCompletionWrapper]
+// when the flag completion function is registered.
+func omitUnsafeCompletions(rootCmd *cobra.Command) {
+	if rootCmd.ValidArgsFunction != nil {
+		rootCmd.ValidArgsFunction = safeCompletionWrapper(rootCmd.ValidArgsFunction)
+	}
+
+	for _, child := range rootCmd.Commands() {
+		omitUnsafeCompletions(child)
+	}
 }

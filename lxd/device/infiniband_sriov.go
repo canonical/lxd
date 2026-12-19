@@ -16,7 +16,6 @@ import (
 	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/resources"
 	"github.com/canonical/lxd/lxd/util"
-	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/revert"
 )
@@ -57,8 +56,8 @@ func (d *infinibandSRIOV) validateEnvironment() error {
 		return errors.New("Requires name property to start")
 	}
 
-	if !shared.PathExists("/sys/class/net/" + d.config["parent"]) {
-		return fmt.Errorf("Parent device '%s' doesn't exist", d.config["parent"])
+	if !network.InterfaceExists(d.config["parent"]) {
+		return fmt.Errorf("Parent device %q does not exist", d.config["parent"])
 	}
 
 	return nil
@@ -275,6 +274,7 @@ func (d *infinibandSRIOV) postStop() error {
 		_ = d.volatileSet(map[string]string{
 			"host_name":                "",
 			"last_state.hwaddr":        "",
+			"last_state.device":        "",
 			"last_state.mtu":           "",
 			"last_state.pci.slot.name": "",
 			"last_state.pci.driver":    "",

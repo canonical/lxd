@@ -240,8 +240,8 @@ func (c *Config) RemoteTokenExpiry() string {
 }
 
 // OIDCServer returns all the OpenID Connect settings needed to connect to a server.
-func (c *Config) OIDCServer() (issuer string, clientID string, clientSecret string, scopes []string, audience string, groupsClaim string) {
-	return c.m.GetString("oidc.issuer"), c.m.GetString("oidc.client.id"), c.m.GetString("oidc.client.secret"), strings.Fields(c.m.GetString("oidc.scopes")), c.m.GetString("oidc.audience"), c.m.GetString("oidc.groups.claim")
+func (c *Config) OIDCServer() (issuer string, clientID string, clientSecret string, scopes []string, audience string, groupsClaim string, emailVerificationClaim string) {
+	return c.m.GetString("oidc.issuer"), c.m.GetString("oidc.client.id"), c.m.GetString("oidc.client.secret"), strings.Fields(c.m.GetString("oidc.scopes")), c.m.GetString("oidc.audience"), c.m.GetString("oidc.groups.claim"), c.m.GetString("oidc.email.verification_claim")
 }
 
 // ClusterHealingThreshold returns the configured healing threshold, i.e. the
@@ -697,7 +697,7 @@ var ConfigSchema = config.Schema{
 	"oidc.client.secret": {},
 
 	// lxdmeta:generate(entities=server; group=oidc; key=oidc.issuer)
-	//
+	// This value cannot be changed while OIDC identities exist.
 	// ---
 	//  type: string
 	//  scope: global
@@ -746,6 +746,31 @@ var ConfigSchema = config.Schema{
 	//  shortdesc: A claim used for mapping identity provider groups to LXD groups.
 	"oidc.groups.claim": {},
 	// OVN networking global keys.
+
+	// lxdmeta:generate(entities=server; group=oidc; key=oidc.email.verification_claim)
+	// The claim used to check that the email of the authenticating identity has been verified.
+	// LXD will assert that the value associated with this claim is `true`, or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.
+	//
+	// The default value is `email_verified`.
+	//
+	// Some identity providers do not set a claim that corresponds to email verification (or intentionally set `email_verified` to false).
+	// Verification of this claim can be disabled by setting the value to `none`.
+	// This has security implications.
+	// An attacker may spoof an email address to attempt to authenticate to the cluster.
+	// If this happens, and an existing user exists with the same email address, the login is rejected.
+	// If there are no existing identities with the spoofed email address, the login would be allowed, and login attempts from the email owner would be rejected.
+	// You should not skip verification unless you have reviewed the email verification behavior of your configured identity provider and understand the implications.
+	//
+	// Changing this value does not re-verify existing OIDC identities.
+	// When an existing identity authenticates with an access token that does not contain the configured claim, the claim is not checked.
+	// If verification was previously skipped, review existing OIDC identities and delete any that should not be trusted.
+	//
+	// ---
+	//  type: string
+	//  scope: global
+	//  shortdesc: Claim to inspect for email verification.
+	//  defaultdesc: `email_verified`
+	"oidc.email.verification_claim": {},
 
 	// lxdmeta:generate(entities=server; group=miscellaneous; key=network.ovn.integration_bridge)
 	//

@@ -2,16 +2,20 @@ package openvswitch
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/canonical/lxd/lxd/linux"
 	"github.com/canonical/lxd/shared"
+	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/dnsutil"
 )
 
@@ -496,22 +500,97 @@ func (o *OVN) LogicalRouterRouteAdd(routerName OVNRouter, mayExist bool, routes 
 	return nil
 }
 
-// LogicalRouterRouteDelete deletes a static route from the logical router.
-func (o *OVN) LogicalRouterRouteDelete(routerName OVNRouter, prefixes ...net.IPNet) error {
-	args := []string{}
+// logicalRouterRouteMatches checks if an existing static route is the one described by route.
+// The next hop and port are only compared when set in route.
+func logicalRouterRouteMatches(ipPrefix string, nextHop string, outputPort string, route OVNRouterRoute) bool {
+	// Normal CIDR entry or IP-only entry.
+	if ipPrefix != route.Prefix.String() {
+		ones, bits := route.Prefix.Mask.Size()
+		if ones != bits || ipPrefix != route.Prefix.IP.String() {
+			return false
+		}
+	}
 
-	// Delete specific destination routes on router.
-	for _, prefix := range prefixes {
+	if (nextHop == "discard") != route.Discard {
+		return false
+	}
+
+	if route.NextHop != nil && !route.NextHop.Equal(net.ParseIP(nextHop)) {
+		return false
+	}
+
+	if route.Port != "" && outputPort != string(route.Port) {
+		return false
+	}
+
+	return true
+}
+
+// logicalRouterRouteUUIDsMatching returns the UUIDs of the router's static routes matching any of routes.
+// routerOutput is the router's static_routes column and routesOutput the _uuid, ip_prefix, nexthop and
+// output_port columns of the logical_router_static_route table, both listed in bare CSV format.
+func logicalRouterRouteUUIDsMatching(routerOutput string, routesOutput string, routes []OVNRouterRoute) []string {
+	routerRouteUUIDs := strings.Fields(routerOutput)
+	if len(routerRouteUUIDs) == 0 {
+		return nil
+	}
+
+	var uuids []string
+	for line := range strings.SplitSeq(strings.TrimSpace(routesOutput), "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ",")
+		if len(fields) != 4 || !slices.Contains(routerRouteUUIDs, fields[0]) {
+			continue
+		}
+
+		for _, route := range routes {
+			if logicalRouterRouteMatches(fields[1], fields[2], fields[3], route) {
+				uuids = append(uuids, fields[0])
+				break
+			}
+		}
+	}
+
+	return uuids
+}
+
+// LogicalRouterRouteDelete deletes static routes from the logical router.
+// Only the routes matching the prefix, and the next hop and port when set, are deleted, leaving other
+// routes for the same prefix alone.
+func (o *OVN) LogicalRouterRouteDelete(routerName OVNRouter, routes ...OVNRouterRoute) error {
+	if len(routes) == 0 {
+		return nil
+	}
+
+	// Get the static routes of the router. Unlike "get", "list" honors --data=bare and prints the set
+	// as space separated UUIDs (or nothing if empty).
+	routerOutput, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=static_routes", "list", "logical_router", string(routerName))
+	if err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(routerOutput) == "" {
+		return nil
+	}
+
+	routesOutput, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=_uuid,ip_prefix,nexthop,output_port", "list", "logical_router_static_route")
+	if err != nil {
+		return err
+	}
+
+	args := []string{}
+	for _, routeUUID := range logicalRouterRouteUUIDsMatching(routerOutput, routesOutput, routes) {
 		if len(args) > 0 {
 			args = append(args, "--")
 		}
 
-		args = append(args, "--if-exists", "lr-route-del", string(routerName), prefix.String())
+		args = append(args, "remove", "logical_router", string(routerName), "static_routes", routeUUID)
 	}
 
-	_, err := o.nbctl(args...)
-	if err != nil {
-		return err
+	if len(args) > 0 {
+		_, err = o.nbctl(args...)
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -1023,6 +1102,54 @@ func (o *OVN) logicalSwitchDNSRecordsDelete(switchName OVNSwitch) error {
 	}
 
 	return nil
+}
+
+// LogicalSwitchACLRules returns the ACL rules applied directly to a logical switch.
+func (o *OVN) LogicalSwitchACLRules(switchName OVNSwitch) ([]OVNACLRule, error) {
+	output, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=_uuid", "find", "logical_switch", "name="+string(switchName))
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(output) == "" {
+		return nil, api.StatusErrorf(http.StatusNotFound, "Logical switch %q not found", switchName)
+	}
+
+	output, err = o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=direction,action,priority,match,log,name", "find", "acl",
+		fmt.Sprintf("external_ids:%s=%s", ovnExtIDLXDSwitch, string(switchName)),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	r := csv.NewReader(strings.NewReader(output))
+	records, err := r.ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("Failed parsing ACL rules for logical switch %q: %w", switchName, err)
+	}
+
+	rules := make([]OVNACLRule, 0, len(records))
+	for _, record := range records {
+		if len(record) != 6 {
+			return nil, fmt.Errorf("Unexpected column count %d in ACL rule output for logical switch %q", len(record), switchName)
+		}
+
+		priority, err := strconv.Atoi(record[2])
+		if err != nil {
+			return nil, fmt.Errorf("Failed parsing ACL rule priority %q for logical switch %q: %w", record[2], switchName, err)
+		}
+
+		rules = append(rules, OVNACLRule{
+			Direction: record[0],
+			Action:    record[1],
+			Priority:  priority,
+			Match:     record[3],
+			Log:       record[4] == "true",
+			LogName:   record[5],
+		})
+	}
+
+	return rules, nil
 }
 
 // LogicalSwitchSetACLRules applies a set of rules to the specified logical switch. Any existing rules are removed.
@@ -1686,6 +1813,24 @@ func (o *OVN) PortGroupListByProject(projectID int64) ([]OVNPortGroup, error) {
 	return portGroups, nil
 }
 
+// PortGroupMemberUUIDs returns the logical switch port UUIDs belonging to the specified port group.
+func (o *OVN) PortGroupMemberUUIDs(portGroupName OVNPortGroup) ([]OVNSwitchPortUUID, error) {
+	output, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=ports", "find", "port_group",
+		"name="+string(portGroupName),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	fields := strings.Fields(output)
+	ports := make([]OVNSwitchPortUUID, 0, len(fields))
+	for _, field := range fields {
+		ports = append(ports, OVNSwitchPortUUID(field))
+	}
+
+	return ports, nil
+}
+
 // PortGroupMemberChange adds/removes logical switch ports (by UUID) to/from existing port groups.
 func (o *OVN) PortGroupMemberChange(addMembers map[OVNPortGroup][]OVNSwitchPortUUID, removeMembers map[OVNPortGroup][]OVNSwitchPortUUID) error {
 	args := []string{}
@@ -1738,6 +1883,78 @@ func (o *OVN) PortGroupSetACLRules(portGroupName OVNPortGroup, matchReplace map[
 	return nil
 }
 
+// UpdatePortGroupACLRulesFunc updates in place the ACL rules of a port group that the update function changes.
+// The update function returns whether it changed the rule. All updates are applied in a single transaction.
+// Returns the number of rules updated.
+func (o *OVN) UpdatePortGroupACLRulesFunc(portGroupName OVNPortGroup, update func(rule *OVNACLRule) bool) (int, error) {
+	output, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=_uuid,direction,action,priority,match", "find", "acl",
+		fmt.Sprintf("external_ids:%s=%s", ovnExtIDLXDPortGroup, string(portGroupName)),
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	r := csv.NewReader(strings.NewReader(output))
+	records, err := r.ReadAll()
+	if err != nil {
+		return 0, fmt.Errorf("Failed parsing ACL rules for port group %q: %w", portGroupName, err)
+	}
+
+	var args []string
+	updated := 0
+
+	for _, record := range records {
+		if len(record) != 5 {
+			return 0, fmt.Errorf("Unexpected column count %d in ACL rule output for port group %q", len(record), portGroupName)
+		}
+
+		priority, err := strconv.Atoi(record[3])
+		if err != nil {
+			return 0, fmt.Errorf("Failed parsing ACL rule priority %q for port group %q: %w", record[3], portGroupName, err)
+		}
+
+		rule := OVNACLRule{
+			Direction: record[1],
+			Action:    record[2],
+			Priority:  priority,
+			Match:     record[4],
+		}
+
+		if !update(&rule) {
+			continue
+		}
+
+		if len(args) > 0 {
+			args = append(args, "--")
+		}
+
+		// The log settings are not updated.
+		args = append(args, "set", "acl", record[0],
+			"direction="+rule.Direction,
+			"action="+rule.Action,
+			"priority="+strconv.Itoa(rule.Priority),
+			"match="+strconv.Quote(rule.Match),
+		)
+
+		if rule.Direction == "from-lport" {
+			args = append(args, "options:apply-after-lb=true")
+		} else {
+			args = append(args, "options={}")
+		}
+
+		updated++
+	}
+
+	if updated > 0 {
+		_, err = o.nbctl(args...)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	return updated, nil
+}
+
 // aclRuleAddAppendArgs adds the commands to args that add the provided ACL rules to the specified OVN entity.
 // Returns args with the ACL rule add commands added to it.
 func (o *OVN) aclRuleAddAppendArgs(args []string, entityTable string, entityName string, externalIDs map[string]string, matchReplace map[string]string, aclRules ...OVNACLRule) []string {
@@ -1758,6 +1975,10 @@ func (o *OVN) aclRuleAddAppendArgs(args []string, entityTable string, entityName
 			"priority="+strconv.Itoa(rule.Priority),
 			"match="+strconv.Quote(rule.Match),
 		)
+
+		if rule.Direction == "from-lport" {
+			args = append(args, "options:apply-after-lb=true")
+		}
 
 		if rule.Log {
 			args = append(args, "log=true")
@@ -2120,6 +2341,17 @@ func (o *OVN) AddressSetRemove(addressSetPrefix OVNAddressSet, addresses ...net.
 	return nil
 }
 
+// AddressSetAddresses returns the addresses of the address set "<addressSetPrefix>_ip<ipVersion>".
+// Returns an empty list if the address set doesn't exist.
+func (o *OVN) AddressSetAddresses(addressSetPrefix OVNAddressSet, ipVersion uint) ([]string, error) {
+	output, err := o.nbctl("--format=csv", "--no-headings", "--data=bare", "--columns=addresses", "find", "address_set", fmt.Sprintf("name=%s_ip%d", addressSetPrefix, ipVersion))
+	if err != nil {
+		return nil, err
+	}
+
+	return strings.Fields(strings.ReplaceAll(output, `"`, "")), nil
+}
+
 // AddressSetDelete deletes address sets for IP versions 4 and 6 in the format "<addressSetPrefix>_ip<IP version>".
 func (o *OVN) AddressSetDelete(addressSetPrefix OVNAddressSet) error {
 	_, err := o.nbctl(
@@ -2156,6 +2388,11 @@ func (o *OVN) LogicalRouterRoutes(routerName OVNRouter) ([]OVNRouterRoute, error
 		return nil, err
 	}
 
+	return logicalRouterRoutesParse(output)
+}
+
+// logicalRouterRoutesParse parses the output of "lr-route-list" into the routes of the main route table.
+func logicalRouterRoutesParse(output string) ([]OVNRouterRoute, error) {
 	lines := shared.SplitNTrimSpace(strings.TrimSpace(output), "\n", -1, true)
 	routes := make([]OVNRouterRoute, 0, len(lines))
 
@@ -2208,7 +2445,13 @@ func (o *OVN) LogicalRouterRoutes(routerName OVNRouter) ([]OVNRouterRoute, error
 		}
 
 		route.Prefix = *prefix
-		route.NextHop = net.ParseIP(fields[1])
+
+		// E.g. "10.97.31.0/24 discard dst-ip"
+		if fields[1] == "discard" {
+			route.Discard = true
+		} else {
+			route.NextHop = net.ParseIP(fields[1])
+		}
 
 		if fieldsLen > 3 {
 			route.Port = OVNRouterPort(fields[3])

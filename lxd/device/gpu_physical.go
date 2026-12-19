@@ -208,11 +208,9 @@ func (d *gpuPhysical) startCDIDevices(configDevices cdi.ConfigDevices, runConf *
 	}
 
 	// Create the devices directory if missing.
-	if !shared.PathExists(d.inst.DevicesPath()) {
-		err := os.Mkdir(d.inst.DevicesPath(), 0711)
-		if err != nil {
-			return err
-		}
+	err = createDevicesDir(d.inst)
+	if err != nil {
+		return err
 	}
 
 	for _, conf := range configDevices.BindMounts {
@@ -346,11 +344,11 @@ func (d *gpuPhysical) startCDIDevices(configDevices cdi.ConfigDevices, runConf *
 }
 
 func (d *gpuPhysical) generateCDIHooksFilePath() string {
-	return filepath.Join(d.inst.DevicesPath(), d.name+cdi.CDIHooksFileSuffix)
+	return filepath.Join(d.inst.DevicesPath(), deviceConfig.FileName(d.name)+cdi.CDIHooksFileSuffix)
 }
 
 func (d *gpuPhysical) generateCDIConfigDevicesFilePath() string {
-	return filepath.Join(d.inst.DevicesPath(), d.name+cdi.CDIConfigDevicesFileSuffix)
+	return filepath.Join(d.inst.DevicesPath(), deviceConfig.FileName(d.name)+cdi.CDIConfigDevicesFileSuffix)
 }
 
 // startContainer detects the requested GPU devices and sets up unix-char devices.
@@ -490,7 +488,7 @@ func (d *gpuPhysical) startContainer() (*deviceConfig.RunConfig, error) {
 			}
 
 			for _, dev := range nvidiaDevices {
-				prefix := deviceJoinPath("unix", d.name)
+				prefix := unixDeviceFilePrefix("unix", d.name)
 				if UnixDeviceExists(d.inst.DevicesPath(), prefix, dev.path) {
 					continue
 				}

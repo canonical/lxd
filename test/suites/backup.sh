@@ -229,7 +229,6 @@ EOF
     lxc exec c1 --project test -- hostname
 
     # Test recover after pool DB config deletion too.
-    poolConfigBefore=$(lxd sql global --format csv "SELECT key,value FROM storage_pools_config JOIN storage_pools ON storage_pools.id = storage_pools_config.storage_pool_id WHERE storage_pools.name = '${poolName}' ORDER BY key")
     poolSource=$(lxc storage get "${poolName}" source)
     poolExtraConfig=""
 
@@ -268,17 +267,13 @@ yes
 yes
 EOF
 
-    # Check recovered pool config (from instance backup file) matches what originally was there.
+    # Check recovered pool config matches the user supplied config.
+    # The instance backup file does not contain the pool config, so it cannot be used to restore it.
     lxc storage show "${poolName}"
-    poolConfigAfter=$(lxd sql global --format csv "SELECT key,value FROM storage_pools_config JOIN storage_pools ON storage_pools.id = storage_pools_config.storage_pool_id WHERE storage_pools.name = '${poolName}' ORDER BY key")
-    echo "Before:"
-    echo "${poolConfigBefore}"
-
-    echo "After:"
-    echo "${poolConfigAfter}"
-
-    [ "${poolConfigBefore}" = "${poolConfigAfter}" ]
-    lxc storage show "${poolName}"
+    [ "$(lxc storage get "${poolName}" source)" = "${poolSource}" ]
+    for poolConfig in ${poolExtraConfig}; do
+      [ "$(lxc storage get "${poolName}" "${poolConfig%%=*}")" = "${poolConfig#*=}" ]
+    done
 
     lxc info c1 | grep snap0
     lxc exec c1 --project test -- ls
@@ -429,9 +424,129 @@ _backup_import_with_project() {
       grep -qF 'Subvolume path "../../../../etc/cron.d" must be within the volume' <<< "${import_err}"
       ! lxc info custom || false
 
-      rm -rf "${tamper_dir}" "${LXD_DIR}/c1-repacked-optimized.tar.gz" "${LXD_DIR}/c1-traversal-optimized.tar.gz"
+      sub_test "Reject a BTRFS optimized backup whose stream leaves a symlink instead of a subvolume"
+
+      # A send stream is a list of filesystem operations chosen by its author. Craft one that creates
+      # a subvolume and also a symlink next to it, pointing at another instance. The symlink sorts
+      # first in the receive directory and must not be taken as the received subvolume.
+      vol_prefix=""
+      if [ "${project}" != "default" ]; then
+        vol_prefix="${project}_"
+      fi
+
+      symlink_target="${LXD_DIR}/storage-pools/${pool}/containers/${vol_prefix}c2"
+      [ -d "${symlink_target}" ]
+      sed -i 's|^- path: ../../../../etc/cron.d$|- path: /|' "${tamper_dir}/backup/optimized_header.yaml"
+      python3 - "${symlink_target}" > "${tamper_dir}/backup/container.bin" << 'EOF'
+import struct
+import sys
+import uuid
+
+
+def crc32c(data):
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc
+
+
+def tlv(attr, value):
+    return struct.pack("<HH", attr, len(value)) + value
+
+
+def cmd(kind, attrs):
+    payload = b"".join(attrs)
+    crc = crc32c(struct.pack("<IHI", len(payload), kind, 0) + payload)
+    return struct.pack("<IHI", len(payload), kind, crc) + payload
+
+
+stream = b"btrfs-stream\0" + struct.pack("<I", 1)
+# BTRFS_SEND_C_SUBVOL with PATH, UUID and CTRANSID.
+stream += cmd(1, [tlv(15, b"subvol"), tlv(1, uuid.uuid4().bytes), tlv(2, struct.pack("<Q", 1))])
+# BTRFS_SEND_C_SYMLINK with PATH, INO and PATH_LINK, placed next to the subvolume.
+stream += cmd(8, [tlv(15, b"../a"), tlv(3, struct.pack("<Q", 257)), tlv(17, sys.argv[1].encode())])
+# BTRFS_SEND_C_END.
+stream += cmd(21, [])
+sys.stdout.buffer.write(stream)
+EOF
+      tar -czf "${LXD_DIR}/c1-symlink-optimized.tar.gz" -C "${tamper_dir}" backup
+      import_err="$(! lxc import "${LXD_DIR}/c1-symlink-optimized.tar.gz" 2>&1 || false)"
+      grep -qF 'Invalid received subvolume' <<< "${import_err}"
+      ! lxc info c1 || false
+      [ ! -L "${LXD_DIR}/storage-pools/${pool}/containers/${vol_prefix}c1" ]
+      [ ! -e "${LXD_DIR}/storage-pools/${pool}/containers/${vol_prefix}c1" ]
+
+      rm -rf "${tamper_dir}" "${LXD_DIR}/c1-repacked-optimized.tar.gz" "${LXD_DIR}/c1-traversal-optimized.tar.gz" "${LXD_DIR}/c1-symlink-optimized.tar.gz"
+
+      sub_test "Reset owner and mode of instance subvolumes received from a BTRFS optimized backup"
+
+      # The send stream carries the owner and mode of the subvolume root. An imported instance must
+      # not keep them, as the instance directory would then be reachable by host users.
+      lxc init testimage cowned -d "${SMALL_ROOT_DISK}"
+      cowned_path="${LXD_DIR}/storage-pools/${pool}/containers/${vol_prefix}cowned"
+      cowned_snap_path="${LXD_DIR}/storage-pools/${pool}/containers-snapshots/${vol_prefix}cowned/snap0"
+      chown 1000:1000 "${cowned_path}"
+      chmod 0755 "${cowned_path}"
+      lxc snapshot cowned snap0
+      [ "$(stat -c %u:%g "${cowned_snap_path}")" = "1000:1000" ]
+      lxc export cowned "${LXD_DIR}/cowned-optimized.tar.gz" --optimized-storage
+      lxc delete cowned
+
+      lxc import "${LXD_DIR}/cowned-optimized.tar.gz"
+      [ "$(stat -c %u:%g:%a "${cowned_path}")" = "0:0:100" ]
+      [ "$(stat -c %u:%g:%a "${cowned_snap_path}")" = "0:0:100" ]
+      lxc delete cowned
+      rm "${LXD_DIR}/cowned-optimized.tar.gz"
     fi
   fi
+
+  # Special files, symlinks and hard links in the metadata area must be rejected on import.
+  mkdir "${LXD_DIR}/special"
+  tar -xzf "${LXD_DIR}/c1.tar.gz" -C "${LXD_DIR}/special"
+  mkfifo "${LXD_DIR}/special/backup/container/pipe"
+  tar -czf "${LXD_DIR}/c1-special.tar.gz" -C "${LXD_DIR}/special" backup
+
+  OUTPUT="$(! timeout 60 lxc import "${LXD_DIR}/c1-special.tar.gz" c1-special 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "special file in the instance metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c1-special || false
+  rm -rf "${LXD_DIR}/special" "${LXD_DIR}/c1-special.tar.gz"
+
+  mkdir "${LXD_DIR}/symlink"
+  tar -xzf "${LXD_DIR}/c1.tar.gz" -C "${LXD_DIR}/symlink"
+  mkdir -p "${LXD_DIR}/symlink/backup/container/templates"
+  ln -s /etc/shadow "${LXD_DIR}/symlink/backup/container/templates/shadow.tpl"
+  tar -czf "${LXD_DIR}/c1-symlink.tar.gz" -C "${LXD_DIR}/symlink" backup
+
+  OUTPUT="$(! timeout 60 lxc import "${LXD_DIR}/c1-symlink.tar.gz" c1-symlink 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "symlink in the instance metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c1-symlink || false
+  rm -rf "${LXD_DIR}/symlink" "${LXD_DIR}/c1-symlink.tar.gz"
+
+  mkdir "${LXD_DIR}/hardlink"
+  tar -xzf "${LXD_DIR}/c1.tar.gz" -C "${LXD_DIR}/hardlink"
+  mkdir -p "${LXD_DIR}/hardlink/backup/container/templates"
+  touch "${LXD_DIR}/hardlink/backup/container/rootfs/guestfile"
+  ln "${LXD_DIR}/hardlink/backup/container/rootfs/guestfile" "${LXD_DIR}/hardlink/backup/container/templates/linked.tpl"
+  tar -czf "${LXD_DIR}/c1-hardlink.tar.gz" -C "${LXD_DIR}/hardlink" backup
+
+  OUTPUT="$(! timeout 60 lxc import "${LXD_DIR}/c1-hardlink.tar.gz" c1-hardlink 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "hard link in the instance metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c1-hardlink || false
+  rm -rf "${LXD_DIR}/hardlink" "${LXD_DIR}/c1-hardlink.tar.gz"
 
   # with snapshots
 
@@ -443,6 +558,22 @@ _backup_import_with_project() {
   old_snap0_uuid="$(lxc storage volume get "${pool}" container/c2/snap0-with_underscore volatile.uuid)"
   lxc export c2 "${LXD_DIR}/c2.tar.gz"
   lxc delete --force c2
+
+  # Disallowed entries hidden inside a snapshot's metadata area must also be rejected on import.
+  mkdir "${LXD_DIR}/snap-symlink"
+  tar -xzf "${LXD_DIR}/c2.tar.gz" -C "${LXD_DIR}/snap-symlink"
+  mkdir -p "${LXD_DIR}/snap-symlink/backup/snapshots/snap0-with_underscore/templates"
+  ln -s /etc/shadow "${LXD_DIR}/snap-symlink/backup/snapshots/snap0-with_underscore/templates/shadow.tpl"
+  tar -czf "${LXD_DIR}/c2-snap-symlink.tar.gz" -C "${LXD_DIR}/snap-symlink" backup
+
+  OUTPUT="$(! timeout 60 lxc import "${LXD_DIR}/c2-snap-symlink.tar.gz" c2-snap-symlink 2>&1 || false)"
+  if ! echo "${OUTPUT}" | grep -F "disallowed entries" ; then
+    echo "symlink in snapshot metadata was not rejected on import"
+    false
+  fi
+
+  ! lxc info c2-snap-symlink || false
+  rm -rf "${LXD_DIR}/snap-symlink" "${LXD_DIR}/c2-snap-symlink.tar.gz"
 
   lxc import "${LXD_DIR}/c2.tar.gz"
   lxc import "${LXD_DIR}/c2.tar.gz" c3
@@ -551,6 +682,20 @@ _backup_import_with_project() {
   # Specify pool explicitly
   lxc import "${LXD_DIR}/c3.tar.gz" -s pool_2
 
+  sub_test "Refuse importing a backup onto an existing instance on another pool"
+  local c3_dir="c3"
+  if [ "${project}" != "default" ]; then
+    c3_dir="${project}_c3"
+  fi
+
+  [ "$(readlink -e "${LXD_DIR}/containers/${c3_dir}")" = "${LXD_DIR}/storage-pools/pool_2/containers/${c3_dir}" ]
+  local import_err
+  import_err="$(! lxc import --quiet "${LXD_DIR}/c3.tar.gz" -s "${default_pool}" 2>&1 || echo fail)"
+  echo "${import_err}"
+  [ "$(tail -1 <<< "${import_err}")" = 'Error: Instance "c3" already exists' ]
+  [ "$(readlink -e "${LXD_DIR}/containers/${c3_dir}")" = "${LXD_DIR}/storage-pools/pool_2/containers/${c3_dir}" ]
+  [ -f "${LXD_DIR}/containers/${c3_dir}/backup.yaml" ]
+
   lxc delete c3
 
   # Reset default storage pool
@@ -568,6 +713,143 @@ _backup_import_with_project() {
     lxc project delete "$project"
     lxc project delete "$project-b"
   fi
+}
+
+test_backup_import_device_node() {
+  local pool lxd_backend tmpDir mode kind out
+  local -a modes exportFlags
+
+  pool="lxdtest-$(basename "${LXD_DIR}")"
+  lxd_backend="$(storage_backend "${LXD_DIR}")"
+  tmpDir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+
+  ensure_import_testimage
+
+  modes=("non-optimized")
+  if storage_backend_optimized_backup "${lxd_backend}"; then
+    modes+=("optimized")
+  fi
+
+  # Device nodes are created from within a privileged container, in both its root disk and an attached custom volume.
+  lxc init testimage c1 -d "${SMALL_ROOT_DISK}" -c security.privileged=true
+  lxc storage volume create "${pool}" vol1 size=1MiB
+  lxc storage volume attach "${pool}" vol1 c1 /mnt
+
+  lxc start c1
+  lxc exec c1 -- mknod /root/devnode c 1 3
+  lxc exec c1 -- mknod /mnt/devnode c 1 3
+  lxc stop -f c1
+
+  # Export the volumes with the device nodes present in the main volume.
+  for mode in "${modes[@]}"; do
+    exportFlags=(--compression none)
+    if [ "${mode}" = "optimized" ]; then
+      exportFlags+=(--optimized-storage)
+    fi
+
+    lxc export c1 "${tmpDir}/c1-main-${mode}.tar" --instance-only "${exportFlags[@]}"
+    lxc storage volume export "${pool}" vol1 "${tmpDir}/vol1-main-${mode}.tar" --volume-only "${exportFlags[@]}"
+  done
+
+  # Snapshot the volumes then remove the device nodes so that they are only present in the snapshots.
+  # Add overlay whiteouts (0:0 character devices), which are allowed, in place of the device nodes.
+  lxc snapshot c1 snap0
+  lxc storage volume snapshot "${pool}" vol1 snap0
+  lxc start c1
+  lxc exec c1 -- rm /root/devnode /mnt/devnode
+  lxc exec c1 -- mknod /root/whiteout c 0 0
+  lxc exec c1 -- mknod /mnt/whiteout c 0 0
+  lxc stop -f c1
+
+  for mode in "${modes[@]}"; do
+    exportFlags=(--compression none)
+    if [ "${mode}" = "optimized" ]; then
+      exportFlags+=(--optimized-storage)
+    fi
+
+    lxc export c1 "${tmpDir}/c1-snapshot-${mode}.tar" "${exportFlags[@]}"
+    lxc storage volume export "${pool}" vol1 "${tmpDir}/vol1-snapshot-${mode}.tar" "${exportFlags[@]}"
+    lxc export c1 "${tmpDir}/c1-clean-${mode}.tar" --instance-only "${exportFlags[@]}"
+    lxc storage volume export "${pool}" vol1 "${tmpDir}/vol1-clean-${mode}.tar" --volume-only "${exportFlags[@]}"
+  done
+
+  for mode in "${modes[@]}"; do
+    for kind in main snapshot; do
+      sub_test "Reject importing a ${mode} instance backup containing a device node in the ${kind} volume"
+      if out="$(lxc import "${tmpDir}/c1-${kind}-${mode}.tar" c2 2>&1)"; then
+        echo "ERROR: Importing a ${mode} instance backup with a device node in the ${kind} volume unexpectedly succeeded" >&2
+        exit 1
+      fi
+
+      # When using btrfs or zfs optimized storage, the device node is not caught until the
+      # subsequent security scan, so the error message is from the scan, not apparmor.
+      backup_import_err="Cannot mknod: Operation not permitted"
+      if storage_backend_optimized_backup "$lxd_backend" && [ "${mode}" = "optimized" ]; then
+        backup_import_err='Untrusted file tree contains device node'
+      fi
+
+      echo "${out}" | grep -F "${backup_import_err}"
+      if lxc info c2 > /dev/null 2>&1; then
+        echo "ERROR: Instance c2 unexpectedly exists after a rejected import" >&2
+        exit 1
+      fi
+
+      sub_test "Reject importing a ${mode} custom volume backup containing a device node in the ${kind} volume"
+      if out="$(lxc storage volume import "${pool}" "${tmpDir}/vol1-${kind}-${mode}.tar" vol2 2>&1)"; then
+        echo "ERROR: Importing a ${mode} custom volume backup with a device node in the ${kind} volume unexpectedly succeeded" >&2
+        exit 1
+      fi
+
+      echo "${out}" | grep -F "${backup_import_err}"
+      if lxc storage volume show "${pool}" vol2 > /dev/null 2>&1; then
+        echo "ERROR: Custom volume vol2 unexpectedly exists after a rejected import" >&2
+        exit 1
+      fi
+    done
+
+    sub_test "Import ${mode} backups containing whiteouts but no device nodes"
+    lxc import "${tmpDir}/c1-clean-${mode}.tar" c2
+    lxc query "/1.0/instances/c2/files?path=/root" | jq --exit-status 'any(. == "whiteout")'
+    lxc delete c2
+    lxc storage volume import "${pool}" "${tmpDir}/vol1-clean-${mode}.tar" vol2
+
+    # Check the whiteout in the imported custom volume from a temporary instance.
+    lxc init testimage c3 -d "${SMALL_ROOT_DISK}"
+    lxc storage volume attach "${pool}" vol2 c3 /mnt
+    lxc start c3
+    [ "$(lxc exec c3 -- stat -c '%F %t:%T' /mnt/whiteout)" = "character special file 0:0" ]
+    lxc delete -f c3
+    lxc storage volume delete "${pool}" vol2
+  done
+
+  sub_test "Non-optimized custom volume backup transform preserves symlinks and hardlinks across regex snapshot names"
+  lxc storage volume create "${pool}" vol-transform size=1MiB
+  lxc storage volume attach "${pool}" vol-transform c1 /mnt-transform
+  lxc start c1
+  lxc exec c1 -- mkdir -p /mnt-transform/sub
+  lxc exec c1 -- sh -c 'printf hello > /mnt-transform/file.txt && ln /mnt-transform/file.txt /mnt-transform/sub/hardlink.txt'
+  lxc exec c1 -- ln -s "backup/volume-snapshots/v1.0/untouched" /mnt-transform/sym-snap
+  lxc exec c1 -- ln -s "backup/volume/untouched" /mnt-transform/sym-main
+  lxc stop -f c1
+
+  lxc storage volume snapshot "${pool}" vol-transform "v1.0"
+  lxc storage volume export "${pool}" vol-transform "${tmpDir}/vol-transform.tar" --compression none
+  lxc storage volume import "${pool}" "${tmpDir}/vol-transform.tar" vol-transform-restored
+
+  lxc storage volume attach "${pool}" vol-transform-restored c1 /mnt-restored
+  lxc start c1
+  [ "$(lxc exec c1 -- readlink /mnt-restored/sym-snap)" = "backup/volume-snapshots/v1.0/untouched" ]
+  [ "$(lxc exec c1 -- readlink /mnt-restored/sym-main)" = "backup/volume/untouched" ]
+  [ "$(lxc exec c1 -- stat -c '%i' /mnt-restored/file.txt)" = "$(lxc exec c1 -- stat -c '%i' /mnt-restored/sub/hardlink.txt)" ]
+  lxc stop -f c1
+  lxc storage volume detach "${pool}" vol-transform c1
+  lxc storage volume detach "${pool}" vol-transform-restored c1
+  lxc storage volume delete "${pool}" vol-transform
+  lxc storage volume delete "${pool}" vol-transform-restored
+
+  lxc delete c1
+  lxc storage volume delete "${pool}" vol1
+  rm -rf "${tmpDir}"
 }
 
 test_backup_export() {
@@ -1026,10 +1308,19 @@ test_backup_volume_expiry() {
   # Create custom volume.
   lxc storage volume create "${poolName}" vol1 size=32MiB
 
+  # Check that a volume backup refuses an unknown compression argument.
+  local output
+  if output="$(CLIENT_DEBUG="" SHELL_TRACING="" lxc query --request POST --data '{"compression_algorithm":"gzip --keep"}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups 2>&1)"; then
+    echo "ERROR: Volume backup accepted an unknown compression argument" >&2
+    exit 1
+  fi
+
+  echo "${output}" | grep -F 'Invalid compression argument "--keep"'
+
   # Create storage volume backups using the API directly.
   # The first one is created with an expiry date, the second one never expires.
-  lxc query -X POST -d '{"expires_at":"2023-07-17T00:00:00Z"}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups
-  lxc query -X POST -d '{}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups
+  lxc query -X POST --wait -d '{"expires_at":"2023-07-17T00:00:00Z"}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups
+  lxc query -X POST --wait -d '{}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups
 
   # Check that both backups are listed.
   lxc query /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups | jq --exit-status 'length == 2'
@@ -1081,6 +1372,67 @@ EOF
     # Remove recovered instance.
     lxc delete c2
   )
+}
+
+test_backup_volume_import_optimized_size() {
+  local lxd_backend
+  lxd_backend=$(storage_backend "$LXD_DIR")
+  if [ "${lxd_backend}" != "zfs" ] && [ "${lxd_backend}" != "btrfs" ]; then
+    export TEST_UNMET_REQUIREMENT="Requires a storage driver with optimized volume backups (zfs or btrfs)"
+    return 0
+  fi
+
+  local pool tamper_dir
+  pool="lxdtest-$(basename "${LXD_DIR}")"
+  tamper_dir="${LXD_DIR}/volume-tamper"
+
+  lxc storage volume create "${pool}" vol1 --type=block size=20MiB
+  lxc storage volume export "${pool}" vol1 "${LXD_DIR}/vol1.tar.gz" --volume-only --optimized-storage
+  lxc storage volume delete "${pool}" vol1
+
+  # Declare a smaller size than the volume in the backup has.
+  mkdir "${tamper_dir}"
+  tar --warning=no-timestamp -xzf "${LXD_DIR}/vol1.tar.gz" -C "${tamper_dir}"
+  sed -i 's/size: 20MiB$/size: 1MiB/' "${tamper_dir}/backup/index.yaml"
+  grep -qF 'size: 1MiB' "${tamper_dir}/backup/index.yaml"
+  tar -czf "${LXD_DIR}/vol1-tampered.tar.gz" -C "${tamper_dir}" backup
+
+  sub_test "Optimized volume import refuses a volume larger than its declared size"
+  if lxc storage volume import "${pool}" "${LXD_DIR}/vol1-tampered.tar.gz" vol1; then
+    echo "ERROR: Import of a volume larger than its declared size succeeded"
+    exit 1
+  fi
+
+  ! lxc storage volume show "${pool}" vol1 || false
+
+  rm -rf "${tamper_dir}" "${LXD_DIR}/vol1.tar.gz" "${LXD_DIR}/vol1-tampered.tar.gz"
+
+  # Also check custom filesystem volumes whose real data exceeds the tampered size.
+  ensure_import_testimage
+  lxc storage volume create "${pool}" vol-fs --type=filesystem size=20MiB
+  lxc launch testimage c-vol-fs
+  lxc storage volume attach "${pool}" vol-fs c-vol-fs /mnt
+  lxc exec c-vol-fs -- dd if=/dev/urandom of=/mnt/data bs=1M count=10
+  lxc storage volume detach "${pool}" vol-fs c-vol-fs
+  lxc delete -f c-vol-fs
+  lxc storage volume export "${pool}" vol-fs "${LXD_DIR}/vol-fs.tar.gz" --volume-only --optimized-storage
+  lxc storage volume delete "${pool}" vol-fs
+
+  mkdir "${tamper_dir}"
+  tar --warning=no-timestamp -xzf "${LXD_DIR}/vol-fs.tar.gz" -C "${tamper_dir}"
+  sed -i 's/size: 20MiB$/size: 1MiB/' "${tamper_dir}/backup/index.yaml"
+  grep -qF 'size: 1MiB' "${tamper_dir}/backup/index.yaml"
+  tar -czf "${LXD_DIR}/vol-fs-tampered.tar.gz" -C "${tamper_dir}" backup
+
+  sub_test "Optimized filesystem volume import refuses a volume larger than its declared size"
+  if lxc storage volume import "${pool}" "${LXD_DIR}/vol-fs-tampered.tar.gz" vol-fs; then
+    echo "ERROR: Import of a filesystem volume larger than its declared size succeeded"
+    exit 1
+  fi
+
+  ! lxc storage volume show "${pool}" vol-fs || false
+
+  rm -rf "${tamper_dir}" "${LXD_DIR}/vol-fs.tar.gz" "${LXD_DIR}/vol-fs-tampered.tar.gz"
 }
 
 test_backup_export_import_instance_only() {
@@ -1184,6 +1536,88 @@ test_backup_metadata() {
   rm -rf "${tmpDir}/backup" "${tmpDir}/vol1.tar.gz"
   lxc storage volume delete "${poolName}" vol1
 
+  rmdir "${tmpDir}"
+}
+
+# _assert_backup_file_has_no_pool_config checks that the given pool is present in the backup metadata file
+# but does not contain any configuration. The root argument is the yq path of the backup config within the
+# file (empty for backup.yaml, ".config" for index.yaml). Both the current (pools) and old (pool) formats are checked.
+_assert_backup_file_has_no_pool_config() {
+  local file="${1}"
+  local root="${2}"
+  local pool="${3}"
+  local sentinel="${4}"
+  local pool_selector="((${root}.pools // [])[], ${root}.pool) | select(. != null)"
+  local key
+
+  cat "${file}"
+
+  # The pool itself must still be listed.
+  yq --exit-status "[${pool_selector} | select(.name == \"${pool}\")] | length == 1" < "${file}"
+  yq --exit-status "${pool_selector} | select(.name == \"${pool}\") | .driver == \"$(storage_backend "${LXD_DIR}")\"" < "${file}"
+
+  # The pool must not carry any configuration.
+  yq --exit-status "${pool_selector} | select(.name == \"${pool}\") | (.config // {}) | length == 0" < "${file}"
+
+  # None of the keys of the actual pool configuration must be present.
+  for key in $(lxc query "/1.0/storage-pools/${pool}" | jq --exit-status --raw-output '.config | keys[]'); do
+    yq --exit-status "${pool_selector} | select(.name == \"${pool}\") | (.config // {}) | has(\"${key}\") | not" < "${file}"
+  done
+
+  # The pool's sentinel configuration value must not appear anywhere in the file.
+  if grep -F -- "${sentinel}" "${file}"; then
+    echo "ERROR: Backup metadata file ${file} contains storage pool configuration"
+    exit 1
+  fi
+}
+
+test_backup_metadata_pool_config() {
+  ensure_import_testimage
+
+  local poolName
+  poolName="lxdtest-$(basename "${LXD_DIR}")"
+
+  # Set a recognizable value in the pool configuration so its presence can be detected anywhere in the backup files.
+  local sentinel="backup-pool-config-sentinel-$$"
+  lxc storage set "${poolName}" user.backup-test="${sentinel}"
+  lxc query "/1.0/storage-pools/${poolName}" | jq --exit-status '.config | length > 1'
+
+  tmpDir=$(mktemp -d -p "${TEST_DIR}" pool-config-XXX)
+
+  lxc init testimage c1 -d "${SMALL_ROOT_DISK}"
+  lxc snapshot c1
+
+  sub_test "Verify the instance's backup.yaml file does not contain pool configuration"
+  # The instance's volume must be mounted to access its backup.yaml file.
+  lxc start c1
+  _assert_backup_file_has_no_pool_config "${LXD_DIR}/containers/c1/backup.yaml" "" "${poolName}" "${sentinel}"
+  lxc stop -f c1
+
+  # The backup.yaml file is never included in export tarballs, the backup config is embedded in index.yaml instead.
+  sub_test "Verify the backup index.yaml file of the latest format does not contain pool configuration"
+  lxc export c1 "${tmpDir}/c1.tar.gz" --export-version 2
+  tar --warning=no-timestamp -xzf "${tmpDir}/c1.tar.gz" -C "${tmpDir}" --occurrence=1 backup/index.yaml
+  yq --exit-status '.config.pools | length == 1' < "${tmpDir}/backup/index.yaml"
+  _assert_backup_file_has_no_pool_config "${tmpDir}/backup/index.yaml" ".config" "${poolName}" "${sentinel}"
+
+  # Backups without pool configuration must still be importable.
+  lxc import "${tmpDir}/c1.tar.gz" c2
+  lxc delete c2
+  rm -rf "${tmpDir}/backup" "${tmpDir}/c1.tar.gz"
+
+  sub_test "Verify the backup index.yaml file of the oldest format does not contain pool configuration"
+  lxc export c1 "${tmpDir}/c1.tar.gz" --export-version 1
+  tar --warning=no-timestamp -xzf "${tmpDir}/c1.tar.gz" -C "${tmpDir}" --occurrence=1 backup/index.yaml
+  yq --exit-status '.config.pool != null' < "${tmpDir}/backup/index.yaml"
+  _assert_backup_file_has_no_pool_config "${tmpDir}/backup/index.yaml" ".config" "${poolName}" "${sentinel}"
+
+  # Backups without pool configuration must still be importable.
+  lxc import "${tmpDir}/c1.tar.gz" c2
+  lxc delete c2
+  rm -rf "${tmpDir}/backup" "${tmpDir}/c1.tar.gz"
+
+  lxc delete c1
+  lxc storage unset "${poolName}" user.backup-test
   rmdir "${tmpDir}"
 }
 

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"go.yaml.in/yaml/v2"
@@ -24,6 +25,7 @@ import (
 	"github.com/canonical/lxd/lxd/lifecycle"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project"
+	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/state"
 	storagePools "github.com/canonical/lxd/lxd/storage"
 	"github.com/canonical/lxd/lxd/task"
@@ -223,6 +225,146 @@ func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.In
 	s.Events.SendLifecycle(sourceInst.Project().Name, lifecycle.InstanceBackupCreated.Event(args.Name, b.Instance(), nil))
 
 	return nil
+}
+
+// uploadSpaceTracker tracks in-flight upload disk reservations per project so concurrent
+// uploads cannot each consume the project's full remaining disk budget.
+type uploadSpaceTracker struct {
+	mu       sync.Mutex
+	reserved map[string]int64
+}
+
+var projectUploadSpace = &uploadSpaceTracker{
+	reserved: map[string]int64{},
+}
+
+// uploadSpaceReservation represents a per-project disk space reservation held while an upload
+// is streaming or waiting to be unpacked from its temporary file.
+type uploadSpaceReservation struct {
+	tracker     *uploadSpaceTracker
+	projectName string
+	bytes       int64
+	budget      int64
+	released    bool
+}
+
+// reserve deducts any already-reserved in-flight bytes for projectName from rawBudget and
+// reserves the remaining budget for this upload. A negative rawBudget indicates no limit.
+func (t *uploadSpaceTracker) reserve(projectName string, rawBudget int64) *uploadSpaceReservation {
+	if rawBudget < 0 {
+		return &uploadSpaceReservation{budget: -1, released: true}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	avail := max(rawBudget-t.reserved[projectName], 0)
+	t.reserved[projectName] += avail
+
+	return &uploadSpaceReservation{
+		tracker:     t,
+		projectName: projectName,
+		bytes:       avail,
+		budget:      avail,
+	}
+}
+
+// Budget returns the maximum number of bytes this upload may write, or -1 if unlimited.
+func (r *uploadSpaceReservation) Budget() int64 {
+	if r == nil {
+		return -1
+	}
+
+	return r.budget
+}
+
+// Shrink lowers the reservation to actualBytes once streaming finishes, returning any unused
+// budget to concurrent uploads while keeping the temporary file's actual size accounted for.
+func (r *uploadSpaceReservation) Shrink(actualBytes int64) {
+	if r == nil || r.tracker == nil {
+		return
+	}
+
+	r.tracker.mu.Lock()
+	defer r.tracker.mu.Unlock()
+
+	if r.released {
+		return
+	}
+
+	actualBytes = max(actualBytes, 0)
+	if actualBytes < r.bytes {
+		r.tracker.reserved[r.projectName] -= r.bytes - actualBytes
+		r.bytes = actualBytes
+		if r.tracker.reserved[r.projectName] <= 0 {
+			delete(r.tracker.reserved, r.projectName)
+		}
+	}
+}
+
+// Release frees any bytes still held by this reservation. Calling Release multiple times is safe.
+func (r *uploadSpaceReservation) Release() {
+	if r == nil || r.tracker == nil {
+		return
+	}
+
+	r.tracker.mu.Lock()
+	defer r.tracker.mu.Unlock()
+
+	if r.released {
+		return
+	}
+
+	r.released = true
+	r.tracker.reserved[r.projectName] -= r.bytes
+	r.bytes = 0
+	if r.tracker.reserved[r.projectName] <= 0 {
+		delete(r.tracker.reserved, r.projectName)
+	}
+}
+
+// reserveUploadSpace computes the project's remaining disk budget and reserves it for an
+// in-flight upload. Callers must call Release on the returned reservation when the temporary
+// upload file is no longer held.
+func reserveUploadSpace(ctx context.Context, s *state.State, projectName string, poolName string) (*uploadSpaceReservation, error) {
+	rawBudget, err := uploadSpaceBudget(ctx, s, projectName, poolName)
+	if err != nil {
+		return nil, err
+	}
+
+	return projectUploadSpace.reserve(projectName, rawBudget), nil
+}
+
+// uploadQuotaWriter wraps the writer used to store uploaded data for the given project and
+// storage pool so that it cannot exceed the disk space left under the project limits, while
+// reserving that space against concurrent uploads.
+// If the pool is not known yet, the data is bounded by what any pool of the project allows.
+func uploadQuotaWriter(ctx context.Context, s *state.State, projectName string, poolName string, w io.Writer) (io.Writer, *uploadSpaceReservation, error) {
+	res, err := reserveUploadSpace(ctx, s, projectName, poolName)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return shared.NewQuotaWriter(w, res.Budget()), res, nil
+}
+
+// uploadSpaceBudget returns the disk space left under the project limits for data uploaded to the given
+// storage pool, or -1 if there is no limit. If the pool is not known yet, it is what any pool of the project allows.
+func uploadSpaceBudget(ctx context.Context, s *state.State, projectName string, poolName string) (int64, error) {
+	var budget int64
+
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		budget, err = limits.GetSpaceBudget(ctx, s.GlobalConfig, tx, projectName, poolName)
+
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("Failed getting the disk space budget of project %q: %w", projectName, err)
+	}
+
+	return budget, nil
 }
 
 // backupWriteIndex generates an index.yaml file and then writes it to the root of the backup tarball.

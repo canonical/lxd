@@ -84,12 +84,35 @@ import (
 	"github.com/canonical/lxd/shared/version"
 )
 
-// secFetchSiteForbidden defines client Sec-Fetch-Site header values that will be forbidden access.
-var secFetchSiteForbidden = []string{"cross-site", "same-site"}
+var crossOriginProtection = http.NewCrossOriginProtection()
+
+// checkCrossOriginRequest rejects cross-origin unsafe HTTP requests.
+// In addition to Go's http.CrossOriginProtection checks (Sec-Fetch-Site and Origin),
+// it rejects Sec-Fetch-Site: none on unsafe methods and browser requests that omit
+// both Sec-Fetch-Site and Origin, because legitimate browser API calls from LXD-UI
+// always send Sec-Fetch-Site: same-origin and/or a matching Origin header.
+func checkCrossOriginRequest(r *http.Request) error {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return nil
+	}
+
+	secFetchSite := r.Header.Get("Sec-Fetch-Site")
+	if secFetchSite != "" && secFetchSite != "same-origin" {
+		return errors.New("Forbidden Sec-Fetch-Site header value")
+	}
+
+	if secFetchSite == "" && r.Header.Get("Origin") == "" && isBrowserClient(r) {
+		return errors.New("Forbidden Sec-Fetch-Site header value")
+	}
+
+	return crossOriginProtection.Check(r)
+}
 
 // A Daemon can respond to requests from a shared client.
 type Daemon struct {
 	identityCache *identity.Cache
+	authConns     *authConnTracker
 	os            *sys.OS
 	db            *db.DB
 	firewall      firewall.Firewall
@@ -173,6 +196,10 @@ type Daemon struct {
 
 	// Ubuntu Pro settings
 	ubuntuPro *ubuntupro.Client
+
+	// identityCacheMu serializes identity cache refreshes, so that a refresh that read the database earlier
+	// cannot replace the result of one that read it later.
+	identityCacheMu sync.Mutex
 }
 
 // DaemonConfig holds configuration values for Daemon.
@@ -189,6 +216,7 @@ func newDaemon(config *DaemonConfig, os *sys.OS) *Daemon {
 
 	d := &Daemon{
 		identityCache:    &identity.Cache{},
+		authConns:        newAuthConnTracker(),
 		config:           config,
 		tasks:            task.NewGroup(),
 		clusterTasks:     task.NewGroup(),
@@ -283,7 +311,43 @@ func allowPermission(entityType entity.Type, entitlement auth.Entitlement, muxVa
 			// we get the project name from the query parameter.
 			// If we're checking project permissions on a project endpoint, we expect to get the project name from its path variable
 			// in the next else block.
-			entityURL = entity.ProjectURL(request.ProjectParam(r))
+			requestProject := request.ProjectParam(r)
+			entityURL = entity.ProjectURL(requestProject)
+
+			// For resource creation entitlements whose resources may be inherited from the default project,
+			// resolve and record the effective project so fine-grained authorization checks the project
+			// where the resource will actually be created.
+			var effectiveProject string
+			switch entitlement {
+			case auth.EntitlementCanCreateNetworks, auth.EntitlementCanCreateNetworkACLs:
+				effectiveProject, _, err = project.NetworkProject(s.DB.Cluster, requestProject)
+			case auth.EntitlementCanCreateNetworkZones:
+				effectiveProject, _, err = project.NetworkZoneProject(s.DB.Cluster, requestProject)
+			case auth.EntitlementCanCreateProfiles:
+				var p *api.Project
+				p, err = project.ProfileProject(s.DB.Cluster, requestProject)
+				if err == nil {
+					effectiveProject = p.Name
+				}
+
+			case auth.EntitlementCanCreateStorageVolumes:
+				effectiveProject, err = project.StorageVolumeProject(s.DB.Cluster, requestProject, dbCluster.StoragePoolVolumeTypeCustom)
+			case auth.EntitlementCanCreateStorageBuckets:
+				effectiveProject, err = project.StorageBucketProject(r.Context(), s.DB.Cluster, requestProject)
+			case auth.EntitlementCanCreateImageAliases:
+				err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+					effectiveProject, err = project.ImageProject(ctx, tx.Tx(), requestProject)
+					return err
+				})
+			}
+
+			if err != nil {
+				return response.SmartError(err)
+			}
+
+			if effectiveProject != "" {
+				request.SetContextValue(r, request.CtxEffectiveProjectName, effectiveProject)
+			}
 		} else {
 			muxValues := make([]string, 0, len(muxVars))
 			vars := mux.Vars(r)
@@ -561,43 +625,63 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (*request.
 	}
 
 	// Only remaining authentication method is mTLS, if there is no peer certificate, the caller is not authenticated.
-	if peerCertificate == nil {
-		return &request.RequestorArgs{Trusted: false}, nil
+	if peerCertificate != nil {
+		requestor, err := authenticateTLS(peerCertificate, r.URL.Path, d.endpoints.NetworkCert(), d.globalConfig.TrustCACertificates(), d.identityCache)
+		if err != nil {
+			return nil, err
+		} else if requestor != nil {
+			return requestor, nil
+		}
 	}
 
-	isMetricsRequest := func(u url.URL) bool {
-		return strings.HasPrefix(u.Path, "/1.0/metrics")
+	// Reject unauthorized.
+	return &request.RequestorArgs{Trusted: false}, nil
+}
+
+// authenticateTLS checks a client certificate against the trust store in identityCache and, if trustCACertificates is
+// true, against the CA of networkCert. It returns nil if the certificate does not authenticate the caller.
+// The path is the request URL path, because metrics certificates are only accepted on metrics API routes.
+func authenticateTLS(peerCertificate *x509.Certificate, path string, networkCert *shared.CertInfo, trustCACertificates bool, identityCache *identity.Cache) (*request.RequestorArgs, error) {
+	// Perform mTLS check against server certificates first.
+	trusted, fingerprint := util.CheckMutualTLS(*peerCertificate, identityCache.X509Certificates(api.IdentityTypeCertificateServer))
+	if trusted {
+		return &request.RequestorArgs{
+			Trusted:  true,
+			Username: fingerprint,
+			Protocol: request.ProtocolCluster,
+		}, nil
 	}
 
-	// List of candidate identity types for this request. We have already checked server certificates at the beginning of this method
-	// so we only need to consider client and metrics certificates. (OIDC auth was completed above).
+	// List of candidate identity types for this request.
 	candidateIdentityTypes := []string{api.IdentityTypeCertificateClientUnrestricted, api.IdentityTypeCertificateClientRestricted, api.IdentityTypeCertificateClient}
-	if isMetricsRequest(*r.URL) {
+	if strings.HasPrefix(path, "/1.0/metrics") {
 		// Metrics certificates can only authenticate when calling metrics related endpoints.
 		candidateIdentityTypes = append(candidateIdentityTypes, api.IdentityTypeCertificateMetricsUnrestricted, api.IdentityTypeCertificateMetricsRestricted)
 	}
 
-	// Map of candidate certificates of mTLS check.
+	// Map of candidate certificates for mTLS check.
 	candidateCertificates := make(map[string]x509.Certificate)
 
 	// If the network cert has a CA, validate the peer certificates against it.
-	if d.endpoints.NetworkCert().CA() != nil {
-		trustCACertificates := d.globalConfig.TrustCACertificates()
-		trusted, _, fingerprint := util.CheckCASignature(*peerCertificate, d.endpoints.NetworkCert())
+	if networkCert.CA() != nil {
+		trusted, _, fingerprint := util.CheckCASignature(*peerCertificate, networkCert)
 		if !trusted {
-			return &request.RequestorArgs{Trusted: false}, nil
+			return nil, nil
 		}
 
 		// Check if a matching certificate is present in the identity cache.
-		id, err := d.identityCache.Get(api.AuthenticationMethodTLS, fingerprint)
+		id, err := identityCache.Get(api.AuthenticationMethodTLS, fingerprint)
 		if err != nil {
 			if !api.StatusErrorCheck(err, http.StatusNotFound) {
 				return nil, err
 			}
 
 			// If we have a not found error and `core.trust_ca_certificates` is true, then the identity is implicitly
-			// trusted because their certificate was signed by the CA.
-			if trustCACertificates {
+			// trusted because their certificate was signed by the CA. This only applies when its public key is not
+			// already enrolled in the trust store. Otherwise a restricted or metrics-only client could escape its
+			// trust store entry by presenting a re-encoded certificate (same key, new fingerprint). Such a
+			// certificate is not trusted.
+			if trustCACertificates && !identityCache.HasClientOrMetricsCertWithKey(peerCertificate.RawSubjectPublicKeyInfo) {
 				return &request.RequestorArgs{
 					Trusted:  true,
 					Username: fingerprint,
@@ -607,24 +691,24 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (*request.
 
 			// If we don't implicitly trust CA signed certificates, then the identity is not trusted because they
 			// are not present in the identity cache.
-			return &request.RequestorArgs{Trusted: false}, nil
+			return nil, nil
 		}
 
 		// The identity type must be in our list of candidate types (e.g. if this certificate is a metrics certificate
 		// and we're on a non-metrics related route).
 		if !slices.Contains(candidateIdentityTypes, id.IdentityType) {
-			return &request.RequestorArgs{Trusted: false}, nil
+			return nil, nil
 		}
 
 		// In CA mode we only consider if this exact certificate is valid via mTLS checks below.
 		candidateCertificates[id.Identifier] = *id.Certificate
 	} else {
 		// In non-CA mode we consider all certificates that would be valid for this API route.
-		candidateCertificates = d.identityCache.X509Certificates(candidateIdentityTypes...)
+		candidateCertificates = identityCache.X509Certificates(candidateIdentityTypes...)
 	}
 
 	// Perform mTLS check on candidates.
-	trusted, fingerprint := util.CheckMutualTLS(*peerCertificate, candidateCertificates)
+	trusted, fingerprint = util.CheckMutualTLS(*peerCertificate, candidateCertificates)
 	if trusted {
 		return &request.RequestorArgs{
 			Trusted:  true,
@@ -633,8 +717,7 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (*request.
 		}, nil
 	}
 
-	// Reject unauthorized.
-	return &request.RequestorArgs{Trusted: false}, nil
+	return nil, nil
 }
 
 // handleOIDCAuthenticationResult checks the identity cache for the OIDC identity by their email address. If no identity
@@ -669,10 +752,9 @@ func (d *Daemon) handleOIDCAuthenticationResult(r *http.Request, result *oidc.Au
 		}
 
 		action = lifecycle.IdentityCreated
-	} else if id.Subject != result.Subject || id.Name != result.Name {
-		// The OIDC subject of the user with this email address has changed (this should be rare). Replace the
-		// subject in the identity metadata and refresh the cache.
-		idMetadata := dbCluster.OIDCMetadata{Subject: result.Subject}
+	} else if id.Subject == result.Subject && id.Name != result.Name {
+		// The subject is the same, but the name has changed. This is only used for display purposes so it is safe to update.
+		idMetadata := dbCluster.OIDCMetadata{Subject: id.Subject}
 		b, err := json.Marshal(idMetadata)
 		if err != nil {
 			return fmt.Errorf("Failed to marshal OIDC identity metadata: %w", err)
@@ -692,6 +774,11 @@ func (d *Daemon) handleOIDCAuthenticationResult(r *http.Request, result *oidc.Au
 		}
 
 		action = lifecycle.IdentityUpdated
+	} else if id.Subject != result.Subject {
+		// The IdP subject for a given email address may not change.
+		// Return an internal server error so that nothing is leaked to the end user.
+		// The existing OIDC identity must be deleted by an administrator for the new login to proceed.
+		return api.NewGenericStatusError(http.StatusInternalServerError)
 	}
 
 	if action != "" {
@@ -906,6 +993,20 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 		// Set OpenFGA cache in request context.
 		request.SetContextValue(r, request.CtxOpenFGARequestCache, &openfga.RequestCache{})
 
+		// The access check only runs before the handler reads the request body and writes the response. If the caller
+		// authenticated with a TLS certificate, close the connection when that certificate no longer authenticates the
+		// caller, so that a removed or revoked client cannot keep sending a body or receiving a response.
+		authConnTrusted := d.authConnCheck(r)
+		if authConnTrusted != nil {
+			conn, ok := r.Context().Value(request.CtxConn).(net.Conn)
+			if ok {
+				unregister := d.authConns.add(func() { _ = conn.Close() }, authConnTrusted)
+				defer unregister()
+
+				request.SetContextValue(r, request.CtxAuthConnUnregister, unregister)
+			}
+		}
+
 		// Dump full request JSON when in debug mode
 		if daemon.Debug && r.Method != "GET" && util.IsJSONRequest(r) {
 			newBody := &bytes.Buffer{}
@@ -957,9 +1058,8 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 				return response.NotImplemented(nil)
 			}
 
-			// Protect against CSRF when using LXD-UI with browser that supports Fetch metadata.
-			// Deny Sec-Fetch-Site when set to cross-site or same-site.
-			if slices.Contains(secFetchSiteForbidden, r.Header.Get("Sec-Fetch-Site")) {
+			// Protect against CSRF for unsafe browser requests using Fetch metadata and Origin checks.
+			if checkCrossOriginRequest(r) != nil {
 				return response.ErrorResponse(http.StatusForbidden, "Forbidden Sec-Fetch-Site header value")
 			}
 
@@ -1180,8 +1280,8 @@ func (d *Daemon) init() error {
 	}
 
 	// Setup AppArmor wrapper.
-	rsync.RunWrapper = func(cmd *exec.Cmd, source string, destination string) (func(), error) {
-		return apparmor.RsyncWrapper(d.os, cmd, source, destination)
+	rsync.RunWrapper = func(cmd *exec.Cmd, source string, destination string, socket string, xattrs bool) (func(), error) {
+		return apparmor.RsyncWrapper(d.os, cmd, source, destination, socket, xattrs)
 	}
 
 	// Bump some kernel limits to avoid issues
@@ -1740,7 +1840,7 @@ func (d *Daemon) init() error {
 	maasAPIURL, maasAPIKey = d.globalConfig.MAASController()
 	d.gateway.HeartbeatOfflineThreshold = d.globalConfig.OfflineThreshold()
 	lokiURL, lokiUsername, lokiPassword, lokiCACert, lokiInstance, lokiLoglevel, lokiLabels, lokiTypes := d.globalConfig.LokiServer()
-	oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcGroupsClaim := d.globalConfig.OIDCServer()
+	oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcGroupsClaim, oidcEmailVerificationClaim := d.globalConfig.OIDCServer()
 	syslogSocketEnabled := d.localConfig.SyslogSocket()
 	instancePlacementScriptlet := d.globalConfig.InstancesPlacementScriptlet()
 
@@ -1768,7 +1868,7 @@ func (d *Daemon) init() error {
 			return util.HTTPClient("", d.proxy)
 		}
 
-		d.oidcVerifier, err = oidc.NewVerifier(oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, d.serverCert, d.identityCache, httpClientFunc, &oidc.Opts{GroupsClaim: oidcGroupsClaim})
+		d.oidcVerifier, err = oidc.NewVerifier(oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcEmailVerificationClaim, d.serverCert, d.identityCache, httpClientFunc, &oidc.Opts{GroupsClaim: oidcGroupsClaim})
 		if err != nil {
 			logger.Warn("Failed to setup OIDC verifier", logger.Ctx{"err": err})
 		}

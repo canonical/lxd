@@ -128,6 +128,19 @@ When `core.trust_ca_certificates` is enabled, any new clients with a CA-signed c
 To revoke certificates via the PKI, place a certificate revocation list in the server's configuration directory as `ca.crl` and restart the LXD daemon.
 A client with a CA-signed certificate that has been revoked, and is present in `ca.crl`, will not be able to authenticate with LXD, nor add LXD as a remote via [mutual TLS](authentication-trusted-clients).
 
+A certificate revocation list is valid for a limited time, from the date it was issued until the date its next update is due.
+LXD relies on `ca.crl` only during that time.
+If the list has expired or is not valid yet, LXD cannot rely on it to tell which certificates have been revoked, and rejects all clients that authenticate with a TLS certificate.
+This includes clients that are already [trusted](authentication-trusted-clients) and clients that use a {ref}`metrics certificate <metrics>`.
+New client certificates cannot be added to the server's trust store either, until the list is replaced.
+A list that does not include a next update date does not expire.
+
+```{important}
+Replace `ca.crl` with a newly issued list and restart the LXD daemon before the list in use expires (see {ref}`howto-snap-daemon` for how to restart the daemon).
+In a cluster, do this on every cluster member.
+Other ways to access LXD, such as the local Unix socket and [OIDC](authentication-openid), are not affected by an expired list, and neither is the communication between cluster members.
+```
+
 (authentication-openid)=
 ## OpenID Connect authentication
 

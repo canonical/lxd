@@ -16,7 +16,8 @@ import (
 type commandFunc func(client lxdClient.InstanceServer, args []string) error
 
 var commands = map[string]commandFunc{
-	"file-push": cmdInstanceFilePush,
+	"file-push":         cmdInstanceFilePush,
+	"migrate-oversized": cmdMigrateOversized,
 }
 
 // cmdInstanceFilePush creates a file on the instance with an optional string content.

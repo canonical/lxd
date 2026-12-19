@@ -21,7 +21,7 @@ import (
 
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/node"
-	"github.com/canonical/lxd/lxd/util"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/revert"
 )
@@ -336,7 +336,7 @@ func DatabaseReplaceFromTarball(tarballPath string, database *db.Node) error {
 	defer func() { _ = raftNodesFile.Close() }()
 
 	var incomingRaftNodes []db.RaftNode
-	err = yaml.NewDecoder(util.MaxBytesReader(raftNodesFile, util.MaxYAMLFileBytes)).Decode(&incomingRaftNodes)
+	err = yaml.NewDecoder(shared.MaxBytesReader(raftNodesFile, shared.MaxYAMLFileBytes)).Decode(&incomingRaftNodes)
 	if err != nil {
 		return fmt.Errorf("Invalid %q: %w", raftNodesYamlPath, err)
 	}

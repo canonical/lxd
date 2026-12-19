@@ -23,6 +23,7 @@ func OperationResponse(op *Operation) response.Response {
 }
 
 // Render builds operationResponse and writes it to http.ResponseWriter.
+// The response goes only to the creator of the operation, so it includes the connection secrets.
 func (r *operationResponse) Render(w http.ResponseWriter, req *http.Request) error {
 	// Inject callback function on operation.
 	// If the operation was completed as expected or cancelled by an user, it is considered a success.
@@ -41,7 +42,7 @@ func (r *operationResponse) Render(w http.ResponseWriter, req *http.Request) err
 		return err
 	}
 
-	url, md, err := r.op.Render()
+	url, md, err := r.op.RenderWithSecrets()
 	if err != nil {
 		return err
 	}

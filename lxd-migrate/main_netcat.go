@@ -40,6 +40,10 @@ func (c *cmdNetcat) run(cmd *cobra.Command, args []string) error {
 		return errors.New("Missing required argument")
 	}
 
+	if os.Geteuid() != 0 {
+		return errors.New("This must be run as root")
+	}
+
 	// Connect to the provided address
 	uAddr, err := net.ResolveUnixAddr("unix", args[0])
 	if err != nil {

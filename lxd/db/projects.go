@@ -34,12 +34,12 @@ func (db *DB) GetProject(ctx context.Context, projectName string) (*cluster.Proj
 // profiles to expand the instances configs, otherwise we use the
 // profiles from the default project.
 func projectInheritsProfiles(project *api.Project) bool {
-	return shared.IsFalseOrEmpty(project.Config["features.profiles"])
+	return project.Name != api.ProjectDefaultName && shared.IsFalseOrEmpty(project.Config["features.profiles"])
 }
 
 // ProjectArgs is all the instances and profiles associated with a project.
-// If Project.Config["features.profiles"] is false, Profiles is the default
-// project's profiles.
+// For a non-default project that inherits profiles (features.profiles false or
+// unset), Profiles is the default project's profiles.
 type ProjectArgs struct {
 	Profiles  []api.Profile
 	Instances []api.Instance
@@ -112,9 +112,9 @@ func (c *ClusterTx) GetProjectInstancesAndProfiles(ctx context.Context, projects
 		defaultProject.Profiles = defaultProfiles
 	}
 
-	// Add profiles to projects which inherit profiles from the default project
+	// Add the default project's profiles to projects which inherit them.
 	for _, project := range projects {
-		if project.Name != defaultProjectName || !projectInheritsProfiles(project) {
+		if !projectInheritsProfiles(project) {
 			continue
 		}
 

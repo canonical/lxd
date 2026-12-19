@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	clusterConfig "github.com/canonical/lxd/lxd/cluster/config"
 	"github.com/canonical/lxd/lxd/config"
 	"github.com/canonical/lxd/lxd/db"
+	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	instanceDrivers "github.com/canonical/lxd/lxd/instance/drivers"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/lifecycle"
@@ -233,7 +235,7 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 	// Get the authentication methods.
 	authMethods := []string{api.AuthenticationMethodTLS}
 
-	oidcIssuer, oidcClientID, _, _, _, _ := s.GlobalConfig.OIDCServer()
+	oidcIssuer, oidcClientID, _, _, _, _, _ := s.GlobalConfig.OIDCServer()
 	if oidcIssuer != "" && oidcClientID != "" {
 		authMethods = append(authMethods, api.AuthenticationMethodOIDC)
 	}
@@ -628,6 +630,27 @@ func api10Patch(d *Daemon, r *http.Request) response.Response {
 	return doAPI10Update(d, r, req, true)
 }
 
+// applyOIDCConfigurationChanges enforces constraints on OIDC configuration changes that require database access.
+// It must be called within the same transaction that updates the cluster configuration.
+func applyOIDCConfigurationChanges(ctx context.Context, tx *sql.Tx, oldConfig map[string]any, changed map[string]string) error {
+	// Uniqueness of an identity is enforced as the (iss, sub) pair. See https://openid.net/specs/openid-connect-core-1_0-final.html#ClaimStability.
+	// We store the subject of each identity along with their email, and enforce that the subject does not change.
+	// If the issuer changes, we cannot guarantee identity uniqueness, so this cannot be allowed while OIDC identities exist on the system.
+	_, issuerChanged := changed["oidc.issuer"]
+	if issuerChanged {
+		oidcIdentitiesExist, err := dbCluster.OIDCIdentitiesExist(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		if oidcIdentitiesExist {
+			return api.NewStatusError(http.StatusBadRequest, "OIDC issuer cannot be changed while OIDC identities exist")
+		}
+	}
+
+	return nil
+}
+
 func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) response.Response {
 	s := d.State()
 
@@ -767,7 +790,11 @@ func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 			clusterChanged, err = newClusterConfig.Replace(tx, req.Config)
 		}
 
-		return err
+		if err != nil {
+			return err
+		}
+
+		return applyOIDCConfigurationChanges(ctx, tx.Tx(), oldClusterConfig, clusterChanged)
 	})
 	if err != nil {
 		switch err.(type) {
@@ -848,6 +875,7 @@ func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 	})
 
 	// Run any update triggers.
+	authConnRelease(r.Context())
 	err = doAPI10UpdateTriggers(d, nodeChanged, clusterChanged, newNodeConfig, newClusterConfig)
 	if err != nil {
 		return response.SmartError(err)
@@ -876,6 +904,9 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		switch key {
 		case "core.https_trusted_proxy":
 			s.Endpoints.NetworkUpdateTrustedProxy(clusterChanged[key])
+		case "core.trust_ca_certificates":
+			// Close any connections of CA-signed clients that are no longer trusted.
+			d.authConns.closeUntrusted()
 		case "core.proxy_http":
 			fallthrough
 		case "core.proxy_https":
@@ -924,7 +955,7 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 			acmeCAURLChanged = true
 		case "acme.domain":
 			acmeDomainChanged = true
-		case "oidc.issuer", "oidc.client.id", "oidc.client.secret", "oidc.scopes", "oidc.audience", "oidc.groups.claim":
+		case "oidc.issuer", "oidc.client.id", "oidc.client.secret", "oidc.scopes", "oidc.audience", "oidc.groups.claim", "oidc.email.verification_claim":
 			oidcChanged = true
 		}
 	}
@@ -1078,7 +1109,7 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 	}
 
 	if oidcChanged {
-		oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcGroupsClaim := newClusterConfig.OIDCServer()
+		oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcGroupsClaim, oidcEmailVerificationClaim := newClusterConfig.OIDCServer()
 
 		if oidcIssuer == "" || oidcClientID == "" {
 			d.oidcVerifier = nil
@@ -1089,7 +1120,7 @@ func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 				return util.HTTPClient("", d.proxy)
 			}
 
-			d.oidcVerifier, err = oidc.NewVerifier(oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, s.ServerCert, d.identityCache, httpClientFunc, &oidc.Opts{GroupsClaim: oidcGroupsClaim})
+			d.oidcVerifier, err = oidc.NewVerifier(oidcIssuer, oidcClientID, oidcClientSecret, oidcScopes, oidcAudience, oidcEmailVerificationClaim, s.ServerCert, d.identityCache, httpClientFunc, &oidc.Opts{GroupsClaim: oidcGroupsClaim})
 			if err != nil {
 				return fmt.Errorf("Failed creating verifier: %w", err)
 			}

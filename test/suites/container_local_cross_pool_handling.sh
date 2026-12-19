@@ -24,7 +24,7 @@ test_container_local_cross_pool_handling() {
     lxc storage create "lxdtest-$(basename "${LXD_DIR}")-dir" dir
 
     if storage_backend_available "lvm"; then
-      lxc storage create "lxdtest-$(basename "${LXD_DIR}")-lvm" lvm volume.size="${DEFAULT_VOLUME_SIZE}"
+      lxc storage create "lxdtest-$(basename "${LXD_DIR}")-lvm" lvm volume.size="${DEFAULT_VOLUME_SIZE}" size=1GiB
     fi
 
     if storage_backend_available "zfs"; then
@@ -44,7 +44,7 @@ test_container_local_cross_pool_handling() {
         fi
 
         if [ "$driver" = "lvm" ]; then
-          pool_opts="volume.size=${DEFAULT_VOLUME_SIZE}"
+          pool_opts="volume.size=${DEFAULT_VOLUME_SIZE} size=1GiB"
         fi
 
         if [ -n "${pool_opts}" ]; then

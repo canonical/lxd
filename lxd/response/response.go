@@ -598,7 +598,7 @@ func (r *forwardedResponse) Render(w http.ResponseWriter, req *http.Request) err
 	}
 
 	url := info.Addresses[0] + req.URL.RequestURI()
-	forwarded, err := http.NewRequest(req.Method, url, req.Body)
+	forwarded, err := http.NewRequestWithContext(req.Context(), req.Method, url, req.Body)
 	if err != nil {
 		return err
 	}
@@ -616,6 +616,8 @@ func (r *forwardedResponse) Render(w http.ResponseWriter, req *http.Request) err
 	if err != nil {
 		return err
 	}
+
+	defer func() { _ = response.Body.Close() }()
 
 	for key := range response.Header {
 		w.Header().Set(key, response.Header.Get(key))

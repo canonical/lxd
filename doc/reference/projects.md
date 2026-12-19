@@ -81,6 +81,11 @@ If `restricted` is set to `false`, changing a `restricted.*` option has no effec
 Setting all `restricted.*` keys to `allow` is equivalent to setting `restricted` itself to `false`.
 ```
 
+In a restricted project, saving and restoring the running state of a container is blocked as well.
+This affects stopping a container or taking a snapshot of it with the `--stateful` flag, and {ref}`live migration for containers <live-migration-containers>`.
+These operations can only be used when {config:option}`project-restricted:restricted.containers.lowlevel` is set to `allow`.
+Virtual machines are not affected.
+
 % Include content from [../metadata.txt](../metadata.txt)
 ```{include} ../metadata.txt
     :start-after: <!-- config group project-restricted start -->

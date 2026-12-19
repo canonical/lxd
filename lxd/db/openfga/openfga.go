@@ -15,6 +15,7 @@ import (
 
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/openfga/openfga/pkg/storage"
+	"github.com/openfga/openfga/pkg/storage/adapter"
 
 	"github.com/canonical/lxd/lxd/auth"
 	"github.com/canonical/lxd/lxd/db"
@@ -480,7 +481,7 @@ WHERE auth_groups_permissions.entitlement = ? AND auth_groups_permissions.entity
 // Implementation:
 //   - For the first two cases we can perform a simple lookup for entities of the requested type (with project name if project relation).
 //   - In the third case, we need to get all permissions with the given entity type and entitlement that are associated with the given group.
-//   - For the fourth case we return nil, since we expect direct entitlements for identities to be passed in contextually.
+//   - For the fourth case we return an empty iterator, since we expect direct entitlements for identities to be passed in contextually.
 func (o *openfgaStore) ReadStartingWithUser(ctx context.Context, store string, filter storage.ReadStartingWithUserFilter, options storage.ReadStartingWithUserOptions) (storage.TupleIterator, error) {
 	// Example expected input, case 1:
 	// filter.ObjectType = "certificate"
@@ -636,13 +637,13 @@ func (o *openfgaStore) ReadStartingWithUser(ctx context.Context, store string, f
 			tuples = append(tuples, &openfgav1.Tuple{Key: tupleKey})
 		}
 
-		return storage.NewStaticTupleIterator(tuples), nil
+		return readStartingWithUserIterator(tuples, options), nil
 	}
 
-	// Return an empty iterator (nil) when the user entity type is "identity", as we expect these tuples to be passed in
+	// Return an empty iterator when the user entity type is "identity", as we expect these tuples to be passed in
 	// contextually. Note: We will likely need to update this if/when we add service accounts.
 	if userEntityType == entity.TypeIdentity {
-		return nil, nil
+		return storage.NewStaticTupleIterator(nil), nil
 	}
 
 	// Expect the user entity type to be "group", no other cases are handled.
@@ -661,7 +662,7 @@ func (o *openfgaStore) ReadStartingWithUser(ctx context.Context, store string, f
 			return nil, fmt.Errorf("ReadStartingWithUser: Failed to get entities of type %q where group %q has entitlement %q: %w", entityType, groupName, entitlement, err)
 		}
 
-		return storage.NewStaticTupleIterator(readStartingWithUserTuples(entityType, entityURLs, entitlement, groupName)), nil
+		return readStartingWithUserIterator(readStartingWithUserTuples(entityType, entityURLs, entitlement, groupName), options), nil
 	}
 
 	err = o.ensureCacheLoaded(ctx, cache)
@@ -720,7 +721,19 @@ func (o *openfgaStore) ReadStartingWithUser(ctx context.Context, store string, f
 		entityURLsWithPermissions = append(entityURLsWithPermissions, entityURLs[entity.Type(p.EntityType)][p.EntityID].String())
 	}
 
-	return storage.NewStaticTupleIterator(readStartingWithUserTuples(entityType, entityURLsWithPermissions, entitlement, groupName)), nil
+	return readStartingWithUserIterator(readStartingWithUserTuples(entityType, entityURLsWithPermissions, entitlement, groupName), options), nil
+}
+
+// readStartingWithUserIterator returns an iterator over the given tuples. The OpenFGA server requires the tuples to be
+// sorted by object when the WithResultsSortedAscending option is set, as it merges them with the (sorted) contextual tuples.
+func readStartingWithUserIterator(tuples []*openfgav1.Tuple, options storage.ReadStartingWithUserOptions) storage.TupleIterator {
+	if options.WithResultsSortedAscending {
+		slices.SortFunc(tuples, func(a, b *openfgav1.Tuple) int {
+			return strings.Compare(a.GetKey().GetObject(), b.GetKey().GetObject())
+		})
+	}
+
+	return storage.NewStaticTupleIterator(tuples)
 }
 
 // readStartingWithUserTuples returns a slice of Tuple objects that relate the members of a given group to a list of entities of a given type via an entitlement.
@@ -790,6 +803,11 @@ WHERE auth_groups_permissions.entitlement = ? AND auth_groups_permissions.entity
 	}
 
 	return entityURLStrs, nil
+}
+
+// Querier returns nil as this datastore doesn't support the typed query surface, which tells OpenFGA to use the other read methods.
+func (*openfgaStore) Querier(consistency openfgav1.ConsistencyPreference) adapter.Querier {
+	return nil
 }
 
 // ReadPage is not implemented. It is not required for the functionality we need.

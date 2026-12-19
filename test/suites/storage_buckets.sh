@@ -122,6 +122,27 @@ EOF
   roYamlAccessKey=$(echo "${creds}" | awk '{ if ($1 == "Access" && $2 == "key:") {print $3}}')
   roYamlSecretKey=$(echo "${creds}" | awk '{ if ($1 == "Secret" && $2 == "key:") {print $3}}')
 
+  # Test that invalid cephobject bucket key names and credentials are rejected.
+  # Local (MinIO) buckets do not pass the key name or credentials to radosgw-admin.
+  if [ "$lxd_backend" = "ceph" ]; then
+    for keyName in "lxd-admin:key" "bad key"; do
+      if lxc storage bucket key create "${poolName}" "${bucketPrefix}.foo" "${keyName}" --role=admin; then
+        echo "ERROR: Bucket key with invalid name ${keyName} was created"
+        exit 1
+      fi
+    done
+
+    if lxc storage bucket key create "${poolName}" "${bucketPrefix}.foo" bad-access-key --role=admin --access-key="foo/bar"; then
+      echo "ERROR: Bucket key with invalid access key was created"
+      exit 1
+    fi
+
+    if lxc storage bucket key create "${poolName}" "${bucketPrefix}.foo" bad-secret-key --role=admin --secret-key="--conf=/dev/null"; then
+      echo "ERROR: Bucket key with invalid secret key was created"
+      exit 1
+    fi
+  fi
+
   lxc storage bucket key list "${poolName}" "${bucketPrefix}.foo" | grep -F "admin-key"
   lxc storage bucket key list "${poolName}" "${bucketPrefix}.foo" | grep -F "ro-key"
   lxc storage bucket key show "${poolName}" "${bucketPrefix}.foo" admin-key

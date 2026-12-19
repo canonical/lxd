@@ -4,7 +4,11 @@ test_storage_volume_import() {
   dd if=/dev/urandom of=foo.iso bs=359 count=1
   dd if=/dev/urandom of=foo.img bs=1M count=1
   echo -n "a" >> foo.img
-  tar -czf foo.tar.gz foo.iso
+  local tarDir
+  tarDir=$(mktemp -d -p "${TEST_DIR}" XXX)
+  cp foo.iso "${tarDir}/"
+  tar -czf foo.tar.gz --owner=123 --group=456 -C "${tarDir}" .
+  rm -r "${tarDir}"
 
   ensure_import_testimage
 
@@ -58,6 +62,7 @@ test_storage_volume_import() {
 
   # Start the container and check if the tarball content is available
   lxc start c1
+  [ "$(lxc exec c1 -- stat -c %u:%g /tar)" = "123:456" ]
   lxc exec c1 -- ls /tar | grep -xF 'foo.iso'
   lxc stop -f c1
   lxc storage volume detach "lxdtest-$(basename "${LXD_DIR}")" tar c1

@@ -1324,6 +1324,13 @@ func updateSelfIdentityUnprivileged(s *state.State, r *http.Request, id dbCluste
 		return response.SmartError(err)
 	}
 
+	if fingerprint != id.Identifier {
+		err = certificateValidateRemoval(r.Context(), s)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// We need to perform an ETag check. To do so we need to convert the DB Identity to an API identity and this
 	// requires a permission checker on groups. We know that the caller is updating themselves and they are able to view
 	// all groups that they are a member of, so we can return true for any url here.
@@ -1385,6 +1392,13 @@ func updateIdentityPrivileged(s *state.State, r *http.Request, id dbCluster.Iden
 		fingerprint, metadata, err = validateIdentityCert(s.Endpoints.NetworkCert(), identityPut.TLSCertificate)
 		if err != nil {
 			return response.SmartError(err)
+		}
+
+		if fingerprint != id.Identifier {
+			err = certificateValidateRemoval(r.Context(), s)
+			if err != nil {
+				return response.SmartError(err)
+			}
 		}
 	}
 
@@ -1564,6 +1578,13 @@ func patchIdentityPrivileged(s *state.State, r *http.Request, id dbCluster.Ident
 		if err != nil {
 			return response.SmartError(err)
 		}
+
+		if fingerprint != id.Identifier {
+			err = certificateValidateRemoval(r.Context(), s)
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
 	}
 
 	// We need to perform an ETag check. To do so we need to convert the DB Identity to an API identity and this
@@ -1646,6 +1667,11 @@ func patchSelfIdentityUnprivileged(s *state.State, r *http.Request, id dbCluster
 		// certificate is identical to the existing certificate there is no reason to perform the update and we can
 		// return without an error (making the request idempotent).
 		return response.EmptySyncResponse
+	}
+
+	err = certificateValidateRemoval(r.Context(), s)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// We need to perform an ETag check. To do so we need to convert the DB Identity to an API identity and this
@@ -1744,6 +1770,14 @@ func identityDelete(d *Daemon, r *http.Request) response.Response {
 	}
 
 	s := d.State()
+
+	if identityType.AuthenticationMethod() == api.AuthenticationMethodTLS {
+		err = certificateValidateRemoval(r.Context(), s)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return dbCluster.DeleteIdentity(ctx, tx.Tx(), id.AuthMethod, id.Identifier)
 	})
@@ -1766,6 +1800,11 @@ func identityDelete(d *Daemon, r *http.Request) response.Response {
 func newIdentityNotificationFunc(s *state.State, r *http.Request, networkCert *shared.CertInfo, serverCert *shared.CertInfo) identityNotificationFunc {
 	return func(action lifecycle.IdentityAction, authenticationMethod string, identifier string, updateCache bool) (*api.EventLifecycle, error) {
 		if updateCache {
+			// Reload the local identity cache before notifying other cluster members, so that a failed
+			// notification cannot leave a removed or replaced certificate trusted on this member.
+			authConnRelease(r.Context())
+			s.UpdateIdentityCache()
+
 			// Send a notification to other cluster members to refresh their identity cache.
 			notifier, err := cluster.NewNotifier(s, networkCert, serverCert, cluster.NotifyAlive)
 			if err != nil {
@@ -1779,9 +1818,6 @@ func newIdentityNotificationFunc(s *state.State, r *http.Request, networkCert *s
 			if err != nil {
 				return nil, err
 			}
-
-			// Reload the identity cache to add the new certificate.
-			s.UpdateIdentityCache()
 		}
 
 		lc := action.Event(authenticationMethod, identifier, request.CreateRequestor(r.Context()), nil)
@@ -1822,6 +1858,9 @@ func validateIdentityCert(networkCert *shared.CertInfo, cert string) (fingerprin
 // trust other cluster members on restart.
 func updateIdentityCache(d *Daemon) {
 	s := d.State()
+
+	d.identityCacheMu.Lock()
+	defer d.identityCacheMu.Unlock()
 
 	logger.Debug("Refreshing identity cache")
 
@@ -1945,10 +1984,16 @@ func updateIdentityCache(d *Daemon) {
 	if err != nil {
 		logger.Warn("Failed to update identity cache", logger.Ctx{"err": err})
 	}
+
+	// Close any active connections whose certificate is no longer trusted.
+	d.authConns.closeUntrusted()
 }
 
 // updateIdentityCacheFromLocal loads trusted server certificates from local database into the identity cache.
 func updateIdentityCacheFromLocal(d *Daemon) error {
+	d.identityCacheMu.Lock()
+	defer d.identityCacheMu.Unlock()
+
 	logger.Debug("Refreshing identity cache with local trusted certificates")
 
 	var localServerCerts []dbCluster.Certificate

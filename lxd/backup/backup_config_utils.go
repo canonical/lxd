@@ -14,7 +14,7 @@ import (
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/state"
-	"github.com/canonical/lxd/lxd/util"
+	"github.com/canonical/lxd/lxd/storage/filesystem"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/osarch"
@@ -170,7 +170,7 @@ func ConvertFormat(backupConf *config.Config, version uint32) (*config.Config, e
 				return nil, errors.New("Pool is missing")
 			}
 
-			copyBackupConf.Pools = []*api.StoragePool{copyBackupConf.Pool} //nolint:staticcheck
+			copyBackupConf.Pools = []*config.BackupStoragePool{copyBackupConf.Pool} //nolint:staticcheck
 		}
 
 		// Rewrite the volumes only in case the old format is used.
@@ -203,7 +203,8 @@ func ConvertFormat(backupConf *config.Config, version uint32) (*config.Config, e
 
 // ParseConfigYamlFile reads and decodes the backup.yaml file within root into a Config.
 func ParseConfigYamlFile(root *os.Root) (*config.Config, error) {
-	f, err := root.Open("backup.yaml")
+	// The file may come from an untrusted source. It must be a regular file (no symlink, FIFO or device).
+	f, err := filesystem.OpenRegularFileNoFollowInRoot(root, "backup.yaml")
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +217,7 @@ func ParseConfigYamlFile(root *os.Root) (*config.Config, error) {
 	}
 
 	backupConf := config.NewConfig(backupConfInfo.ModTime())
-	err = yaml.NewDecoder(util.MaxBytesReader(f, util.MaxYAMLFileBytes)).Decode(backupConf)
+	err = yaml.NewDecoder(shared.MaxBytesReader(f, shared.MaxYAMLFileBytes)).Decode(backupConf)
 	if err != nil {
 		return nil, err
 	}

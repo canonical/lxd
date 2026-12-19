@@ -59,7 +59,7 @@ jobs:
   # matrix below doesn't stampede on cache misses.
   prime-caches:
     name: Prime caches
-    runs-on: ubuntu-26.04
+    runs-on: ${{ (github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && 'lxd-private' || 'ubuntu-26.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,7 +86,7 @@ jobs:
   snap-tests:
     needs: prime-caches
     name: ${{ matrix.test }} (5.21/${{ matrix.risk }} - ${{ matrix.os }})
-    runs-on: ubuntu-${{ matrix.os }}
+    runs-on: ${{ ((github.repository == 'canonical/lxd-private' && vars.CUSTOM_RUNNER) && matrix.os == '26.04') && 'lxd-private' || format('ubuntu-{0}', matrix.os) }}
     # avoid runaway test burning 6 hours of CI
     timeout-minutes: 60
     permissions:

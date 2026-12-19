@@ -1153,8 +1153,9 @@ func internalBGPState(d *Daemon, _ *http.Request) response.Response {
 	return response.SyncResponse(true, s.BGP.Debug())
 }
 
-func internalIdentityCacheRefresh(d *Daemon, _ *http.Request) response.Response {
+func internalIdentityCacheRefresh(d *Daemon, r *http.Request) response.Response {
 	logger.Debug("Received identity cache update notification - refreshing cache")
+	authConnRelease(r.Context())
 	d.State().UpdateIdentityCache()
 	return response.EmptySyncResponse
 }

@@ -2785,3 +2785,18 @@ This avoids the need for adding physical function interfaces to the OVN integrat
 This introduces a new `ovn` network and `ovn` NIC configuration key:
 
 * {config:option}`device-nic-ovn-device-conf:acceleration.parent` - Comma separated list of physical function (PF) interfaces to allocate virtual functions (VFs) from for hardware acceleration when {config:option}`device-nic-ovn-device-conf:acceleration` is enabled.
+
+(extension-oidc-email-verification-claim)=
+## `oidc_email_verification_claim`
+
+This adds support for the {config:option}`server-oidc:oidc.email.verification_claim` configuration key.
+
+The default value is `email_verified`.
+On authentication, LXD will verify that this claim is `true` or a string value that is a case-insensitive match for one of `true`, `yes`, `on`, or `1`.
+Changing the value does not re-verify existing OIDC identities.
+
+(extension-network-ovn-acl-egress-from-lport)=
+## `network_ovn_acl_egress_from_lport`
+
+OVN networks now apply the egress rules of network ACLs and the egress default rules of instance NICs as the traffic leaves the instance NIC, rather than as it reaches its destination.
+This extension does not change the API. In a cluster, it makes the upgraded members wait until all members are upgraded, as the members of a cluster running different versions would apply conflicting rules.
