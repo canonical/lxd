@@ -244,7 +244,7 @@ func GetCertificatesAndURLsLegacy(ctx context.Context, tx *sql.Tx, filter func(l
 	}
 
 	var certificates []CertificateLegacy
-	var urls []string
+	urls := []string{}
 	err = query.SelectFunc[IdentitiesRow](ctx, tx, getCertificateLegacyIdentitiesClause, func(identity IdentitiesRow) error {
 		cert, err := identity.ToCertificate(certs)
 		if err != nil {
