@@ -1,14 +1,19 @@
 package drivers
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	"github.com/canonical/lxd/lxd/refcount"
+	"github.com/canonical/lxd/shared/logger"
 )
 
 func Example_lvm_parseLogicalVolumeName() {
@@ -113,4 +118,113 @@ func TestLVMCreateVolumeSnapshotNameInUse(t *testing.T) {
 	err = d.CreateVolumeSnapshot(snap, nil)
 	require.ErrorIs(t, err, os.ErrExist)
 	require.DirExists(t, snap.MountPath())
+}
+
+func TestLVMActivationSerialized(t *testing.T) {
+	bin := t.TempDir()
+	state := t.TempDir()
+	vgName := "test-vg-serial"
+	logFile := filepath.Join(state, "lvchange.log")
+	entered := filepath.Join(state, "entered")
+	release := filepath.Join(state, "release")
+
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$*" >> %q
+touch %q
+while [ ! -e %q ]; do sleep 0.01; done
+exit 0
+`, logFile, entered, release)
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "lvchange"), []byte(script), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	d := &lvm{
+		name:   "pool-" + filepath.Base(state),
+		config: map[string]string{"lvm.use_thinpool": "false", "lvm.vg_name": vgName},
+		logger: logger.AddContext(logger.Ctx{}),
+	}
+
+	parent := NewVolume(d, d.name, VolumeTypeContainer, ContentTypeFS, "c1", nil, d.config)
+	snap := NewVolume(d, d.name, VolumeTypeContainer, ContentTypeFS, "c1/snap0", nil, d.config)
+
+	require.Equal(t, d.activationRefCountName(parent), d.activationRefCountName(snap))
+	t.Cleanup(func() {
+		for refcount.Get(d.activationRefCountName(parent)) > 0 {
+			d.activationRefCountDecrement(parent)
+		}
+	})
+
+	// Hold activateVolume(snap) inside fake lvchange and verify activateVolume(parent)
+	// waits on the shared origin lock rather than racing ahead.
+	snapDone := make(chan error, 1)
+	go func() {
+		activated, err := d.activateVolume(snap)
+		if err == nil && !activated {
+			err = errors.New("expected snap activateVolume to run lvchange")
+		}
+
+		snapDone <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(entered)
+		return err == nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	parentDone := make(chan error, 1)
+	go func() {
+		_, err := d.activateVolume(parent)
+		parentDone <- err
+	}()
+
+	select {
+	case err := <-parentDone:
+		t.Fatalf("activateVolume(parent) returned before activateVolume(snap) released lock: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	require.NoError(t, os.WriteFile(release, nil, 0o600))
+	require.NoError(t, <-snapDone)
+	require.NoError(t, <-parentDone)
+	require.Equal(t, uint(2), refcount.Get(d.activationRefCountName(parent)))
+
+	logBytes, err := os.ReadFile(logFile)
+	require.NoError(t, err)
+	require.Len(t, strings.Split(strings.TrimSpace(string(logBytes)), "\n"), 2)
+
+	// Verify deactivation and activationRefCountDecrementLocked also share the origin refcount.
+	deactivated, err := d.deactivateVolume(snap)
+	require.NoError(t, err)
+	require.False(t, deactivated)
+	require.Equal(t, uint(1), refcount.Get(d.activationRefCountName(parent)))
+
+	d.activationRefCountDecrementLocked(parent)
+	require.Equal(t, uint(0), refcount.Get(d.activationRefCountName(parent)))
+}
+
+func TestLVMThinpoolTmpSnapshotVolume(t *testing.T) {
+	bin := t.TempDir()
+	// Pretend the tmp snapshot LV exists while the original LV does not.
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "lvs"), []byte("#!/bin/sh\necho 1\n"), 0o755))
+	t.Setenv("PATH", bin)
+
+	d := &lvm{
+		name:   "pool-" + filepath.Base(bin),
+		config: map[string]string{"lvm.use_thinpool": "true", "lvm.vg_name": "test-vg-thin"},
+		logger: logger.AddContext(logger.Ctx{}),
+	}
+
+	snap := NewVolume(d, d.name, VolumeTypeContainer, ContentTypeFS, "c1/snap0", nil, d.config)
+
+	activeVol, exists, err := d.tmpSnapshotVolume(snap)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, snap.name+tmpVolSuffix, activeVol.name)
+	require.NotEqual(t, d.activationRefCountName(snap), d.activationRefCountName(activeVol))
+
+	// Non-snapshot volume must bypass tmpSnapshotVolume without running lvs.
+	parent := NewVolume(d, d.name, VolumeTypeContainer, ContentTypeFS, "c1", nil, d.config)
+	got, exists, err := d.tmpSnapshotVolume(parent)
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.Equal(t, parent.name, got.name)
 }

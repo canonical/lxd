@@ -864,8 +864,50 @@ func (d *lvm) activationRefCountDecrement(vol Volume) uint {
 	return refcount.Decrement(d.activationRefCountName(vol), 1)
 }
 
+func (d *lvm) lockActivation(vol Volume) (locking.UnlockFunc, error) {
+	return locking.Lock(context.TODO(), d.activationRefCountName(vol))
+}
+
+func (d *lvm) activationRefCountDecrementLocked(vol Volume) {
+	unlock, err := d.lockActivation(vol)
+	if err == nil {
+		defer unlock()
+	}
+
+	d.activationRefCountDecrement(vol)
+}
+
+// tmpSnapshotVolume returns the temporary snapshot volume if one exists for vol, otherwise vol.
+// When mounting a snapshot whose filesystem requires a fresh UUID, a temporary LV is activated
+// instead of the snapshot itself; callers tracking activation refcounts must use the same LV.
+func (d *lvm) tmpSnapshotVolume(vol Volume) (Volume, bool, error) {
+	if vol.contentType != ContentTypeFS || !vol.IsSnapshot() {
+		return vol, false, nil
+	}
+
+	tmpVolName := vol.name + tmpVolSuffix
+	tmpVolDevPath := d.lvmDevPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, tmpVolName)
+	exists, err := d.logicalVolumeExists(tmpVolDevPath)
+	if err != nil {
+		return Volume{}, false, fmt.Errorf("Failed checking existence of temporary LVM snapshot volume %q: %w", tmpVolDevPath, err)
+	}
+
+	if !exists {
+		return vol, false, nil
+	}
+
+	return NewVolume(d, d.name, vol.volType, vol.contentType, tmpVolName, vol.config, vol.poolConfig), true, nil
+}
+
 // activateVolume activates an LVM logical volume if not already present. Returns true if activated, false if not.
 func (d *lvm) activateVolume(vol Volume) (bool, error) {
+	unlock, err := d.lockActivation(vol)
+	if err != nil {
+		return false, err
+	}
+
+	defer unlock()
+
 	var volDevPath string
 
 	if d.usesThinpool() {
@@ -894,6 +936,13 @@ func (d *lvm) activateVolume(vol Volume) (bool, error) {
 
 // deactivateVolume deactivates an LVM logical volume if present. Returns true if deactivated, false if not.
 func (d *lvm) deactivateVolume(vol Volume) (bool, error) {
+	unlock, err := d.lockActivation(vol)
+	if err != nil {
+		return false, err
+	}
+
+	defer unlock()
+
 	refCount := d.activationRefCountDecrement(vol)
 	if refCount > 0 {
 		d.logger.Debug("Skipping deactivate as in use", logger.Ctx{"volume": vol.Name(), "volume-type": vol.Type(), "content-type": vol.ContentType(), "refCount": refCount})
