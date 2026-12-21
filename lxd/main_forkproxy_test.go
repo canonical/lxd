@@ -4,6 +4,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -194,9 +196,37 @@ func TestParseAddr(t *testing.T) {
 	}
 }
 
+func hasEffectiveCaps(t *testing.T, caps ...int) bool {
+	t.Helper()
+
+	data, err := os.ReadFile("/proc/self/status")
+	require.NoError(t, err)
+
+	for _, line := range strings.Split(string(data), "\n") {
+		value, ok := strings.CutPrefix(line, "CapEff:")
+		if !ok {
+			continue
+		}
+
+		capEff, err := strconv.ParseUint(strings.TrimSpace(value), 16, 64)
+		require.NoError(t, err)
+
+		for _, capBit := range caps {
+			if capEff&(uint64(1)<<capBit) == 0 {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	t.Fatal("CapEff not found in /proc/self/status")
+	return false
+}
+
 func TestChownUnixSocket(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("Changing the owner of a socket file requires root")
+	if !hasEffectiveCaps(t, unix.CAP_NET_ADMIN, unix.CAP_CHOWN) {
+		t.Skip("Changing the owner of a socket file requires CAP_NET_ADMIN and CAP_CHOWN")
 	}
 
 	dir := t.TempDir()
@@ -205,6 +235,9 @@ func TestChownUnixSocket(t *testing.T) {
 	other := filepath.Join(dir, "other")
 
 	require.NoError(t, os.WriteFile(other, nil, 0600))
+
+	var otherBefore unix.Stat_t
+	require.NoError(t, unix.Lstat(other, &otherBefore))
 
 	listener, err := getListenerFile("unix", socket)
 	require.NoError(t, err)
@@ -223,7 +256,7 @@ func TestChownUnixSocket(t *testing.T) {
 	require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
 
 	require.NoError(t, unix.Lstat(other, &st))
-	require.Equal(t, []uint32{0, 0}, []uint32{st.Uid, st.Gid})
+	require.Equal(t, []uint32{otherBefore.Uid, otherBefore.Gid}, []uint32{st.Uid, st.Gid})
 }
 
 func TestGetListenerFileFamily(t *testing.T) {
