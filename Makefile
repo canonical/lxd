@@ -188,7 +188,7 @@ update-schema:
 .PHONY: update-api
 update-api:
 ifeq "$(LXD_OFFLINE)" ""
-	(cd / ; GO111MODULE=on go install -v -x github.com/go-swagger/go-swagger/cmd/swagger)
+	(cd / ; GO111MODULE=on go install -v -x github.com/go-swagger/go-swagger/cmd/swagger@v0.36.6)
 endif
 	swagger generate spec -o doc/rest-api.yaml -w ./lxd -m
 
