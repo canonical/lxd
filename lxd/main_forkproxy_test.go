@@ -224,39 +224,57 @@ func hasEffectiveCaps(t *testing.T, caps ...int) bool {
 	return false
 }
 
-func TestChownUnixSocket(t *testing.T) {
-	if !hasEffectiveCaps(t, unix.CAP_NET_ADMIN, unix.CAP_CHOWN) {
-		t.Skip("Changing the owner of a socket file requires CAP_NET_ADMIN and CAP_CHOWN")
+func TestSetUnixSocketOwnerAndMode(t *testing.T) {
+	if !hasEffectiveCaps(t, unix.CAP_NET_ADMIN, unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER) {
+		t.Skip("Testing unix socket owner and mode requires CAP_NET_ADMIN, CAP_CHOWN, CAP_DAC_OVERRIDE, and CAP_FOWNER")
 	}
 
-	dir := t.TempDir()
-	socket := filepath.Join(dir, "socket")
-	moved := filepath.Join(dir, "moved")
-	other := filepath.Join(dir, "other")
-
-	require.NoError(t, os.WriteFile(other, nil, 0600))
-
-	var otherBefore unix.Stat_t
-	require.NoError(t, unix.Lstat(other, &otherBefore))
-
-	listener, err := getListenerFile("unix", socket)
+	procSelfFd, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = unix.Close(procSelfFd) })
 
-	defer func() { _ = listener.Close() }()
+	cwdFd, err := unix.Open(".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unix.Close(cwdFd) })
 
-	// Replace the socket path with a link to another file.
-	require.NoError(t, os.Rename(socket, moved))
-	require.NoError(t, os.Symlink(other, socket))
+	t.Run("path replaced by symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		socket := filepath.Join(dir, "socket")
+		moved := filepath.Join(dir, "moved")
+		other := filepath.Join(dir, "other")
 
-	require.NoError(t, chownUnixSocket(listener, 1234, 5678))
+		require.NoError(t, os.WriteFile(other, nil, 0600))
 
-	var st unix.Stat_t
+		var otherBefore unix.Stat_t
+		require.NoError(t, unix.Lstat(other, &otherBefore))
 
-	require.NoError(t, unix.Lstat(moved, &st))
-	require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
+		listener, err := bindUnixSocket(socket, 0777)
+		require.NoError(t, err)
 
-	require.NoError(t, unix.Lstat(other, &st))
-	require.Equal(t, []uint32{otherBefore.Uid, otherBefore.Gid}, []uint32{st.Uid, st.Gid})
+		defer func() { _ = listener.Close() }()
+
+		// Before listen(), no client can connect even before owner and mode are applied.
+		connFd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		require.NoError(t, err)
+		defer func() { _ = unix.Close(connFd) }()
+		require.ErrorIs(t, unix.Connect(connFd, &unix.SockaddrUnix{Name: socket}), unix.ECONNREFUSED)
+
+		// Replace the socket path with a link to another file.
+		require.NoError(t, os.Rename(socket, moved))
+		require.NoError(t, os.Symlink(other, socket))
+
+		require.NoError(t, setUnixSocketOwnerAndMode(listener, 1234, 5678, 0660, procSelfFd, cwdFd))
+
+		var st unix.Stat_t
+
+		require.NoError(t, unix.Lstat(moved, &st))
+		require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
+		require.Equal(t, uint32(0660), st.Mode&0777)
+
+		require.NoError(t, unix.Lstat(other, &st))
+		require.Equal(t, []uint32{otherBefore.Uid, otherBefore.Gid}, []uint32{st.Uid, st.Gid})
+		require.Equal(t, otherBefore.Mode&0777, st.Mode&0777)
+	})
 }
 
 func TestGetListenerFileFamily(t *testing.T) {
