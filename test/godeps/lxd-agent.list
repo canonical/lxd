@@ -55,6 +55,7 @@ github.com/mdlayher/socket
 github.com/mdlayher/vsock
 github.com/muhlemmer/gu
 github.com/munnerz/goautoneg
+github.com/pandatix/go-abnf
 github.com/pkg/sftp
 github.com/pkg/sftp/internal/encoding/ssh/filexfer
 github.com/pkg/sftp/internal/encoding/ssh/filexfer/openssh
