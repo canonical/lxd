@@ -9,6 +9,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -242,7 +244,8 @@ CREATE TABLE images_source_new (
 	// links created here. The legacy images_source table already pins the remote server certificate
 	// in its certificate column, so everything a public cluster link needs (a canonical address and
 	// a pinned server certificate) can be synthesized offline. Sources with an empty or unparsable
-	// certificate cannot be pinned and are dropped instead. Deprecated "direct" sources are dropped
+	// certificate, or a server URL that is not a valid HTTPS URL, cannot be migrated and are dropped
+	// instead. Deprecated "direct" sources are dropped
 	// as well: the cached image is kept, but it loses its source record. As there is no source left
 	// to refresh from in those cases, auto-update is switched off for the affected images so the
 	// updater does not log an error for them on every cycle.
@@ -266,15 +269,74 @@ CREATE TABLE images_source_new (
 	// sources reuse a single registry.
 	migratedSimpleStreamsSources := make(map[string]int64)
 
-	// Track auto-created public cluster links and their registries keyed by canonical address and
-	// certificate fingerprint, so identical sources reuse a single link and registry, while sources
-	// pinning a different certificate for the same address still get their own link.
-	type lxdSourceKey struct {
-		address     string
-		fingerprint string
+	// canonicalLXDAddress canonicalizes a legacy server URL into the host:port form that public
+	// cluster links store in volatile.addresses. 8443 is the frozen historical default port, and
+	// CanonicalNetworkAddress also handles bare and bracketed IPv6 hosts.
+	canonicalLXDAddress := func(server string) (string, error) {
+		u, err := url.Parse(server)
+		if err != nil {
+			return "", fmt.Errorf("Bad image source URL %q: %w", server, err)
+		}
+
+		if u.Scheme != "https" {
+			return "", fmt.Errorf("Image source URL %q is not HTTPS", server)
+		}
+
+		if u.Host == "" {
+			return "", fmt.Errorf("Image source URL %q has no host", server)
+		}
+
+		return util.CanonicalNetworkAddress(u.Host, 8443), nil
 	}
 
-	migratedLXDSources := make(map[lxdSourceKey]int64)
+	// lxdSourceTarget returns the pinned certificate fingerprint and canonical address of a legacy
+	// LXD source, or false if the source has no usable certificate or server URL.
+	lxdSourceTarget := func(s imageSource) (fingerprint string, address string, ok bool) {
+		if s.certificate == "" {
+			return "", "", false
+		}
+
+		cert, err := shared.ParseCert([]byte(s.certificate))
+		if err != nil {
+			return "", "", false
+		}
+
+		address, err = canonicalLXDAddress(s.server)
+		if err != nil {
+			return "", "", false
+		}
+
+		return shared.CertFingerprint(cert), address, true
+	}
+
+	// A certificate can only be associated with a single cluster link, and the same server is
+	// commonly added as a remote under several addresses (hostname, IP, loopback). So collect every
+	// distinct address per pinned certificate fingerprint up front, and create a single public
+	// cluster link per certificate listing all of them. Sources pinning a different certificate for
+	// the same address still get their own link.
+	lxdAddresses := make(map[string][]string)
+	for _, s := range sources {
+		if s.protocol != legacyLXDProtocol {
+			continue
+		}
+
+		fingerprint, address, ok := lxdSourceTarget(s)
+		if !ok {
+			continue
+		}
+
+		if !slices.Contains(lxdAddresses[fingerprint], address) {
+			lxdAddresses[fingerprint] = append(lxdAddresses[fingerprint], address)
+		}
+	}
+
+	for _, addresses := range lxdAddresses {
+		slices.Sort(addresses)
+	}
+
+	// Track auto-created public cluster links and their registries keyed by certificate
+	// fingerprint, so sources pinning the same certificate reuse a single link and registry.
+	migratedLXDSources := make(map[string]int64)
 
 	migratedCount := 1
 
@@ -292,10 +354,10 @@ CREATE TABLE images_source_new (
 
 	for _, s := range sources {
 		if s.protocol == legacyLXDProtocol {
-			cert, err := shared.ParseCert([]byte(s.certificate))
-			if s.certificate == "" || err != nil {
-				// Without a valid pinned server certificate there is nothing a public cluster
-				// link can be created from, so the source is dropped.
+			fingerprint, _, ok := lxdSourceTarget(s)
+			if !ok {
+				// Without a valid pinned server certificate and HTTPS server URL there is
+				// nothing a public cluster link can be created from, so the source is dropped.
 				err := dropSource(s.imageID)
 				if err != nil {
 					return err
@@ -304,18 +366,9 @@ CREATE TABLE images_source_new (
 				continue
 			}
 
-			fingerprint := shared.CertFingerprint(cert)
-
-			// Canonicalize the legacy server URL into the host:port form that public cluster
-			// links store in volatile.addresses. 8443 is the frozen historical default port.
-			address := strings.TrimPrefix(s.server, "https://")
-			address = strings.TrimPrefix(address, "http://")
-			address = strings.TrimSuffix(address, "/")
-			address = util.CanonicalNetworkAddress(address, 8443)
-
-			registryID, ok := migratedLXDSources[lxdSourceKey{address: address, fingerprint: fingerprint}]
+			registryID, ok := migratedLXDSources[fingerprint]
 			if !ok {
-				// No auto-created link exists for this address and certificate yet, so create a
+				// No auto-created link exists for this certificate yet, so create a
 				// public cluster link and a public LXD image registry referencing it, both
 				// sharing the same generated name.
 				registryName := fmt.Sprintf("auto-migrated-%03d", migratedCount)
@@ -331,7 +384,7 @@ CREATE TABLE images_source_new (
 					return fmt.Errorf("Failed loading cluster link ID: %w", err)
 				}
 
-				_, err = tx.ExecContext(ctx, "INSERT INTO cluster_links_config (cluster_link_id, key, value) VALUES (?, 'volatile.addresses', ?)", linkID, address)
+				_, err = tx.ExecContext(ctx, "INSERT INTO cluster_links_config (cluster_link_id, key, value) VALUES (?, 'volatile.addresses', ?)", linkID, strings.Join(lxdAddresses[fingerprint], ","))
 				if err != nil {
 					return fmt.Errorf(`Failed adding "volatile.addresses" key to cluster_links_config: %w`, err)
 				}
@@ -378,7 +431,7 @@ CREATE TABLE images_source_new (
 					return fmt.Errorf(`Failed adding "source_project" key to image_registries_config: %w`, err)
 				}
 
-				migratedLXDSources[lxdSourceKey{address: address, fingerprint: fingerprint}] = registryID
+				migratedLXDSources[fingerprint] = registryID
 			}
 
 			_, err = tx.ExecContext(ctx, "INSERT INTO images_source_new (id, image_id, image_registry_id, alias) VALUES (?, ?, ?, ?)", s.id, s.imageID, registryID, s.alias)
