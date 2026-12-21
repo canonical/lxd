@@ -910,7 +910,7 @@ func (d *lvm) unmountCommon(vol Volume, keepBlockDev bool, progressReporter iopr
 		// d.activationRefCountName.
 		// Ensure that the activation refcount is also updated when deactivation
 		// would normally be skipped.
-		d.activationRefCountDecrement(vol)
+		d.activationRefCountDecrementLocked(vol)
 		d.logger.Debug("Skipping unmount as in use", logger.Ctx{"volName": vol.name, "refCount": refCount})
 		return false, ErrInUse
 	}
@@ -960,7 +960,7 @@ func (d *lvm) unmountCommon(vol Volume, keepBlockDev bool, progressReporter iopr
 		// deactivated the volume or not; the refcount represents the number of
 		// deactivations that are expected based on the number of times activate
 		// is called; it doesn't have anything to do with the real state of the LV.
-		d.activationRefCountDecrement(vol)
+		d.activationRefCountDecrementLocked(vol)
 	}
 
 	return ourUnmount, nil
