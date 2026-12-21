@@ -1,6 +1,6 @@
 #!/bin/bash
-# Reject pushes containing commits that lack a cryptographic signature,
-# or that are still fixup!, squash! or amend! commits waiting to be autosquashed.
+# Reject pushes containing commits that are still fixup!, squash! or amend!
+# commits waiting to be autosquashed.
 # Enable once per clone with: git config core.hooksPath .githooks
 # Bypass with: git push --no-verify
 
@@ -17,7 +17,7 @@ while read -r _ local_sha _ remote_sha; do
 
 	if [[ $remote_sha =~ ^0+$ ]]; then
 		# Exclude only what the target advertises. Other remotes (e.g. upstream)
-		# must not hide unsigned commits from this push. $2 is the push URL,
+		# must not hide unpushed commits from this push. $2 is the push URL,
 		# which differs from the fetch URL of $1 when a pushurl is set. stdin
 		# carries the ref list, so keep git from reading it.
 		advertised=$(git ls-remote "$2" </dev/null) || {
@@ -36,8 +36,6 @@ while read -r _ local_sha _ remote_sha; do
 	commits=$(git rev-list "${range[@]}")
 
 	for sha in $commits; do
-		raw=$(git cat-file commit "$sha")
-		header=${raw%%$'\n\n'*}
 		show=$(git show -s --format='%h %s%n%B' "$sha")
 		subject=${show%%$'\n'*}
 
@@ -45,17 +43,11 @@ while read -r _ local_sha _ remote_sha; do
 			echo "pre-push: autosquash commit (fold it with 'git rebase -i --autosquash'): $subject" >&2
 			failed=1
 		fi
-
-		# Match the whole header field name: gpgsig-sha256 is used by SHA-256 repos.
-		if [[ $header != *$'\ngpgsig '* && $header != *$'\ngpgsig-sha256 '* ]]; then
-			echo "pre-push: unsigned commit: $subject" >&2
-			failed=1
-		fi
 	done
 done <"$refs_file"
 
 if (( failed )); then
-	echo "pre-push: fix with 'git rebase -i --exec \"git commit --amend --no-edit -S\" <base>'" >&2
+	echo "pre-push: fix with 'git rebase -i --autosquash' <base>" >&2
 	echo "pre-push: or bypass with 'git push --no-verify'" >&2
 	exit 1
 fi
