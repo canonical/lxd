@@ -76,7 +76,7 @@ networkTests() {
         fi
 
         # TCP connectivity
-        if lxc exec "${name}" -- nc -zv archive.ubuntu.com 80 >/dev/null 2>&1; then
+        if lxc exec "${name}" -- nc -zv -w 5 archive.ubuntu.com 80 >/dev/null 2>&1; then
             echo "PASS: TCP connectivity: ${name}"
         else
             echo "FAIL: TCP connectivity: ${name}"
