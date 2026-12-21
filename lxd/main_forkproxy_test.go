@@ -3,7 +3,10 @@ package main
 import (
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -194,36 +197,136 @@ func TestParseAddr(t *testing.T) {
 	}
 }
 
-func TestChownUnixSocket(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("Changing the owner of a socket file requires root")
-	}
+func hasEffectiveCaps(t *testing.T, caps ...int) bool {
+	t.Helper()
 
-	dir := t.TempDir()
-	socket := filepath.Join(dir, "socket")
-	moved := filepath.Join(dir, "moved")
-	other := filepath.Join(dir, "other")
-
-	require.NoError(t, os.WriteFile(other, nil, 0600))
-
-	listener, err := getListenerFile("unix", socket)
+	data, err := os.ReadFile("/proc/self/status")
 	require.NoError(t, err)
 
-	defer func() { _ = listener.Close() }()
+	for _, line := range strings.Split(string(data), "\n") {
+		value, ok := strings.CutPrefix(line, "CapEff:")
+		if !ok {
+			continue
+		}
 
-	// Replace the socket path with a link to another file.
-	require.NoError(t, os.Rename(socket, moved))
-	require.NoError(t, os.Symlink(other, socket))
+		capEff, err := strconv.ParseUint(strings.TrimSpace(value), 16, 64)
+		require.NoError(t, err)
 
-	require.NoError(t, chownUnixSocket(listener, 1234, 5678))
+		for _, capBit := range caps {
+			if capEff&(uint64(1)<<capBit) == 0 {
+				return false
+			}
+		}
 
-	var st unix.Stat_t
+		return true
+	}
 
-	require.NoError(t, unix.Lstat(moved, &st))
-	require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
+	t.Fatal("CapEff not found in /proc/self/status")
+	return false
+}
 
-	require.NoError(t, unix.Lstat(other, &st))
-	require.Equal(t, []uint32{0, 0}, []uint32{st.Uid, st.Gid})
+func TestSetUnixSocketOwnerAndMode(t *testing.T) {
+	if !hasEffectiveCaps(t, unix.CAP_NET_ADMIN, unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER) {
+		t.Skip("Testing unix socket owner and mode requires CAP_NET_ADMIN, CAP_CHOWN, CAP_DAC_OVERRIDE, and CAP_FOWNER")
+	}
+
+	procSelfFd, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unix.Close(procSelfFd) })
+
+	cwdFd, err := unix.Open(".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unix.Close(cwdFd) })
+
+	t.Run("path replaced by symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		socket := filepath.Join(dir, "socket")
+		moved := filepath.Join(dir, "moved")
+		other := filepath.Join(dir, "other")
+
+		require.NoError(t, os.WriteFile(other, nil, 0600))
+
+		var otherBefore unix.Stat_t
+		require.NoError(t, unix.Lstat(other, &otherBefore))
+
+		listener, err := bindUnixSocket(socket, 0777)
+		require.NoError(t, err)
+
+		defer func() { _ = listener.Close() }()
+
+		// Before listen(), no client can connect even before owner and mode are applied.
+		connFd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		require.NoError(t, err)
+		defer func() { _ = unix.Close(connFd) }()
+		require.ErrorIs(t, unix.Connect(connFd, &unix.SockaddrUnix{Name: socket}), unix.ECONNREFUSED)
+
+		// Replace the socket path with a link to another file.
+		require.NoError(t, os.Rename(socket, moved))
+		require.NoError(t, os.Symlink(other, socket))
+
+		require.NoError(t, setUnixSocketOwnerAndMode(listener, 1234, 5678, 0660, procSelfFd, cwdFd))
+
+		var st unix.Stat_t
+
+		require.NoError(t, unix.Lstat(moved, &st))
+		require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
+		require.Equal(t, uint32(0660), st.Mode&0777)
+
+		require.NoError(t, unix.Lstat(other, &st))
+		require.Equal(t, []uint32{otherBefore.Uid, otherBefore.Gid}, []uint32{st.Uid, st.Gid})
+		require.Equal(t, otherBefore.Mode&0777, st.Mode&0777)
+	})
+
+	t.Run("default ACL preserves requested mode", func(t *testing.T) {
+		setfacl, err := exec.LookPath("setfacl")
+		if err != nil {
+			t.Skip("setfacl is not installed")
+		}
+
+		dir := t.TempDir()
+		err = exec.Command(setfacl, "-d", "-m", "u::rwx,g::---,o::---", dir).Run()
+		if err != nil {
+			t.Skipf("Filesystem does not support default ACLs: %v", err)
+		}
+
+		socket := filepath.Join(dir, "socket")
+		listener, err := listenUnixSocket(socket, 1234, 5678, 0660, procSelfFd, cwdFd)
+		require.NoError(t, err)
+
+		defer func() { _ = listener.Close() }()
+
+		var st unix.Stat_t
+		require.NoError(t, unix.Lstat(socket, &st))
+		require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
+		require.Equal(t, uint32(0660), st.Mode&0777)
+	})
+
+	t.Run("extended default ACL is cleared", func(t *testing.T) {
+		setfacl, err := exec.LookPath("setfacl")
+		if err != nil {
+			t.Skip("setfacl is not installed")
+		}
+
+		dir := t.TempDir()
+		err = exec.Command(setfacl, "-d", "-m", "u::rwx,u:60000:rw-,g::---,m::---,o::---", dir).Run()
+		if err != nil {
+			t.Skipf("Filesystem does not support default ACLs: %v", err)
+		}
+
+		socket := filepath.Join(dir, "socket")
+		listener, err := listenUnixSocket(socket, 1234, 5678, 0660, procSelfFd, cwdFd)
+		require.NoError(t, err)
+
+		defer func() { _ = listener.Close() }()
+
+		var st unix.Stat_t
+		require.NoError(t, unix.Lstat(socket, &st))
+		require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
+		require.Equal(t, uint32(0660), st.Mode&0777)
+
+		_, err = unix.Getxattr(socket, "system.posix_acl_access", nil)
+		require.ErrorIs(t, err, unix.ENODATA)
+	})
 }
 
 func TestGetListenerFileFamily(t *testing.T) {

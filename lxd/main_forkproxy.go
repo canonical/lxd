@@ -25,6 +25,7 @@ package main
 #include "process_utils.h"
 
 int whoami = -ESRCH;
+int proc_self_fd = -1;
 
 #define FORKPROXY_CHILD 1
 #define FORKPROXY_PARENT 0
@@ -122,6 +123,10 @@ void forkproxy(void)
 		int listen_nsfd;
 
 		whoami = FORKPROXY_CHILD;
+
+		// Keep a handle to /proc/self/fd before entering the listener namespaces,
+		// as the listener mount namespace may not have /proc mounted.
+		proc_self_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
 		ret = close(sk_fds[0]);
 		if (ret < 0)
@@ -244,6 +249,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -454,9 +460,14 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 
 	if C.whoami == C.FORKPROXY_CHILD {
 		defer func() { _ = unix.Close(forkproxyUDSSockFDNum) }()
+		if C.proc_self_fd >= 0 {
+			defer func() { _ = unix.Close(int(C.proc_self_fd)) }()
+		}
 
 		listenAddrGID := -1
 		listenAddrUID := -1
+		listenAddrMode := -1
+		listenDirFd := -1
 
 		if lAddr.ConnType == "unix" && !lAddr.Abstract {
 			var listenDir *os.File
@@ -477,11 +488,14 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 				return err
 			}
 
+			defer func() { _ = listenDir.Close() }()
+
 			err = listenDir.Chdir()
-			_ = listenDir.Close()
 			if err != nil {
 				return err
 			}
+
+			listenDirFd = int(listenDir.Fd())
 
 			// The prefix keeps a name starting with "@" from becoming an abstract socket.
 			lAddr.Address = "./" + listenName
@@ -506,14 +520,12 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 			}
 
 			if args[8] != "" {
-				listenAddrMode, err := strconv.ParseUint(args[8], 8, 32)
+				parsedMode, err := strconv.ParseUint(args[8], 8, 32)
 				if err != nil {
 					return err
 				}
 
-				// Create the socket with its mode, as its path can be replaced before a later chmod.
-				oldUmask := unix.Umask(int(^listenAddrMode & 0777))
-				defer unix.Umask(oldUmask)
+				listenAddrMode = int(parsedMode)
 			}
 		}
 
@@ -530,16 +542,16 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 		}
 
 		for _, listenAddress := range listenAddresses {
-			file, err := getListenerFile(lAddr.ConnType, listenAddress)
-			if err != nil {
-				return err
+			var file *os.File
+			if lAddr.ConnType == "unix" && !lAddr.Abstract {
+				// Set owner and mode on the bound socket before calling listen().
+				file, err = listenUnixSocket(listenAddress, listenAddrUID, listenAddrGID, listenAddrMode, int(C.proc_self_fd), listenDirFd)
+			} else {
+				file, err = getListenerFile(lAddr.ConnType, listenAddress)
 			}
 
-			if listenAddrGID != -1 || listenAddrUID != -1 {
-				err = chownUnixSocket(file, listenAddrUID, listenAddrGID)
-				if err != nil {
-					return err
-				}
+			if err != nil {
+				return err
 			}
 
 		sAgain:
@@ -1149,22 +1161,158 @@ func tryListenUDP(protocol string, addr string) (*os.File, error) {
 // siocUnixFile is SIOCUNIXFILE from linux/un.h.
 const siocUnixFile = unix.SIOCPROTOPRIVATE
 
-// chownUnixSocket changes the owner of the socket file that the listener is bound to.
-func chownUnixSocket(listener *os.File, uid int, gid int) error {
+// bindUnixSocket creates and binds a unix stream socket without calling listen().
+// If umask is >= 0, it is applied during bind() and restored before returning.
+func bindUnixSocket(addr string, umask int) (*os.File, error) {
+	if umask >= 0 {
+		oldUmask := unix.Umask(umask)
+		defer unix.Umask(oldUmask)
+	}
+
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("Failed listening on %s: %w", addr, err)
+	}
+
+	sa := &unix.SockaddrUnix{Name: addr}
+	for i := 0; i < 10; i++ {
+		err = unix.Bind(fd, sa)
+		if err == nil {
+			return os.NewFile(uintptr(fd), addr), nil
+		}
+
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	_ = unix.Close(fd)
+	return nil, fmt.Errorf("Failed listening on %s: %w", addr, err)
+}
+
+// clearUnixSocketAccessACL removes any inherited POSIX access ACL from the bound socket inode.
+// Because SIOCUNIXFILE returns an O_PATH fd (rejecting fremovexattr with EBADF) and /proc may not
+// be mounted in the listener namespace, operate relative to the pre-setns /proc/self/fd dirfd.
+// If restoreDirFd >= 0, it is used to restore the working directory without reopening ".".
+func clearUnixSocketAccessACL(procSelfFd int, fd int, restoreDirFd int) (err error) {
+	err = unix.Fchdir(procSelfFd)
+	if err != nil {
+		return fmt.Errorf("Failed entering /proc/self/fd: %w", err)
+	}
+
+	if restoreDirFd >= 0 {
+		defer func() {
+			restoreErr := unix.Fchdir(restoreDirFd)
+			if restoreErr != nil && err == nil {
+				err = fmt.Errorf("Failed restoring working directory: %w", restoreErr)
+			}
+		}()
+	}
+
+	err = unix.Removexattr(strconv.Itoa(fd), "system.posix_acl_access")
+	if err != nil && !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.ENOSYS) {
+		return fmt.Errorf("Failed clearing socket access ACL: %w", err)
+	}
+
+	return nil
+}
+
+// setUnixSocketOwnerAndMode changes the owner and mode of the socket file that the listener is bound to.
+func setUnixSocketOwnerAndMode(listener *os.File, uid int, gid int, mode int, procSelfFd int, restoreDirFd int) error {
+	if uid == -1 && gid == -1 && mode == -1 {
+		return nil
+	}
+
 	// Get the socket file from the listener, as its path can be replaced. Needs CAP_NET_ADMIN.
 	fd, err := unix.IoctlRetInt(int(listener.Fd()), siocUnixFile)
 	if err != nil {
+		// For mode-only sockets, bind() already applied the requested mode via umask.
+		if uid == -1 && gid == -1 && (errors.Is(err, unix.EPERM) || errors.Is(err, unix.ENOTTY)) {
+			return nil
+		}
+
 		return fmt.Errorf("Failed opening socket file: %w", err)
 	}
 
 	defer func() { _ = unix.Close(fd) }()
 
-	err = unix.Fchownat(fd, "", uid, gid, unix.AT_EMPTY_PATH)
-	if err != nil {
-		return fmt.Errorf("Failed changing socket file owner: %w", err)
+	if mode != -1 {
+		if procSelfFd < 0 {
+			return errors.New("Failed changing socket file mode: /proc/self/fd is not open")
+		}
+
+		// Remove any inherited POSIX access ACL before chown/chmod so extended entries cannot stay unmasked.
+		err = clearUnixSocketAccessACL(procSelfFd, fd, restoreDirFd)
+		if err != nil {
+			return err
+		}
+	}
+
+	if uid != -1 || gid != -1 {
+		err = unix.Fchownat(fd, "", uid, gid, unix.AT_EMPTY_PATH)
+		if err != nil {
+			return fmt.Errorf("Failed changing socket file owner: %w", err)
+		}
+	}
+
+	if mode != -1 {
+		// SIOCUNIXFILE returns an O_PATH fd, so fchmod fails with EBADF; use the pre-setns /proc/self/fd dirfd.
+		err = unix.Fchmodat(procSelfFd, strconv.Itoa(fd), uint32(mode), 0)
+		if err != nil {
+			return fmt.Errorf("Failed changing socket file mode: %w", err)
+		}
 	}
 
 	return nil
+}
+
+// unixListenerBacklog returns net.core.somaxconn if readable, falling back to unix.SOMAXCONN.
+func unixListenerBacklog() int {
+	data, err := os.ReadFile("/proc/sys/net/core/somaxconn")
+	if err != nil {
+		return unix.SOMAXCONN
+	}
+
+	backlog, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || backlog <= 0 {
+		return unix.SOMAXCONN
+	}
+
+	if backlog > math.MaxInt32 {
+		return math.MaxInt32
+	}
+
+	return backlog
+}
+
+// listenUnixSocket binds a unix stream socket, sets its owner and mode on the bound inode, and only then starts listening.
+func listenUnixSocket(addr string, uid int, gid int, mode int, procSelfFd int, restoreDirFd int) (*os.File, error) {
+	umask := -1
+	if uid != -1 || gid != -1 {
+		if mode != -1 {
+			umask = 0777
+		}
+	} else if mode != -1 {
+		// Apply mode via umask so mode-only proxies still work without CAP_NET_ADMIN.
+		umask = int(^mode & 0777)
+	}
+
+	file, err := bindUnixSocket(addr, umask)
+	if err != nil {
+		return nil, err
+	}
+
+	err = setUnixSocketOwnerAndMode(file, uid, gid, mode, procSelfFd, restoreDirFd)
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+
+	err = unix.Listen(int(file.Fd()), unixListenerBacklog())
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("Failed listening on %s: %w", addr, err)
+	}
+
+	return file, nil
 }
 
 // listenNetwork returns the IPv4 only network for the IPv4 wildcard address, as Go

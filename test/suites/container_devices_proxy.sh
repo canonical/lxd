@@ -470,7 +470,7 @@ container_devices_proxy_unix() {
     false
   fi
 
-  # Check the owner and mode of a socket in the instance.
+  sub_test "Check owner and mode of instance-bound unix socket"
   lxc config device add proxyTester proxyDev proxy listen=unix:/tmp/proxy.sock uid=1234 gid=1234 mode=0660 connect=tcp:127.0.0.1:4321 bind=instance
   [ "$(lxc exec proxyTester -- stat -c '%u:%g:%a' /tmp/proxy.sock)" = "1234:1234:660" ]
 
