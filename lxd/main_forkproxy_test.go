@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -274,6 +275,57 @@ func TestSetUnixSocketOwnerAndMode(t *testing.T) {
 		require.NoError(t, unix.Lstat(other, &st))
 		require.Equal(t, []uint32{otherBefore.Uid, otherBefore.Gid}, []uint32{st.Uid, st.Gid})
 		require.Equal(t, otherBefore.Mode&0777, st.Mode&0777)
+	})
+
+	t.Run("default ACL preserves requested mode", func(t *testing.T) {
+		setfacl, err := exec.LookPath("setfacl")
+		if err != nil {
+			t.Skip("setfacl is not installed")
+		}
+
+		dir := t.TempDir()
+		err = exec.Command(setfacl, "-d", "-m", "u::rwx,g::---,o::---", dir).Run()
+		if err != nil {
+			t.Skipf("Filesystem does not support default ACLs: %v", err)
+		}
+
+		socket := filepath.Join(dir, "socket")
+		listener, err := listenUnixSocket(socket, 1234, 5678, 0660, procSelfFd, cwdFd)
+		require.NoError(t, err)
+
+		defer func() { _ = listener.Close() }()
+
+		var st unix.Stat_t
+		require.NoError(t, unix.Lstat(socket, &st))
+		require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
+		require.Equal(t, uint32(0660), st.Mode&0777)
+	})
+
+	t.Run("extended default ACL is cleared", func(t *testing.T) {
+		setfacl, err := exec.LookPath("setfacl")
+		if err != nil {
+			t.Skip("setfacl is not installed")
+		}
+
+		dir := t.TempDir()
+		err = exec.Command(setfacl, "-d", "-m", "u::rwx,u:60000:rw-,g::---,m::---,o::---", dir).Run()
+		if err != nil {
+			t.Skipf("Filesystem does not support default ACLs: %v", err)
+		}
+
+		socket := filepath.Join(dir, "socket")
+		listener, err := listenUnixSocket(socket, 1234, 5678, 0660, procSelfFd, cwdFd)
+		require.NoError(t, err)
+
+		defer func() { _ = listener.Close() }()
+
+		var st unix.Stat_t
+		require.NoError(t, unix.Lstat(socket, &st))
+		require.Equal(t, []uint32{1234, 5678}, []uint32{st.Uid, st.Gid})
+		require.Equal(t, uint32(0660), st.Mode&0777)
+
+		_, err = unix.Getxattr(socket, "system.posix_acl_access", nil)
+		require.ErrorIs(t, err, unix.ENODATA)
 	})
 }
 
