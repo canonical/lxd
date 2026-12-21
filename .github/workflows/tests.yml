@@ -1032,20 +1032,18 @@ jobs:
           path: lxd-ui
           persist-credentials: false
 
-      - name: Install Dotrun
-        run: sudo pip3 install dotrun
-
-      - name: Install LXD-UI dependencies
-        run: |
-          set -eux
-          sudo chmod 0777 ./lxd-ui
-          cd lxd-ui
-          dotrun install
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         # zizmor: ignore[cache-poisoning]
         with:
           node-version: 24
+
+      - name: Install LXD-UI dependencies
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends haproxy
+          cd lxd-ui
+          yarn install
 
       - name: Install Playwright Browsers
         run: |
@@ -1125,11 +1123,14 @@ jobs:
         env:
           ENVIRONMENT: devel
           PORT: 8407
-          LXD_UI_BACKEND_IP: 172.17.0.1
+          LXD_UI_BACKEND_IP: 127.0.0.1
         run: |
           set -eux
           cd lxd-ui
-          dotrun &
+          # entrypoint sources .env (which defaults to the Docker bridge IP),
+          # so override it via .env.local when running directly on the runner.
+          echo "LXD_UI_BACKEND_IP=${LXD_UI_BACKEND_IP}" > .env.local
+          yarn start &
           curl --head --fail --retry-delay 2 --retry 100 --retry-connrefused --insecure https://localhost:${PORT}
 
       - name: Setup LXD
