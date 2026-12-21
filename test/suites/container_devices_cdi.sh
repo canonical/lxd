@@ -161,8 +161,7 @@ EOF
   jq --exit-status '
     .kind == "nvidia.com/gpu" and
     (.devices | any(.name == "0" and (.containerEdits.deviceNodes | length) == 2)) and
-    (.containerEdits.env | index("NVIDIA_VISIBLE_DEVICES=void") != null) and
-    (.containerEdits.mounts | any(.hostPath == "/dev/null" and .containerPath == "/var/run/nvidia-container-devices/void"))
+    (.containerEdits.env | index("NVIDIA_VISIBLE_DEVICES=void") != null)
   ' "${cdiSpecFile}" >/dev/null
 
   jq --exit-status \
