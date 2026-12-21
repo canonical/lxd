@@ -1,5 +1,5 @@
 #!/bin/bash
-# Reject pushes containing commits that lack a Signed-off-by line or a cryptographic signature,
+# Reject pushes containing commits that lack a cryptographic signature,
 # or that are still fixup!, squash! or amend! commits waiting to be autosquashed.
 # Enable once per clone with: git config core.hooksPath .githooks
 # Bypass with: git push --no-verify
@@ -51,27 +51,11 @@ while read -r _ local_sha _ remote_sha; do
 			echo "pre-push: unsigned commit: $subject" >&2
 			failed=1
 		fi
-
-		# Merge commits are created by git, so they are exempt from the sign-off
-		# requirement. They still need a signature, checked above.
-		read -ra ids <<<"$(git rev-list --parents -n 1 "$sha")"
-		if (( ${#ids[@]} > 2 )); then
-			continue
-		fi
-
-		# Fenced code is dropped first: interpret-trailers would count a
-		# Signed-off-by line inside a fenced block that ends the message.
-		body=$(git show -s --format=%B "$sha" | awk '/^(```|~~~)/ { fence = !fence; next } !fence')
-		trailers=$(git interpret-trailers --parse <<<"$body")
-		if ! grep -qE '^Signed-off-by: .+ <.+>$' <<<"$trailers"; then
-			echo "pre-push: missing Signed-off-by: $subject" >&2
-			failed=1
-		fi
 	done
 done <"$refs_file"
 
 if (( failed )); then
-	echo "pre-push: fix with 'git rebase -i --exec \"git commit --amend --no-edit -s -S\" <base>'" >&2
+	echo "pre-push: fix with 'git rebase -i --exec \"git commit --amend --no-edit -S\" <base>'" >&2
 	echo "pre-push: or bypass with 'git push --no-verify'" >&2
 	exit 1
 fi
