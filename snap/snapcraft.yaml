@@ -621,12 +621,12 @@ parts:
 
   nvidia-container:
     source: https://github.com/NVIDIA/libnvidia-container
-    source-commit: 3e428194f8616a81e16834d27365e4a663668533 # v1.20.2
+    source-commit: 3e428194f8616a81e16834d27365e4a663668533 # v1.20.3
     source-depth: 1
     source-type: git
     plugin: make
     build-environment:
-      - GIT_TAG: "1.20.2" # Enables source-depth: 1, should match git tag without "v" prefix.
+      - GIT_TAG: "1.20.3" # Enables source-depth: 1, should match git tag without "v" prefix.
     build-packages:
       - to amd64:
         - bmake
@@ -683,7 +683,7 @@ parts:
   nvidia-container-toolkit:
     source: https://github.com/NVIDIA/nvidia-container-toolkit
     source-depth: 1
-    source-commit: adbd28c39b60f8eb7e03115b5ac61e58703f0ce7 # v1.20.2
+    source-commit: 1f7f78de3121d9ac306e3edb700245b2b4fd717b # v1.20.3
     source-type: git
     build-snaps:
       - go/1.27/stable
