@@ -131,9 +131,6 @@ jobs:
             backend: dir
           - suite: standalone
             backend: dir
-        exclude:
-          - suite: standalone
-            backend: lvm
 
     steps:
       - name: Performance tuning
