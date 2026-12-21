@@ -512,7 +512,8 @@ func (c *cmdForkproxy) Run(cmd *cobra.Command, args []string) error {
 				}
 
 				// Create the socket with its mode, as its path can be replaced before a later chmod.
-				unix.Umask(int(^listenAddrMode & 0777))
+				oldUmask := unix.Umask(int(^listenAddrMode & 0777))
+				defer unix.Umask(oldUmask)
 			}
 		}
 
