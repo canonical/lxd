@@ -2440,28 +2440,37 @@ func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, pr
 	return nil
 }
 
-// tryGetVolumeDiskPathFromDataset attempts to find the path of the block device for the given dataset.
-// It keeps retrying every half a second until the context is canceled or expires.
-func (d *zfs) tryGetVolumeDiskPathFromDataset(ctx context.Context, dataset string) (string, error) {
+// waitForVolumeDiskPath waits up to 30 seconds for the dataset's block device, optionally requiring volmode=dev.
+func (d *zfs) waitForVolumeDiskPath(dataset string, requireDevMode bool) (string, error) {
+	// Volume lookups are also needed during instance stop after d.state.ShutdownCtx is canceled.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var lastErr error
 	for {
 		if ctx.Err() != nil {
+			if lastErr != nil {
+				return "", fmt.Errorf("%w: %w", lastErr, ctx.Err())
+			}
+
 			return "", fmt.Errorf("Failed locating zvol for %q: %w", dataset, ctx.Err())
 		}
 
-		diskPath, err := d.getVolumeDiskPathFromDataset(dataset)
+		diskPath, err := d.getVolumeDiskPathFromDataset(dataset, requireDevMode)
 		if err == nil {
 			return diskPath, nil
 		}
 
+		lastErr = err
 		time.Sleep(500 * time.Millisecond)
 	}
 }
 
-func (d *zfs) getVolumeDiskPathFromDataset(dataset string) (string, error) {
+func (d *zfs) getVolumeDiskPathFromDataset(dataset string, requireDevMode bool) (string, error) {
 	// Read all the top-level /dev entries.
 	entries, err := os.ReadDir("/dev/")
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("Failed reading /dev while locating zvol for %q: %w", dataset, err)
 	}
 
 	// Filter only the relevant ZFS entries.
@@ -2512,14 +2521,13 @@ func (d *zfs) getVolumeDiskPathFromDataset(dataset string) (string, error) {
 		return 0
 	})
 
-	// zfsDataset returns the ZFS dataset name for a given device path using the
-	// BLKZNAME ioctl. Returns an empty string if the device cannot be opened
-	// or is not a ZFS volume.
-	zfsDataset := func(devPath string) string {
-		// Open the device.
-		r, err := os.OpenFile(devPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	// matchesDataset opens the named device under /dev and checks its dataset name using BLKZNAME.
+	// When dev mode is required, it returns an error if the open device does not yet have a single minor.
+	// Devices that disappear during the scan or cannot report a dataset name are skipped.
+	matchesDataset := func(name string) (bool, error) {
+		r, err := os.OpenFile("/dev/"+name, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 		if err != nil {
-			return ""
+			return false, nil
 		}
 
 		defer func() { _ = r.Close() }()
@@ -2527,35 +2535,47 @@ func (d *zfs) getVolumeDiskPathFromDataset(dataset string) (string, error) {
 		// Perform the BLKZNAME ioctl.
 		buf := [linux.ZFSMaxDatasetNameLen]byte{}
 		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(r.Fd()), linux.IoctlBlkZname, uintptr(unsafe.Pointer(&buf)))
-		if errno != 0 {
-			return ""
+		if errno != 0 || string(bytes.TrimRight(buf[:], "\x00")) != dataset {
+			return false, nil
 		}
 
-		return string(bytes.TrimRight(buf[:], "\x00"))
+		if !requireDevMode {
+			return true, nil
+		}
+
+		// OpenZFS can expose a full-mode device before applying volmode=dev, even when
+		// set on the clone command. Both devices report the same dataset via BLKZNAME.
+		// Only the dev-mode disk has a single minor. Check it while the device is open.
+		minorRange, err := os.ReadFile("/sys/class/block/" + name + "/range")
+		if err != nil {
+			return true, fmt.Errorf("Failed reading minor range for zvol %q (%q): %w", "/dev/"+name, dataset, err)
+		}
+
+		trimmedRange := string(bytes.TrimSpace(minorRange))
+		if trimmedRange != "1" {
+			return true, fmt.Errorf("Zvol %q for %q is not in dev mode (range=%s)", "/dev/"+name, dataset, trimmedRange)
+		}
+
+		return true, nil
 	}
 
-	// Check each entry for a dataset match.
 	for _, entry := range zfsEntries {
-		// Check if it's our dataset.
-		zfsDev := "/dev/" + entry.Name
+		matched, err := matchesDataset(entry.Name)
+		if matched {
+			if err != nil {
+				return "", err
+			}
 
-		if zfsDataset(zfsDev) == dataset {
-			return zfsDev, nil
+			return "/dev/" + entry.Name, nil
 		}
 	}
 
-	return "", fmt.Errorf("Could not locate a zvol for %s", dataset)
+	return "", fmt.Errorf("Failed locating zvol for %q", dataset)
 }
 
 // GetVolumeDiskPath returns the location of a root disk block device.
 func (d *zfs) GetVolumeDiskPath(vol Volume) (string, error) {
-	// Wait up to 30 seconds for the device to appear.
-	// Don't use d.state.ShutdownCtx here as this is used during instance stop during LXD shutdown after it is
-	// canceled.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	return d.tryGetVolumeDiskPathFromDataset(ctx, d.dataset(vol, false))
+	return d.waitForVolumeDiskPath(d.dataset(vol, false), false)
 }
 
 // ListVolumes returns a list of LXD volumes in storage pool.
@@ -2688,6 +2708,9 @@ func (d *zfs) activateVolume(vol Volume) (bool, string, error) {
 		return false, "", nil // Nothing to do for non-block or non-block backed volumes.
 	}
 
+	reverter := revert.New()
+	defer reverter.Fail()
+
 	dataset := d.dataset(vol, false)
 
 	// Check if already active.
@@ -2705,15 +2728,23 @@ func (d *zfs) activateVolume(vol Volume) (bool, string, error) {
 			return false, "", err
 		}
 
+		reverter.Add(func() {
+			err := d.setDatasetProperties(dataset, "volmode="+current)
+			if err != nil {
+				d.logger.Warn("Failed restoring ZFS volume mode", logger.Ctx{"volName": vol.Name(), "dev": dataset, "volmode": current, "err": err})
+			}
+		})
+
 		activated = true
 		d.logger.Debug("Activated ZFS volume", logger.Ctx{"volName": vol.Name(), "dev": dataset})
 	}
 
-	volumeDiskPath, err := d.GetVolumeDiskPath(vol)
+	volumeDiskPath, err := d.waitForVolumeDiskPath(dataset, true)
 	if err != nil {
-		return false, "", fmt.Errorf("Failed getting volume disk path: %v", err)
+		return false, "", fmt.Errorf("Failed getting volume disk path: %w", err)
 	}
 
+	reverter.Success()
 	return activated, volumeDiskPath, nil
 }
 
@@ -3728,8 +3759,8 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 			// we do not want to modify a snapshot in case it is corrupted for some reason, so at mount time
 			// we take another snapshot of the snapshot, regenerate the temporary snapshot's UUID and then
 			// mount that.
-			regenerateFSUUID := regenerateFilesystemUUIDNeeded(snapVol.ConfigBlockFilesystem())
-			if regenerateFSUUID {
+			useClone := regenerateFilesystemUUIDNeeded(snapVol.ConfigBlockFilesystem())
+			if useClone {
 				// Instantiate a new volume to be the temporary writable snapshot.
 				tmpVolName := snapVol.name + tmpVolSuffix
 				tmpVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, tmpVolName, snapVol.config, snapVol.poolConfig)
@@ -3751,9 +3782,7 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 				mountVol = tmpVol
 			}
 
-			ctx, cancel := context.WithTimeout(context.TODO(), time.Second*30)
-			defer cancel()
-			volPath, err := d.tryGetVolumeDiskPathFromDataset(ctx, dataset)
+			volPath, err := d.waitForVolumeDiskPath(dataset, useClone)
 			if err != nil {
 				return nil, err
 			}
@@ -3761,7 +3790,7 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 			tmpVolFsType := mountVol.ConfigBlockFilesystem()
 			mountOptions = addNoRecoveryMountOption(mountOptions, tmpVolFsType)
 
-			if regenerateFSUUID {
+			if useClone {
 				// When mounting XFS filesystems temporarily we can use the nouuid option rather than fully
 				// regenerating the filesystem UUID.
 				if tmpVolFsType == "xfs" {
@@ -3892,7 +3921,7 @@ func (d *zfs) UnmountVolumeSnapshot(snapVol Volume, progressReporter ioprogress.
 
 			// Get the path before hiding the device, as ZFS can remove the device before a lookup that follows.
 			// The wait only protects a mount that follows, so a failed lookup skips it instead of failing the unmount.
-			diskPath, err := d.getVolumeDiskPathFromDataset(snapshotDataset)
+			diskPath, err := d.getVolumeDiskPathFromDataset(snapshotDataset, false)
 			if err != nil {
 				d.logger.Warn("Failed locating ZFS snapshot volume, not waiting for it to disappear", logger.Ctx{"dev": snapshotDataset, "err": err})
 			}
