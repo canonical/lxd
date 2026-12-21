@@ -817,6 +817,8 @@ func (d *lvm) mountCommon(vol Volume, progressReporter ioprogress.ProgressReport
 
 	if activated {
 		revert.Add(func() { _, _ = d.deactivateVolume(vol) })
+	} else {
+		revert.Add(func() { d.activationRefCountDecrementLocked(vol) })
 	}
 
 	if vol.IsVMBlock() {
