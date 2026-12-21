@@ -200,3 +200,31 @@ exit 0
 	d.activationRefCountDecrementLocked(parent)
 	require.Equal(t, uint(0), refcount.Get(d.activationRefCountName(parent)))
 }
+
+func TestLVMThinpoolTmpSnapshotVolume(t *testing.T) {
+	bin := t.TempDir()
+	// Pretend the tmp snapshot LV exists while the original LV does not.
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "lvs"), []byte("#!/bin/sh\necho 1\n"), 0o755))
+	t.Setenv("PATH", bin)
+
+	d := &lvm{
+		name:   "pool-" + filepath.Base(bin),
+		config: map[string]string{"lvm.use_thinpool": "true", "lvm.vg_name": "test-vg-thin"},
+		logger: logger.AddContext(logger.Ctx{}),
+	}
+
+	snap := NewVolume(d, d.name, VolumeTypeContainer, ContentTypeFS, "c1/snap0", nil, d.config)
+
+	activeVol, exists, err := d.tmpSnapshotVolume(snap)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, snap.name+tmpVolSuffix, activeVol.name)
+	require.NotEqual(t, d.activationRefCountName(snap), d.activationRefCountName(activeVol))
+
+	// Non-snapshot volume must bypass tmpSnapshotVolume without running lvs.
+	parent := NewVolume(d, d.name, VolumeTypeContainer, ContentTypeFS, "c1", nil, d.config)
+	got, exists, err := d.tmpSnapshotVolume(parent)
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.Equal(t, parent.name, got.name)
+}
