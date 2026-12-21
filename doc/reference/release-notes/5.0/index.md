@@ -16,6 +16,7 @@ This page lists recent release notes for LXD 5.0 LTS.
 :titlesonly:
 :maxdepth: 1
 
+LXD 5.0.14 LTS <release-notes-5.0.14>
 LXD 5.0.13 LTS <release-notes-5.0.13>
 LXD 5.0.12 LTS <release-notes-5.0.12>
 LXD 5.0.11 LTS <release-notes-5.0.11>
