@@ -132,6 +132,7 @@ EOF
       lxc storage volume delete "$btrfs_storage_pool" "$btrfs_storage_volume"
 
       # Test generation of unique UUID.
+      local dev1 dev2
       lxc init testimage uuid1 -s "lxdtest-$(basename "${LXD_DIR}")-pool-btrfs"
       POOL="lxdtest-$(basename "${LXD_DIR}")-pool-btrfs"
       lxc copy uuid1 uuid2
@@ -139,7 +140,9 @@ EOF
       if [ "$lxd_backend" = "lvm" ]; then
         [ "$(blkid -s UUID -o value -p /dev/"${POOL}"/containers_uuid1)" != "$(blkid -s UUID -o value -p /dev/"${POOL}"/containers_uuid2)" ]
       elif [ "$lxd_backend" = "ceph" ]; then
-        [ "$(blkid -s UUID -o value -p /dev/rbd/"${POOL}"/container_uuid1)" != "$(blkid -s UUID -o value -p /dev/rbd/"${POOL}"/container_uuid2)" ]
+        dev1="$(rbd --cluster "${LXD_CEPH_CLUSTER}" device list --format json | jq --exit-status -r --arg pool "${POOL}" --arg name "container_uuid1" '.[] | select(.pool == $pool and .name == $name and .snap == "-") | .device')"
+        dev2="$(rbd --cluster "${LXD_CEPH_CLUSTER}" device list --format json | jq --exit-status -r --arg pool "${POOL}" --arg name "container_uuid2" '.[] | select(.pool == $pool and .name == $name and .snap == "-") | .device')"
+        [ "$(blkid -s UUID -o value -p "${dev1}")" != "$(blkid -s UUID -o value -p "${dev2}")" ]
       fi
       lxc delete --force uuid1 uuid2
 
@@ -150,13 +153,15 @@ EOF
       if [ "$lxd_backend" = "lvm" ]; then
         uuid="$(blkid -s UUID -o value -p /dev/"${POOL}"/containers_uuid1)"
       elif [ "$lxd_backend" = "ceph" ]; then
-        uuid="$(blkid -s UUID -o value -p /dev/rbd/"${POOL}"/container_uuid1)"
+        dev1="$(rbd --cluster "${LXD_CEPH_CLUSTER}" device list --format json | jq --exit-status -r --arg pool "${POOL}" --arg name "container_uuid1" '.[] | select(.pool == $pool and .name == $name and .snap == "-") | .device')"
+        uuid="$(blkid -s UUID -o value -p "${dev1}")"
       fi
       lxc restore uuid1 snap0
       if [ "$lxd_backend" = "lvm" ]; then
         [ "$(blkid -s UUID -o value -p /dev/"${POOL}"/containers_uuid1)" != "$uuid" ]
       elif [ "$lxd_backend" = "ceph" ]; then
-        [ "$(blkid -s UUID -o value -p /dev/rbd/"${POOL}"/container_uuid1)" != "$uuid" ]
+        dev1="$(rbd --cluster "${LXD_CEPH_CLUSTER}" device list --format json | jq --exit-status -r --arg pool "${POOL}" --arg name "container_uuid1" '.[] | select(.pool == $pool and .name == $name and .snap == "-") | .device')"
+        [ "$(blkid -s UUID -o value -p "${dev1}")" != "$uuid" ]
       fi
       lxc delete --force uuid1
 
