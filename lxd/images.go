@@ -5513,15 +5513,14 @@ func imageSyncBetweenNodes(ctx context.Context, s *state.State, project string, 
 		return nil
 	}
 
-	// Pick a random node from that slice as the source.
-	syncNodeAddress := syncNodeAddresses[rand.Intn(len(syncNodeAddresses))]
-
-	source, err := cluster.Connect(ctx, syncNodeAddress, s.Endpoints.NetworkCert(), s.ServerCert(), true)
-	if err != nil {
-		return fmt.Errorf("Failed connecting to source node for image synchronization: %w", err)
-	}
-
-	source = source.UseProject(project)
+	// Shuffle source nodes once and cycle through them without replacement so
+	// replication load is balanced evenly across all members that already hold
+	// the image instead of hammering a single randomly chosen source node.
+	rand.Shuffle(len(syncNodeAddresses), func(i, j int) {
+		syncNodeAddresses[i], syncNodeAddresses[j] = syncNodeAddresses[j], syncNodeAddresses[i]
+	})
+	sources := make(map[string]lxd.InstanceServer, len(syncNodeAddresses))
+	sourceIdx := 0
 
 	var image *api.Image
 
@@ -5560,6 +5559,19 @@ func imageSyncBetweenNodes(ctx context.Context, s *state.State, project string, 
 			return nil
 		}
 
+		syncNodeAddress := syncNodeAddresses[sourceIdx]
+		sourceIdx = (sourceIdx + 1) % len(syncNodeAddresses)
+		source, ok := sources[syncNodeAddress]
+		if !ok {
+			source, err = cluster.Connect(ctx, syncNodeAddress, s.Endpoints.NetworkCert(), s.ServerCert(), true)
+			if err != nil {
+				return fmt.Errorf("Failed connecting to source node for image synchronization: %w", err)
+			}
+
+			source = source.UseProject(project)
+			sources[syncNodeAddress] = source
+		}
+
 		// Pick a random node from that slice as the target.
 		targetNodeAddress := addresses[rand.Intn(len(addresses))]
 
@@ -5572,7 +5584,7 @@ func imageSyncBetweenNodes(ctx context.Context, s *state.State, project string, 
 		client = client.UseProject(project)
 
 		// Copy the image to the target server.
-		logger.Info("Copying image to member", logger.Ctx{"fingerprint": fingerprint, "address": targetNodeAddress, "project": project, "public": args.Public, "type": args.Type})
+		logger.Info("Copying image to member", logger.Ctx{"fingerprint": fingerprint, "source": syncNodeAddress, "address": targetNodeAddress, "project": project, "public": args.Public, "type": args.Type})
 		op, err := client.CopyImage(source, *image, &args)
 		if err != nil {
 			return fmt.Errorf("Failed copying image to %q: %w", targetNodeAddress, err)
