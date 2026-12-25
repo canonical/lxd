@@ -269,13 +269,10 @@ func getDiskMetrics() (map[string]metrics.DiskMetrics, error) {
 	return out, nil
 }
 
-func getFilesystemMetrics() (map[string]metrics.FilesystemMetrics, error) {
-	mounts, err := os.ReadFile("/proc/mounts")
-	if err != nil {
-		return nil, fmt.Errorf("Failed reading /proc/mounts: %w", err)
-	}
-
-	out := map[string]metrics.FilesystemMetrics{}
+// getFilesystemMountpoints returns the mountpoint to report for each device in the given /proc/mounts content.
+// If a device is mounted more than once (e.g. through bind mounts), "/" is preferred, otherwise the first mount is used.
+func getFilesystemMountpoints(mounts []byte) (map[string]string, error) {
+	out := map[string]string{}
 	scanner := bufio.NewScanner(bytes.NewReader(mounts))
 
 	for scanner.Scan() {
@@ -286,14 +283,43 @@ func getFilesystemMetrics() (map[string]metrics.FilesystemMetrics, error) {
 			return nil, fmt.Errorf("Invalid /proc/mounts content: %q", line)
 		}
 
+		device, mountpoint, fsType := fields[0], fields[1], fields[2]
+
 		// Skip uninteresting mounts
-		if slices.Contains(defFSTypesExcluded, fields[2]) || defMountPointsExcluded.MatchString(fields[1]) {
+		if slices.Contains(defFSTypesExcluded, fsType) || defMountPointsExcluded.MatchString(mountpoint) {
 			continue
 		}
 
-		stats := metrics.FilesystemMetrics{}
+		_, found := out[device]
+		if found && mountpoint != "/" {
+			continue
+		}
 
-		stats.Mountpoint = fields[1]
+		out[device] = mountpoint
+	}
+
+	if scanner.Err() != nil {
+		return nil, fmt.Errorf("Failed scanning /proc/mounts: %w", scanner.Err())
+	}
+
+	return out, nil
+}
+
+func getFilesystemMetrics() (map[string]metrics.FilesystemMetrics, error) {
+	mounts, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return nil, fmt.Errorf("Failed reading /proc/mounts: %w", err)
+	}
+
+	mountpoints, err := getFilesystemMountpoints(mounts)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]metrics.FilesystemMetrics, len(mountpoints))
+
+	for device, mountpoint := range mountpoints {
+		stats := metrics.FilesystemMetrics{Mountpoint: mountpoint}
 
 		statfs, err := filesystem.StatVFS(stats.Mountpoint)
 		if err != nil {
@@ -309,11 +335,7 @@ func getFilesystemMetrics() (map[string]metrics.FilesystemMetrics, error) {
 		stats.FreeBytes = statfs.Bfree * uint64(statfs.Bsize)
 		stats.SizeBytes = statfs.Blocks * uint64(statfs.Bsize)
 
-		out[fields[0]] = stats
-	}
-
-	if scanner.Err() != nil {
-		return nil, fmt.Errorf("Failed scanning /proc/mounts: %w", scanner.Err())
+		out[device] = stats
 	}
 
 	return out, nil
