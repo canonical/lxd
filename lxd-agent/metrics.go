@@ -325,8 +325,13 @@ func getMemoryMetrics() (metrics.MemoryMetrics, error) {
 		return metrics.MemoryMetrics{}, fmt.Errorf("Failed reading /proc/meminfo: %w", err)
 	}
 
+	return parseMemoryMetrics(content)
+}
+
+func parseMemoryMetrics(content []byte) (metrics.MemoryMetrics, error) {
 	out := metrics.MemoryMetrics{}
 	scanner := bufio.NewScanner(bytes.NewReader(content))
+	var swapTotal, swapFree uint64
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -384,13 +389,20 @@ func getMemoryMetrics() (metrics.MemoryMetrics, error) {
 			out.ShmemBytes = value
 		case "SReclaimable":
 			out.SReclaimableBytes = value
-		case "SwapCached":
-			out.SwapBytes = value
+		case "SwapTotal":
+			swapTotal = value
+		case "SwapFree":
+			swapFree = value
 		case "Unevictable":
 			out.UnevictableBytes = value
 		case "Writeback":
 			out.WritebackBytes = value
 		}
+	}
+
+	// Used swap is the total minus free swap, not the amount cached in RAM.
+	if swapTotal > swapFree {
+		out.SwapBytes = swapTotal - swapFree
 	}
 
 	// Calculate RSS using the simpler and more modern approach
