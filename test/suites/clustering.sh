@@ -6811,10 +6811,11 @@ test_clustering_replicator_multi_member() {
   teardown_clustering_bridge
 }
 
-# replicator_running_ops prints the number of running operations with the given description on a daemon.
-replicator_running_ops() {
+# replicator_unfinished_ops prints the number of operations with the given description that have not ended on a daemon.
+# A cancelled operation stays in the Cancelling status, and keeps its locks, until its run hook returns.
+replicator_unfinished_ops() {
   local dir="${1}" description="${2}"
-  LXD_DIR="${dir}" lxc query '/1.0/operations?project=replicator-project&recursion=2' | jq --exit-status --arg d "${description}" '[.. | objects | select(.description? == $d and .status? == "Running") | .id] | unique | length'
+  LXD_DIR="${dir}" lxc query '/1.0/operations?project=replicator-project&recursion=2' | jq --exit-status --arg d "${description}" '[.. | objects | select(.description? == $d and (.status? | IN("Pending", "Running", "Cancelling"))) | .id] | unique | length'
 }
 
 # replicator_wait_status waits up to 15 seconds for the replicator state to leave Running and prints it. A cancel
@@ -6907,6 +6908,9 @@ test_clustering_replicator_cancel() {
 
   [ "${status}" = "Failed" ]
 
+  # The run must not end before the snapshot on the other member does, or the next run could pick the same snapshot name.
+  [ "$(replicator_unfinished_ops "${LXD_TWO_DIR}" "Snapshotting instance")" = "0" ]
+
   # Forward operations that start after the cancel must not replicate their instance.
   LXD_DIR="${LXD_ONE_DIR}" lxc query "/1.0/operations/${op_id}?project=replicator-project" | jq --exit-status '.status == "Cancelled"'
   [ "$(LXD_DIR="${LXD_THREE_DIR}" lxc list --project replicator-project -f csv -c n || echo fail)" = "" ]
@@ -6919,7 +6923,7 @@ test_clustering_replicator_cancel() {
   # Wait for a destination sink, then freeze the target so that the transfer can't finish by itself.
   local sinks=0
   for _ in $(seq 600); do
-    sinks="$(replicator_running_ops "${LXD_THREE_DIR}" "Creating instance")"
+    sinks="$(replicator_unfinished_ops "${LXD_THREE_DIR}" "Creating instance")"
     [ "${sinks}" != "0" ] && break
     sleep 0.05
   done
@@ -6933,8 +6937,8 @@ test_clustering_replicator_cancel() {
 
   # The migration sources must be gone on both members while the target is still frozen.
   local migrating_one migrating_two
-  migrating_one="$(replicator_running_ops "${LXD_ONE_DIR}" "Migrating instance")"
-  migrating_two="$(replicator_running_ops "${LXD_TWO_DIR}" "Migrating instance")"
+  migrating_one="$(replicator_unfinished_ops "${LXD_ONE_DIR}" "Migrating instance")"
+  migrating_two="$(replicator_unfinished_ops "${LXD_TWO_DIR}" "Migrating instance")"
   kill -CONT "${three_pid}"
   wait "${run_pid}" || true
 
@@ -6946,11 +6950,11 @@ test_clustering_replicator_cancel() {
   sub_test "Verify a run after a cancelled one completes"
 
   # A sink whose create request was cancelled in flight waits for its source until it times out, and requests sent
-  # while the target was frozen can still arrive after it resumes. Wait until the target has had no create running
-  # for 2 seconds in a row.
+  # while the target was frozen can still arrive after it resumes. Wait until the target has had no unfinished
+  # create for 2 seconds in a row.
   local idle=0
   for _ in $(seq 120); do
-    if [ "$(replicator_running_ops "${LXD_THREE_DIR}" "Creating instance")" = "0" ]; then
+    if [ "$(replicator_unfinished_ops "${LXD_THREE_DIR}" "Creating instance")" = "0" ]; then
       idle=$((idle + 1))
       [ "${idle}" -ge 4 ] && break
     else
