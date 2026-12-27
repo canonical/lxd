@@ -115,6 +115,7 @@ readonly test_group_instance=(
     "exec"
     "exec_exit_code"
     "exec_frozen_cgroup"
+    "exec_vm"
     "lxd_benchmark_basic"
     "projects_containers"
     "snapshot_volatile_attached_volumes_forgery"
