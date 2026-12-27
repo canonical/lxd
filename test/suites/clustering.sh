@@ -6869,17 +6869,17 @@ test_clustering_replicator_cancel() {
   LXD_DIR="${LXD_THREE_DIR}" lxc project demote-replica replicator-project
   LXD_DIR="${LXD_ONE_DIR}" lxc project promote-replica replicator-project
 
-  LXD_DIR="${LXD_ONE_DIR}" lxc profile device add default root disk path="/" pool=data --project replicator-project
-  LXD_DIR="${LXD_THREE_DIR}" lxc profile device add default root disk path="/" pool=data --project replicator-project
+  LXD_DIR="${LXD_ONE_DIR}" lxc profile device add default root disk path="/" pool=data size=256MiB --project replicator-project
+  LXD_DIR="${LXD_THREE_DIR}" lxc profile device add default root disk path="/" pool=data size=256MiB --project replicator-project
 
   LXD_DIR="${LXD_ONE_DIR}" ensure_import_testimage replicator-project
 
   # c1 is on the member that runs the replicator, c2 on another member. Each holds enough data that neither the
-  # snapshot nor the transfer finishes straight away.
+  # snapshot nor the transfer finishes straight away, while both still fit in the target's 1GiB pool.
   LXD_DIR="${LXD_ONE_DIR}" lxc launch --target node1 testimage c1 --project replicator-project
   LXD_DIR="${LXD_ONE_DIR}" lxc launch --target node2 testimage c2 --project replicator-project
-  LXD_DIR="${LXD_ONE_DIR}" lxc exec c1 --project replicator-project -- dd if=/dev/urandom of=/root/data bs=1M count=512 status=none
-  LXD_DIR="${LXD_ONE_DIR}" lxc exec c2 --project replicator-project -- dd if=/dev/urandom of=/root/data bs=1M count=512 status=none
+  LXD_DIR="${LXD_ONE_DIR}" lxc exec c1 --project replicator-project -- dd if=/dev/urandom of=/root/data bs=1M count=128 status=none
+  LXD_DIR="${LXD_ONE_DIR}" lxc exec c2 --project replicator-project -- dd if=/dev/urandom of=/root/data bs=1M count=128 status=none
 
   local _ three_pid run_pid op_id status
   three_pid="$(< "${LXD_THREE_DIR}/lxd.pid")"
