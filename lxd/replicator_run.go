@@ -1108,8 +1108,10 @@ func snapshotInstance(ctx context.Context, op *operations.Operation, instanceID 
 			return fmt.Errorf("Failed resolving cluster member address for instance %q", instName)
 		}
 
-		// Connect to the hosting cluster member.
-		memberClient, err := cluster.Connect(ctx, memberAddress, s.Endpoints.NetworkCert(), s.ServerCert(), false)
+		// Connect to the hosting cluster member. Cancelling the run doesn't interrupt the snapshot or the wait for it,
+		// same as for an instance on this member. Otherwise the run could end while the snapshot is still being
+		// created, and the next run would try to use the same snapshot name.
+		memberClient, err := cluster.Connect(context.WithoutCancel(ctx), memberAddress, s.Endpoints.NetworkCert(), s.ServerCert(), false)
 		if err != nil {
 			return fmt.Errorf("Failed connecting to hosting cluster member for instance %q: %w", instName, err)
 		}
@@ -1123,14 +1125,8 @@ func snapshotInstance(ctx context.Context, op *operations.Operation, instanceID 
 			return fmt.Errorf("Failed creating snapshot of instance %q on hosting cluster member: %w", instName, err)
 		}
 
-		// Stop waiting if the run is cancelled, but let the snapshot finish on the hosting member rather than
-		// interrupting it part way.
-		err = snapOp.WaitContext(ctx)
+		err = snapOp.Wait()
 		if err != nil {
-			if ctx.Err() != nil {
-				return fmt.Errorf("Snapshot of instance %q cancelled: %w", instName, ctx.Err())
-			}
-
 			return fmt.Errorf("Failed waiting for snapshot of instance %q on hosting cluster member: %w", instName, err)
 		}
 
