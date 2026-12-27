@@ -128,7 +128,7 @@ type: lifecycle
 | `instance-restarted`                   | The instance has restarted.                                           |                                                                                                      |
 | `instance-restored`                    | The instance has been restored from a snapshot.                       | `snapshot`: name of the snapshot being restored.                                                     |
 | `instance-resumed`                     | The instance has resumed after being paused.                          |                                                                                                      |
-| `instance-shutdown`                    | The instance has shut down.                                           |                                                                                                      |
+| `instance-shutdown`                    | The instance has shut down.                                           | `action`: `reboot` or `stop`, see {ref}`events-instance-shutdown-action`.                            |
 | `instance-snapshot-created`            | A snapshot of the instance has been created.                          |                                                                                                      |
 | `instance-snapshot-deleted`            | The instance snapshot has been deleted.                               |                                                                                                      |
 | `instance-snapshot-renamed`            | The instance snapshot has been renamed.                               | `old_name`: the previous name.                                                                       |
@@ -184,6 +184,13 @@ type: lifecycle
 | `warning-acknowledged`                 | The warning's status has been set to "acknowledged".                  |                                                                                                      |
 | `warning-deleted`                      | The warning has been deleted.                                         |                                                                                                      |
 | `warning-reset`                        | The warning's status has been set to "new".                           |                                                                                                      |
+
+(events-instance-shutdown-action)=
+### Instance shutdown action
+
+LXD sets `action` in the `instance-shutdown` event context when the instance shuts down cleanly, either because the instance itself initiated the shutdown or because LXD asked it to through `lxc stop` or `lxc restart`. `reboot` means the instance is started again afterwards, and `stop` means it stays stopped.
+
+Forcing an instance to stop, for example with `lxc stop --force` or `lxc restart --force`, sends an `instance-stopped` event instead of `instance-shutdown`, so no `action` is reported.
 
 (events-security)=
 ## Security events
