@@ -3,7 +3,7 @@ module github.com/canonical/lxd
 go 1.27.5
 
 require (
-	github.com/NVIDIA/go-nvml v0.13.5-0
+	github.com/NVIDIA/go-nvml v0.13.5-1
 	github.com/NVIDIA/nvidia-container-toolkit v1.20.3
 	github.com/Rican7/retry v0.3.1
 	github.com/armon/go-proxyproto v0.1.0
@@ -28,7 +28,7 @@ require (
 	github.com/lxc/go-lxc v0.0.0-20260316180011-3af4ce000ed7
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-sqlite3 v1.14.55
-	github.com/mdlayher/ndp v1.1.0
+	github.com/mdlayher/ndp v1.2.0
 	github.com/mdlayher/netx v0.0.0-20230430222610-7e21880baee8
 	github.com/mdlayher/vsock v1.4.0
 	github.com/miekg/dns v1.1.74
@@ -49,10 +49,10 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
 	github.com/vishvananda/netlink v1.3.1
-	github.com/zitadel/oidc/v3 v3.55.1
+	github.com/zitadel/oidc/v3 v3.56.0
 	go.uber.org/zap v1.28.0
 	go.yaml.in/yaml/v2 v2.4.5
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
