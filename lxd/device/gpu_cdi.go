@@ -71,6 +71,38 @@ func cdiReloadConfigDevices(d *deviceCommon) (cdi.ConfigDevices, error) {
 	return cdi.ReloadConfigDevicesFromDisk(devices, cdiConfigDevicesFileName(d.name))
 }
 
+// removeStaleCDIFiles removes the CDI files of the named device left in the instance devices directory:
+// the unix-char and disk device files and the JSON CDI metadata files.
+// Only the top level of devicesPath is read, so the contents of mounted disk devices are never entered.
+func removeStaleCDIFiles(devicesPath string, devName string) error {
+	dents, err := os.ReadDir(devicesPath)
+	if err != nil {
+		return err
+	}
+
+	diskPrefix := filesystem.PathNameEncode(cdi.CDIDiskPrefix + "." + devName + ".")
+
+	for _, ent := range dents {
+		if ent.IsDir() {
+			continue
+		}
+
+		name := ent.Name()
+		if !unixDeviceIsOurFile(name, cdi.CDIUnixPrefix, devName, "") &&
+			!strings.HasPrefix(name, diskPrefix) &&
+			name != cdiHooksFileName(devName) && name != cdiConfigDevicesFileName(devName) {
+			continue
+		}
+
+		err = os.Remove(filepath.Join(devicesPath, name))
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // startCDIDevices starts all the devices given in a CDI specification:
 // * `unix-char` (representing the card and non-card devices)
 // * `disk` (representing the mounts).
@@ -83,33 +115,11 @@ func startCDIDevices(d *deviceCommon, configDevices cdi.ConfigDevices, runConf *
 	}()
 
 	devicesPath := d.inst.DevicesPath()
-	hooksFilePath := filepath.Join(devicesPath, cdiHooksFileName(d.name))
-	deviceConfigFilePath := filepath.Join(devicesPath, cdiConfigDevicesFileName(d.name))
 
 	// Check if there are any remaining CDI devices in the instance devices directory.
 	// If there are, we need to remove them. These can be present in the case where the device stop hook was not called
 	// (e.g. due to an abrupt host shutdown).
-	err := filepath.WalkDir(devicesPath, func(path string, e fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-
-		if e.IsDir() {
-			return nil
-		}
-
-		// Remove the CDI device files (both unix-char and disk devices as long as JSON CDI metadata files).
-		if unixDeviceIsOurFile(e.Name(), cdi.CDIUnixPrefix, d.name, "") ||
-			strings.HasPrefix(e.Name(), filesystem.PathNameEncode(cdi.CDIDiskPrefix+"."+d.name+".")) ||
-			path == hooksFilePath || path == deviceConfigFilePath {
-			err = os.Remove(path)
-			if err != nil {
-				return err
-			}
-		}
-
-		return nil
-	})
+	err := removeStaleCDIFiles(devicesPath, d.name)
 	if err != nil {
 		return err
 	}
