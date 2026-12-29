@@ -38,3 +38,28 @@ func TestInstanceProfilesFromNames(t *testing.T) {
 	_, err = instanceProfilesFromNames(ctx, tx, api.ProjectDefaultName, []string{"missing", "missing"})
 	assert.True(t, api.StatusErrorCheck(err, http.StatusBadRequest))
 }
+
+func TestInstanceProfilesFromNamesProjectFeatures(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	for name, profiles := range map[string]string{"own": "true", "shared": "false"} {
+		id, err := dbCluster.CreateProject(ctx, tx.Tx(), dbCluster.Project{Name: name})
+		require.NoError(t, err)
+
+		err = dbCluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"features.profiles": profiles})
+		require.NoError(t, err)
+	}
+
+	// A project without "features.profiles" uses the default project's profiles.
+	profiles, err := instanceProfilesFromNames(ctx, tx, "shared", []string{"default"})
+	require.NoError(t, err)
+	require.Len(t, profiles, 1)
+	assert.Equal(t, api.ProjectDefaultName, profiles[0].Project)
+
+	// A project with "features.profiles" only uses its own profiles.
+	_, err = instanceProfilesFromNames(ctx, tx, "own", []string{"default"})
+	assert.ErrorContains(t, err, `Profile "default" not found in project "own"`)
+}
