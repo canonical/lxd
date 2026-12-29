@@ -38,7 +38,7 @@ It is also assumed that you have access to an Entra ID tenant.
 
 1. In the configuration page for your new application, go to {guilabel}`Token configuration` in the {guilabel}`Manage` menu.
 1. Click {guilabel}`+ Add optional claim` and select the `ID` token type.
-1. Select the `email` and `xms_edov` claims.
+1. Select the `email` and `xms_edov` claims. Ensure to set the following config item: `lxc config set oidc.email.verification_claim xms_edov`
 1. Click {guilabel}`Add`.
 
 ### Add OpenID permissions
@@ -129,7 +129,7 @@ Configuration of a client secret for the LXD UI app is optional, but strongly re
 
 1. In the configuration page for the application, go to {guilabel}`Token configuration` in the {guilabel}`Manage` menu.
 1. Click {guilabel}`+ Add optional claim` and select the `Access` token type.
-1. Select the `email` and `xms_edov` claims.
+1. Select the `email` and `xms_edov` claims. Ensure to set the following config item: `lxc config set oidc.email.verification_claim xms_edov`
 1. Click {guilabel}`Add`.
 
 ### Specify access token version
