@@ -6840,6 +6840,26 @@ test_clustering_replicator_dr() {
   LXD_DIR="${LXD_TWO_DIR}" lxc list --project replicator-project -f csv -c ns | grep -xF 'c2,STOPPED'
   LXD_DIR="${LXD_TWO_DIR}" lxc list --project replicator-project -f csv -c ns | grep -xF 'c3,STOPPED'
 
+  sub_test "Restore: a project without its own profiles uses the default project's profiles"
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc project create replicator-noprofiles -c features.profiles=false -c replica.cluster=lxd_two
+  LXD_DIR="${LXD_TWO_DIR}" lxc project create replicator-noprofiles -c features.profiles=false -c replica.cluster=lxd_one
+  for i in operator can_edit; do
+    LXD_DIR="${LXD_ONE_DIR}" lxc auth group permission add replicator-group project replicator-noprofiles "${i}"
+    LXD_DIR="${LXD_TWO_DIR}" lxc auth group permission add replicator-group project replicator-noprofiles "${i}"
+  done
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc replicator create noprofiles-replicator cluster=lxd_two --project replicator-noprofiles
+  LXD_DIR="${LXD_TWO_DIR}" lxc project demote-replica replicator-noprofiles
+  LXD_DIR="${LXD_ONE_DIR}" lxc project promote-replica replicator-noprofiles
+  LXD_DIR="${LXD_ONE_DIR}" lxc init --empty c4 --project replicator-noprofiles -d "${SMALL_ROOT_DISK}"
+  LXD_DIR="${LXD_ONE_DIR}" lxc replicator run noprofiles-replicator --project replicator-noprofiles
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc project demote-replica replicator-noprofiles
+  LXD_DIR="${LXD_TWO_DIR}" lxc project promote-replica replicator-noprofiles
+  LXD_DIR="${LXD_ONE_DIR}" lxc replicator run noprofiles-replicator --restore --project replicator-noprofiles
+  LXD_DIR="${LXD_ONE_DIR}" lxc list --project replicator-noprofiles -f csv -c nsP | grep -xF 'c4,STOPPED,default'
+
   # Cleanup
   LXD_DIR="${LXD_TWO_DIR}" lxc profile device remove default root --project replicator-project
   LXD_DIR="${LXD_ONE_DIR}" lxc profile device remove default root --project replicator-project
