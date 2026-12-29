@@ -1457,9 +1457,10 @@ func checkInstanceNameAvailable(ctx context.Context, s *state.State, projectName
 	})
 }
 
-// instanceProfilesFromNames loads the named profiles from the database and returns them as API
-// structs in the same order as the input names. It is intended to be called inside a cluster
-// transaction.
+// instanceProfilesFromNames loads the named profiles used by the given project and returns them as
+// API structs in the same order as the input names. If the project does not have "features.profiles"
+// enabled, the profiles are loaded from the default project. It is intended to be called inside a
+// cluster transaction.
 func instanceProfilesFromNames(ctx context.Context, tx *db.ClusterTx, projectName string, names []string) ([]api.Profile, error) {
 	if len(names) == 0 {
 		return []api.Profile{}, nil
@@ -1472,6 +1473,16 @@ func instanceProfilesFromNames(ctx context.Context, tx *db.ClusterTx, projectNam
 		}
 
 		seen[name] = true
+	}
+
+	// A project without "features.profiles" uses the profiles of the default project.
+	hasProfiles, err := dbCluster.ProjectHasProfiles(ctx, tx.Tx(), projectName)
+	if err != nil {
+		return nil, fmt.Errorf("Failed checking if project %q has its own profiles: %w", projectName, err)
+	}
+
+	if !hasProfiles {
+		projectName = api.ProjectDefaultName
 	}
 
 	// Load all profiles of the project rather than building a query from the client provided list.
