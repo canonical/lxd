@@ -38,7 +38,7 @@ It is also assumed that you have access to an Entra ID tenant.
 
 1. In the configuration page for your new application, go to {guilabel}`Token configuration` in the {guilabel}`Manage` menu.
 1. Click {guilabel}`+ Add optional claim` and select the `ID` token type.
-1. Select the `email` and `xms_edov` claims. Ensure to set the following config item: `lxc config set oidc.email.verification_claim xms_edov`
+1. Select the `email` and `xms_edov` claims.
 1. Click {guilabel}`Add`.
 
 ### Add OpenID permissions
@@ -106,6 +106,8 @@ Configuration of a client secret for the LXD UI app is optional, but strongly re
    lxc config set oidc.issuer "$(curl <URL that you copied> | jq -r .issuer)"
    ```
 
+If an existing Entra OIDC configuration stops authenticating after upgrading to LXD 5.21.11, ensure that the `email` and `xms_edov` claims are included in the relevant Entra ID tokens. You may also need to explicitly set `oidc.email.verification_claim` using `lxc config set oidc.email.verification_claim xms_edov`.
+
 (oidc-entra-id-cli-setup)=
 ## Set up access to the LXD CLI
 
@@ -129,7 +131,7 @@ Configuration of a client secret for the LXD UI app is optional, but strongly re
 
 1. In the configuration page for the application, go to {guilabel}`Token configuration` in the {guilabel}`Manage` menu.
 1. Click {guilabel}`+ Add optional claim` and select the `Access` token type.
-1. Select the `email` and `xms_edov` claims. Ensure to set the following config item: `lxc config set oidc.email.verification_claim xms_edov`
+1. Select the `email` and `xms_edov` claims.
 1. Click {guilabel}`Add`.
 
 ### Specify access token version
