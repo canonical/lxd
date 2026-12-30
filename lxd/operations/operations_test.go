@@ -295,18 +295,18 @@ func (s *operationsSuite) assertInternallyCancelledWait(op *Operation) {
 	s.True(op.IsFinished())
 }
 
-func (s *operationsSuite) newTestBulkOp(class operationtype.Class, stage0Hook RunHook, stage1Type operationtype.Type, stage1Hook RunHook) (*Operation, *Operation, *Operation) {
-	parent := newTestOp(s.Require())
+func (s *operationsSuite) newTestBulkOp(class operationtype.Class, stage0Hook RunHook, stage1Type operationtype.Type, stage1Hook RunHook) (parent *Operation, child0 *Operation, child1 *Operation) {
+	parent = newTestOp(s.Require())
 	parent.class = class
 	parent.dbOpType = operationtype.ReplicatorRun
 
-	child0 := newTestOp(s.Require())
+	child0 = newTestOp(s.Require())
 	child0.class = class
 	child0.dbOpType = operationtype.ReplicatorSnapshotInstance
 	child0.stage = 0
 	child0.onRun = stage0Hook
 
-	child1 := newTestOp(s.Require())
+	child1 = newTestOp(s.Require())
 	child1.class = class
 	child1.dbOpType = stage1Type
 	child1.stage = 1
