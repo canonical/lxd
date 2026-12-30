@@ -165,6 +165,7 @@ type Operation struct {
 	//
 	// When this is true, we skip deleting the database record and instead just remove the operation from the in-memory map.
 	internallyCancelled atomic.Bool
+	cancelMu            sync.Mutex // Leaf-only in-memory lock serializing internal cancellation with Cancel and status updates.
 
 	// persistenceFailed is set to true if the Operation fails to persist. This is used for background synchronization.
 	persistenceFailed atomic.Bool
@@ -515,14 +516,64 @@ func statusToMetricsResult(status api.StatusCode) metrics.RequestResult {
 	}
 }
 
+// isInternallyCancelled reports whether this operation or its parent has been internally cancelled.
+func (op *Operation) isInternallyCancelled() bool {
+	if op.internallyCancelled.Load() {
+		return true
+	}
+
+	return op.parent != nil && op.parent.internallyCancelled.Load()
+}
+
+// finalizeInternallyCancelled finalizes an internally cancelled operation in memory without persisting
+// a final status to the database or emitting completion events.
+func (op *Operation) finalizeInternallyCancelled() {
+	if op.Err() == "" {
+		op.err.Store(context.Canceled.Error())
+		op.errCode.Store(int64(http.StatusInternalServerError))
+	}
+
+	op.running.Cancel()
+	op.done()
+}
+
+// finalizeInternallyCancelledTree finalizes unstarted children first and then the operation itself
+// in memory so child waiters never block when runBulkOperation is skipped.
+func (op *Operation) finalizeInternallyCancelledTree() {
+	for _, child := range op.children {
+		if !child.IsFinished() {
+			child.finalizeInternallyCancelled()
+		}
+	}
+
+	if !op.IsFinished() {
+		op.finalizeInternallyCancelled()
+	}
+}
+
 // start a pending operation.
 func (op *Operation) start() {
+	op.cancelMu.Lock()
+	internallyCancelled := op.isInternallyCancelled()
+	alreadyCancelled := op.running.Err() != nil
+	op.cancelMu.Unlock()
+
+	if internallyCancelled {
+		op.finalizeInternallyCancelledTree()
+		return
+	}
+
 	// Operations that have already been cancelled should not be started.
-	if op.running.Err() != nil {
+	if alreadyCancelled {
 		// Ensure the operation is finalized.
 		if !op.Status().IsFinal() {
 			op.cancelImmediate()
-			op.done()
+			if op.isInternallyCancelled() {
+				op.finalizeInternallyCancelledTree()
+			} else {
+				op.done()
+			}
+
 			return
 		}
 
@@ -531,7 +582,10 @@ func (op *Operation) start() {
 
 	// Pending operations have their status set to [api.Running] before invoking the run hook.
 	if op.Status() == api.Pending {
-		op.persistWithNewStatus(api.Running)
+		if !op.persistWithNewStatus(api.Running) {
+			op.finalizeInternallyCancelledTree()
+			return
+		}
 	}
 
 	// If there's a run hook, we need to run it and get the final status from it.
@@ -548,6 +602,11 @@ func (op *Operation) start() {
 		}
 
 		go func(ctx context.Context, op *Operation) {
+			if op.isInternallyCancelled() {
+				op.finalizeInternallyCancelledTree()
+				return
+			}
+
 			var err error
 			if op.parent == nil && op.children != nil {
 				err = runBulkOperation(op)
@@ -556,6 +615,7 @@ func (op *Operation) start() {
 				err = onRun(ctx, op)
 			}
 
+			finalStatus := api.Success
 			if err != nil {
 				// Set the error and error code. We use either the error code from the error, or default to internal server error.
 				op.err.Store(err.Error())
@@ -566,45 +626,28 @@ func (op *Operation) start() {
 					op.errCode.Store(http.StatusInternalServerError)
 				}
 
-				// If the durable operation was cancelled locally because of missed heartbeat, only set its local status
-				// to cancelled without persisting it (otherwise it will be persisted in a final state and not restarted).
-				// We also don't want to send any events relating to the change. These will continue on the leader.
-				if op.internallyCancelled.Load() {
-					// Cancel the running context and call done, but don't finalize the operation in the database.
-					// We keep the api.Running status because it is still running, it is being moved to another cluster
-					// member to be restarted.
-					op.running.Cancel()
-					op.done()
-					return
-				}
-
-				// If the run context was cancelled, the previous state should be "cancelling", and the final state should be "cancelled".
 				if errors.Is(err, context.Canceled) {
-					op.persistWithNewStatus(api.Cancelled)
+					finalStatus = api.Cancelled
 				} else {
-					op.persistWithNewStatus(api.Failure)
+					finalStatus = api.Failure
 				}
+			}
 
-				// Always call cancel. This is a no-op if already cancelled.
-				op.running.Cancel()
-
-				op.done()
-
-				op.logger.Warn("Failure for operation", logger.Ctx{"err": err})
-				_, md := op.Render()
-
-				op.sendEvent(md)
-
+			if op.isInternallyCancelled() || !op.persistWithNewStatus(finalStatus) {
+				op.finalizeInternallyCancelled()
 				return
 			}
 
-			op.persistWithNewStatus(api.Success)
 			op.running.Cancel()
 			op.done()
 
-			op.logger.Debug("Success for operation")
-			_, md := op.Render()
+			if err != nil {
+				op.logger.Warn("Failure for operation", logger.Ctx{"err": err})
+			} else {
+				op.logger.Debug("Success for operation")
+			}
 
+			_, md := op.Render()
 			op.sendEvent(md)
 		}(runCtx, op)
 	}
@@ -648,21 +691,19 @@ func runBulkOperation(op *Operation) error {
 	var firstChildError error
 
 	// Function to run or cancel a child operation.
-	handleChildOp := func(op *Operation) {
-		// Start if there are no previous errors.
-		if firstChildError == nil {
-			op.start()
-			return
-		}
-
-		// Start if the operation type must run regardless of previous errors.
-		if op.dbOpType.MustRun() {
-			op.start()
+	handleChildOp := func(childOp *Operation) {
+		// Start if the parent was internally cancelled (so childOp.start finalizes it in memory),
+		// if there are no previous errors, or if the operation type must run regardless of failures.
+		if op.isInternallyCancelled() || firstChildError == nil || childOp.dbOpType.MustRun() {
+			childOp.start()
 			return
 		}
 
 		// Otherwise cancel.
-		_ = op.Cancel()
+		_ = childOp.Cancel()
+		if childOp.isInternallyCancelled() && !childOp.IsFinished() {
+			childOp.finalizeInternallyCancelled()
+		}
 	}
 
 	// Process each batch.
@@ -682,6 +723,10 @@ func runBulkOperation(op *Operation) error {
 				firstChildError = err
 			}
 		}
+	}
+
+	if op.isInternallyCancelled() {
+		return context.Canceled
 	}
 
 	if firstChildError != nil {
@@ -713,18 +758,22 @@ func (op *Operation) IsFinished() bool {
 //     The go routine that is running the run hook will detect a [context.Canceled] error when the run hook exits and set
 //     the status to [api.Cancelled].
 func (op *Operation) Cancel() error {
-	if op.running.Err() != nil {
+	op.cancelMu.Lock()
+	if op.isInternallyCancelled() || op.running.Err() != nil {
+		op.cancelMu.Unlock()
 		// Already cancelled, nothing to do.
 		return nil
 	}
 
 	// If this is a pending child operation whose operation type dictates that it must run, then it cannot be cancelled.
 	if !op.isCancellable() {
+		op.cancelMu.Unlock()
 		return api.StatusErrorf(http.StatusBadRequest, "This operation cannot be cancelled")
 	}
 
 	// Signal the operation to stop.
 	op.running.Cancel()
+	op.cancelMu.Unlock()
 
 	// Determine if the operation run hook is in progress. If it is, set the status to cancelling and let the operation
 	// clean itself up when the run hook exits. Otherwise, immediately set the status to cancelled with an error.
@@ -753,16 +802,24 @@ func (op *Operation) Cancel() error {
 		op.cancelImmediate()
 	}
 
+	// If the operation was immediately cancelled, either its run hook was never executed or it doesn't have a run hook.
+	// In this case we need to call op.done to clean it up. Other operations will be cleaned up when their run hook exits.
+	if !isInProgress {
+		if op.isInternallyCancelled() {
+			op.finalizeInternallyCancelled()
+		} else {
+			op.done()
+		}
+	}
+
+	if op.isInternallyCancelled() {
+		return nil
+	}
+
 	op.logger.Debug("Cancelling operation")
 	_, md := op.Render()
 
 	op.sendEvent(md)
-
-	// If the operation was immediately cancelled, either its run hook was never executed or it doesn't have a run hook.
-	// In this case we need to call op.done to clean it up. Other operations will be cleaned up when their run hook exits.
-	if !isInProgress {
-		op.done()
-	}
 
 	return nil
 }
@@ -777,6 +834,10 @@ func (op *Operation) cancelImmediate() {
 
 	// The operation can finish at the same time, so never replace a final status.
 	for {
+		if op.isInternallyCancelled() {
+			return
+		}
+
 		status := api.StatusCode(op.status.Load())
 		if status.IsFinal() || op.persistWithStatusTransition(status, api.Cancelled, setCancelError) {
 			return
@@ -788,22 +849,25 @@ func (op *Operation) cancelImmediate() {
 // all of its children. The result is that the operation should stop running via context cancellation but will not be
 // marked as cancelled in the database.
 func cancelInternal(op *Operation) {
-	// Note that on purpose we don't lock the operation lock here.
-	// We don't want to wait on the lock while the operation is updating its status.
+	markInternal := func(target *Operation) {
+		target.cancelMu.Lock()
+		target.internallyCancelled.Store(true)
+		target.cancelMu.Unlock()
+	}
+
+	// Note that on purpose we don't wait on database operations here.
 	// This is because internal cancellation only occurs when heartbeats fail, or when the operation has already been
 	// relocated to the leader. We don't want to wait for e.g. a database connection if the cluster is unhealthy.
-	// Setting internallyCancelled and cancelling the operation run context are atomic operations, so this is safe.
+	// Mark parent and all children as internally cancelled before cancelling their running contexts so
+	// children observe internal cancellation immediately even if an active stage completes before propagation finishes.
+	markInternal(op)
+	for _, child := range op.children {
+		markInternal(child)
+	}
 
-	// Mark this operation as having missed the heartbeat.
-	// It will tell the end routines not to clear the database record.
-	op.internallyCancelled.Store(true)
-
-	// Signal the operation to stop.
-	// The operation will be marked as finished and removed from the local operations map
-	// by the rest of the Start() routine after it actually stops.
 	op.running.Cancel()
 	for _, child := range op.children {
-		cancelInternal(child)
+		child.running.Cancel()
 	}
 }
 
@@ -1041,15 +1105,11 @@ func (op *Operation) EntityURL() *api.URL {
 	return op.entityURL
 }
 
-// persistWithNewStatus updates the Operation.status in-memory and sets the Operation.updatedAt to the current time,
-// then it persists the operation to the database. If persistence fails, a warning is logged but execution is allowed to
-// continue. Desynchronized operations will be fixed up via the Synchronize function and background task.
-func (op *Operation) persistWithNewStatus(newStatus api.StatusCode) {
-	oldStatus := op.status.Swap(int64(newStatus))
-	now := time.Now()
-	op.updatedAt.Store(&now)
+// persistStatusChange persists the operation status to the database and reports whether
+// the operation remained free of internal cancellation.
+func (op *Operation) persistStatusChange(oldStatus api.StatusCode, newStatus api.StatusCode) bool {
 	err := persistOperation(op.finished, op)
-	if err != nil {
+	if err != nil && !op.isInternallyCancelled() {
 		op.logger.Warn("Failed updating operation status", logger.Ctx{
 			"operation": op.id,
 			"err":       err,
@@ -1057,13 +1117,40 @@ func (op *Operation) persistWithNewStatus(newStatus api.StatusCode) {
 			"newStatus": newStatus,
 		})
 	}
+
+	return !op.isInternallyCancelled()
+}
+
+// persistWithNewStatus updates the Operation.status in-memory and sets the Operation.updatedAt to the current time,
+// then it persists the operation to the database. It reports whether the status transition was applied without internal
+// cancellation.
+func (op *Operation) persistWithNewStatus(newStatus api.StatusCode) bool {
+	op.cancelMu.Lock()
+	if op.isInternallyCancelled() {
+		op.cancelMu.Unlock()
+		return false
+	}
+
+	oldStatus := api.StatusCode(op.status.Swap(int64(newStatus)))
+	now := time.Now()
+	op.updatedAt.Store(&now)
+	op.cancelMu.Unlock()
+
+	return op.persistStatusChange(oldStatus, newStatus)
 }
 
 // persistWithStatusTransition sets and persists newStatus if the status is still oldStatus, calling onTransition (if
 // set) before it persists. It reports whether it did, so that a status that another goroutine changed in the meantime is
 // never replaced.
 func (op *Operation) persistWithStatusTransition(oldStatus api.StatusCode, newStatus api.StatusCode, onTransition func()) bool {
+	op.cancelMu.Lock()
+	if op.isInternallyCancelled() {
+		op.cancelMu.Unlock()
+		return false
+	}
+
 	if !op.status.CompareAndSwap(int64(oldStatus), int64(newStatus)) {
+		op.cancelMu.Unlock()
 		return false
 	}
 
@@ -1073,17 +1160,9 @@ func (op *Operation) persistWithStatusTransition(oldStatus api.StatusCode, newSt
 
 	now := time.Now()
 	op.updatedAt.Store(&now)
-	err := persistOperation(op.finished, op)
-	if err != nil {
-		op.logger.Warn("Failed updating operation status", logger.Ctx{
-			"operation": op.id,
-			"err":       err,
-			"oldStatus": oldStatus,
-			"newStatus": newStatus,
-		})
-	}
+	op.cancelMu.Unlock()
 
-	return true
+	return op.persistStatusChange(oldStatus, newStatus)
 }
 
 // UpdateMetadata updates the metadata of the operation. It returns an error if the operation has completed.
