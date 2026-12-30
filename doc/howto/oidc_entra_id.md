@@ -106,6 +106,8 @@ Configuration of a client secret for the LXD UI app is optional, but strongly re
    lxc config set oidc.issuer "$(curl <URL that you copied> | jq -r .issuer)"
    ```
 
+If an existing Entra OIDC configuration stops authenticating after upgrading to LXD 5.21.11, ensure that the `email` and `xms_edov` claims are included in the relevant Entra ID tokens. You may also need to explicitly set `oidc.email.verification_claim` using `lxc config set oidc.email.verification_claim xms_edov`.
+
 (oidc-entra-id-cli-setup)=
 ## Set up access to the LXD CLI
 
