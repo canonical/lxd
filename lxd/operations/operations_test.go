@@ -2,6 +2,9 @@ package operations
 
 import (
 	"context"
+	"encoding/json"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,6 +13,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/canonical/lxd/lxd/db/operationtype"
+	"github.com/canonical/lxd/lxd/events"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/cancel"
@@ -268,4 +272,240 @@ func (s *operationsSuite) Test_ConnectAfterFinishReturnsError() {
 
 	_, err := op.Connect(nil, nil)
 	s.ErrorContains(err, "Only running operations can be connected")
+}
+
+func (s *operationsSuite) awaitSignal(ch <-chan struct{}) {
+	s.T().Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		s.Require().FailNow("Timed out waiting for signal")
+	}
+}
+
+func (s *operationsSuite) assertInternallyCancelledWait(op *Operation) {
+	s.T().Helper()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelWait()
+
+	err := op.Wait(waitCtx)
+	s.Require().Error(err)
+	s.NotErrorIs(err, context.DeadlineExceeded)
+	s.EqualError(err, context.Canceled.Error())
+	s.True(op.IsFinished())
+}
+
+func (s *operationsSuite) newTestBulkOp(class operationtype.Class, stage0Hook RunHook, stage1Type operationtype.Type, stage1Hook RunHook) (*Operation, *Operation, *Operation) {
+	parent := newTestOp(s.Require())
+	parent.class = class
+	parent.dbOpType = operationtype.ReplicatorRun
+
+	child0 := newTestOp(s.Require())
+	child0.class = class
+	child0.dbOpType = operationtype.ReplicatorSnapshotInstance
+	child0.stage = 0
+	child0.onRun = stage0Hook
+
+	child1 := newTestOp(s.Require())
+	child1.class = class
+	child1.dbOpType = stage1Type
+	child1.stage = 1
+	child1.onRun = stage1Hook
+	child1.status.Store(int64(api.Pending))
+
+	parent.addChild(child0)
+	parent.addChild(child1)
+	return parent, child0, child1
+}
+
+func (s *operationsSuite) Test_CancelInternalDurableBulk() {
+	tests := []struct {
+		name        string
+		stage1Type  operationtype.Type
+		beforeStart bool
+		stage0Nil   bool
+	}{
+		{name: "pending non-MustRun child", stage1Type: operationtype.ReplicatorRunMirror},
+		{name: "pending MustRun child", stage1Type: operationtype.ReplicatorFinalize},
+		{name: "between stages", stage1Type: operationtype.ReplicatorRunMirror, stage0Nil: true},
+		{name: "before parent start", stage1Type: operationtype.ReplicatorRunMirror, beforeStart: true},
+	}
+
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			stage0Entered, releaseStage0 := make(chan struct{}), make(chan struct{})
+			var stage0Ran, stage1Ran atomic.Bool
+			parent, child0, child1 := s.newTestBulkOp(
+				operationtype.OperationClassDurable,
+				func(ctx context.Context, op *Operation) error {
+					stage0Ran.Store(true)
+					close(stage0Entered)
+					if tt.stage0Nil {
+						<-releaseStage0
+						return nil
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				},
+				tt.stage1Type,
+				func(ctx context.Context, op *Operation) error {
+					stage1Ran.Store(true)
+					return nil
+				},
+			)
+
+			if tt.beforeStart {
+				cancelInternal(parent)
+				parent.start()
+				s.False(stage0Ran.Load())
+			} else {
+				parent.start()
+				s.awaitSignal(stage0Entered)
+				cancelInternal(parent)
+				close(releaseStage0)
+			}
+
+			s.assertInternallyCancelledWait(parent)
+			s.True(child0.IsFinished())
+			s.True(child1.IsFinished())
+			s.False(stage1Ran.Load())
+			s.Equal(api.Running, parent.Status())
+			s.Equal(api.Pending, child1.Status())
+		})
+	}
+}
+
+func (s *operationsSuite) Test_CancelInternalHookReturningNilSuppressesEvents() {
+	var evMu sync.Mutex
+	var received []api.Operation
+	evServer, err := events.NewServer(false, false, func(event api.Event) {
+		var opEvent api.Operation
+		if event.Type == api.EventTypeOperation && json.Unmarshal(event.Metadata, &opEvent) == nil {
+			evMu.Lock()
+			received = append(received, opEvent)
+			evMu.Unlock()
+		}
+	})
+	s.Require().NoError(err)
+
+	op := newTestOp(s.Require())
+	op.class = operationtype.OperationClassDurable
+	op.dbOpType = operationtype.Wait
+	op.events = evServer
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	op.onRun = func(ctx context.Context, op *Operation) error {
+		close(started)
+		<-release
+		return nil
+	}
+
+	op.start()
+	s.awaitSignal(started)
+	cancelInternal(op)
+	close(release)
+
+	s.assertInternallyCancelledWait(op)
+	s.Equal(api.Running, op.Status())
+
+	evMu.Lock()
+	defer evMu.Unlock()
+	var sawRunning bool
+	for _, evOp := range received {
+		if evOp.ID == op.ID() {
+			sawRunning = sawRunning || evOp.StatusCode == api.Running
+			s.False(evOp.StatusCode.IsFinal())
+			s.NotEqual(api.Cancelling, evOp.StatusCode)
+		}
+	}
+	s.True(sawRunning)
+}
+
+func (s *operationsSuite) Test_CancelInternalBulkConcurrentCancelPendingChild() {
+	for range 50 {
+		stage0Started := make(chan struct{})
+		parent, child0, child1 := s.newTestBulkOp(
+			operationtype.OperationClassDurable,
+			func(ctx context.Context, op *Operation) error {
+				close(stage0Started)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			operationtype.ReplicatorRunMirror,
+			func(ctx context.Context, op *Operation) error {
+				return nil
+			},
+		)
+		parent.start()
+		s.awaitSignal(stage0Started)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			cancelInternal(parent)
+		}()
+
+		go func() {
+			defer wg.Done()
+			_ = child1.Cancel()
+		}()
+
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+
+		s.awaitSignal(done)
+
+		s.assertInternallyCancelledWait(parent)
+		s.True(child0.IsFinished())
+		s.assertInternallyCancelledWait(child1)
+	}
+}
+
+func (s *operationsSuite) Test_OrdinaryBulkCancelWithMustRunPreserved() {
+	stage0Started := make(chan struct{})
+	var mirrorRan, finalizeRan atomic.Bool
+	parent, child0, child1 := s.newTestBulkOp(
+		operationtype.OperationClassTask,
+		func(ctx context.Context, op *Operation) error {
+			close(stage0Started)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		operationtype.ReplicatorRunMirror,
+		func(ctx context.Context, op *Operation) error {
+			mirrorRan.Store(true)
+			return nil
+		},
+	)
+
+	child2 := newTestOp(s.Require())
+	child2.class = operationtype.OperationClassTask
+	child2.dbOpType = operationtype.ReplicatorFinalize
+	child2.stage = 2
+	child2.status.Store(int64(api.Pending))
+	child2.onRun = func(ctx context.Context, op *Operation) error {
+		finalizeRan.Store(true)
+		return nil
+	}
+	parent.addChild(child2)
+
+	parent.start()
+	s.awaitSignal(stage0Started)
+	s.NoError(parent.Cancel())
+
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelWait()
+	s.ErrorIs(parent.Wait(waitCtx), context.Canceled)
+	s.False(mirrorRan.Load())
+	s.True(finalizeRan.Load())
+	s.Equal(api.Cancelled, parent.Status())
+	s.Equal(api.Cancelled, child0.Status())
+	s.Equal(api.Cancelled, child1.Status())
+	s.Equal(api.Success, child2.Status())
 }

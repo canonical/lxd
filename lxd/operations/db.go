@@ -166,10 +166,22 @@ func persistOperation(ctx context.Context, op *Operation) error {
 		return errors.New("Failed updating operation: No state available")
 	}
 
+	if op.isInternallyCancelled() {
+		return context.Canceled
+	}
+
 	err := op.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		if op.isInternallyCancelled() {
+			return context.Canceled
+		}
+
 		return cluster.UpdateOperation(ctx, tx.Tx(), op.id, tx.GetNodeID(), op.UpdatedAt(), op.Status(), op.Metadata(), op.Err(), op.errCode.Load())
 	})
 	if err != nil {
+		if op.isInternallyCancelled() {
+			return fmt.Errorf("Failed updating operation %q record: %w", op.id, err)
+		}
+
 		// Check the error code. For unexpected errors, flag the operations as having failed to persist.
 		// If the operation has moved to another cluster member (conflict), or its UUID is not present (not found)
 		// we should not attempt to resynchronize the operation later.
@@ -556,7 +568,7 @@ func ensureLocalOperationsAreSynchronized(ctx context.Context, tx *db.ClusterTx,
 			continue
 		}
 
-		if op.internallyCancelled.Load() {
+		if op.isInternallyCancelled() {
 			// If the operation has been internally cancelled, it should not be synchronized.
 			// The leader will restart the operation from its current state in the database.
 			continue
