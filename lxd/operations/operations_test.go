@@ -419,6 +419,7 @@ func (s *operationsSuite) Test_CancelInternalHookReturningNilSuppressesEvents() 
 			s.NotEqual(api.Cancelling, evOp.StatusCode)
 		}
 	}
+
 	s.True(sawRunning)
 }
 
@@ -493,6 +494,7 @@ func (s *operationsSuite) Test_OrdinaryBulkCancelWithMustRunPreserved() {
 		finalizeRan.Store(true)
 		return nil
 	}
+
 	parent.addChild(child2)
 
 	parent.start()
