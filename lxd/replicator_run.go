@@ -6,6 +6,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -92,6 +93,10 @@ const (
 	// large image.
 	cephMirrorConfirmTimeout = time.Hour
 )
+
+// replicatorReportedFailuresLimit caps how many failed instances are named in the warning and the lifecycle event of
+// a replicator run, so that both stay readable for large projects.
+const replicatorReportedFailuresLimit = 5
 
 func init() {
 	operations.RegisterDurableOperationRunHook(operationtype.ReplicatorFinalize, replicatorFinalizeDurableOperationRunHook)
@@ -196,6 +201,8 @@ func replicatorFinalizeDurableOperationRunHook(opCtx context.Context, op *operat
 	var earliestSnapshotStarted, latestSnapshotFinished *time.Time
 	var instancesTotal, instancesFailed uint
 	var oldestSnapshotInstanceName string
+	instanceErrs := map[string]string{}
+	snapshotErrs := map[string]string{}
 	for _, child := range op.Parent().Children() {
 		if child.ID() != op.ID() && child.Status() != api.Success && runStatus == api.ReplicatorStatusCompleted {
 			runStatus = api.ReplicatorStatusFailed
@@ -221,6 +228,17 @@ func replicatorFinalizeDurableOperationRunHook(opCtx context.Context, op *operat
 					"status":     child.Status(),
 					"err":        child.Err(),
 				})
+
+				instanceErrs[instanceName] = child.Err()
+			}
+		}
+
+		if child.Type() == operationtype.ReplicatorSnapshotInstance && child.Status() != api.Success {
+			instanceName, err := operations.GetOperationInputValue[string](child, durableOperationInputKeyReplicatorInstanceName)
+			if err != nil {
+				logger.Warn("Instance name not found in replication snapshot input arguments", logger.Ctx{"parent_operation": op.Parent().ID(), "child_operation": child.ID(), "err": err})
+			} else {
+				snapshotErrs[instanceName] = child.Err()
 			}
 		}
 
@@ -304,7 +322,20 @@ func replicatorFinalizeDurableOperationRunHook(opCtx context.Context, op *operat
 	} else {
 		logger.Error("Replicator run failed", logCtx)
 
-		replicatorRaiseRunFailureWarning(s, projectName, replicatorName, replicatorID, fmt.Sprintf("Replication of %d out of %d instances failed", instancesFailed, instancesTotal))
+		// An instance whose snapshot failed is skipped by the next stage, so the snapshot error is the one that says why.
+		for instanceName := range instanceErrs {
+			snapshotErr, ok := snapshotErrs[instanceName]
+			if ok {
+				instanceErrs[instanceName] = snapshotErr
+			}
+		}
+
+		message, reportedErrs := replicatorFailureSummary(instancesTotal, instancesFailed, instanceErrs)
+		if len(reportedErrs) > 0 {
+			eventCtx["failed_instances"] = reportedErrs
+		}
+
+		replicatorRaiseRunFailureWarning(s, projectName, replicatorName, replicatorID, message)
 	}
 
 	// Use the operation context here for getting requestor details. It doesn't matter that the context may already have
@@ -315,6 +346,37 @@ func replicatorFinalizeDurableOperationRunHook(opCtx context.Context, op *operat
 	return s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return dbCluster.FinalizeReplicatorStatus(ctx, tx.Tx(), runID, runStatus, completedAt, earliestSnapshotStarted, latestSnapshotFinished)
 	})
+}
+
+// replicatorFailureSummary returns the warning message for a failed replicator run, along with the errors of the failed
+// instances that the message names. Instances are taken in name order, up to [replicatorReportedFailuresLimit].
+func replicatorFailureSummary(instancesTotal uint, instancesFailed uint, instanceErrs map[string]string) (string, map[string]string) {
+	message := fmt.Sprintf("Replication of %d out of %d instances failed", instancesFailed, instancesTotal)
+
+	names := slices.Sorted(maps.Keys(instanceErrs))
+	if len(names) == 0 {
+		return message, nil
+	}
+
+	omitted := 0
+	if len(names) > replicatorReportedFailuresLimit {
+		omitted = len(names) - replicatorReportedFailuresLimit
+		names = names[:replicatorReportedFailuresLimit]
+	}
+
+	reportedErrs := make(map[string]string, len(names))
+	details := make([]string, 0, len(names))
+	for _, name := range names {
+		reportedErrs[name] = instanceErrs[name]
+		details = append(details, fmt.Sprintf("%q: %s", name, instanceErrs[name]))
+	}
+
+	message += ": " + strings.Join(details, "; ")
+	if omitted > 0 {
+		message += fmt.Sprintf(" (and %d more)", omitted)
+	}
+
+	return message, reportedErrs
 }
 
 // replicatorRaiseRunFailureWarning records a warning for a failed replicator run.
