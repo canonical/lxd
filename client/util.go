@@ -106,8 +106,16 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 
 			tlsConn := tls.Client(conn, config)
 
+			// net/http does not apply TLSHandshakeTimeout to a custom DialTLSContext, so do it here.
+			hsCtx := ctx
+			if transport.TLSHandshakeTimeout > 0 {
+				var cancel context.CancelFunc
+				hsCtx, cancel = context.WithTimeout(ctx, transport.TLSHandshakeTimeout)
+				defer cancel()
+			}
+
 			// Validate the connection
-			err = tlsConn.Handshake()
+			err = tlsConn.HandshakeContext(hsCtx)
 			if err != nil {
 				_ = conn.Close()
 				return nil, err
@@ -126,6 +134,12 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 
 		conn, err := tlsDial(network, addr, transport.TLSClientConfig, false)
 		if err != nil {
+			// A peer that cannot be reached, or does not complete the handshake in time, would
+			// only make the retry below wait for the same timeout again.
+			if shared.IsConnectionError(err) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+
 			// We may have gotten redirected to a non-LXD machine
 			return tlsDial(network, addr, transport.TLSClientConfig, true)
 		}

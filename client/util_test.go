@@ -1,7 +1,9 @@
 package lxd
 
 import (
+	"context"
 	"crypto/tls"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -9,6 +11,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -425,6 +428,82 @@ func Test_tlsHTTPClient_CertificateValidity(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+// A peer that accepts the TCP connection but never answers must not block the request forever.
+func Test_tlsHTTPClient_HandshakeTimeout(t *testing.T) {
+	pinned := signCert(t, nil, []string{"silent"}, nil)
+	pinnedPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pinned.Certificate[0]}))
+
+	tests := []struct {
+		name            string
+		serverCert      string
+		wantConnections int32
+	}{
+		{
+			name:            "pinned certificate",
+			serverCert:      pinnedPEM,
+			wantConnections: 1,
+		},
+		{
+			// With no server name the first attempt fails before sending anything, so the retry connects again.
+			name:            "no pinned certificate",
+			wantConnections: 2,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+
+			var connections atomic.Int32
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+
+				var held []net.Conn
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						break
+					}
+
+					connections.Add(1)
+					held = append(held, conn)
+				}
+
+				for _, conn := range held {
+					_ = conn.Close()
+				}
+			}()
+
+			t.Cleanup(func() {
+				_ = listener.Close()
+				<-done
+			})
+
+			client, err := tlsHTTPClient(nil, "", "", "", test.serverCert, false, nil, nil, "")
+			require.NoError(t, err)
+
+			transport, ok := client.Transport.(*http.Transport)
+			require.True(t, ok)
+
+			transport.TLSHandshakeTimeout = 100 * time.Millisecond
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			conn, err := transport.DialTLSContext(ctx, "tcp", listener.Addr().String())
+			if conn != nil {
+				_ = conn.Close()
+			}
+
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.NoError(t, ctx.Err(), "Dial ran until the caller's deadline instead of the handshake timeout")
+			require.Eventually(t, func() bool { return connections.Load() == test.wantConnections }, time.Second, 10*time.Millisecond)
 		})
 	}
 }
