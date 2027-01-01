@@ -1226,6 +1226,18 @@ migration() {
 
   lxc_remote delete l1:c1 l2:c1
 
+  # On btrfs, this used to cause a failure because snap10 was used as the parent of snap2, as it comes first in the
+  # order of names, although the target did not have it yet.
+  lxc_remote init testimage l1:c1
+  lxc_remote snapshot l1:c1 snap0
+  lxc_remote copy l1:c1 l2:c1
+  lxc_remote snapshot l1:c1 snap2
+  lxc_remote snapshot l1:c1 snap10
+  lxc_remote copy l1:c1 l2:c1 --refresh
+  lxc_remote query l2:/1.0/instances/c1/snapshots | jq --exit-status 'length == 3'
+
+  lxc_remote delete l1:c1 l2:c1
+
   # On zfs, this used to crash due to a websocket read issue.
   lxc launch testimage c1
   lxc snapshot c1
