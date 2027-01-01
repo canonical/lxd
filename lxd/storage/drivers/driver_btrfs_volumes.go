@@ -1542,10 +1542,12 @@ func (d *btrfs) MigrateVolume(vol VolumeCopy, conn io.ReadWriteCloser, volSrcArg
 		}
 	}
 
-	return d.migrateVolumeOptimized(vol.Volume, conn, volSrcArgs, migrationHeader.Subvolumes, progressReporter)
+	return d.migrateVolumeOptimized(vol.Volume, conn, volSrcArgs, snapshots, migrationHeader.Subvolumes, progressReporter)
 }
 
-func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volSrcArgs *migration.VolumeSourceArgs, subvolumes []BTRFSSubVolume, progressReporter ioprogress.ProgressReporter) error {
+// migrateVolumeOptimized sends the volume and the requested snapshots using btrfs send.
+// The snapshots argument lists all snapshots of the volume in order of creation.
+func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volSrcArgs *migration.VolumeSourceArgs, snapshots []string, subvolumes []BTRFSSubVolume, progressReporter ioprogress.ProgressReporter) error {
 	// readonlyRestore tracks subvolume paths that were set readonly for sending and need to be
 	// restored afterward. Restoration is deferred to the end of the function rather than per-send
 	// to avoid toggling readonly state between sends. Toggling clears the received_uuid on
@@ -1646,45 +1648,37 @@ func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volS
 	}
 
 	// Transfer the snapshots (and any subvolumes if supported) to target first.
-	lastVolPath := "" // Used as parent for differential transfers.
+	lastVolPath := "" // Used as parent for the differential transfer of the main volume.
 
 	if !vol.IsSnapshot() && !volSrcArgs.VolumeOnly {
-		snapshots, err := vol.Snapshots(progressReporter)
-		if err != nil {
-			return err
+		// Snapshots that the target does not have yet. On a refresh it already has the ones not being sent.
+		missing := slices.Clone(snapshots)
+		if volSrcArgs.Refresh {
+			missing = slices.Clone(volSrcArgs.Snapshots)
 		}
 
-		if volSrcArgs.Refresh {
-			for i, snap := range snapshots {
-				if i == 0 {
-					continue
-				}
-
-				_, snapName, _ := api.GetParentAndSnapshotName(snap.name)
-
-				if len(volSrcArgs.Snapshots) > 0 && snapName == volSrcArgs.Snapshots[0] {
-					lastVolPath = snapshots[i-1].MountPath()
-					break
-				}
+		// parentPath returns the path of the parent to use for sending a snapshot, or the volume itself if snapName is empty.
+		parentPath := func(snapName string) string {
+			parent := sendParentSnapshot(snapshots, missing, snapName)
+			if parent == "" {
+				return ""
 			}
+
+			parentVol, _ := vol.NewSnapshot(parent)
+			return parentVol.MountPath()
 		}
 
 		for _, snapName := range volSrcArgs.Snapshots {
 			snapVol, _ := vol.NewSnapshot(snapName)
-			err := sendVolume(snapVol, snapVol.MountPath(), lastVolPath)
+			err := sendVolume(snapVol, snapVol.MountPath(), parentPath(snapName))
 			if err != nil {
 				return err
 			}
 
-			lastVolPath = snapVol.MountPath()
+			missing = slices.DeleteFunc(missing, func(name string) bool { return name == snapName })
 		}
 
-		// If no snapshots are to be copied (because they are on the target already), but snapshots
-		// exist on the source, use the latest snapshot as the parent in order to speed up
-		// optimized refresh.
-		if volSrcArgs.Refresh && len(volSrcArgs.Snapshots) == 0 && len(snapshots) > 0 {
-			lastVolPath = snapshots[len(snapshots)-1].MountPath()
-		}
+		lastVolPath = parentPath("")
 	}
 
 	// Get instances directory (e.g. /var/lib/lxd/storage-pools/btrfs/containers).
