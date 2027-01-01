@@ -854,6 +854,26 @@ func (d *btrfs) selectSubvolumesToSync(subvolumes []BTRFSSubVolume, localSubvolu
 	return snapshots, syncSubvolumes, nil
 }
 
+// sendParentSnapshot returns the name of the newest snapshot older than snapName that the target has, as
+// "btrfs receive" fails if the target does not have the parent that was given to "btrfs send".
+// The snapshots must be in order of creation, and missing contains those that the target does not have.
+// An empty snapName means the volume itself, which is newer than all its snapshots.
+// Returns an empty string if there is no such snapshot.
+func sendParentSnapshot(snapshots []string, missing []string, snapName string) string {
+	end := len(snapshots)
+	if snapName != "" {
+		end = slices.Index(snapshots, snapName)
+	}
+
+	for i := end - 1; i >= 0; i-- {
+		if !slices.Contains(missing, snapshots[i]) {
+			return snapshots[i]
+		}
+	}
+
+	return ""
+}
+
 // BTRFSMetaDataHeader is the meta data header about the volumes being sent/stored.
 // Note: This is used by both migration and backup subsystems so do not modify without considering both!
 type BTRFSMetaDataHeader struct {

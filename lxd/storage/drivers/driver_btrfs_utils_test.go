@@ -92,6 +92,74 @@ func Test_btrfs_selectSubvolumesToSync(t *testing.T) {
 	}
 }
 
+// Test_sendParentSnapshot asserts that only a snapshot that the target has is used as a parent.
+func Test_sendParentSnapshot(t *testing.T) {
+	tests := []struct {
+		name      string
+		snapshots []string
+		missing   []string
+		snapName  string
+		want      string
+	}{
+		{
+			name:      "Order of creation is used rather than the order of names",
+			snapshots: []string{"snap0", "snap1", "snap2", "snap10"},
+			missing:   []string{"snap2", "snap10"},
+			snapName:  "snap2",
+			want:      "snap1",
+		},
+		{
+			name:      "Newest older snapshot is used",
+			snapshots: []string{"snapshot1", "snapshot2", "snapshot10"},
+			missing:   []string{"snapshot10"},
+			snapName:  "snapshot10",
+			want:      "snapshot2",
+		},
+		{
+			name:      "Older snapshots that the target does not have are skipped",
+			snapshots: []string{"a", "b", "c", "d"},
+			missing:   []string{"b", "c", "d"},
+			snapName:  "d",
+			want:      "a",
+		},
+		{
+			name:      "First snapshot has no parent",
+			snapshots: []string{"a", "b"},
+			missing:   []string{"a"},
+			snapName:  "a",
+			want:      "",
+		},
+		{
+			name:      "Target has no older snapshot",
+			snapshots: []string{"a", "b"},
+			missing:   []string{"a", "b"},
+			snapName:  "b",
+			want:      "",
+		},
+		{
+			name:      "Volume uses the newest snapshot",
+			snapshots: []string{"snap0", "snap2", "snap10"},
+			want:      "snap10",
+		},
+		{
+			name: "Volume without snapshots has no parent",
+			want: "",
+		},
+		{
+			name:      "Unknown snapshot has no parent",
+			snapshots: []string{"a"},
+			snapName:  "b",
+			want:      "",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, sendParentSnapshot(test.snapshots, test.missing, test.snapName))
+		})
+	}
+}
+
 // Test_btrfs_validateSubVolumeHeader asserts that subvolume paths from an optimized backup or
 // migration header which escape the volume mount point are rejected.
 func Test_btrfs_validateSubVolumeHeader(t *testing.T) {
