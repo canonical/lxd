@@ -7078,7 +7078,7 @@ test_clustering_replicator_metrics() {
   fi
 
   replicator_wait_event "${monfile}" \
-    'map(select(.metadata.action == "replicator-run" and .metadata.context.status == "Failed" and .metadata.context.instances_total == 1 and .metadata.context.instances_failed == 1)) | length == 1'
+    'map(select(.metadata.action == "replicator-run" and .metadata.context.status == "Failed" and .metadata.context.instances_total == 1 and .metadata.context.instances_failed == 1 and (.metadata.context.failed_instances.c1 | length) > 0)) | length == 1'
 
   kill_go_proc "${LXC_MONITOR_PID}"
 
@@ -7090,9 +7090,11 @@ test_clustering_replicator_metrics() {
   previous_success_ts="${success_ts}"
   [ "$(replicator_metric_value "${metrics}" lxd_replicator_last_success_timestamp replicator-project metrics-replicator)" = "${previous_success_ts}" ]
 
-  # The failure is also surfaced as a warning against the replicator.
+  # The failure is also surfaced as a warning against the replicator, which names the instance and says why it failed.
   LXD_DIR="${LXD_ONE_DIR}" lxc query "/1.0/warnings?recursion=1&project=replicator-project" \
     | jq --exit-status 'map(select(.type == "Replicator run failed" and .status != "resolved")) | length == 1'
+  LXD_DIR="${LXD_ONE_DIR}" lxc query "/1.0/warnings?recursion=1&project=replicator-project" \
+    | jq --exit-status 'any(.[]; .type == "Replicator run failed" and (.last_message | startswith("Replication of 1 out of 1 instances failed: \"c1\": ")) and (.last_message | contains("Reached maximum number of instances")))'
 
   sub_test "Verify a later successful run clears the failure"
 
