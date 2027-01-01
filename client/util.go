@@ -126,6 +126,11 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 
 		conn, err := tlsDial(network, addr, transport.TLSClientConfig, false)
 		if err != nil {
+			// A peer that cannot be reached would only make the retry below wait for the same timeout again.
+			if shared.IsConnectionError(err) {
+				return nil, err
+			}
+
 			// We may have gotten redirected to a non-LXD machine
 			return tlsDial(network, addr, transport.TLSClientConfig, true)
 		}
